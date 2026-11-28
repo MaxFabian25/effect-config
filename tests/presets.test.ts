@@ -52,6 +52,7 @@ describe("effect-config presets", () => {
     const plugins = expectRecordArray(opts.plugins);
     expect(plugins).toHaveLength(1);
     expect(plugins[0]?.name).toBe("@effect/language-service");
+    expect(plugins[0]?.diagnostics).toBe(false);
     expect(plugins[0]?.includeSuggestionsInTsc).toBe(false);
     expect(plugins[0]?.allowedUnstableApis).toEqual([
       "effect/http",
@@ -68,6 +69,7 @@ describe("effect-config presets", () => {
 
     const plugins = expectRecordArray(opts.plugins);
     expect(plugins).toHaveLength(1);
+    expect(plugins[0]?.diagnostics).toBe(false);
     expect(plugins[0]?.allowedExperimentalApis).toEqual([
       "@effect/ui",
       "@effect/ui-kit",
@@ -89,7 +91,7 @@ describe("effect-config presets", () => {
     expect(opts.sourceMap).toBe(true);
   });
 
-  test("oxlint/base.json enables Wave 1 @effect/tsgo rules and the 10-rule curated anti-slop plugin", async () => {
+  test("oxlint/base.json enables Tier 1 @effect/tsgo rules, src-scoped overrides, and the 9-rule curated anti-slop plugin", async () => {
     const base = await readJson("oxlint/base.json");
     const rules = expectRecord(base.rules);
 
@@ -106,11 +108,18 @@ describe("effect-config presets", () => {
       "effecttsgo/promise-race-in-effect",
       "effecttsgo/new-promise",
       "effecttsgo/extends-native-error",
+      "effecttsgo/service-not-as-class",
+      "effecttsgo/global-random-in-effect",
+      "effecttsgo/nested-effect-gen-yield",
+      "effecttsgo/global-fetch-in-effect",
+      "effecttsgo/prefer-schema-type-property",
+      "effecttsgo/missing-concurrency-option",
+      "effecttsgo/crypto-random-uuid-in-effect",
+      "effecttsgo/deterministic-keys",
       "anti-slop/no-chained-type-assertions",
       "anti-slop/no-cloud-sdk-in-src",
       "anti-slop/require-disable-comment-reason",
       "anti-slop/require-safety-comment-for-type-assertion",
-      "anti-slop/no-manual-effect-error-tag",
       "anti-slop/no-manual-tag-comparison",
       "anti-slop/no-manual-tagged-construction",
       "anti-slop/prefer-effect-match",
@@ -122,15 +131,23 @@ describe("effect-config presets", () => {
       expect(rules[rule]).toBe("error");
     }
 
+    expect(rules["anti-slop/no-manual-effect-error-tag"]).toBeUndefined();
     expect(rules["anti-slop/no-service-constructor-imports"]).toBeUndefined();
+
+    const overrides = expectRecordArray(base.overrides);
+    expect(overrides).toHaveLength(1);
+    expect(overrides[0]?.files).toEqual(["src/**/*.{ts,tsx}"]);
+    const srcRules = expectRecord(overrides[0]?.rules);
+    expect(srcRules["effecttsgo/process-env"]).toBe("error");
+    expect(srcRules["effecttsgo/global-console"]).toBe("error");
+    expect(srcRules["effecttsgo/strict-effect-provide"]).toBe("error");
   });
 
-  test("anti-slop plugin exports exactly the 10 curated rules without no-service-constructor-imports", () => {
+  test("anti-slop plugin exports exactly the 9 curated rules without dropped rules", () => {
     const exportedRules = Object.keys(antiSlopPlugin.rules ?? {}).sort();
     expect(exportedRules).toEqual([
       "no-chained-type-assertions",
       "no-cloud-sdk-in-src",
-      "no-manual-effect-error-tag",
       "no-manual-tag-comparison",
       "no-manual-tagged-construction",
       "prefer-effect-match",
@@ -138,6 +155,20 @@ describe("effect-config presets", () => {
       "require-excess-property-error",
       "require-safety-comment-for-type-assertion",
       "require-try-promise-abort-signal",
+    ]);
+  });
+
+  test("oxfmt/base.json and vscode/settings.json expose shared formatter and TS 7 editor settings", async () => {
+    const oxfmt = await readJson("oxfmt/base.json");
+    expect(oxfmt.printWidth).toBe(80);
+    expect(oxfmt.sortPackageJson).toBe(false);
+
+    const vscode = await readJson("vscode/settings.json");
+    expect(vscode["js/ts.experimental.useTsgo"]).toBe(true);
+    expect(vscode["js/ts.tsdk.path"]).toBe("./node_modules/typescript/bin");
+    expect(vscode["js/ts.tsdk.promptToUseWorkspaceVersion"]).toBe(true);
+    expect(vscode["js/ts.tsdk.additionalLocations"]).toEqual([
+      "./node_modules/typescript/bin",
     ]);
   });
 });

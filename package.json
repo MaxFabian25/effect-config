@@ -29,21 +29,26 @@
     "./oxlint/base.json": "./oxlint/base.json",
     "./oxlint/react.json": "./oxlint/react.json",
     "./oxlint/anti-slop": "./oxlint/anti-slop/index.ts",
-    "./oxlint/anti-slop/index.ts": "./oxlint/anti-slop/index.ts"
+    "./oxlint/anti-slop/index.ts": "./oxlint/anti-slop/index.ts",
+    "./oxfmt/base.json": "./oxfmt/base.json",
+    "./vscode/settings.json": "./vscode/settings.json"
   },
   "files": [
     "tsconfig",
     "oxlint",
+    "oxfmt",
+    "vscode",
     "src",
     "AGENTS.md",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
+    "prepare": "effect-tsgo patch --typescript --oxlint",
     "typecheck": "effect-tsgo tsc --noEmit",
     "lint": "effect-tsgo oxlint --type-aware",
-    "format": "prettier --write \"src/**/*.ts\" \"tests/**/*.ts\" \"scripts/**/*.ts\" \"oxlint/**/*.json\" \"tsconfig/**/*.json\" package.json .oxlintrc.json tsconfig.json",
-    "format:check": "prettier --check \"src/**/*.ts\" \"tests/**/*.ts\" \"scripts/**/*.ts\" \"oxlint/**/*.json\" \"tsconfig/**/*.json\" package.json .oxlintrc.json tsconfig.json",
+    "format": "oxfmt --write .",
+    "format:check": "oxfmt --check .",
     "check": "bun run typecheck && bun run lint",
     "test": "bun test",
     "doctor": "bun src/bin.ts",
@@ -76,9 +81,9 @@
     "@oxlint/plugins": "1.95.0",
     "@types/bun": "1.4.5",
     "effect": "4.1.6",
+    "oxfmt": "0.80.0",
     "oxlint": "1.95.0",
     "oxlint-tsgolint": "7.0.2008",
-    "prettier": "3.9.10",
     "typescript": "7.0.2"
   }
 }

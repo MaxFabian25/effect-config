@@ -39,7 +39,8 @@ function hasOnExcessPropertyError(arg: ESTree.Node | undefined): boolean {
   for (const prop of arg.properties) {
     if (prop.type !== "Property" || prop.computed) continue;
     const isExcessKey =
-      (prop.key.type === "Identifier" && prop.key.name === "onExcessProperty") ||
+      (prop.key.type === "Identifier" &&
+        prop.key.name === "onExcessProperty") ||
       (prop.key.type === "Literal" && prop.key.value === "onExcessProperty");
     if (!isExcessKey) continue;
     if (prop.value.type === "Literal" && prop.value.value === "error") {

@@ -58,15 +58,32 @@
     "effecttsgo/promise-race-in-effect": "error",
     "effecttsgo/new-promise": "error",
     "effecttsgo/extends-native-error": "error",
+    "effecttsgo/service-not-as-class": "error",
+    "effecttsgo/global-random-in-effect": "error",
+    "effecttsgo/nested-effect-gen-yield": "error",
+    "effecttsgo/global-fetch-in-effect": "error",
+    "effecttsgo/prefer-schema-type-property": "error",
+    "effecttsgo/missing-concurrency-option": "error",
+    "effecttsgo/crypto-random-uuid-in-effect": "error",
+    "effecttsgo/deterministic-keys": "error",
     "anti-slop/no-chained-type-assertions": "error",
     "anti-slop/no-cloud-sdk-in-src": "error",
     "anti-slop/require-disable-comment-reason": "error",
     "anti-slop/require-safety-comment-for-type-assertion": "error",
-    "anti-slop/no-manual-effect-error-tag": "error",
     "anti-slop/no-manual-tag-comparison": "error",
     "anti-slop/no-manual-tagged-construction": "error",
     "anti-slop/prefer-effect-match": "error",
     "anti-slop/require-excess-property-error": "error",
     "anti-slop/require-try-promise-abort-signal": "error"
-  }
+  },
+  "overrides": [
+    {
+      "files": ["src/**/*.{ts,tsx}"],
+      "rules": {
+        "effecttsgo/process-env": "error",
+        "effecttsgo/global-console": "error",
+        "effecttsgo/strict-effect-provide": "error"
+      }
+    }
+  ]
 }
