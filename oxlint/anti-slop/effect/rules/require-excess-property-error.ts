@@ -9,12 +9,14 @@ const DECODE_METHODS = new Set([
   "decodePromise",
   "decodeOption",
   "decodeExit",
+  "decodeResult",
   "decodeUnknown",
   "decodeUnknownSync",
   "decodeUnknownEffect",
   "decodeUnknownPromise",
   "decodeUnknownOption",
   "decodeUnknownExit",
+  "decodeUnknownResult",
 ]);
 
 function isSchemaDecodeCall(node: ESTree.CallExpression): string | undefined {
@@ -32,22 +34,56 @@ function isSchemaDecodeCall(node: ESTree.CallExpression): string | undefined {
   return undefined;
 }
 
-function hasOnExcessPropertyError(arg: ESTree.Node | undefined): boolean {
-  if (arg === undefined || arg.type !== "ObjectExpression") {
+function unwrapTypeExpr(
+  node: ESTree.Node | null | undefined,
+): ESTree.Node | undefined {
+  let cur = node ?? undefined;
+  while (
+    cur !== undefined &&
+    (cur.type === "TSAsExpression" ||
+      cur.type === "TSSatisfiesExpression" ||
+      cur.type === "TSNonNullExpression" ||
+      cur.type === "ParenthesizedExpression")
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function isStrictExcessPropertyObject(
+  node: ESTree.Node | null | undefined,
+): boolean {
+  const expr = unwrapTypeExpr(node);
+  if (expr === undefined || expr.type !== "ObjectExpression") {
     return false;
   }
-  for (const prop of arg.properties) {
+  for (const prop of expr.properties) {
     if (prop.type !== "Property" || prop.computed) continue;
     const isExcessKey =
       (prop.key.type === "Identifier" &&
         prop.key.name === "onExcessProperty") ||
       (prop.key.type === "Literal" && prop.key.value === "onExcessProperty");
     if (!isExcessKey) continue;
-    if (prop.value.type === "Literal" && prop.value.value === "error") {
+    const value = unwrapTypeExpr(prop.value);
+    if (value?.type === "Literal" && value.value === "error") {
       return true;
     }
   }
   return false;
+}
+
+function hasOnExcessPropertyError(
+  arg: ESTree.Node | undefined,
+  strictOptionNames: ReadonlySet<string>,
+): boolean {
+  const expr = unwrapTypeExpr(arg);
+  if (expr === undefined) {
+    return false;
+  }
+  if (expr.type === "Identifier" && strictOptionNames.has(expr.name)) {
+    return true;
+  }
+  return isStrictExcessPropertyObject(expr);
 }
 
 /** Require Schema.decode* calls to pass `{ onExcessProperty: "error" }` so excess keys are not silently stripped. */
@@ -64,13 +100,43 @@ export const requireExcessPropertyErrorRule = defineRule({
     },
   },
   createOnce(context) {
+    const strictOptionNames = new Set<string>();
+
+    const recordDecl = (decl: ESTree.VariableDeclaration) => {
+      if (decl.kind !== "const") return;
+      for (const item of decl.declarations) {
+        if (
+          item.id.type === "Identifier" &&
+          isStrictExcessPropertyObject(item.init)
+        ) {
+          strictOptionNames.add(item.id.name);
+        }
+      }
+    };
+
     return {
+      Program(program) {
+        strictOptionNames.clear();
+        for (const stmt of program.body) {
+          if (stmt.type === "VariableDeclaration") {
+            recordDecl(stmt);
+          } else if (
+            stmt.type === "ExportNamedDeclaration" &&
+            stmt.declaration?.type === "VariableDeclaration"
+          ) {
+            recordDecl(stmt.declaration);
+          }
+        }
+      },
+      VariableDeclaration(decl) {
+        recordDecl(decl);
+      },
       CallExpression(node) {
         const method = isSchemaDecodeCall(node);
         if (method === undefined) return;
 
         // Form 1: Schema.decodeUnknownSync(MySchema, { onExcessProperty: "error" })
-        if (hasOnExcessPropertyError(node.arguments[1])) {
+        if (hasOnExcessPropertyError(node.arguments[1], strictOptionNames)) {
           return;
         }
 
@@ -79,7 +145,7 @@ export const requireExcessPropertyErrorRule = defineRule({
         if (
           parent.type === "CallExpression" &&
           parent.callee === node &&
-          hasOnExcessPropertyError(parent.arguments[1])
+          hasOnExcessPropertyError(parent.arguments[1], strictOptionNames)
         ) {
           return;
         }

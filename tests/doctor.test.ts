@@ -378,6 +378,28 @@ describe("effect-doctor", () => {
     );
   });
 
+  test("allows tightening-only overrides on TypeScript files when no rules are disabled", () => {
+    const files = makeCleanRepoFiles("/repo");
+    files["/repo/.oxlintrc.json"] = JSON.stringify({
+      extends: ["./node_modules/effect-config/oxlint/base.json"],
+      overrides: [
+        {
+          files: ["src/**"],
+          rules: { "effecttsgo/node-builtin-import": "error" },
+        },
+      ],
+    });
+
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const summary = yield* inspectRepository("/repo");
+        const codes = summary.findings.map((finding) => finding.code);
+        expect(codes).not.toContain("oxlint-grandfathering-override");
+        expect(summary.errorCount).toBe(0);
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
+    );
+  });
+
   test("detects untyped JS tests, copied anti-slop, missing unchecked index, and CI workflow gaps", () => {
     const files = makeCleanRepoFiles("/repo");
     files["/repo/tests/legacy.test.mjs"] = "export {};\n";
