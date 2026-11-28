@@ -1,0 +1,363 @@
+#!/usr/bin/env bun
+/**
+ * Planted-error verification gate for effect-config presets, anti-slop rules, and effect-doctor.
+ * Proves that a clean Effect 4 consumer passes every check and that each planted fault is caught
+ * by the specific rule or diagnostic aimed at it.
+ */
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { Console, Effect, Match, Schema } from "effect";
+
+class FaultHarnessError extends Schema.TaggedError<
+  FaultHarnessError,
+  { readonly brand: unique symbol }
+>()("FaultHarnessError", {
+  message: Schema.String,
+}) {}
+
+const ROOT = path.resolve(import.meta.dir, "..");
+const EFFECT_TSGO_BIN = path.join(ROOT, "node_modules", ".bin", "effect-tsgo");
+const DOCTOR_BIN = path.join(ROOT, "src", "bin.ts");
+
+interface CommandResult {
+  readonly exitCode: number;
+  readonly output: string;
+}
+
+interface PlantCase {
+  readonly id: string;
+  readonly kind: "oxlint" | "tsgo" | "doctor";
+  readonly targetFile: string;
+  readonly find: string;
+  readonly replace: string;
+  readonly expectedSubstring: string;
+}
+
+const runCmd = Effect.fn("runCmd")(function* (
+  cmd: ReadonlyArray<string>,
+  cwd: string,
+) {
+  return yield* Effect.tryPromise({
+    try: async (signal) => {
+      const proc = Bun.spawn([...cmd], { cwd, stdout: "pipe", stderr: "pipe" });
+      const onAbort = () => {
+        proc.kill();
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        const exitCode = await proc.exited;
+        const stdout = await new Response(proc.stdout).text();
+        const stderr = await new Response(proc.stderr).text();
+        return {
+          exitCode,
+          output: `${stdout}\n${stderr}`,
+        } satisfies CommandResult;
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+      }
+    },
+    catch: (error) =>
+      new FaultHarnessError({
+        message: error instanceof Error ? error.message : String(error),
+      }),
+  });
+});
+
+function baseFixtureFiles(): Readonly<Record<string, string>> {
+  return {
+    "package.json": JSON.stringify(
+      {
+        name: "planted-consumer",
+        type: "module",
+        packageManager: "bun@1.4.5",
+        scripts: {
+          typecheck: "effect-tsgo tsc --noEmit",
+          lint: "effect-tsgo oxlint --type-aware",
+          "format:check": "prettier --check .",
+          "verify:faults": "bun scripts/verify-faults.ts",
+          check: "bun run typecheck && bun run lint",
+        },
+        dependencies: {
+          effect: "4.1.6",
+        },
+        devDependencies: {
+          "@effect/tsgo": "0.73.7",
+          "@oxlint/plugins": "1.95.0",
+          "effect-config": "0.1.0",
+          oxlint: "1.95.0",
+          "oxlint-tsgolint": "7.0.2008",
+          typescript: "7.0.2",
+        },
+      },
+      null,
+      2,
+    ),
+    "bunfig.toml":
+      "[run]\nbun = true\n\n[install]\nminimumReleaseAge = 86400\n",
+    "AGENTS.md":
+      "Read `node_modules/effect/AGENTS.md` before writing Effect code.\n",
+    ".github/workflows/ci.yml": [
+      "name: CI",
+      "on: [pull_request]",
+      "jobs:",
+      "  verify:",
+      "    uses: MaxFabian25/effect-config/.github/workflows/effect-verify.yml@main",
+      "    with:",
+      "      run-faults: true",
+      "",
+    ].join("\n"),
+    "tsconfig.json": JSON.stringify(
+      {
+        extends: path.join(ROOT, "tsconfig", "base.json"),
+        compilerOptions: { types: ["bun"] },
+        include: ["src"],
+      },
+      null,
+      2,
+    ),
+    ".oxlintrc.json": JSON.stringify(
+      {
+        extends: [
+          path.join(
+            ROOT,
+            "node_modules",
+            "@effect",
+            "tsgo",
+            "oxlint-presets",
+            "recommended.json",
+          ),
+          path.join(ROOT, "oxlint", "base.json"),
+        ],
+      },
+      null,
+      2,
+    ),
+    "src/app.ts": [
+      'import { Effect, Schema } from "effect";',
+      "",
+      "const Item = Schema.Struct({ id: Schema.String });",
+      "",
+      "class LoadError extends Schema.TaggedError<",
+      "  LoadError,",
+      "  { readonly brand: unique symbol }",
+      '>()("LoadError", {',
+      "  message: Schema.String,",
+      "}) {}",
+      "",
+      "export const decodeItem = (raw: unknown) =>",
+      '  Schema.decodeUnknownSync(Item, { onExcessProperty: "error" })(raw);',
+      "",
+      "export const loadItem = (url: string) =>",
+      "  Effect.tryPromise({",
+      "    try: (signal) => fetch(url, { signal }),",
+      "    catch: (error) => new LoadError({ message: String(error) }),",
+      "  });",
+      "",
+      "export const firstId = (items: ReadonlyArray<string>): string | undefined => {",
+      "  const first = items[0];",
+      "  return first;",
+      "};",
+      "",
+      "export const program = Effect.gen(function* () {",
+      '  yield* Effect.log("ready");',
+      "  return 1;",
+      "});",
+      "",
+    ].join("\n"),
+  };
+}
+
+const PLANTS: ReadonlyArray<PlantCase> = [
+  {
+    id: "missing-abort-signal",
+    kind: "oxlint",
+    targetFile: "src/app.ts",
+    find: "try: (signal) => fetch(url, { signal }),",
+    replace: "try: () => fetch(url),",
+    expectedSubstring: "require-try-promise-abort-signal",
+  },
+  {
+    id: "missing-on-excess-property",
+    kind: "oxlint",
+    targetFile: "src/app.ts",
+    find: 'Schema.decodeUnknownSync(Item, { onExcessProperty: "error" })(raw)',
+    replace: "Schema.decodeUnknownSync(Item)(raw)",
+    expectedSubstring: "require-excess-property-error",
+  },
+  {
+    id: "cloud-sdk-in-src",
+    kind: "oxlint",
+    targetFile: "src/app.ts",
+    find: 'import { Effect, Schema } from "effect";',
+    replace:
+      'import { Effect, Schema } from "effect";\nimport type { S3Client } from "@aws-sdk/client-s3";\nexport type Leaked = S3Client;',
+    expectedSubstring: "no-cloud-sdk-in-src",
+  },
+  {
+    id: "bare-disable-comment",
+    kind: "oxlint",
+    targetFile: "src/app.ts",
+    find: 'yield* Effect.log("ready");',
+    replace:
+      '// oxlint-disable-next-line eqeqeq\n  yield* Effect.log("ready");',
+    expectedSubstring: "require-disable-comment-reason",
+  },
+  {
+    id: "floating-effect-in-tsgo",
+    kind: "tsgo",
+    targetFile: "src/app.ts",
+    find: 'yield* Effect.log("ready");',
+    replace: 'Effect.log("ready");',
+    expectedSubstring: "floatingEffect",
+  },
+  {
+    id: "unchecked-indexed-access",
+    kind: "tsgo",
+    targetFile: "src/app.ts",
+    find: "export const firstId = (items: ReadonlyArray<string>): string | undefined => {",
+    replace:
+      "export const firstId = (items: ReadonlyArray<string>): string => {",
+    expectedSubstring: "TS2322",
+  },
+  {
+    id: "doctor-range-pin",
+    kind: "doctor",
+    targetFile: "package.json",
+    find: '"effect": "4.1.6"',
+    replace: '"effect": "^4.1.6"',
+    expectedSubstring: "effect-pin-range",
+  },
+  {
+    id: "doctor-ci-missing-tsgo",
+    kind: "doctor",
+    targetFile: ".github/workflows/ci.yml",
+    find: "uses: MaxFabian25/effect-config/.github/workflows/effect-verify.yml@main",
+    replace: "runs-on: ubuntu-latest\n    steps:\n      - run: bun test",
+    expectedSubstring: "ci-missing-effect-tsgo-tsc",
+  },
+];
+
+const createTempFixture = Effect.fn("createTempFixture")(function* (
+  files: Readonly<Record<string, string>>,
+) {
+  return yield* Effect.uninterruptible(
+    Effect.tryPromise({
+      try: async () => {
+        const dir = await fs.mkdtemp(
+          path.join(os.tmpdir(), "effect-config-faults-"),
+        );
+        await fs.symlink(
+          path.join(ROOT, "node_modules"),
+          path.join(dir, "node_modules"),
+        );
+        for (const [relPath, content] of Object.entries(files)) {
+          const fullPath = path.join(dir, relPath);
+          await fs.mkdir(path.dirname(fullPath), { recursive: true });
+          await fs.writeFile(fullPath, content, "utf8");
+        }
+        return dir;
+      },
+      catch: (error) =>
+        new FaultHarnessError({
+          message: error instanceof Error ? error.message : String(error),
+        }),
+    }),
+  );
+});
+
+const removeDir = (dir: string) =>
+  Effect.uninterruptible(
+    Effect.tryPromise({
+      try: () => fs.rm(dir, { recursive: true, force: true }),
+      catch: () => undefined,
+    }),
+  ).pipe(Effect.ignore);
+
+const main = Effect.gen(function* () {
+  const cleanDir = yield* createTempFixture(baseFixtureFiles());
+  try {
+    const cleanOxlint = yield* runCmd(
+      [EFFECT_TSGO_BIN, "oxlint", "--type-aware", "src/app.ts"],
+      cleanDir,
+    );
+    if (cleanOxlint.exitCode !== 0) {
+      yield* Console.error(`CLEAN OXLINT FAILED:\n${cleanOxlint.output}`);
+      return 1;
+    }
+    const cleanTsgo = yield* runCmd(
+      [EFFECT_TSGO_BIN, "tsc", "--noEmit"],
+      cleanDir,
+    );
+    if (cleanTsgo.exitCode !== 0) {
+      yield* Console.error(`CLEAN TSGO FAILED:\n${cleanTsgo.output}`);
+      return 1;
+    }
+    const cleanDoctor = yield* runCmd(["bun", DOCTOR_BIN, cleanDir], cleanDir);
+    if (cleanDoctor.exitCode !== 0) {
+      yield* Console.error(`CLEAN DOCTOR FAILED:\n${cleanDoctor.output}`);
+      return 1;
+    }
+  } finally {
+    yield* removeDir(cleanDir);
+  }
+
+  let caught = 0;
+  const failures: Array<string> = [];
+
+  for (const plant of PLANTS) {
+    const files: Record<string, string> = { ...baseFixtureFiles() };
+    const original = files[plant.targetFile];
+    if (original === undefined || !original.includes(plant.find)) {
+      failures.push(
+        `${plant.id}: NOT APPLIED (target text missing in ${plant.targetFile})`,
+      );
+      continue;
+    }
+    const mutated = original.replace(plant.find, plant.replace);
+    if (mutated === original) {
+      failures.push(`${plant.id}: NO CHANGE`);
+      continue;
+    }
+    files[plant.targetFile] = mutated;
+
+    const plantDir = yield* createTempFixture(files);
+    try {
+      const cmd = Match.value(plant.kind).pipe(
+        Match.when("oxlint", () => [
+          EFFECT_TSGO_BIN,
+          "oxlint",
+          "--type-aware",
+          "src/app.ts",
+        ]),
+        Match.when("tsgo", () => [EFFECT_TSGO_BIN, "tsc", "--noEmit"]),
+        Match.when("doctor", () => ["bun", DOCTOR_BIN, plantDir]),
+        Match.exhaustive,
+      );
+      const res = yield* runCmd(cmd, plantDir);
+      if (res.exitCode !== 0 && res.output.includes(plant.expectedSubstring)) {
+        caught += 1;
+      } else {
+        failures.push(
+          `${plant.id}: MISSED (exit=${String(res.exitCode)}, expected "${plant.expectedSubstring}")\n${res.output.slice(0, 400)}`,
+        );
+      }
+    } finally {
+      yield* removeDir(plantDir);
+    }
+  }
+
+  if (failures.length > 0) {
+    yield* Console.error(
+      `Planted-fault verification failed (${String(caught)}/${String(PLANTS.length)} caught):\n${failures.join("\n")}`,
+    );
+    return 1;
+  }
+
+  yield* Console.log(
+    `PASS: clean fixture green across oxlint/tsgo/doctor; ${String(caught)}/${String(PLANTS.length)} planted faults caught by aimed checks.`,
+  );
+  return 0;
+});
+
+process.exitCode = await Effect.runPromise(main);

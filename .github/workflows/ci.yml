@@ -10,11 +10,40 @@ permissions:
 
 jobs:
   verify:
+    name: Effect verify
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.5"
-      - run: bun install --frozen-lockfile
-      - run: bun run verify
+
+      - name: Install locked dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Run verify suite
+        run: bun run verify
+
+      - name: Check formatting with Prettier
+        run: bun run format:check
+
+      - name: Run effect-doctor on self
+        run: bun run doctor -- --strict .
+
+      - name: Validate workflows with actionlint
+        run: |
+          if ! command -v actionlint >/dev/null 2>&1; then
+            curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz" \
+              | tar -xz -C /tmp actionlint
+            export PATH="/tmp:$PATH"
+          fi
+          actionlint
+
+      - name: Run planted-fault verification
+        run: bun run verify:faults

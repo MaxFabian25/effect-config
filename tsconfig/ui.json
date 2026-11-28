@@ -14,11 +14,7 @@
           "@effect/ui-kit",
           "@effect/ui-devtools"
         ],
-        "allowedUnstableApis": [
-          "effect/http",
-          "effect/sql",
-          "@effect/sql-pg"
-        ]
+        "allowedUnstableApis": ["effect/http", "effect/sql", "@effect/sql-pg"]
       }
     ]
   }
