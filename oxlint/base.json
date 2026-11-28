@@ -59,10 +59,14 @@
     "effecttsgo/new-promise": "error",
     "effecttsgo/extends-native-error": "error",
     "anti-slop/no-chained-type-assertions": "error",
+    "anti-slop/no-cloud-sdk-in-src": "error",
+    "anti-slop/require-disable-comment-reason": "error",
     "anti-slop/require-safety-comment-for-type-assertion": "error",
     "anti-slop/no-manual-effect-error-tag": "error",
     "anti-slop/no-manual-tag-comparison": "error",
     "anti-slop/no-manual-tagged-construction": "error",
-    "anti-slop/prefer-effect-match": "error"
+    "anti-slop/prefer-effect-match": "error",
+    "anti-slop/require-excess-property-error": "error",
+    "anti-slop/require-try-promise-abort-signal": "error"
   }
 }

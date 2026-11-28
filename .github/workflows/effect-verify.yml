@@ -1,0 +1,99 @@
+name: Effect verify
+
+on:
+  workflow_call:
+    inputs:
+      bun-version:
+        type: string
+        default: "1.4.5"
+      working-directory:
+        type: string
+        default: "."
+      runs-on:
+        type: string
+        default: "ubuntu-latest"
+      run-doctor:
+        type: boolean
+        default: true
+      run-format:
+        type: boolean
+        default: true
+      run-actionlint:
+        type: boolean
+        default: true
+      run-faults:
+        type: boolean
+        default: false
+      test-command:
+        type: string
+        default: "bun test"
+
+permissions:
+  contents: read
+
+jobs:
+  effect-verify:
+    name: Effect verify
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ inputs.bun-version }}
+
+      - name: Install locked dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Check Effect types
+        run: bunx --bun effect-tsgo tsc --noEmit
+
+      - name: Lint with Oxlint and @effect/tsgo
+        run: bunx --bun effect-tsgo oxlint --type-aware
+
+      - name: Check formatting with Prettier
+        if: ${{ inputs.run-format }}
+        run: |
+          if node -e "const p=require('./package.json'); process.exit(p.scripts?.['format:check'] ? 0 : 1)"; then
+            bun run format:check
+          else
+            bunx --bun prettier --check .
+          fi
+
+      - name: Audit repository contract with effect-doctor
+        if: ${{ inputs.run-doctor }}
+        run: bunx --bun effect-doctor --strict .
+
+      - name: Validate GitHub Actions workflows with actionlint
+        if: ${{ inputs.run-actionlint }}
+        working-directory: .
+        run: |
+          if ! command -v actionlint >/dev/null 2>&1; then
+            arch="$(uname -m)"
+            case "$arch" in
+              x86_64|amd64) al_arch="amd64" ;;
+              aarch64|arm64) al_arch="arm64" ;;
+              *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
+            esac
+            curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_${al_arch}.tar.gz" \
+              | tar -xz -C /tmp actionlint
+            export PATH="/tmp:$PATH"
+          fi
+          actionlint
+
+      - name: Run test suite
+        env:
+          TEST_CMD: ${{ inputs.test-command }}
+        run: bash -euo pipefail -c "$TEST_CMD"
+
+      - name: Run planted-fault verification
+        if: ${{ inputs.run-faults }}
+        run: bun run verify:faults

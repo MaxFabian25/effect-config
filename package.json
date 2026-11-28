@@ -18,6 +18,11 @@
       "bun": "./src/doctor.ts",
       "default": "./src/doctor.ts"
     },
+    "./github": {
+      "types": "./src/github.ts",
+      "bun": "./src/github.ts",
+      "default": "./src/github.ts"
+    },
     "./tsconfig/base.json": "./tsconfig/base.json",
     "./tsconfig/ui.json": "./tsconfig/ui.json",
     "./tsconfig/lib.json": "./tsconfig/lib.json",
@@ -37,9 +42,12 @@
   "scripts": {
     "typecheck": "effect-tsgo tsc --noEmit",
     "lint": "effect-tsgo oxlint --type-aware",
+    "format": "prettier --write \"src/**/*.ts\" \"tests/**/*.ts\" \"scripts/**/*.ts\" \"oxlint/**/*.json\" \"tsconfig/**/*.json\" package.json .oxlintrc.json tsconfig.json",
+    "format:check": "prettier --check \"src/**/*.ts\" \"tests/**/*.ts\" \"scripts/**/*.ts\" \"oxlint/**/*.json\" \"tsconfig/**/*.json\" package.json .oxlintrc.json tsconfig.json",
     "check": "bun run typecheck && bun run lint",
     "test": "bun test",
     "doctor": "bun src/bin.ts",
+    "verify:faults": "bun scripts/verify-faults.ts",
     "verify": "bun run check && bun test"
   },
   "peerDependencies": {
@@ -70,6 +78,7 @@
     "effect": "4.1.6",
     "oxlint": "1.95.0",
     "oxlint-tsgolint": "7.0.2008",
+    "prettier": "3.9.10",
     "typescript": "7.0.2"
   }
 }

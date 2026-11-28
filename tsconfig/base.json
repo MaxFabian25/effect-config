@@ -22,11 +22,7 @@
         "diagnosticSeverity": {
           "floatingEffect": "error"
         },
-        "allowedUnstableApis": [
-          "effect/http",
-          "effect/sql",
-          "@effect/sql-pg"
-        ]
+        "allowedUnstableApis": ["effect/http", "effect/sql", "@effect/sql-pg"]
       }
     ]
   }

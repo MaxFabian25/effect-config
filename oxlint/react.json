@@ -1,7 +1,5 @@
 {
-  "extends": [
-    "./base.json"
-  ],
+  "extends": ["./base.json"],
   "plugins": [
     "eslint",
     "typescript",

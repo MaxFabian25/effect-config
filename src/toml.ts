@@ -1,6 +1,8 @@
 export type TomlValue = string | number | boolean;
 
-export type TomlDocument = Readonly<Record<string, Readonly<Record<string, TomlValue>>>>;
+export type TomlDocument = Readonly<
+  Record<string, Readonly<Record<string, TomlValue>>>
+>;
 
 function stripInlineComment(raw: string): string {
   let inDouble = false;
@@ -89,7 +91,10 @@ export function parseSimpleToml(input: string): TomlDocument {
       continue;
     }
 
-    const key = trimmed.slice(0, eqIndex).trim().replace(/^["']|["']$/gu, "");
+    const key = trimmed
+      .slice(0, eqIndex)
+      .trim()
+      .replace(/^["']|["']$/gu, "");
     const rawValue = trimmed.slice(eqIndex + 1).trim();
     const parsed = parseTomlValue(rawValue);
     if (key.length > 0 && parsed !== undefined) {
