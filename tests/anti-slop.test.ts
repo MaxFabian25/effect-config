@@ -14,11 +14,15 @@ interface LintOutcome {
 
 async function runOxlintFixture(
   files: Readonly<Record<string, string>>,
+  parentSubdir?: string,
 ): Promise<LintOutcome> {
-  const tmpDir = await fs.mkdtemp(
+  const baseTmp = await fs.mkdtemp(
     path.join(os.tmpdir(), "effect-config-antislop-"),
   );
+  const tmpDir =
+    parentSubdir !== undefined ? path.join(baseTmp, parentSubdir) : baseTmp;
   try {
+    await fs.mkdir(tmpDir, { recursive: true });
     await fs.writeFile(
       path.join(tmpDir, ".oxlintrc.json"),
       JSON.stringify(
@@ -55,7 +59,7 @@ async function runOxlintFixture(
     const stderr = await new Response(proc.stderr).text();
     return { exitCode, output: `${stdout}\n${stderr}` };
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(baseTmp, { recursive: true, force: true });
   }
 }
 
@@ -148,6 +152,56 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
       ].join("\n"),
     });
     expect(okOutsideSrc.exitCode).toBe(0);
+
+    const okWhenParentDirNamedSrc = await runOxlintFixture(
+      {
+        "infra/alchemy.run.ts": [
+          'import * as Alchemy from "alchemy";',
+          "export const app = Alchemy;",
+          "",
+        ].join("\n"),
+      },
+      "src/example-repo",
+    );
+    expect(okWhenParentDirNamedSrc.exitCode).toBe(0);
+
+    const badNestedSrcUnderSrcParent = await runOxlintFixture(
+      {
+        "apps/web/src/bad.ts": [
+          'import * as Alchemy from "alchemy";',
+          "export const app = Alchemy;",
+          "",
+        ].join("\n"),
+      },
+      "src/example-repo",
+    );
+    expect(badNestedSrcUnderSrcParent.exitCode).toBe(1);
+    expect(badNestedSrcUnderSrcParent.output).toContain("no-cloud-sdk-in-src");
+  });
+
+  test("require-excess-property-error accepts local const options binding and catches decodeUnknownResult", async () => {
+    const okConstBinding = await runOxlintFixture({
+      "src/clean.ts": [
+        'import { Schema } from "effect";',
+        'const strict = { onExcessProperty: "error" } as const;',
+        "const User = Schema.Struct({ id: Schema.String });",
+        "export const decodeDirect = (raw: unknown) => Schema.decodeUnknownSync(User)(raw, strict);",
+        "export const decodeResult = (raw: unknown) => Schema.decodeUnknownResult(User)(raw, strict);",
+        "",
+      ].join("\n"),
+    });
+    expect(okConstBinding.exitCode).toBe(0);
+
+    const badResult = await runOxlintFixture({
+      "src/bad.ts": [
+        'import { Schema } from "effect";',
+        "const User = Schema.Struct({ id: Schema.String });",
+        "export const bad = (raw: unknown) => Schema.decodeUnknownResult(User)(raw);",
+        "",
+      ].join("\n"),
+    });
+    expect(badResult.exitCode).toBe(1);
+    expect(badResult.output).toContain("require-excess-property-error");
   });
 
   test("require-disable-comment-reason catches bare oxlint-disable comments without `-- reason`", async () => {

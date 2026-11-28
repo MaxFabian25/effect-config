@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import { defineRule } from "@oxlint/plugins";
 
 import type { ESTree } from "@oxlint/plugins";
@@ -17,11 +18,23 @@ const DEFAULT_VENDOR_EXACT = new Set<string>(["alchemy"]);
 
 const DEFAULT_SCOPED_DIRS = ["src"] as const;
 
+function toRepoRelativePath(cwd: string, filename: string): string {
+  const rel =
+    cwd.length > 0 && path.isAbsolute(filename)
+      ? path.relative(cwd, filename)
+      : filename;
+  return rel.replaceAll("\\", "/");
+}
+
 function isInsideScopedDir(
+  cwd: string,
   filename: string,
   scopedDirs: readonly string[],
 ): boolean {
-  const normalized = filename.replaceAll("\\", "/");
+  const normalized = toRepoRelativePath(cwd, filename);
+  if (normalized.startsWith("../") || normalized === "..") {
+    return false;
+  }
   for (const dir of scopedDirs) {
     const clean = dir.replaceAll(/^\/+|\/+$/gu, "");
     if (clean.length === 0) continue;
@@ -58,7 +71,11 @@ export const noCloudSdkInSrcRule = defineRule({
   },
   createOnce(context) {
     const checkSource = (node: ESTree.Node, specifier: string) => {
-      if (!isInsideScopedDir(context.filename, DEFAULT_SCOPED_DIRS)) return;
+      if (
+        !isInsideScopedDir(context.cwd, context.filename, DEFAULT_SCOPED_DIRS)
+      ) {
+        return;
+      }
       if (!isVendorSpecifier(specifier)) return;
       context.report({
         node,

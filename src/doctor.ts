@@ -1096,12 +1096,20 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
           const files = getStringArray(override.files);
           const disallowed = files.filter((glob) => !isJsBoundaryGlob(glob));
           if (disallowed.length > 0) {
-            pushFinding(
-              "oxlint-grandfathering-override",
-              "error",
-              `Per-file or TypeScript grandfathering override detected in .oxlintrc.json (${disallowed.join(", ")}). Only narrow JS/MJS language-boundary overrides are allowed.`,
-              ".oxlintrc.json",
-            );
+            const overrideRules = isRecord(override.rules)
+              ? Object.values(override.rules)
+              : [];
+            const disablesAnyRule =
+              overrideRules.length === 0 ||
+              overrideRules.some((value) => isRuleDisabled(value));
+            if (disablesAnyRule) {
+              pushFinding(
+                "oxlint-grandfathering-override",
+                "error",
+                `Per-file or TypeScript grandfathering override detected in .oxlintrc.json (${disallowed.join(", ")}). Only narrow JS/MJS language-boundary overrides or tightening-only overrides are allowed.`,
+                ".oxlintrc.json",
+              );
+            }
           }
         }
       }
