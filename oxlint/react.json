@@ -1,0 +1,15 @@
+{
+  "extends": [
+    "./base.json"
+  ],
+  "plugins": [
+    "eslint",
+    "typescript",
+    "unicorn",
+    "oxc",
+    "import",
+    "promise",
+    "react",
+    "jsx-a11y"
+  ]
+}

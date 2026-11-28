@@ -1,0 +1,75 @@
+{
+  "name": "effect-config",
+  "version": "0.1.0",
+  "description": "Shared TypeScript 7, Oxlint, and Effect 4 configuration presets plus the effect-doctor repository health CLI.",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "bun@1.4.5",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MaxFabian25/effect-config.git"
+  },
+  "bin": {
+    "effect-doctor": "./src/bin.ts"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/doctor.ts",
+      "bun": "./src/doctor.ts",
+      "default": "./src/doctor.ts"
+    },
+    "./tsconfig/base.json": "./tsconfig/base.json",
+    "./tsconfig/ui.json": "./tsconfig/ui.json",
+    "./tsconfig/lib.json": "./tsconfig/lib.json",
+    "./oxlint/base.json": "./oxlint/base.json",
+    "./oxlint/react.json": "./oxlint/react.json",
+    "./oxlint/anti-slop": "./oxlint/anti-slop/index.ts",
+    "./oxlint/anti-slop/index.ts": "./oxlint/anti-slop/index.ts"
+  },
+  "files": [
+    "tsconfig",
+    "oxlint",
+    "src",
+    "AGENTS.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "effect-tsgo tsc --noEmit",
+    "lint": "effect-tsgo oxlint --type-aware",
+    "check": "bun run typecheck && bun run lint",
+    "test": "bun test",
+    "doctor": "bun src/bin.ts",
+    "verify": "bun run check && bun test"
+  },
+  "peerDependencies": {
+    "effect": "^4.0.0",
+    "@effect/tsgo": "^0.73.0",
+    "@oxlint/plugins": "^1.0.0",
+    "oxlint": "^1.0.0",
+    "oxlint-tsgolint": "^7.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@effect/tsgo": {
+      "optional": true
+    },
+    "@oxlint/plugins": {
+      "optional": true
+    },
+    "oxlint": {
+      "optional": true
+    },
+    "oxlint-tsgolint": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@effect/tsgo": "0.73.7",
+    "@oxlint/plugins": "1.95.0",
+    "@types/bun": "1.4.5",
+    "effect": "4.1.6",
+    "oxlint": "1.95.0",
+    "oxlint-tsgolint": "7.0.2008",
+    "typescript": "7.0.2"
+  }
+}

@@ -1,0 +1,343 @@
+import { describe, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { Effect } from "effect";
+import {
+  DoctorFileSystem,
+  DoctorFsError,
+  formatReport,
+  inspectRepositories,
+  inspectRepository,
+} from "../src/doctor.ts";
+
+function makeMemoryFs(files: Readonly<Record<string, string>>) {
+  const normalized = new Map<string, string>();
+  for (const [key, value] of Object.entries(files)) {
+    normalized.set(path.resolve(key), value);
+  }
+
+  return DoctorFileSystem.of({
+    exists: (filePath) => Effect.succeed(normalized.has(path.resolve(filePath))),
+    readText: (filePath) => {
+      const resolved = path.resolve(filePath);
+      const content = normalized.get(resolved);
+      if (content === undefined) {
+        return new DoctorFsError({ path: resolved, message: "ENOENT" });
+      }
+      return Effect.succeed(content);
+    },
+    listDir: (dirPath) => {
+      const resolved = path.resolve(dirPath);
+      const prefix = resolved.endsWith(path.sep) ? resolved : `${resolved}${path.sep}`;
+      const entries = new Set<string>();
+      for (const fileKey of normalized.keys()) {
+        if (fileKey.startsWith(prefix)) {
+          const rest = fileKey.slice(prefix.length);
+          const firstSegment = rest.split(path.sep)[0];
+          if (firstSegment !== undefined && firstSegment.length > 0) {
+            entries.add(firstSegment);
+          }
+        }
+      }
+      return Effect.succeed([...entries]);
+    },
+    resolve: (...segments) => path.resolve(...segments),
+  });
+}
+
+function makeCleanRepoFiles(root: string): Record<string, string> {
+  return {
+    [`${root}/package.json`]: JSON.stringify({
+      name: "clean-app",
+      packageManager: "bun@1.4.5",
+      scripts: {
+        typecheck: "effect-tsgo tsc --noEmit",
+        lint: "effect-tsgo oxlint --type-aware",
+        check: "bun run typecheck && bun run lint",
+      },
+      dependencies: {
+        effect: "4.1.6",
+        "@effect/platform-bun": "4.1.6",
+        "@effect/sql-pg": "4.1.6",
+        "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@d795fa2",
+        "@effect/ui-kit": "https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@d795fa2",
+      },
+      devDependencies: {
+        "@effect/tsgo": "0.73.7",
+        "@effect/ui-devtools": "https://pkg.pr.new/Effect-TS/ui/@effect/ui-devtools@d795fa2",
+        "@oxlint/plugins": "1.95.0",
+        alchemy: "2.0.0-beta.87",
+        "effect-config": "0.1.0",
+        oxlint: "1.95.0",
+        "oxlint-tsgolint": "7.0.2008",
+        typescript: "7.0.2",
+      },
+    }),
+    [`${root}/bunfig.toml`]: `[run]\nbun = true\n\n[install]\nminimumReleaseAge = 86400\n`,
+    [`${root}/tsconfig.json`]: `// JSONC comment\n{\n  "extends": "effect-config/tsconfig/ui.json",\n  "compilerOptions": {\n    "types": ["bun"],\n  },\n}\n`,
+    [`${root}/node_modules/effect-config/tsconfig/base.json`]: JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        exactOptionalPropertyTypes: true,
+        plugins: [
+          {
+            name: "@effect/language-service",
+            allowedUnstableApis: ["effect/http", "effect/sql", "@effect/sql-pg"],
+          },
+        ],
+      },
+    }),
+    [`${root}/node_modules/effect-config/tsconfig/ui.json`]: JSON.stringify({
+      extends: "./base.json",
+      compilerOptions: {
+        plugins: [
+          {
+            name: "@effect/language-service",
+            allowedExperimentalApis: ["@effect/ui", "@effect/ui-kit", "@effect/ui-devtools"],
+            allowedUnstableApis: ["effect/http", "effect/sql", "@effect/sql-pg"],
+          },
+        ],
+      },
+    }),
+    [`${root}/.oxlintrc.json`]: JSON.stringify({
+      extends: [
+        "./node_modules/@effect/tsgo/oxlint-presets/recommended.json",
+        "./node_modules/effect-config/oxlint/base.json",
+      ],
+      overrides: [
+        {
+          files: ["**/*.js", "**/*.mjs", "**/*.{js,jsx,mjs,cjs}"],
+          rules: {
+            "typescript/no-unsafe-assignment": "off",
+          },
+        },
+      ],
+    }),
+    [`${root}/.gitignore`]: "node_modules/\ndist/\n.alchemy/\n.env\n.env.*\n",
+    [`${root}/AGENTS.md`]: "Read `node_modules/effect/AGENTS.md` before editing Effect code.\n",
+  };
+}
+
+describe("effect-doctor", () => {
+  test("clean repo extending effect-config/tsconfig/ui.json passes with zero errors and warnings", () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const report = yield* inspectRepositories(["/repo"]);
+        expect(report.totalErrors).toBe(0);
+        expect(report.totalWarnings).toBe(0);
+        expect(report.exitCode).toBe(0);
+        expect(report.repos[0]?.effectVersion).toBe("4.1.6");
+        expect(report.repos[0]?.effectUiSha).toBe("d795fa2");
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(makeCleanRepoFiles("/repo")))),
+    ));
+
+  test("detects range pins and co-released @effect/* version mismatch", () => {
+    const files = makeCleanRepoFiles("/repo");
+    files["/repo/package.json"] = JSON.stringify({
+      name: "bad-pins",
+      packageManager: "bun@1.4.5",
+      scripts: {
+        typecheck: "effect-tsgo tsc --noEmit",
+        lint: "effect-tsgo oxlint --type-aware",
+        check: "bun run typecheck && bun run lint",
+      },
+      dependencies: {
+        effect: "^4.1.6",
+        "@effect/platform-bun": "4.1.6",
+        "@effect/sql-pg": "4.1.5",
+      },
+      devDependencies: {
+        "@effect/tsgo": "0.73.7",
+        oxlint: "1.95.0",
+        "@oxlint/plugins": "1.95.0",
+        "oxlint-tsgolint": "7.0.2008",
+      },
+    });
+
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const summary = yield* inspectRepository("/repo");
+        const codes = summary.findings.map((finding) => finding.code);
+        expect(codes).toContain("effect-pin-range");
+        expect(codes).toContain("effect-version-parity");
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
+    );
+  });
+
+  test("detects @effect/tsgo vs oxlint-tsgolint lockstep incompatibility and oxlint/@oxlint/plugins mismatch", () => {
+    const files = makeCleanRepoFiles("/repo");
+    files["/repo/package.json"] = JSON.stringify({
+      name: "bad-lint-pins",
+      packageManager: "bun@1.4.5",
+      scripts: {
+        typecheck: "effect-tsgo tsc --noEmit",
+        lint: "effect-tsgo oxlint --type-aware",
+        check: "bun run typecheck && bun run lint",
+      },
+      dependencies: { effect: "4.1.6" },
+      devDependencies: {
+        "@effect/tsgo": "0.73.7",
+        oxlint: "1.95.0",
+        "@oxlint/plugins": "1.94.0",
+        "oxlint-tsgolint": "7.0.2009",
+      },
+    });
+
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const summary = yield* inspectRepository("/repo");
+        const codes = summary.findings.map((finding) => finding.code);
+        expect(codes).toContain("oxlint-plugins-mismatch");
+        expect(codes).toContain("tsgo-tsgolint-incompatible");
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
+    );
+  });
+
+  test("detects @effect/ui* floating pin, single-repo SHA mismatch, and multi-repo SHA/version drift", () => {
+    const files: Record<string, string> = {
+      ...makeCleanRepoFiles("/repo-a"),
+      ...makeCleanRepoFiles("/repo-b"),
+      ...makeCleanRepoFiles("/repo-c"),
+      "/repo-b/package.json": JSON.stringify({
+        name: "app-b",
+        packageManager: "bun@1.4.5",
+        scripts: {
+          typecheck: "effect-tsgo tsc --noEmit",
+          lint: "effect-tsgo oxlint --type-aware",
+          check: "bun run typecheck && bun run lint",
+        },
+        dependencies: {
+          effect: "4.1.5",
+          "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@22128c6",
+          "@effect/ui-kit": "https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@22128c6",
+        },
+        devDependencies: {
+          "@effect/tsgo": "0.73.7",
+          oxlint: "1.95.0",
+          "@oxlint/plugins": "1.95.0",
+          "oxlint-tsgolint": "7.0.2008",
+        },
+      }),
+      "/repo-c/package.json": JSON.stringify({
+        name: "app-c",
+        packageManager: "bun@1.4.5",
+        scripts: {
+          typecheck: "effect-tsgo tsc --noEmit",
+          lint: "effect-tsgo oxlint --type-aware",
+          check: "bun run typecheck && bun run lint",
+        },
+        dependencies: {
+          effect: "4.1.6",
+          "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@main",
+          "@effect/ui-kit": "https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@d795fa2",
+        },
+        devDependencies: {
+          "@effect/ui-devtools": "https://pkg.pr.new/Effect-TS/ui/@effect/ui-devtools@22128c6",
+        },
+      }),
+    };
+
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const report = yield* inspectRepositories(["/repo-a", "/repo-b", "/repo-c"], {
+          strict: true,
+        });
+        const crossCodes = report.crossRepoFindings.map((finding) => finding.code);
+        expect(crossCodes).toContain("cross-repo-effect-ui-sha-drift");
+        expect(crossCodes).toContain("cross-repo-effect-version-drift");
+
+        const repoCCodes = report.repos[2]?.findings.map((finding) => finding.code) ?? [];
+        expect(repoCCodes).toContain("effect-ui-floating-pin");
+        expect(repoCCodes).toContain("effect-ui-sha-parity");
+        expect(report.exitCode).toBe(1);
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
+    );
+  });
+
+  test("detects missing or incomplete bunfig.toml in Bun repos", () => {
+    const files = makeCleanRepoFiles("/repo");
+    files["/repo/bunfig.toml"] = "[run]\nbun = false\n[install]\nminimumReleaseAge = 60\n";
+
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const summary = yield* inspectRepository("/repo");
+        const codes = summary.findings.map((finding) => finding.code);
+        expect(codes).toContain("bunfig-run-bun");
+        expect(codes).toContain("bunfig-minimum-release-age");
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
+    );
+  });
+
+  test("detects missing tsconfig strictness, missing plugin, oxlint grandfathering, global stability disables, gitignore gaps, and missing AGENTS.md pointer", () => {
+    const files = makeCleanRepoFiles("/repo");
+    files["/repo/tsconfig.json"] = JSON.stringify({
+      compilerOptions: {
+        strict: false,
+      },
+    });
+    files["/repo/.oxlintrc.json"] = JSON.stringify({
+      rules: {
+        "effecttsgo/experimental-api-usage": "off",
+        "effecttsgo/unstable-api-usage": ["off"],
+      },
+      overrides: [
+        {
+          files: ["src/legacy.ts", "**/*.{js,ts}"],
+          rules: { "typescript/no-explicit-any": "off" },
+        },
+      ],
+    });
+    files["/repo/.gitignore"] = "node_modules/\ndist/\n";
+    files["/repo/AGENTS.md"] = "# Project\nNo Effect docs here.\n";
+
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const summary = yield* inspectRepository("/repo");
+        const codes = summary.findings.map((finding) => finding.code);
+        expect(codes).toContain("tsconfig-strict");
+        expect(codes).toContain("tsconfig-exact-optional-property-types");
+        expect(codes).toContain("tsconfig-effect-plugin");
+        expect(codes).toContain("oxlint-disabled-experimental-api");
+        expect(codes).toContain("oxlint-disabled-unstable-api");
+        expect(codes).toContain("oxlint-grandfathering-override");
+        expect(codes).toContain("gitignore-missing-env");
+        expect(codes).toContain("gitignore-missing-alchemy");
+        expect(codes).toContain("agents-md-missing-effect-pointer");
+
+        const formatted = formatReport({
+          repos: [summary],
+          crossRepoFindings: [],
+          totalErrors: summary.errorCount,
+          totalWarnings: summary.warnCount,
+          exitCode: 1,
+        });
+        expect(formatted).toContain("FAIL  clean-app");
+        expect(formatted).toContain("oxlint-grandfathering-override");
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
+    );
+  });
+
+  test("CLI binary runs end-to-end with --json on a real temp fixture", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "effect-doctor-cli-"));
+    try {
+      const fixtureFiles = makeCleanRepoFiles(tmpDir);
+      for (const [filePath, content] of Object.entries(fixtureFiles)) {
+        await fs.mkdir(path.dirname(filePath), { recursive: true });
+        await fs.writeFile(filePath, content, "utf8");
+      }
+
+      const proc = Bun.spawn(["bun", path.resolve("src/bin.ts"), "--json", tmpDir], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const exitCode = await proc.exited;
+      const stdout = await new Response(proc.stdout).text();
+      expect(exitCode).toBe(0);
+      expect(stdout).toContain('"totalErrors": 0');
+      expect(stdout).toContain('"totalWarnings": 0');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

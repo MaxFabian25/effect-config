@@ -1,0 +1,25 @@
+{
+  "extends": "./base.json",
+  "compilerOptions": {
+    "lib": ["ESNext", "DOM", "DOM.Iterable"],
+    "plugins": [
+      {
+        "name": "@effect/language-service",
+        "includeSuggestionsInTsc": false,
+        "diagnosticSeverity": {
+          "floatingEffect": "error"
+        },
+        "allowedExperimentalApis": [
+          "@effect/ui",
+          "@effect/ui-kit",
+          "@effect/ui-devtools"
+        ],
+        "allowedUnstableApis": [
+          "effect/http",
+          "effect/sql",
+          "@effect/sql-pg"
+        ]
+      }
+    ]
+  }
+}
