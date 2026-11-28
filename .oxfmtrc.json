@@ -6,5 +6,6 @@
   "semi": true,
   "singleQuote": false,
   "trailingComma": "all",
-  "sortPackageJson": false
+  "sortPackageJson": false,
+  "ignorePatterns": ["dist/**"]
 }

@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { Context, Effect, Layer, Predicate, Result, Schema } from "effect";
 import { parseJsonc } from "./jsonc.ts";
 
@@ -77,24 +78,33 @@ const runGhApi = Effect.fn("runGhApi")(function* (
   endpoint: string,
 ) {
   return yield* Effect.tryPromise({
-    try: async (signal) => {
-      const cmd =
+    try: (signal) => {
+      const { promise, resolve, reject } = Promise.withResolvers<{
+        readonly exitCode: number;
+        readonly stdout: string;
+        readonly stderr: string;
+      }>();
+      const args =
         host === "github.com"
-          ? ["gh", "api", endpoint]
-          : ["gh", "api", "--hostname", host, endpoint];
-      const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe" });
-      const onAbort = () => {
-        proc.kill();
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
-      try {
-        const exitCode = await proc.exited;
-        const stdout = await new Response(proc.stdout).text();
-        const stderr = await new Response(proc.stderr).text();
-        return { exitCode, stdout, stderr };
-      } finally {
-        signal.removeEventListener("abort", onAbort);
-      }
+          ? ["api", endpoint]
+          : ["api", "--hostname", host, endpoint];
+      const proc = spawn("gh", args, {
+        stdio: ["ignore", "pipe", "pipe"],
+        signal,
+      });
+      const outChunks: Array<Buffer> = [];
+      const errChunks: Array<Buffer> = [];
+      proc.stdout.on("data", (chunk: Buffer) => outChunks.push(chunk));
+      proc.stderr.on("data", (chunk: Buffer) => errChunks.push(chunk));
+      proc.once("error", reject);
+      proc.once("close", (code) => {
+        resolve({
+          exitCode: code ?? 1,
+          stdout: Buffer.concat(outChunks).toString("utf8"),
+          stderr: Buffer.concat(errChunks).toString("utf8"),
+        });
+      });
+      return promise;
     },
     catch: (error) =>
       new DoctorGitHubError({

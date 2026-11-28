@@ -4,5 +4,5 @@
     "./node_modules/@effect/tsgo/oxlint-presets/recommended.json",
     "./oxlint/base.json"
   ],
-  "ignorePatterns": ["oxlint/anti-slop/**"]
+  "ignorePatterns": ["dist/**", "oxlint/anti-slop/**"]
 }
