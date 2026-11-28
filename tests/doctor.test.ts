@@ -10,6 +10,8 @@ import {
   inspectRepositories,
   inspectRepository,
 } from "../src/doctor.ts";
+import { DoctorGitHub, parseGitHubRepositoryUrl } from "../src/github.ts";
+import type { GitHubProtectionState } from "../src/github.ts";
 
 function makeMemoryFs(files: Readonly<Record<string, string>>) {
   const normalized = new Map<string, string>();
@@ -18,7 +20,8 @@ function makeMemoryFs(files: Readonly<Record<string, string>>) {
   }
 
   return DoctorFileSystem.of({
-    exists: (filePath) => Effect.succeed(normalized.has(path.resolve(filePath))),
+    exists: (filePath) =>
+      Effect.succeed(normalized.has(path.resolve(filePath))),
     readText: (filePath) => {
       const resolved = path.resolve(filePath);
       const content = normalized.get(resolved);
@@ -29,7 +32,9 @@ function makeMemoryFs(files: Readonly<Record<string, string>>) {
     },
     listDir: (dirPath) => {
       const resolved = path.resolve(dirPath);
-      const prefix = resolved.endsWith(path.sep) ? resolved : `${resolved}${path.sep}`;
+      const prefix = resolved.endsWith(path.sep)
+        ? resolved
+        : `${resolved}${path.sep}`;
       const entries = new Set<string>();
       for (const fileKey of normalized.keys()) {
         if (fileKey.startsWith(prefix)) {
@@ -51,9 +56,15 @@ function makeCleanRepoFiles(root: string): Record<string, string> {
     [`${root}/package.json`]: JSON.stringify({
       name: "clean-app",
       packageManager: "bun@1.4.5",
+      repository: {
+        type: "git",
+        url: "https://github.com/example/clean-app.git",
+      },
       scripts: {
         typecheck: "effect-tsgo tsc --noEmit",
         lint: "effect-tsgo oxlint --type-aware",
+        "format:check": "prettier --check .",
+        "verify:faults": "bun scripts/verify-faults.ts",
         check: "bun run typecheck && bun run lint",
       },
       dependencies: {
@@ -61,11 +72,13 @@ function makeCleanRepoFiles(root: string): Record<string, string> {
         "@effect/platform-bun": "4.1.6",
         "@effect/sql-pg": "4.1.6",
         "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@d795fa2",
-        "@effect/ui-kit": "https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@d795fa2",
+        "@effect/ui-kit":
+          "https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@d795fa2",
       },
       devDependencies: {
         "@effect/tsgo": "0.73.7",
-        "@effect/ui-devtools": "https://pkg.pr.new/Effect-TS/ui/@effect/ui-devtools@d795fa2",
+        "@effect/ui-devtools":
+          "https://pkg.pr.new/Effect-TS/ui/@effect/ui-devtools@d795fa2",
         "@oxlint/plugins": "1.95.0",
         alchemy: "2.0.0-beta.87",
         "effect-config": "0.1.0",
@@ -80,10 +93,15 @@ function makeCleanRepoFiles(root: string): Record<string, string> {
       compilerOptions: {
         strict: true,
         exactOptionalPropertyTypes: true,
+        noUncheckedIndexedAccess: true,
         plugins: [
           {
             name: "@effect/language-service",
-            allowedUnstableApis: ["effect/http", "effect/sql", "@effect/sql-pg"],
+            allowedUnstableApis: [
+              "effect/http",
+              "effect/sql",
+              "@effect/sql-pg",
+            ],
           },
         ],
       },
@@ -94,8 +112,16 @@ function makeCleanRepoFiles(root: string): Record<string, string> {
         plugins: [
           {
             name: "@effect/language-service",
-            allowedExperimentalApis: ["@effect/ui", "@effect/ui-kit", "@effect/ui-devtools"],
-            allowedUnstableApis: ["effect/http", "effect/sql", "@effect/sql-pg"],
+            allowedExperimentalApis: [
+              "@effect/ui",
+              "@effect/ui-kit",
+              "@effect/ui-devtools",
+            ],
+            allowedUnstableApis: [
+              "effect/http",
+              "effect/sql",
+              "@effect/sql-pg",
+            ],
           },
         ],
       },
@@ -115,7 +141,18 @@ function makeCleanRepoFiles(root: string): Record<string, string> {
       ],
     }),
     [`${root}/.gitignore`]: "node_modules/\ndist/\n.alchemy/\n.env\n.env.*\n",
-    [`${root}/AGENTS.md`]: "Read `node_modules/effect/AGENTS.md` before editing Effect code.\n",
+    [`${root}/AGENTS.md`]:
+      "Read `node_modules/effect/AGENTS.md` before editing Effect code.\n",
+    [`${root}/.github/workflows/ci.yml`]: [
+      "name: CI",
+      "on: [pull_request]",
+      "jobs:",
+      "  verify:",
+      "    uses: example/effect-config/.github/workflows/effect-verify.yml@main",
+      "    with:",
+      "      run-faults: true",
+      "",
+    ].join("\n"),
   };
 }
 
@@ -129,7 +166,12 @@ describe("effect-doctor", () => {
         expect(report.exitCode).toBe(0);
         expect(report.repos[0]?.effectVersion).toBe("4.1.6");
         expect(report.repos[0]?.effectUiSha).toBe("d795fa2");
-      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(makeCleanRepoFiles("/repo")))),
+      }).pipe(
+        Effect.provideService(
+          DoctorFileSystem,
+          makeMemoryFs(makeCleanRepoFiles("/repo")),
+        ),
+      ),
     ));
 
   test("detects range pins and co-released @effect/* version mismatch", () => {
@@ -210,7 +252,8 @@ describe("effect-doctor", () => {
         dependencies: {
           effect: "4.1.5",
           "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@22128c6",
-          "@effect/ui-kit": "https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@22128c6",
+          "@effect/ui-kit":
+            "https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@22128c6",
         },
         devDependencies: {
           "@effect/tsgo": "0.73.7",
@@ -230,24 +273,32 @@ describe("effect-doctor", () => {
         dependencies: {
           effect: "4.1.6",
           "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@main",
-          "@effect/ui-kit": "https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@d795fa2",
+          "@effect/ui-kit":
+            "https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@d795fa2",
         },
         devDependencies: {
-          "@effect/ui-devtools": "https://pkg.pr.new/Effect-TS/ui/@effect/ui-devtools@22128c6",
+          "@effect/ui-devtools":
+            "https://pkg.pr.new/Effect-TS/ui/@effect/ui-devtools@22128c6",
         },
       }),
     };
 
     return Effect.runPromise(
       Effect.gen(function* () {
-        const report = yield* inspectRepositories(["/repo-a", "/repo-b", "/repo-c"], {
-          strict: true,
-        });
-        const crossCodes = report.crossRepoFindings.map((finding) => finding.code);
+        const report = yield* inspectRepositories(
+          ["/repo-a", "/repo-b", "/repo-c"],
+          {
+            strict: true,
+          },
+        );
+        const crossCodes = report.crossRepoFindings.map(
+          (finding) => finding.code,
+        );
         expect(crossCodes).toContain("cross-repo-effect-ui-sha-drift");
         expect(crossCodes).toContain("cross-repo-effect-version-drift");
 
-        const repoCCodes = report.repos[2]?.findings.map((finding) => finding.code) ?? [];
+        const repoCCodes =
+          report.repos[2]?.findings.map((finding) => finding.code) ?? [];
         expect(repoCCodes).toContain("effect-ui-floating-pin");
         expect(repoCCodes).toContain("effect-ui-sha-parity");
         expect(report.exitCode).toBe(1);
@@ -257,7 +308,8 @@ describe("effect-doctor", () => {
 
   test("detects missing or incomplete bunfig.toml in Bun repos", () => {
     const files = makeCleanRepoFiles("/repo");
-    files["/repo/bunfig.toml"] = "[run]\nbun = false\n[install]\nminimumReleaseAge = 60\n";
+    files["/repo/bunfig.toml"] =
+      "[run]\nbun = false\n[install]\nminimumReleaseAge = 60\n";
 
     return Effect.runPromise(
       Effect.gen(function* () {
@@ -318,8 +370,126 @@ describe("effect-doctor", () => {
     );
   });
 
+  test("detects untyped JS tests, copied anti-slop, missing unchecked index, and CI workflow gaps", () => {
+    const files = makeCleanRepoFiles("/repo");
+    files["/repo/tests/legacy.test.mjs"] = "export {};\n";
+    files["/repo/tools/oxlint/anti-slop/index.ts"] = "export default {};\n";
+    files["/repo/.github/workflows/ci.yml"] = [
+      "name: CI",
+      "on: [pull_request]",
+      "jobs:",
+      "  test:",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - run: bun test",
+      "",
+    ].join("\n");
+    files["/repo/package.json"] = JSON.stringify({
+      name: "leaky-app",
+      packageManager: "bun@1.4.5",
+      scripts: {
+        typecheck: "effect-tsgo tsc --noEmit",
+        lint: "effect-tsgo oxlint --type-aware",
+        check: "bun run typecheck && bun run lint",
+      },
+      dependencies: { effect: "4.1.6" },
+      devDependencies: {
+        "@effect/tsgo": "0.73.7",
+        "@oxlint/plugins": "1.95.0",
+        "effect-config": "0.1.0",
+        oxlint: "1.95.0",
+        "oxlint-tsgolint": "7.0.2008",
+      },
+    });
+    files["/repo/.oxlintrc.json"] = JSON.stringify({
+      extends: ["./node_modules/@effect/tsgo/oxlint-presets/recommended.json"],
+    });
+    files["/repo/tsconfig.json"] = JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        exactOptionalPropertyTypes: true,
+        plugins: [{ name: "@effect/language-service" }],
+      },
+    });
+
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const summary = yield* inspectRepository("/repo");
+        const codes = summary.findings.map((finding) => finding.code);
+        expect(codes).toContain("tsconfig-unchecked-indexed-access");
+        expect(codes).toContain("oxlint-copied-anti-slop");
+        expect(codes).toContain("oxlint-extends-effect-config");
+        expect(codes).toContain("untyped-js-tests");
+        expect(codes).toContain("ci-missing-effect-tsgo-tsc");
+        expect(codes).toContain("ci-missing-oxlint");
+        expect(codes).toContain("ci-missing-prettier");
+        expect(codes).toContain("ci-missing-actionlint");
+        expect(codes).toContain("ci-missing-fault-checks");
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
+    );
+  });
+
+  test("audits GitHub rulesets with --github and flags missing TypeScript required status checks", () => {
+    const files = makeCleanRepoFiles("/repo");
+    files["/repo/.github/workflows/verification.yml"] = [
+      "name: Verify",
+      "on: [pull_request]",
+      "jobs:",
+      "  verify:",
+      "    name: Portable verification",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - run: echo ok",
+      "  typescript:",
+      "    name: TypeScript",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - run: bun run check && bun run format:check && actionlint",
+      "",
+    ].join("\n");
+
+    const partialProtection: GitHubProtectionState = {
+      defaultBranch: "main",
+      hasProtectionOrRuleset: true,
+      requiresPullRequest: true,
+      requiredStatusChecks: ["Portable verification"],
+    };
+
+    const fakeGitHub = DoctorGitHub.of({
+      inspectDefaultBranchProtection: () => Effect.succeed(partialProtection),
+    });
+
+    expect(
+      parseGitHubRepositoryUrl("https://github.com/example/clean-app.git"),
+    ).toEqual({
+      host: "github.com",
+      owner: "example",
+      repo: "clean-app",
+    });
+    expect(
+      parseGitHubRepositoryUrl("git@enterprise.ghe.com:org/repo.git"),
+    ).toEqual({
+      host: "enterprise.ghe.com",
+      owner: "org",
+      repo: "repo",
+    });
+
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const summary = yield* inspectRepository("/repo", { github: true });
+        const codes = summary.findings.map((finding) => finding.code);
+        expect(codes).toContain("github-ruleset-missing-ts-check");
+      }).pipe(
+        Effect.provideService(DoctorFileSystem, makeMemoryFs(files)),
+        Effect.provideService(DoctorGitHub, fakeGitHub),
+      ),
+    );
+  });
+
   test("CLI binary runs end-to-end with --json on a real temp fixture", async () => {
-    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "effect-doctor-cli-"));
+    const tmpDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "effect-doctor-cli-"),
+    );
     try {
       const fixtureFiles = makeCleanRepoFiles(tmpDir);
       for (const [filePath, content] of Object.entries(fixtureFiles)) {
@@ -327,10 +497,13 @@ describe("effect-doctor", () => {
         await fs.writeFile(filePath, content, "utf8");
       }
 
-      const proc = Bun.spawn(["bun", path.resolve("src/bin.ts"), "--json", tmpDir], {
-        stdout: "pipe",
-        stderr: "pipe",
-      });
+      const proc = Bun.spawn(
+        ["bun", path.resolve("src/bin.ts"), "--json", tmpDir],
+        {
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
       const exitCode = await proc.exited;
       const stdout = await new Response(proc.stdout).text();
       expect(exitCode).toBe(0);
