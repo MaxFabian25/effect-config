@@ -14,7 +14,9 @@ function expectRecord(value: unknown): Record<string, unknown> {
   return value;
 }
 
-function expectRecordArray(value: unknown): ReadonlyArray<Record<string, unknown>> {
+function expectRecordArray(
+  value: unknown,
+): ReadonlyArray<Record<string, unknown>> {
   if (!Array.isArray(value)) {
     throw new Error("Expected JSON array");
   }
@@ -87,7 +89,7 @@ describe("effect-config presets", () => {
     expect(opts.sourceMap).toBe(true);
   });
 
-  test("oxlint/base.json enables Wave 1 @effect/tsgo rules and the 6-rule curated anti-slop plugin", async () => {
+  test("oxlint/base.json enables Wave 1 @effect/tsgo rules and the 10-rule curated anti-slop plugin", async () => {
     const base = await readJson("oxlint/base.json");
     const rules = expectRecord(base.rules);
 
@@ -105,11 +107,15 @@ describe("effect-config presets", () => {
       "effecttsgo/new-promise",
       "effecttsgo/extends-native-error",
       "anti-slop/no-chained-type-assertions",
+      "anti-slop/no-cloud-sdk-in-src",
+      "anti-slop/require-disable-comment-reason",
       "anti-slop/require-safety-comment-for-type-assertion",
       "anti-slop/no-manual-effect-error-tag",
       "anti-slop/no-manual-tag-comparison",
       "anti-slop/no-manual-tagged-construction",
       "anti-slop/prefer-effect-match",
+      "anti-slop/require-excess-property-error",
+      "anti-slop/require-try-promise-abort-signal",
     ];
 
     for (const rule of requiredRules) {
@@ -119,15 +125,19 @@ describe("effect-config presets", () => {
     expect(rules["anti-slop/no-service-constructor-imports"]).toBeUndefined();
   });
 
-  test("anti-slop plugin exports exactly the 6 curated rules without no-service-constructor-imports", () => {
+  test("anti-slop plugin exports exactly the 10 curated rules without no-service-constructor-imports", () => {
     const exportedRules = Object.keys(antiSlopPlugin.rules ?? {}).sort();
     expect(exportedRules).toEqual([
       "no-chained-type-assertions",
+      "no-cloud-sdk-in-src",
       "no-manual-effect-error-tag",
       "no-manual-tag-comparison",
       "no-manual-tagged-construction",
       "prefer-effect-match",
+      "require-disable-comment-reason",
+      "require-excess-property-error",
       "require-safety-comment-for-type-assertion",
+      "require-try-promise-abort-signal",
     ]);
   });
 });
