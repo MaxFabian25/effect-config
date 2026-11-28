@@ -1,6 +1,6 @@
 # effect-config
 
-Shared TypeScript 7, Oxlint, and Effect 4 configuration presets plus the `effect-doctor` repository health CLI.
+Shared TypeScript 7, Oxlint, oxfmt, VS Code, and Effect 4 configuration presets plus the `effect-doctor` repository health CLI.
 
 ## Install
 
@@ -13,18 +13,23 @@ bun add -D "github:MaxFabian25/effect-config#<sha>"
 Pair with exact-pinned toolchain packages in `devDependencies`:
 
 - `@effect/tsgo`
+- `oxfmt`
 - `oxlint`
 - `oxlint-tsgolint`
 - `@oxlint/plugins` (matching `oxlint`)
 - `typescript`
 
-## TypeScript presets
+## TypeScript presets and TS 7 editor setup
 
 Extend one of the bundled presets from `tsconfig.json`:
 
-- `effect-config/tsconfig/base.json`: Strict TypeScript 7 (`strict`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, `verbatimModuleSyntax`, `isolatedModules`, `erasableSyntaxOnly`, `moduleDetection: "force"`, `noFallthroughCasesInSwitch`, `noImplicitOverride`, `noErrorTruncation`) plus the `@effect/language-service` plugin (`allowedUnstableApis: ["effect/http", "effect/sql", "@effect/sql-pg"]`).
+- `effect-config/tsconfig/base.json`: Strict TypeScript 7 (`strict`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, `verbatimModuleSyntax`, `isolatedModules`, `erasableSyntaxOnly`, `moduleDetection: "force"`, `noFallthroughCasesInSwitch`, `noImplicitOverride`, `noErrorTruncation`) plus the `@effect/language-service` plugin (`diagnostics: false`, `allowedUnstableApis: ["effect/http", "effect/sql", "@effect/sql-pg"]`).
 - `effect-config/tsconfig/ui.json`: Extends `base.json`, adds DOM libs (`ESNext`, `DOM`, `DOM.Iterable`), and declares both `allowedExperimentalApis` (`@effect/ui`, `@effect/ui-kit`, `@effect/ui-devtools`) and `allowedUnstableApis`.
 - `effect-config/tsconfig/lib.json`: Extends `base.json` and enables `declaration`, `declarationMap`, and `sourceMap`.
+
+`diagnostics: false` avoids duplicate Effect diagnostics in VS Code/Cursor while keeping TS 7 quickinfo, refactors, and completions active; `effect-tsgo oxlint --type-aware` remains the single owner of Effect diagnostics (including `floating-effect` and stability allowlists).
+
+Add `"prepare": "effect-tsgo patch --typescript --oxlint"` to `package.json` and copy `effect-config/vscode/settings.json` to `.vscode/settings.json` so VS Code/Cursor uses the workspace TypeScript 7 binary.
 
 Example `tsconfig.json`:
 
@@ -53,7 +58,7 @@ Oxlint resolves `extends` entries relative to each config file (not via Node pac
 }
 ```
 
-`oxlint/base.json` loads the curated 10-rule `anti-slop` JS plugin directly from `effect-config` (no vendored files needed in consumer repositories) and adds high-signal `@effect/tsgo` and TypeScript rules (`any-unknown-in-error-context`, `unsafe-effect-type-assertion`, `effect-try-without-catch`, `process-env-in-effect`, `global-console-in-effect`, `global-date-in-effect`, `global-timers-in-effect`, `promise-all-in-effect`, `promise-race-in-effect`, `new-promise`, `extends-native-error`, `typescript/no-explicit-any`).
+`oxlint/base.json` loads the curated 9-rule `anti-slop` JS plugin directly from `effect-config` (no vendored files needed in consumer repositories), enables high-signal global `@effect/tsgo` and TypeScript rules (`any-unknown-in-error-context`, `unsafe-effect-type-assertion`, `effect-try-without-catch`, `process-env-in-effect`, `global-console-in-effect`, `global-date-in-effect`, `global-timers-in-effect`, `promise-all-in-effect`, `promise-race-in-effect`, `new-promise`, `extends-native-error`, `service-not-as-class`, `global-random-in-effect`, `nested-effect-gen-yield`, `global-fetch-in-effect`, `prefer-schema-type-property`, `missing-concurrency-option`, `crypto-random-uuid-in-effect`, `deterministic-keys`, `typescript/no-explicit-any`), and enforces `process-env`, `global-console`, and `strict-effect-provide` across `src/**/*.{ts,tsx}`.
 
 The four boundary-enforcement `anti-slop` rules prevent recurring agent mistakes mechanically:
 
@@ -69,9 +74,22 @@ effect-tsgo tsc --noEmit
 effect-tsgo oxlint --type-aware
 ```
 
+## Formatting with `oxfmt`
+
+Use `oxfmt` instead of Prettier. Copy `effect-config/oxfmt/base.json` to `.oxfmtrc.json` (`printWidth: 80`, `sortPackageJson: false`) and add:
+
+```json
+{
+  "scripts": {
+    "format": "oxfmt --write .",
+    "format:check": "oxfmt --check ."
+  }
+}
+```
+
 ## Reusable CI workflow
 
-Call `.github/workflows/effect-verify.yml` from consumer repositories to run `effect-tsgo tsc --noEmit`, `effect-tsgo oxlint --type-aware`, Prettier, `effect-doctor --strict`, `actionlint`, tests, and optional planted-fault checks (`verify:faults`) in one required job:
+Call `.github/workflows/effect-verify.yml` from consumer repositories to run `effect-tsgo tsc --noEmit`, `effect-tsgo oxlint --type-aware`, `oxfmt`, `effect-doctor --strict`, `actionlint`, tests, and optional planted-fault checks (`verify:faults`) in one required job:
 
 ```yaml
 jobs:
@@ -83,7 +101,7 @@ jobs:
 
 ## `effect-doctor` CLI
 
-Inspect one or more repositories for Effect 4, TypeScript 7, Bun, Oxlint, CI, and GitHub ruleset drift:
+Inspect one or more repositories for Effect 4, TypeScript 7, Bun, Oxlint, oxfmt, VS Code, CI, and GitHub ruleset drift:
 
 ```bash
 bunx effect-doctor .
@@ -95,14 +113,15 @@ bunx effect-doctor --json ../app-a
 ### Checks
 
 1. Exact pins and version parity across `effect` and co-released `@effect/*` packages.
-2. Exact pins, `oxlint` / `@oxlint/plugins` parity, and `@effect/tsgo` / `oxlint-tsgolint` lockstep compatibility.
+2. Exact pins (`@effect/tsgo`, `oxlint`, `oxlint-tsgolint`, `@oxlint/plugins`, `oxfmt`), `oxlint` / `@oxlint/plugins` parity, and `@effect/tsgo` / `oxlint-tsgolint` lockstep compatibility.
 3. `@effect/ui`, `@effect/ui-kit`, and `@effect/ui-devtools` single-SHA parity (plus cross-repo drift when multiple directories are passed).
 4. `bunfig.toml` presence, `[run] bun = true`, and `[install] minimumReleaseAge = 86400` on Bun projects.
 5. Resolved `tsconfig.json` (`extends` followed) for `strict`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, and the `@effect/language-service` plugin.
 6. `.oxlintrc.json` absence of per-file grandfathering `overrides`, vendored `tools/oxlint/anti-slop/` copies, and global disables of `effecttsgo/experimental-api-usage` or `effecttsgo/unstable-api-usage`.
-7. `package.json` `typecheck`, `lint`, and `check` scripts.
-8. `.gitignore` coverage of `.env` / `.env.*` (and `.alchemy/`) when Alchemy or `.env.example` is present.
-9. `AGENTS.md` pointer to `node_modules/effect/AGENTS.md`.
-10. Absence of untyped `.js` / `.mjs` test files under `tests/` or `test/`.
-11. CI workflow coverage of `effect-tsgo tsc`, `effect-tsgo oxlint`, Prettier, `actionlint`, and planted-fault checks (`verify:faults`).
-12. Optional `--github` audit of default-branch rulesets, pull-request requirements, and required TypeScript/Effect status checks.
+7. `package.json` `prepare` (`effect-tsgo patch`), `typecheck`, `lint`, `check`, and `format:check` scripts, plus legacy `prettier` detection.
+8. `.vscode/settings.json` TypeScript 7 editor settings (`js/ts.experimental.useTsgo` and `js/ts.tsdk.path`).
+9. `.gitignore` coverage of `.env` / `.env.*` (and `.alchemy/`) when Alchemy or `.env.example` is present.
+10. `AGENTS.md` pointer to `node_modules/effect/AGENTS.md`.
+11. Absence of untyped `.js` / `.mjs` test files under `tests/` or `test/`.
+12. CI workflow coverage of `effect-tsgo tsc`, `effect-tsgo oxlint`, formatting (`oxfmt` / `format:check`), `actionlint`, and planted-fault checks (`verify:faults`).
+13. Optional `--github` audit of default-branch rulesets, pull-request requirements, and required TypeScript/Effect status checks.

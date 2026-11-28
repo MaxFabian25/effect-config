@@ -30,7 +30,7 @@ export class DoctorGitHub extends Context.Service<
       target: GitHubRepoRef,
     ) => Effect.Effect<GitHubProtectionState, DoctorGitHubError>;
   }
->()("effect-config/DoctorGitHub") {
+>()("effect-config/github/DoctorGitHub") {
   static readonly live = Layer.succeed(
     DoctorGitHub,
     DoctorGitHub.of({

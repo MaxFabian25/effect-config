@@ -5,6 +5,7 @@
     "plugins": [
       {
         "name": "@effect/language-service",
+        "diagnostics": false,
         "includeSuggestionsInTsc": false,
         "diagnosticSeverity": {
           "floatingEffect": "error"

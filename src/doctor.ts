@@ -65,7 +65,7 @@ export class DoctorFileSystem extends Context.Service<
     ) => Effect.Effect<ReadonlyArray<string>, DoctorFsError>;
     readonly resolve: (...segments: ReadonlyArray<string>) => string;
   }
->()("effect-config/DoctorFileSystem") {
+>()("effect-config/doctor/DoctorFileSystem") {
   static readonly live = Layer.succeed(
     DoctorFileSystem,
     DoctorFileSystem.of({
@@ -870,6 +870,7 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
     "oxlint",
     "oxlint-tsgolint",
     "@oxlint/plugins",
+    "oxfmt",
   ] as const;
 
   for (const toolPkg of lintToolchainPackages) {
@@ -1199,6 +1200,57 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
     );
   }
 
+  if (tsgoVersion !== undefined) {
+    const prepareScript = scripts.prepare;
+    if (prepareScript === undefined) {
+      pushFinding(
+        "scripts-missing-prepare-tsgo-patch",
+        "warn",
+        "package.json is missing a `prepare` script running `effect-tsgo patch --typescript --oxlint` for TypeScript 7 editor support.",
+        "package.json",
+      );
+    } else if (!prepareScript.includes("effect-tsgo patch")) {
+      pushFinding(
+        "scripts-prepare-no-tsgo-patch",
+        "warn",
+        'package.json `prepare` script does not run `effect-tsgo patch` (recommended: `"effect-tsgo patch --typescript --oxlint"`).',
+        "package.json",
+      );
+    }
+  }
+
+  const usesPrettier =
+    allDepsFlat.prettier !== undefined ||
+    Object.values(scripts).some((script) => /\bprettier\b/u.test(script));
+  if (usesPrettier) {
+    pushFinding(
+      "formatter-prettier-legacy",
+      "warn",
+      'Repository still references `prettier`. Migrate to `oxfmt` (`"format": "oxfmt --write ."`, `"format:check": "oxfmt --check ."`).',
+      "package.json",
+    );
+  }
+
+  const formatCheckScript = scripts["format:check"];
+  if (formatCheckScript === undefined) {
+    pushFinding(
+      "scripts-missing-format-check",
+      "warn",
+      'package.json is missing a `format:check` script (recommended: `"oxfmt --check ."`).',
+      "package.json",
+    );
+  } else if (
+    allDepsFlat.oxfmt === undefined &&
+    /\boxfmt\b/u.test(formatCheckScript)
+  ) {
+    pushFinding(
+      "formatter-oxfmt-missing-dep",
+      "warn",
+      "package.json `format:check` runs `oxfmt`, but `oxfmt` is not pinned in `devDependencies`.",
+      "package.json",
+    );
+  }
+
   // 8. .gitignore check when alchemy or .env.example is present
   const hasAlchemy =
     allDepsFlat.alchemy !== undefined ||
@@ -1207,6 +1259,66 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
   const parentHasGit =
     parentDir !== repoDir &&
     (yield* fsSvc.exists(path.join(parentDir, ".git")));
+
+  // 7b. .vscode/settings.json TS 7 editor configuration
+  if (tsgoVersion !== undefined) {
+    const repoVscodePath = path.join(repoDir, ".vscode", "settings.json");
+    const parentVscodePath = path.join(parentDir, ".vscode", "settings.json");
+    const vscodeSettingsPath = (yield* fsSvc.exists(repoVscodePath))
+      ? repoVscodePath
+      : parentHasGit && (yield* fsSvc.exists(parentVscodePath))
+        ? parentVscodePath
+        : undefined;
+
+    if (vscodeSettingsPath === undefined) {
+      pushFinding(
+        "vscode-ts7-settings-missing",
+        "warn",
+        'Missing `.vscode/settings.json` configuring TypeScript 7 (`"js/ts.experimental.useTsgo": true` and `"js/ts.tsdk.path": "./node_modules/typescript/bin"`). Copy from `effect-config/vscode/settings.json`.',
+        ".vscode/settings.json",
+      );
+    } else {
+      const vscodeResult = yield* readJsoncFile(vscodeSettingsPath).pipe(
+        Effect.map((value) => Result.succeed(value)),
+        Effect.catchTag("DoctorFsError", (error) =>
+          Effect.succeed(Result.fail(error.message)),
+        ),
+      );
+      if (Result.isFailure(vscodeResult) || !isRecord(vscodeResult.success)) {
+        pushFinding(
+          "vscode-ts7-settings-invalid",
+          "warn",
+          Result.isFailure(vscodeResult)
+            ? vscodeResult.failure
+            : ".vscode/settings.json root must be a JSON object.",
+          ".vscode/settings.json",
+        );
+      } else {
+        const settings = vscodeResult.success;
+        const missingKeys: Array<string> = [];
+        if (settings["js/ts.experimental.useTsgo"] !== true) {
+          missingKeys.push('"js/ts.experimental.useTsgo": true');
+        }
+        const tsdkPath = settings["js/ts.tsdk.path"];
+        if (
+          !Predicate.isString(tsdkPath) ||
+          !tsdkPath.includes("typescript/bin")
+        ) {
+          missingKeys.push(
+            '"js/ts.tsdk.path": "./node_modules/typescript/bin"',
+          );
+        }
+        if (missingKeys.length > 0) {
+          pushFinding(
+            "vscode-ts7-settings-incomplete",
+            "warn",
+            `.vscode/settings.json is missing TypeScript 7 editor setting(s): ${missingKeys.join(", ")}.`,
+            ".vscode/settings.json",
+          );
+        }
+      }
+    }
+  }
   const hasEnvExample =
     (yield* fsSvc.exists(path.join(repoDir, ".env.example"))) ||
     (parentHasGit &&
@@ -1358,15 +1470,15 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
       );
     }
 
-    const hasPrettierInCi =
+    const hasFormatInCi =
       (usesReusableVerify && !reusableDisablesFormat) ||
-      /\bprettier\b/u.test(expandedCiText) ||
+      /\b(oxfmt|prettier)\b/u.test(expandedCiText) ||
       /\bformat:check\b/u.test(combinedWorkflowText);
-    if (!hasPrettierInCi) {
+    if (!hasFormatInCi) {
       pushFinding(
-        "ci-missing-prettier",
+        "ci-missing-format-check",
         "warn",
-        "No CI workflow checks formatting with Prettier.",
+        "No CI workflow checks formatting (expected `oxfmt` / `bun run format:check`).",
         ".github/workflows",
       );
     }

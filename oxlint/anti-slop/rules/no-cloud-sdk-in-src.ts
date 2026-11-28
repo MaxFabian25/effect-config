@@ -17,7 +17,10 @@ const DEFAULT_VENDOR_EXACT = new Set<string>(["alchemy"]);
 
 const DEFAULT_SCOPED_DIRS = ["src"] as const;
 
-function isInsideScopedDir(filename: string, scopedDirs: readonly string[]): boolean {
+function isInsideScopedDir(
+  filename: string,
+  scopedDirs: readonly string[],
+): boolean {
   const normalized = filename.replaceAll("\\", "/");
   for (const dir of scopedDirs) {
     const clean = dir.replaceAll(/^\/+|\/+$/gu, "");

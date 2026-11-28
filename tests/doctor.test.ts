@@ -61,9 +61,10 @@ function makeCleanRepoFiles(root: string): Record<string, string> {
         url: "https://github.com/example/clean-app.git",
       },
       scripts: {
+        prepare: "effect-tsgo patch --typescript --oxlint",
         typecheck: "effect-tsgo tsc --noEmit",
         lint: "effect-tsgo oxlint --type-aware",
-        "format:check": "prettier --check .",
+        "format:check": "oxfmt --check .",
         "verify:faults": "bun scripts/verify-faults.ts",
         check: "bun run typecheck && bun run lint",
       },
@@ -82,10 +83,17 @@ function makeCleanRepoFiles(root: string): Record<string, string> {
         "@oxlint/plugins": "1.95.0",
         alchemy: "2.0.0-beta.87",
         "effect-config": "0.1.0",
+        oxfmt: "0.80.0",
         oxlint: "1.95.0",
         "oxlint-tsgolint": "7.0.2008",
         typescript: "7.0.2",
       },
+    }),
+    [`${root}/.vscode/settings.json`]: JSON.stringify({
+      "js/ts.experimental.useTsgo": true,
+      "js/ts.tsdk.path": "./node_modules/typescript/bin",
+      "js/ts.tsdk.promptToUseWorkspaceVersion": true,
+      "js/ts.tsdk.additionalLocations": ["./node_modules/typescript/bin"],
     }),
     [`${root}/bunfig.toml`]: `[run]\nbun = true\n\n[install]\nminimumReleaseAge = 86400\n`,
     [`${root}/tsconfig.json`]: `// JSONC comment\n{\n  "extends": "effect-config/tsconfig/ui.json",\n  "compilerOptions": {\n    "types": ["bun"],\n  },\n}\n`,
@@ -422,10 +430,86 @@ describe("effect-doctor", () => {
         expect(codes).toContain("untyped-js-tests");
         expect(codes).toContain("ci-missing-effect-tsgo-tsc");
         expect(codes).toContain("ci-missing-oxlint");
-        expect(codes).toContain("ci-missing-prettier");
+        expect(codes).toContain("ci-missing-format-check");
         expect(codes).toContain("ci-missing-actionlint");
         expect(codes).toContain("ci-missing-fault-checks");
       }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
+    );
+  });
+
+  test("detects missing prepare tsgo patch, missing or incomplete .vscode/settings.json, legacy prettier, and missing format:check", () => {
+    const missingFiles = makeCleanRepoFiles("/repo");
+    delete missingFiles["/repo/.vscode/settings.json"];
+    missingFiles["/repo/package.json"] = JSON.stringify({
+      name: "legacy-app",
+      packageManager: "bun@1.4.5",
+      scripts: {
+        typecheck: "effect-tsgo tsc --noEmit",
+        lint: "effect-tsgo oxlint --type-aware",
+        format: "prettier --write .",
+        check: "bun run typecheck && bun run lint",
+      },
+      dependencies: { effect: "4.1.6" },
+      devDependencies: {
+        "@effect/tsgo": "0.73.7",
+        "@oxlint/plugins": "1.95.0",
+        "effect-config": "0.1.0",
+        oxlint: "1.95.0",
+        "oxlint-tsgolint": "7.0.2008",
+        prettier: "3.9.10",
+        typescript: "7.0.2",
+      },
+    });
+
+    const incompleteFiles = makeCleanRepoFiles("/repo-b");
+    incompleteFiles["/repo-b/.vscode/settings.json"] = JSON.stringify({
+      "js/ts.experimental.useTsgo": false,
+    });
+    incompleteFiles["/repo-b/package.json"] = JSON.stringify({
+      name: "partial-app",
+      packageManager: "bun@1.4.5",
+      scripts: {
+        prepare: "echo custom",
+        typecheck: "effect-tsgo tsc --noEmit",
+        lint: "effect-tsgo oxlint --type-aware",
+        "format:check": "oxfmt --check .",
+        check: "bun run typecheck && bun run lint",
+      },
+      dependencies: { effect: "4.1.6" },
+      devDependencies: {
+        "@effect/tsgo": "0.73.7",
+        "@oxlint/plugins": "1.95.0",
+        "effect-config": "0.1.0",
+        oxlint: "1.95.0",
+        "oxlint-tsgolint": "7.0.2008",
+        typescript: "7.0.2",
+      },
+    });
+
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const missingSummary = yield* inspectRepository("/repo");
+        const missingCodes = missingSummary.findings.map(
+          (finding) => finding.code,
+        );
+        expect(missingCodes).toContain("scripts-missing-prepare-tsgo-patch");
+        expect(missingCodes).toContain("vscode-ts7-settings-missing");
+        expect(missingCodes).toContain("formatter-prettier-legacy");
+        expect(missingCodes).toContain("scripts-missing-format-check");
+
+        const incompleteSummary = yield* inspectRepository("/repo-b");
+        const incompleteCodes = incompleteSummary.findings.map(
+          (finding) => finding.code,
+        );
+        expect(incompleteCodes).toContain("scripts-prepare-no-tsgo-patch");
+        expect(incompleteCodes).toContain("vscode-ts7-settings-incomplete");
+        expect(incompleteCodes).toContain("formatter-oxfmt-missing-dep");
+      }).pipe(
+        Effect.provideService(
+          DoctorFileSystem,
+          makeMemoryFs({ ...missingFiles, ...incompleteFiles }),
+        ),
+      ),
     );
   });
 

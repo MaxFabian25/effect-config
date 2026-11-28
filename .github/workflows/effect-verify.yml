@@ -59,13 +59,13 @@ jobs:
       - name: Lint with Oxlint and @effect/tsgo
         run: bunx --bun effect-tsgo oxlint --type-aware
 
-      - name: Check formatting with Prettier
+      - name: Check formatting with oxfmt
         if: ${{ inputs.run-format }}
         run: |
-          if node -e "const p=require('./package.json'); process.exit(p.scripts?.['format:check'] ? 0 : 1)"; then
+          if bun -e "const p=await Bun.file('./package.json').json(); process.exit(p.scripts?.['format:check'] ? 0 : 1)"; then
             bun run format:check
           else
-            bunx --bun prettier --check .
+            bunx --bun oxfmt --check .
           fi
 
       - name: Audit repository contract with effect-doctor

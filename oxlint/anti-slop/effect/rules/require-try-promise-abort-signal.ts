@@ -4,7 +4,10 @@ import type { ESTree } from "@oxlint/plugins";
 
 type FnNode = ESTree.ArrowFunctionExpression | ESTree.Function;
 
-function isEffectMemberCall(node: ESTree.CallExpression, methodName: string): boolean {
+function isEffectMemberCall(
+  node: ESTree.CallExpression,
+  methodName: string,
+): boolean {
   const callee = node.callee;
   return (
     callee.type === "MemberExpression" &&
