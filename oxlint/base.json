@@ -11,7 +11,7 @@
   "jsPlugins": [
     {
       "name": "anti-slop",
-      "specifier": "./anti-slop/index.ts"
+      "specifier": "../dist/anti-slop/index.js"
     }
   ],
   "categories": {

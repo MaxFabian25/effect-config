@@ -9,31 +9,35 @@
     "type": "git",
     "url": "https://github.com/MaxFabian25/effect-config.git"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "bin": {
-    "effect-doctor": "./src/bin.ts"
+    "effect-doctor": "./dist/bin.js"
   },
   "exports": {
     ".": {
       "types": "./src/doctor.ts",
       "bun": "./src/doctor.ts",
-      "default": "./src/doctor.ts"
+      "default": "./dist/doctor.js"
     },
     "./github": {
       "types": "./src/github.ts",
       "bun": "./src/github.ts",
-      "default": "./src/github.ts"
+      "default": "./dist/github.js"
     },
     "./tsconfig/base.json": "./tsconfig/base.json",
     "./tsconfig/ui.json": "./tsconfig/ui.json",
     "./tsconfig/lib.json": "./tsconfig/lib.json",
     "./oxlint/base.json": "./oxlint/base.json",
     "./oxlint/react.json": "./oxlint/react.json",
-    "./oxlint/anti-slop": "./oxlint/anti-slop/index.ts",
+    "./oxlint/anti-slop": "./dist/anti-slop/index.js",
     "./oxlint/anti-slop/index.ts": "./oxlint/anti-slop/index.ts",
     "./oxfmt/base.json": "./oxfmt/base.json",
     "./vscode/settings.json": "./vscode/settings.json"
   },
   "files": [
+    "dist",
     "tsconfig",
     "oxlint",
     "oxfmt",
@@ -45,6 +49,8 @@
   ],
   "scripts": {
     "prepare": "effect-tsgo patch --typescript --oxlint",
+    "build": "bun scripts/build.ts",
+    "prepack": "bun run build",
     "typecheck": "effect-tsgo tsc --noEmit",
     "lint": "effect-tsgo oxlint --type-aware",
     "format": "oxfmt --write .",
@@ -53,7 +59,7 @@
     "test": "bun test",
     "doctor": "bun src/bin.ts",
     "verify:faults": "bun scripts/verify-faults.ts",
-    "verify": "bun run check && bun test"
+    "verify": "bun run build && bun run check && bun test"
   },
   "peerDependencies": {
     "effect": "^4.0.0",
