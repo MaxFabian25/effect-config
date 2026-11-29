@@ -316,6 +316,23 @@ const PLANTS: ReadonlyArray<PlantCase> = [
     expectedSubstring: "ci-missing-bun-audit",
   },
   {
+    id: "doctor-vite-import-outside-entry",
+    kind: "doctor",
+    targetFile: "src/app.ts",
+    find: 'import { Effect, Schema } from "effect";',
+    replace:
+      'import { Effect, Schema } from "effect";\nimport { document } from "virtual:@effect/ui/document";\nexport const leakedDoc = document;',
+    expectedSubstring: "vite-import-outside-entry",
+  },
+  {
+    id: "doctor-vite-in-non-web-package",
+    kind: "doctor",
+    targetFile: "package.json",
+    find: '"typescript": "7.0.2"',
+    replace: '"typescript": "7.0.2",\n    "vite": "8.4.0"',
+    expectedSubstring: "vite-in-non-web-package",
+  },
+  {
     id: "docs-disallowed-wiki",
     kind: "docs",
     targetFile: "AGENTS.md",
