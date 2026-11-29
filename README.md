@@ -130,4 +130,5 @@ bunx effect-doctor --json ../app-a
 10. `AGENTS.md` pointer to `node_modules/effect/AGENTS.md`.
 11. Absence of untyped `.js` / `.mjs` test files under `tests/` or `test/`.
 12. CI workflow coverage of `effect-tsgo tsc`, `effect-tsgo oxlint`, formatting (`bun fmt` / `format:check`), `bun audit`, `actionlint`, and planted-fault checks (`verify:faults`).
-13. Optional `--github` audit of default-branch rulesets, pull-request requirements, and required TypeScript/Effect status checks.
+13. Vite boundary enforcement: blocks `vite` / `@tailwindcss/vite` in non-web packages (`vite-in-non-web-package`) and blocks Vite-only imports (`vite`, `virtual:*`, `@tailwindcss/vite`, `@effect/ui/html/HtmlServerVite`, `@effect/ui/html/MarkdownVite`, `@effect/ui-devtools/DevToolsVite`, `@effect/ui-devtools/node`) inside source files outside `entry.server.*` / `vite-entry.*` / `vite.config.*` (`vite-import-outside-entry`).
+14. Optional `--github` audit of default-branch rulesets, pull-request requirements, and required TypeScript/Effect status checks.

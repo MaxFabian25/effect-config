@@ -572,6 +572,257 @@ const UNTYPED_JS_TEST_RE = /\.(?:test|spec)\.(?:m?js|cjs)$/u;
 const PRODUCTION_BUN_INSTALL_RE =
   /\bbun\s+(?:install|i)\b[^\n;&|]*--production\b/u;
 
+const VITE_PACKAGES = new Set<string>(["vite", "@tailwindcss/vite"]);
+const WEB_UI_FRAMEWORK_PACKAGES = new Set<string>([
+  "@effect/ui",
+  "astro",
+  "react",
+  "react-dom",
+  "vue",
+  "svelte",
+  "solid-js",
+  "preact",
+  "lit",
+  "@builder.io/qwik",
+]);
+const VITE_CONFIG_FILENAMES: ReadonlyArray<string> = [
+  "vite.config.ts",
+  "vite.config.mts",
+  "vite.config.cts",
+  "vite.config.js",
+  "vite.config.mjs",
+  "vite.config.cjs",
+];
+const WEB_INDEX_HTML_CANDIDATES: ReadonlyArray<string> = [
+  "index.html",
+  "ui/index.html",
+  "public/index.html",
+];
+const SOURCE_FILE_EXT_RE = /\.(?:[cm]?[jt]sx?)$/u;
+const TEST_OR_DTS_FILE_RE =
+  /(?:\.(?:test|spec)\.(?:[cm]?[jt]sx?)|\.d\.[cm]?ts)$/u;
+const ALLOWED_VITE_ENTRY_BASENAME_RE =
+  /^(?:entry\.server|vite-entry|entry\.vite|vite\.config)\.(?:[cm]?[jt]sx?)$/u;
+
+const VITE_BOUNDARY_EXACT_SPECIFIERS = new Set<string>([
+  "vite",
+  "@tailwindcss/vite",
+  "@effect/ui/html/HtmlServerVite",
+  "@effect/ui/html/MarkdownVite",
+  "@effect/ui-devtools/DevToolsVite",
+  "@effect/ui-devtools/node",
+]);
+
+export function isViteBoundarySpecifier(specifier: string): boolean {
+  return (
+    VITE_BOUNDARY_EXACT_SPECIFIERS.has(specifier) ||
+    specifier.startsWith("vite/") ||
+    specifier.startsWith("virtual:") ||
+    specifier.startsWith("@tailwindcss/vite/")
+  );
+}
+
+interface SimpleToken {
+  readonly kind: "ident" | "string" | "punct";
+  readonly value: string;
+}
+
+function tokenizeForImports(source: string): ReadonlyArray<SimpleToken> {
+  const tokens: Array<SimpleToken> = [];
+  const len = source.length;
+  let i = 0;
+
+  while (i < len) {
+    const ch = source[i];
+    if (ch === undefined) break;
+
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      i += 1;
+      continue;
+    }
+
+    if (ch === "/" && source[i + 1] === "/") {
+      i += 2;
+      while (i < len && source[i] !== "\n") {
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === "/" && source[i + 1] === "*") {
+      i += 2;
+      while (i < len && !(source[i] === "*" && source[i + 1] === "/")) {
+        i += 1;
+      }
+      i += 2;
+      continue;
+    }
+
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const quote = ch;
+      i += 1;
+      let value = "";
+      let hasInterpolation = false;
+      while (i < len) {
+        const c = source[i];
+        if (c === undefined) break;
+        if (c === "\\") {
+          const next = source[i + 1];
+          if (next !== undefined) {
+            value += next;
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        if (quote === "`" && c === "$" && source[i + 1] === "{") {
+          hasInterpolation = true;
+          i += 2;
+          let depth = 1;
+          while (i < len && depth > 0) {
+            const inner = source[i];
+            if (inner === "{") depth += 1;
+            else if (inner === "}") depth -= 1;
+            i += 1;
+          }
+          continue;
+        }
+        if (c === quote) {
+          i += 1;
+          break;
+        }
+        value += c;
+        i += 1;
+      }
+      if (!hasInterpolation) {
+        tokens.push({ kind: "string", value });
+      } else {
+        tokens.push({ kind: "punct", value: "`" });
+      }
+      continue;
+    }
+
+    if (/[A-Za-z_$]/u.test(ch)) {
+      let end = i + 1;
+      while (end < len) {
+        const next = source[end];
+        if (next === undefined || !/[A-Za-z0-9_$]/u.test(next)) break;
+        end += 1;
+      }
+      tokens.push({ kind: "ident", value: source.slice(i, end) });
+      i = end;
+      continue;
+    }
+
+    tokens.push({ kind: "punct", value: ch });
+    i += 1;
+  }
+
+  return tokens;
+}
+
+export function extractImportedSpecifiers(
+  source: string,
+): ReadonlyArray<string> {
+  const tokens = tokenizeForImports(source);
+  const specifiers: Array<string> = [];
+  const seen = new Set<string>();
+
+  const add = (value: string) => {
+    if (!seen.has(value)) {
+      seen.add(value);
+      specifiers.push(value);
+    }
+  };
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok === undefined || tok.kind !== "ident") continue;
+    const prev = tokens[i - 1];
+    if (prev !== undefined && prev.kind === "punct" && prev.value === ".") {
+      continue;
+    }
+
+    const next = tokens[i + 1];
+    if (next === undefined) continue;
+
+    if (tok.value === "from" && next.kind === "string") {
+      add(next.value);
+      continue;
+    }
+
+    if (tok.value === "import") {
+      if (next.kind === "string") {
+        add(next.value);
+        continue;
+      }
+      const arg = tokens[i + 2];
+      const afterArg = tokens[i + 3];
+      if (
+        next.kind === "punct" &&
+        next.value === "(" &&
+        arg !== undefined &&
+        arg.kind === "string" &&
+        afterArg !== undefined &&
+        afterArg.kind === "punct" &&
+        (afterArg.value === ")" || afterArg.value === ",")
+      ) {
+        add(arg.value);
+      }
+    }
+  }
+
+  return specifiers;
+}
+
+const findSourceFilesForViteBoundary = Effect.fn(
+  "findSourceFilesForViteBoundary",
+)(function* (pkgDir: string) {
+  const fsSvc = yield* DoctorFileSystem;
+  const found: Array<string> = [];
+
+  const walk = (
+    currentDir: string,
+    depth: number,
+  ): Effect.Effect<void, never, DoctorFileSystem> =>
+    Effect.gen(function* () {
+      if (depth > 6) return;
+      const emptyEntries: ReadonlyArray<string> = [];
+      const entries = yield* fsSvc
+        .listDir(currentDir)
+        .pipe(Effect.orElseSucceed(() => emptyEntries));
+      for (const entry of entries) {
+        if (
+          entry === "node_modules" ||
+          entry === "dist" ||
+          entry.startsWith("dist-") ||
+          entry === "out" ||
+          entry === "build" ||
+          entry === "tests" ||
+          entry === "test" ||
+          entry === "__tests__" ||
+          entry.startsWith(".")
+        ) {
+          continue;
+        }
+        const fullPath = path.join(currentDir, entry);
+        if (SOURCE_FILE_EXT_RE.test(entry)) {
+          if (!TEST_OR_DTS_FILE_RE.test(entry)) {
+            found.push(fullPath);
+          }
+        } else if (!entry.includes(".")) {
+          yield* walk(fullPath, depth + 1);
+        }
+      }
+    });
+
+  for (const sourceRoot of ["src", "server", "ui"]) {
+    yield* walk(path.join(pkgDir, sourceRoot), 0);
+  }
+  return found.sort();
+});
+
 function findProductionBunInstallsWithoutIgnoreScripts(text: string): boolean {
   const unfolded = text.replace(/\\\r?\n/gu, " ");
   for (const segment of unfolded.split(/\r?\n|&&|\|\||;/u)) {
@@ -1642,6 +1893,90 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
           "production-install-missing-ignore-scripts",
           "error",
           `Production \`bun install\` in ${relFile} omits \`--ignore-scripts\`, so package.json \`prepare\` will fail when devDependencies are excluded.`,
+          relFile,
+        );
+      }
+    }
+  }
+
+  // 11c. Vite boundary enforcement (replaceable outer adapter only)
+  const hasViteWebAppInDir = Effect.fn("hasViteWebAppInDir")(function* (
+    pkg: PackageJsonInfo,
+  ) {
+    const pkgDir = path.dirname(pkg.filePath);
+    let hasViteConfig = false;
+    for (const cfgName of VITE_CONFIG_FILENAMES) {
+      if (yield* fsSvc.exists(path.join(pkgDir, cfgName))) {
+        hasViteConfig = true;
+        break;
+      }
+    }
+    if (!hasViteConfig) {
+      return false;
+    }
+
+    const depNames = [
+      ...Object.keys(pkg.dependencies),
+      ...Object.keys(pkg.devDependencies),
+    ];
+    if (depNames.some((dep) => WEB_UI_FRAMEWORK_PACKAGES.has(dep))) {
+      return true;
+    }
+
+    for (const htmlRel of WEB_INDEX_HTML_CANDIDATES) {
+      if (yield* fsSvc.exists(path.join(pkgDir, htmlRel))) {
+        return true;
+      }
+    }
+    return false;
+  });
+
+  for (const pkg of allPkgs) {
+    const pkgDir = path.dirname(pkg.filePath);
+    const relPkgFile = path.relative(repoDir, pkg.filePath) || "package.json";
+    const viteDeps = [
+      ...Object.keys(pkg.dependencies),
+      ...Object.keys(pkg.devDependencies),
+    ].filter((dep) => VITE_PACKAGES.has(dep));
+
+    if (viteDeps.length > 0) {
+      let isHostedViteWebApp = yield* hasViteWebAppInDir(pkg);
+      if (!isHostedViteWebApp && pkg === rootPkg && workspacePkgs.length > 0) {
+        for (const wsPkg of workspacePkgs) {
+          if (yield* hasViteWebAppInDir(wsPkg)) {
+            isHostedViteWebApp = true;
+            break;
+          }
+        }
+      }
+      if (!isHostedViteWebApp) {
+        pushFinding(
+          "vite-in-non-web-package",
+          "error",
+          `Package \`${pkg.name}\` declares Vite tooling (${viteDeps.join(", ")}) without a hosted web-app setup (requires \`vite.config.*\` plus a web UI framework or \`index.html\`). Remove Vite and use \`Bun.build\` for CLIs, APIs, containers, and libraries.`,
+          relPkgFile,
+        );
+      }
+    }
+
+    const sourceFiles = yield* findSourceFilesForViteBoundary(pkgDir);
+    for (const fullPath of sourceFiles) {
+      const baseName = path.basename(fullPath);
+      if (ALLOWED_VITE_ENTRY_BASENAME_RE.test(baseName)) {
+        continue;
+      }
+      const sourceText = yield* fsSvc
+        .readText(fullPath)
+        .pipe(Effect.orElseSucceed(() => ""));
+      const leaked = extractImportedSpecifiers(sourceText).filter(
+        isViteBoundarySpecifier,
+      );
+      if (leaked.length > 0) {
+        const relFile = path.relative(repoDir, fullPath);
+        pushFinding(
+          "vite-import-outside-entry",
+          "error",
+          `File \`${relFile}\` imports Vite-only module(s) (${leaked.join(", ")}) outside the thin Vite entry wrapper (\`entry.server.*\` or \`vite-entry.*\`). Move Vite wiring into the entry file or \`vite.config.*\` so application code stays bundler-agnostic.`,
           relFile,
         );
       }
