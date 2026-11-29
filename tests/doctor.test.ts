@@ -6,9 +6,11 @@ import { Effect } from "effect";
 import {
   DoctorFileSystem,
   DoctorFsError,
+  extractImportedSpecifiers,
   formatReport,
   inspectRepositories,
   inspectRepository,
+  isViteBoundarySpecifier,
 } from "../src/doctor.ts";
 import { DoctorGitHub, parseGitHubRepositoryUrl } from "../src/github.ts";
 import type { GitHubProtectionState } from "../src/github.ts";
@@ -630,6 +632,146 @@ describe("effect-doctor", () => {
         Effect.provideService(
           DoctorFileSystem,
           makeMemoryFs({ ...badFiles, ...goodFiles }),
+        ),
+      ),
+    );
+  });
+
+  test("extracts module specifiers while ignoring comments, strings, vitest, and member calls", () => {
+    const source = [
+      '// import { nope } from "virtual:commented"',
+      '/* import { nope2 } from "vite" */',
+      "const doc = 'import { x } from \"vite\"';",
+      'const tmpl = `import { y } from "virtual:in-template"`;',
+      'const cfg = { from: "vite" };',
+      'const ignored = loader.import("vite");',
+      'import { describe } from "vitest";',
+      'import { document } from "virtual:@effect/ui/document";',
+      'import type { Plugin } from "vite";',
+      'export { plugin } from "@effect/ui/html/HtmlServerVite";',
+      'import "virtual:side-effect";',
+      'const dyn = await import("vite/client");',
+      "export { doc, tmpl, cfg, ignored, describe, document, dyn };",
+      "export type { Plugin };",
+    ].join("\n");
+
+    const specs = extractImportedSpecifiers(source);
+    expect(specs).toEqual([
+      "vitest",
+      "virtual:@effect/ui/document",
+      "vite",
+      "@effect/ui/html/HtmlServerVite",
+      "virtual:side-effect",
+      "vite/client",
+    ]);
+    expect(specs.filter(isViteBoundarySpecifier)).toEqual([
+      "virtual:@effect/ui/document",
+      "vite",
+      "@effect/ui/html/HtmlServerVite",
+      "virtual:side-effect",
+      "vite/client",
+    ]);
+  });
+
+  test("enforces Vite boundary: allows thin entry files in web apps and flags leaks or non-web Vite deps", () => {
+    const cleanWebFiles = makeCleanRepoFiles("/web-app");
+    cleanWebFiles["/web-app/package.json"] = JSON.stringify({
+      name: "clean-web-app",
+      packageManager: "bun@1.4.5",
+      scripts: {
+        prepare: "effect-tsgo patch --typescript --oxlint",
+        typecheck: "effect-tsgo tsc --noEmit",
+        lint: "effect-tsgo oxlint --type-aware",
+        "format:check": "bun fmt --check",
+        check: "bun run typecheck && bun run lint",
+      },
+      dependencies: {
+        effect: "4.1.7",
+        "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@d795fa2",
+      },
+      devDependencies: {
+        "@effect/tsgo": "0.74.1",
+        "@oxlint/plugins": "1.95.0",
+        "@tailwindcss/vite": "4.3.5",
+        "effect-config": "0.1.0",
+        oxlint: "1.95.0",
+        "oxlint-tsgolint": "7.0.2009",
+        typescript: "7.0.2",
+        vite: "8.4.0",
+      },
+    });
+    cleanWebFiles["/web-app/vite.config.ts"] =
+      'import { defineConfig } from "vite";\nimport { plugin } from "@effect/ui/html/HtmlServerVite";\nexport default defineConfig({ plugins: [plugin()] });\n';
+    cleanWebFiles["/web-app/src/entry.server.ts"] =
+      'import { document } from "virtual:@effect/ui/document";\nexport { document };\n';
+    cleanWebFiles["/web-app/server/vite-entry.ts"] =
+      'import { document } from "virtual:@effect/ui/document";\nexport { document };\n';
+    cleanWebFiles["/web-app/src/server.ts"] =
+      '// docs mention: import { document } from "virtual:@effect/ui/document"\nimport { Effect } from "effect";\nexport const ok = Effect.succeed(1);\n';
+
+    const leakedWebFiles = { ...cleanWebFiles };
+    const leakedFiles: Record<string, string> = {};
+    for (const [k, v] of Object.entries(leakedWebFiles)) {
+      leakedFiles[k.replace("/web-app", "/leaked-web")] = v;
+    }
+    leakedFiles["/leaked-web/src/server.ts"] =
+      'import { document } from "virtual:@effect/ui/document";\nexport { document };\n';
+    leakedFiles["/leaked-web/ui/view.ts"] =
+      'import type { ViteDevServer } from "vite";\nexport type S = ViteDevServer;\n';
+
+    const nonWebViteFiles = makeCleanRepoFiles("/non-web");
+    nonWebViteFiles["/non-web/package.json"] = JSON.stringify({
+      name: "cli-with-vite",
+      packageManager: "bun@1.4.5",
+      scripts: {
+        prepare: "effect-tsgo patch --typescript --oxlint",
+        typecheck: "effect-tsgo tsc --noEmit",
+        lint: "effect-tsgo oxlint --type-aware",
+        "format:check": "bun fmt --check",
+        check: "bun run typecheck && bun run lint",
+      },
+      dependencies: { effect: "4.1.7" },
+      devDependencies: {
+        "@effect/tsgo": "0.74.1",
+        "@oxlint/plugins": "1.95.0",
+        "effect-config": "0.1.0",
+        oxlint: "1.95.0",
+        "oxlint-tsgolint": "7.0.2009",
+        typescript: "7.0.2",
+        vite: "8.4.0",
+      },
+    });
+    nonWebViteFiles["/non-web/vite.config.ts"] =
+      'import { defineConfig } from "vite";\nexport default defineConfig({});\n';
+
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const cleanSummary = yield* inspectRepository("/web-app");
+        expect(cleanSummary.errorCount).toBe(0);
+        expect(cleanSummary.warnCount).toBe(0);
+
+        const leakedSummary = yield* inspectRepository("/leaked-web");
+        const leakFindings = leakedSummary.findings.filter(
+          (f) => f.code === "vite-import-outside-entry",
+        );
+        expect(leakFindings.length).toBe(2);
+        expect(leakFindings.map((f) => f.file)).toContain("src/server.ts");
+        expect(leakFindings.map((f) => f.file)).toContain("ui/view.ts");
+
+        const nonWebSummary = yield* inspectRepository("/non-web");
+        const nonWebFindings = nonWebSummary.findings.filter(
+          (f) => f.code === "vite-in-non-web-package",
+        );
+        expect(nonWebFindings.length).toBe(1);
+        expect(nonWebFindings[0]?.file).toBe("package.json");
+      }).pipe(
+        Effect.provideService(
+          DoctorFileSystem,
+          makeMemoryFs({
+            ...cleanWebFiles,
+            ...leakedFiles,
+            ...nonWebViteFiles,
+          }),
         ),
       ),
     );
