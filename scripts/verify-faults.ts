@@ -126,7 +126,7 @@ function baseFixtureFiles(): Readonly<Record<string, string>> {
     ].join("\n"),
     "tsconfig.json": JSON.stringify(
       {
-        extends: path.join(ROOT, "tsconfig", "base.json"),
+        extends: "./effect-config/tsconfig/base.json",
         compilerOptions: { types: ["bun"] },
         include: ["src"],
       },
@@ -144,7 +144,7 @@ function baseFixtureFiles(): Readonly<Record<string, string>> {
             "oxlint-presets",
             "recommended.json",
           ),
-          path.join(ROOT, "oxlint", "base.json"),
+          "./effect-config/oxlint/base.json",
         ],
       },
       null,
@@ -329,6 +329,7 @@ const createTempFixture = Effect.fn("createTempFixture")(function* (
           path.join(ROOT, "node_modules"),
           path.join(dir, "node_modules"),
         );
+        await fs.symlink(ROOT, path.join(dir, "effect-config"));
         for (const [relPath, content] of Object.entries(files)) {
           const fullPath = path.join(dir, relPath);
           await fs.mkdir(path.dirname(fullPath), { recursive: true });
