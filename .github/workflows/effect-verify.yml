@@ -12,6 +12,9 @@ on:
       runs-on:
         type: string
         default: "ubuntu-latest"
+      timeout-minutes:
+        type: number
+        default: 15
       run-doctor:
         type: boolean
         default: true
@@ -41,7 +44,7 @@ jobs:
   effect-verify:
     name: Effect verify
     runs-on: ${{ inputs.runs-on }}
-    timeout-minutes: 15
+    timeout-minutes: ${{ inputs.timeout-minutes }}
     defaults:
       run:
         working-directory: ${{ inputs.working-directory }}
