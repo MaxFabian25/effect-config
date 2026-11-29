@@ -85,11 +85,11 @@ jobs:
 
       - name: Audit repository contract with effect-doctor
         if: ${{ inputs.run-doctor }}
-        run: bunx --bun effect-doctor --strict .
+        run: bunx --no-install --bun effect-doctor --strict .
 
       - name: Audit Markdown docs contract with effect-doctor docs
         if: ${{ inputs.run-docs }}
-        run: bunx --bun effect-doctor docs --strict "$GITHUB_WORKSPACE"
+        run: bunx --no-install --bun effect-doctor docs --strict "$GITHUB_WORKSPACE"
 
       - name: Validate GitHub Actions workflows with actionlint
         if: ${{ inputs.run-actionlint }}

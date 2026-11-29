@@ -26,9 +26,15 @@ export interface DocsInspectOptions {
   readonly allowPublicGuides?: boolean | undefined;
 }
 
-const IGNORED_DIRS = new Set<string>([
+const ALWAYS_IGNORED_DIRS = new Set<string>([
   ".git",
   "node_modules",
+  ".venv",
+  "venv",
+  "__pycache__",
+]);
+
+const BUILD_IGNORED_DIRS = new Set<string>([
   "dist",
   "build",
   "out",
@@ -36,9 +42,6 @@ const IGNORED_DIRS = new Set<string>([
   ".next",
   ".astro",
   ".turbo",
-  ".venv",
-  "venv",
-  "__pycache__",
   "coverage",
 ]);
 
@@ -47,7 +50,8 @@ const WIP_SUBDIRS = new Set<string>(["research", "setup-evidence", "reviews"]);
 
 const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
 const MARKDOWN_LINK_RE = /!?\[(?:[^[\]]|\[[^\]]*\])*\]\(([^)]+)\)/gu;
-const MARKDOWN_REF_DEF_RE = /^\s{0,3}\[[^\]]+\]:\s*(\S+)/gmu;
+const MARKDOWN_REF_DEF_RE =
+  /^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>\n]*>|\S+)/gmu;
 const SCRIPT_REF_RE =
   /`(bun|npm|pnpm|yarn)\s+run\s+([A-Za-z0-9:._/-]+)(?:\s[^`]*)?`/gu;
 
@@ -231,12 +235,9 @@ const walkRepo = Effect.fn("walkRepo")(function* (
 
     for (const entry of entriesResult.success) {
       if (entry.isSymbolicLink) continue;
-      if (
-        entry.isDirectory &&
-        !insideDocsOrAgents &&
-        IGNORED_DIRS.has(entry.name)
-      ) {
-        continue;
+      if (entry.isDirectory) {
+        if (ALWAYS_IGNORED_DIRS.has(entry.name)) continue;
+        if (!insideDocsOrAgents && BUILD_IGNORED_DIRS.has(entry.name)) continue;
       }
       const relPath =
         relDir.length === 0 ? entry.name : `${relDir}/${entry.name}`;

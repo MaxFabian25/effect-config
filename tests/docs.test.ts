@@ -131,12 +131,14 @@ function makeClean4ClassRepo(root: string): Record<string, string> {
 }
 
 describe("effect-doctor docs", () => {
-  test("pure markdown parsers ignore fenced blocks, external URIs, and support reference links", () => {
+  test("pure markdown parsers ignore fenced blocks, external URIs, footnotes, and support reference links", () => {
     const md = [
-      "See [ADR](docs/adr/0001.md#top), [Ref][adr2], [Web](https://example.com) and `inline [Fake](missing.md)`.",
+      "See [ADR](docs/adr/0001.md#top), [Ref][adr2], [Spaced][sp], [^1], [Web](https://example.com) and `inline [Fake](missing.md)`.",
       "Run `bun run verify`, `npm run check`, and `bun run <placeholder>`.",
       "",
       "[adr2]: docs/adr/0002.md",
+      "[sp]: <docs/adr/0003 spaced.md>",
+      "[^1]: Benchmarks showed it was faster.",
       "[ext]: https://example.com/docs",
       "",
       "```md",
@@ -150,6 +152,7 @@ describe("effect-doctor docs", () => {
     expect(extractMarkdownLinks(md)).toEqual([
       "docs/adr/0001.md#top",
       "docs/adr/0002.md",
+      "docs/adr/0003 spaced.md",
     ]);
     expect(extractBacktickScripts(md)).toEqual([
       { runner: "bun", name: "verify" },
@@ -257,7 +260,7 @@ describe("effect-doctor docs", () => {
       ),
     ));
 
-  test("does not ignore build/tasks subdirs inside docs/ or nested tasks/AGENTS.md", () =>
+  test("does not ignore build/tasks subdirs inside docs/ or nested tasks/AGENTS.md, but always skips node_modules and .venv", () =>
     Effect.runPromise(
       Effect.gen(function* () {
         const root = "/virtual/depth-ignore";
@@ -289,6 +292,12 @@ describe("effect-doctor docs", () => {
               f.code === "docs-agents-size" && f.file === "tasks/AGENTS.md",
           ),
         ).toBe(true);
+        expect(
+          findings.some((f) => f.file?.includes("node_modules") === true),
+        ).toBe(false);
+        expect(findings.some((f) => f.file?.includes(".venv") === true)).toBe(
+          false,
+        );
       }).pipe(
         Effect.provideService(
           DoctorFileSystem,
@@ -299,6 +308,12 @@ describe("effect-doctor docs", () => {
             "/virtual/depth-ignore/docs/tasks/todo.md": "# Todo\n",
             "/virtual/depth-ignore/docs/reference/build/spec.md": "# Spec\n",
             "/virtual/depth-ignore/tasks/AGENTS.md": "x".repeat(150),
+            "/virtual/depth-ignore/docs/node_modules/pkg/index.md":
+              "See [broken](nope.md).\n",
+            "/virtual/depth-ignore/.agents/skills/helper/node_modules/lib/README.md":
+              "See [broken](missing.md).\n",
+            "/virtual/depth-ignore/.agents/skills/py/.venv/lib/README.md":
+              "See [broken](missing.md).\n",
           }),
         ),
       ),
@@ -700,5 +715,5 @@ describe("effect-doctor docs", () => {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 });

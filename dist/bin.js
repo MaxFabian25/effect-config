@@ -110,9 +110,14 @@ var DocsConfigSchema = Schema2.Struct({
   ignorePaths: Schema2.optional(Schema2.Array(Schema2.String)),
   requireReferenceMetadata: Schema2.optional(Schema2.Boolean)
 });
-var IGNORED_DIRS = new Set([
+var ALWAYS_IGNORED_DIRS = new Set([
   ".git",
   "node_modules",
+  ".venv",
+  "venv",
+  "__pycache__"
+]);
+var BUILD_IGNORED_DIRS = new Set([
   "dist",
   "build",
   "out",
@@ -120,16 +125,13 @@ var IGNORED_DIRS = new Set([
   ".next",
   ".astro",
   ".turbo",
-  ".venv",
-  "venv",
-  "__pycache__",
   "coverage"
 ]);
 var WIP_FILENAME_RE = /(?:^|\/)(?:.*-(?:research|plan|transition)\.md)$/iu;
 var WIP_SUBDIRS = new Set(["research", "setup-evidence", "reviews"]);
 var URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
 var MARKDOWN_LINK_RE = /!?\[(?:[^[\]]|\[[^\]]*\])*\]\(([^)]+)\)/gu;
-var MARKDOWN_REF_DEF_RE = /^\s{0,3}\[[^\]]+\]:\s*(\S+)/gmu;
+var MARKDOWN_REF_DEF_RE = /^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>\n]*>|\S+)/gmu;
 var SCRIPT_REF_RE = /`(bun|npm|pnpm|yarn)\s+run\s+([A-Za-z0-9:._/-]+)(?:\s[^`]*)?`/gu;
 function toPosix(relPath) {
   return relPath.split(path2.sep).join("/");
@@ -274,8 +276,11 @@ var walkRepo = Effect2.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
     for (const entry of entriesResult.success) {
       if (entry.isSymbolicLink)
         continue;
-      if (entry.isDirectory && !insideDocsOrAgents && IGNORED_DIRS.has(entry.name)) {
-        continue;
+      if (entry.isDirectory) {
+        if (ALWAYS_IGNORED_DIRS.has(entry.name))
+          continue;
+        if (!insideDocsOrAgents && BUILD_IGNORED_DIRS.has(entry.name))
+          continue;
       }
       const relPath = relDir.length === 0 ? entry.name : `${relDir}/${entry.name}`;
       if (isIgnoredRelPath(relPath, ignorePrefixes))
@@ -747,9 +752,14 @@ var DocsConfigSchema2 = Schema3.Struct({
   ignorePaths: Schema3.optional(Schema3.Array(Schema3.String)),
   requireReferenceMetadata: Schema3.optional(Schema3.Boolean)
 });
-var IGNORED_DIRS2 = new Set([
+var ALWAYS_IGNORED_DIRS2 = new Set([
   ".git",
   "node_modules",
+  ".venv",
+  "venv",
+  "__pycache__"
+]);
+var BUILD_IGNORED_DIRS2 = new Set([
   "dist",
   "build",
   "out",
@@ -757,16 +767,13 @@ var IGNORED_DIRS2 = new Set([
   ".next",
   ".astro",
   ".turbo",
-  ".venv",
-  "venv",
-  "__pycache__",
   "coverage"
 ]);
 var WIP_FILENAME_RE2 = /(?:^|\/)(?:.*-(?:research|plan|transition)\.md)$/iu;
 var WIP_SUBDIRS2 = new Set(["research", "setup-evidence", "reviews"]);
 var URI_SCHEME_RE2 = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
 var MARKDOWN_LINK_RE2 = /!?\[(?:[^[\]]|\[[^\]]*\])*\]\(([^)]+)\)/gu;
-var MARKDOWN_REF_DEF_RE2 = /^\s{0,3}\[[^\]]+\]:\s*(\S+)/gmu;
+var MARKDOWN_REF_DEF_RE2 = /^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>\n]*>|\S+)/gmu;
 var SCRIPT_REF_RE2 = /`(bun|npm|pnpm|yarn)\s+run\s+([A-Za-z0-9:._/-]+)(?:\s[^`]*)?`/gu;
 function toPosix2(relPath) {
   return relPath.split(path3.sep).join("/");
@@ -911,8 +918,11 @@ var walkRepo2 = Effect3.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
     for (const entry of entriesResult.success) {
       if (entry.isSymbolicLink)
         continue;
-      if (entry.isDirectory && !insideDocsOrAgents && IGNORED_DIRS2.has(entry.name)) {
-        continue;
+      if (entry.isDirectory) {
+        if (ALWAYS_IGNORED_DIRS2.has(entry.name))
+          continue;
+        if (!insideDocsOrAgents && BUILD_IGNORED_DIRS2.has(entry.name))
+          continue;
       }
       const relPath = relDir.length === 0 ? entry.name : `${relDir}/${entry.name}`;
       if (isIgnoredRelPath2(relPath, ignorePrefixes))

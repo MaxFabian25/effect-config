@@ -107,13 +107,13 @@ jobs:
 
 ## `effect-doctor` CLI
 
-Inspect one or more repositories for Effect 4, TypeScript 7, Bun, Oxlint, VS Code, CI, and GitHub ruleset drift:
+Inspect one or more repositories for Effect 4, TypeScript 7, Bun, Oxlint, VS Code, CI, and GitHub ruleset drift (in a repo with `effect-config` installed):
 
 ```bash
-bunx effect-doctor .
-bunx effect-doctor --strict ../app-a ../app-b
-bunx effect-doctor --github ../app-a
-bunx effect-doctor --json ../app-a
+bunx --no-install --bun effect-doctor .
+bunx --no-install --bun effect-doctor --strict ../app-a ../app-b
+bunx --no-install --bun effect-doctor --github ../app-a
+bunx --no-install --bun effect-doctor --json ../app-a
 ```
 
 ### Checks
@@ -134,13 +134,15 @@ bunx effect-doctor --json ../app-a
 
 ## `effect-doctor docs` (4-class Markdown gardening)
 
-Audit any repository (TypeScript, Rust, Python, or config repos) against the 4-class Markdown contract without spending LLM tokens:
+Audit any repository (TypeScript, Rust, Python, or config repos) against the 4-class Markdown contract without spending LLM tokens. In a repo with `effect-config` installed:
 
 ```bash
-bunx --package effect-config effect-doctor docs --strict .
-bunx --bun effect-doctor --docs --strict .
-bunx --package effect-config effect-doctor docs --json ../app-a ../app-b
+bunx --no-install --bun effect-doctor docs --strict .
+bunx --no-install --bun effect-doctor --docs --strict .
+bunx --no-install --bun effect-doctor docs --json ../app-a ../app-b
 ```
+
+For non-JavaScript repos without `effect-config` in `node_modules`, run the CLI from a pinned clone of `github:MaxFabian25/effect-config#<sha>` (or a local launcher pointing at it) rather than unscoped `bunx effect-doctor`.
 
 ### Doc checks
 
