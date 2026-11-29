@@ -39,10 +39,6 @@ const IGNORED_DIRS = new Set<string>([
   ".venv",
   "venv",
   "__pycache__",
-  ".worktrees",
-  ".t3",
-  ".alchemy",
-  "tasks",
   "coverage",
 ]);
 
@@ -51,8 +47,14 @@ const WIP_SUBDIRS = new Set<string>(["research", "setup-evidence", "reviews"]);
 
 const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
 const MARKDOWN_LINK_RE = /!?\[(?:[^[\]]|\[[^\]]*\])*\]\(([^)]+)\)/gu;
+const MARKDOWN_REF_DEF_RE = /^\s{0,3}\[[^\]]+\]:\s*(\S+)/gmu;
 const SCRIPT_REF_RE =
-  /`(?:bun|npm|pnpm|yarn)\s+run\s+([A-Za-z0-9:._-]+)(?:\s[^`]*)?`/gu;
+  /`(bun|npm|pnpm|yarn)\s+run\s+([A-Za-z0-9:._/-]+)(?:\s[^`]*)?`/gu;
+
+export interface ScriptReference {
+  readonly runner: "bun" | "npm" | "pnpm" | "yarn";
+  readonly name: string;
+}
 
 function toPosix(relPath: string): string {
   return relPath.split(path.sep).join("/");
@@ -112,32 +114,47 @@ function cleanLinkTarget(raw: string): string {
 }
 
 export function extractMarkdownLinks(markdown: string): ReadonlyArray<string> {
-  const body = stripInlineCode(stripCodeFences(markdown));
+  const withoutFences = stripCodeFences(markdown);
+  const body = stripInlineCode(withoutFences);
   const targets: Array<string> = [];
-  for (const match of body.matchAll(MARKDOWN_LINK_RE)) {
-    const raw = match[1];
-    if (raw === undefined) continue;
+  const pushTarget = (raw: string | undefined) => {
+    if (raw === undefined) return;
     const cleaned = cleanLinkTarget(raw);
-    if (cleaned.length === 0) continue;
-    if (cleaned.startsWith("#")) continue;
-    if (URI_SCHEME_RE.test(cleaned)) continue;
-    if (cleaned.startsWith("//")) continue;
+    if (cleaned.length === 0) return;
+    if (cleaned.startsWith("#")) return;
+    if (URI_SCHEME_RE.test(cleaned)) return;
+    if (cleaned.startsWith("//")) return;
     targets.push(cleaned);
+  };
+  for (const match of body.matchAll(MARKDOWN_LINK_RE)) {
+    pushTarget(match[1]);
+  }
+  for (const match of withoutFences.matchAll(MARKDOWN_REF_DEF_RE)) {
+    pushTarget(match[1]);
   }
   return targets;
 }
 
 export function extractBacktickScripts(
   markdown: string,
-): ReadonlyArray<string> {
+): ReadonlyArray<ScriptReference> {
   const body = stripCodeFences(markdown);
-  const scripts: Array<string> = [];
+  const scripts: Array<ScriptReference> = [];
   for (const match of body.matchAll(SCRIPT_REF_RE)) {
-    const name = match[1];
-    if (name === undefined) continue;
+    const runner = match[1];
+    const name = match[2];
+    if (
+      (runner !== "bun" &&
+        runner !== "npm" &&
+        runner !== "pnpm" &&
+        runner !== "yarn") ||
+      name === undefined
+    ) {
+      continue;
+    }
     if (name.startsWith("-")) continue;
     if (/[<>$*{}]/u.test(name)) continue;
-    scripts.push(name);
+    scripts.push({ runner, name });
   }
   return scripts;
 }
@@ -206,9 +223,21 @@ const walkRepo = Effect.fn("walkRepo")(function* (
     const entriesResult = yield* Effect.result(fsSvc.readDirEntries(absDir));
     if (Result.isFailure(entriesResult)) continue;
 
+    const insideDocsOrAgents =
+      relDir === "docs" ||
+      relDir.startsWith("docs/") ||
+      relDir === ".agents" ||
+      relDir.startsWith(".agents/");
+
     for (const entry of entriesResult.success) {
       if (entry.isSymbolicLink) continue;
-      if (entry.isDirectory && IGNORED_DIRS.has(entry.name)) continue;
+      if (
+        entry.isDirectory &&
+        !insideDocsOrAgents &&
+        IGNORED_DIRS.has(entry.name)
+      ) {
+        continue;
+      }
       const relPath =
         relDir.length === 0 ? entry.name : `${relDir}/${entry.name}`;
       if (isIgnoredRelPath(relPath, ignorePrefixes)) continue;
@@ -315,6 +344,16 @@ export const inspectRepoDocs = Effect.fn("inspectRepoDocs")(function* (
   ) => {
     findings.push({ code, severity, message, file });
   };
+
+  const rootCheck = yield* Effect.result(fsSvc.readDirEntries(repoDir));
+  if (Result.isFailure(rootCheck)) {
+    pushFinding(
+      "docs-dir-missing",
+      "error",
+      `Target directory ${repoDir} does not exist or cannot be read: ${rootCheck.failure.message}`,
+    );
+    return findings satisfies ReadonlyArray<Finding>;
+  }
 
   let config: DocsConfig = {};
   const configPath = path.join(repoDir, DOCS_CONFIG_FILENAME);
@@ -444,17 +483,36 @@ export const inspectRepoDocs = Effect.fn("inspectRepoDocs")(function* (
     if (rootScripts !== undefined || localScripts !== undefined) {
       const referenced = extractBacktickScripts(text);
       const checked = new Set<string>();
-      for (const scriptName of referenced) {
-        if (checked.has(scriptName)) continue;
-        checked.add(scriptName);
-        if (!availableScripts.has(scriptName)) {
-          pushFinding(
-            "docs-missing-script",
-            "error",
-            `${agentsRel} references script \`${scriptName}\`, which is not defined in package.json.`,
-            agentsRel,
-          );
+      for (const ref of referenced) {
+        const key = `${ref.runner}:${ref.name}`;
+        if (checked.has(key)) continue;
+        checked.add(key);
+        if (availableScripts.has(ref.name)) continue;
+
+        if (ref.runner === "bun" || ref.runner === "yarn") {
+          const isLocalFile =
+            (dirRel !== "." &&
+              (yield* fsSvc.exists(path.join(repoDir, dirRel, ref.name)))) ||
+            (yield* fsSvc.exists(path.join(repoDir, ref.name)));
+          if (isLocalFile) continue;
+
+          const isLocalBin =
+            (dirRel !== "." &&
+              (yield* fsSvc.exists(
+                path.join(repoDir, dirRel, "node_modules", ".bin", ref.name),
+              ))) ||
+            (yield* fsSvc.exists(
+              path.join(repoDir, "node_modules", ".bin", ref.name),
+            ));
+          if (isLocalBin) continue;
         }
+
+        pushFinding(
+          "docs-missing-script",
+          "error",
+          `${agentsRel} references script \`${ref.name}\`, which is not defined in package.json.`,
+          agentsRel,
+        );
       }
     }
   }

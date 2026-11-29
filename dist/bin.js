@@ -123,17 +123,14 @@ var IGNORED_DIRS = new Set([
   ".venv",
   "venv",
   "__pycache__",
-  ".worktrees",
-  ".t3",
-  ".alchemy",
-  "tasks",
   "coverage"
 ]);
 var WIP_FILENAME_RE = /(?:^|\/)(?:.*-(?:research|plan|transition)\.md)$/iu;
 var WIP_SUBDIRS = new Set(["research", "setup-evidence", "reviews"]);
 var URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
 var MARKDOWN_LINK_RE = /!?\[(?:[^[\]]|\[[^\]]*\])*\]\(([^)]+)\)/gu;
-var SCRIPT_REF_RE = /`(?:bun|npm|pnpm|yarn)\s+run\s+([A-Za-z0-9:._-]+)(?:\s[^`]*)?`/gu;
+var MARKDOWN_REF_DEF_RE = /^\s{0,3}\[[^\]]+\]:\s*(\S+)/gmu;
+var SCRIPT_REF_RE = /`(bun|npm|pnpm|yarn)\s+run\s+([A-Za-z0-9:._/-]+)(?:\s[^`]*)?`/gu;
 function toPosix(relPath) {
   return relPath.split(path2.sep).join("/");
 }
@@ -183,22 +180,28 @@ function cleanLinkTarget(raw) {
   return spaceIndex === -1 ? trimmed : trimmed.slice(0, spaceIndex);
 }
 function extractMarkdownLinks(markdown) {
-  const body = stripInlineCode(stripCodeFences(markdown));
+  const withoutFences = stripCodeFences(markdown);
+  const body = stripInlineCode(withoutFences);
   const targets = [];
-  for (const match of body.matchAll(MARKDOWN_LINK_RE)) {
-    const raw = match[1];
+  const pushTarget = (raw) => {
     if (raw === undefined)
-      continue;
+      return;
     const cleaned = cleanLinkTarget(raw);
     if (cleaned.length === 0)
-      continue;
+      return;
     if (cleaned.startsWith("#"))
-      continue;
+      return;
     if (URI_SCHEME_RE.test(cleaned))
-      continue;
+      return;
     if (cleaned.startsWith("//"))
-      continue;
+      return;
     targets.push(cleaned);
+  };
+  for (const match of body.matchAll(MARKDOWN_LINK_RE)) {
+    pushTarget(match[1]);
+  }
+  for (const match of withoutFences.matchAll(MARKDOWN_REF_DEF_RE)) {
+    pushTarget(match[1]);
   }
   return targets;
 }
@@ -206,14 +209,16 @@ function extractBacktickScripts(markdown) {
   const body = stripCodeFences(markdown);
   const scripts = [];
   for (const match of body.matchAll(SCRIPT_REF_RE)) {
-    const name = match[1];
-    if (name === undefined)
+    const runner = match[1];
+    const name = match[2];
+    if (runner !== "bun" && runner !== "npm" && runner !== "pnpm" && runner !== "yarn" || name === undefined) {
       continue;
+    }
     if (name.startsWith("-"))
       continue;
     if (/[<>$*{}]/u.test(name))
       continue;
-    scripts.push(name);
+    scripts.push({ runner, name });
   }
   return scripts;
 }
@@ -265,11 +270,13 @@ var walkRepo = Effect2.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
     const entriesResult = yield* Effect2.result(fsSvc.readDirEntries(absDir));
     if (Result.isFailure(entriesResult))
       continue;
+    const insideDocsOrAgents = relDir === "docs" || relDir.startsWith("docs/") || relDir === ".agents" || relDir.startsWith(".agents/");
     for (const entry of entriesResult.success) {
       if (entry.isSymbolicLink)
         continue;
-      if (entry.isDirectory && IGNORED_DIRS.has(entry.name))
+      if (entry.isDirectory && !insideDocsOrAgents && IGNORED_DIRS.has(entry.name)) {
         continue;
+      }
       const relPath = relDir.length === 0 ? entry.name : `${relDir}/${entry.name}`;
       if (isIgnoredRelPath(relPath, ignorePrefixes))
         continue;
@@ -344,6 +351,11 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
   const pushFinding = (code, severity, message, file) => {
     findings.push({ code, severity, message, file });
   };
+  const rootCheck = yield* Effect2.result(fsSvc.readDirEntries(repoDir));
+  if (Result.isFailure(rootCheck)) {
+    pushFinding("docs-dir-missing", "error", `Target directory ${repoDir} does not exist or cannot be read: ${rootCheck.failure.message}`);
+    return findings;
+  }
   let config = {};
   const configPath = path2.join(repoDir, DOCS_CONFIG_FILENAME);
   if (yield* fsSvc.exists(configPath)) {
@@ -430,13 +442,22 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
     if (rootScripts !== undefined || localScripts !== undefined) {
       const referenced = extractBacktickScripts(text);
       const checked = new Set;
-      for (const scriptName of referenced) {
-        if (checked.has(scriptName))
+      for (const ref of referenced) {
+        const key = `${ref.runner}:${ref.name}`;
+        if (checked.has(key))
           continue;
-        checked.add(scriptName);
-        if (!availableScripts.has(scriptName)) {
-          pushFinding("docs-missing-script", "error", `${agentsRel} references script \`${scriptName}\`, which is not defined in package.json.`, agentsRel);
+        checked.add(key);
+        if (availableScripts.has(ref.name))
+          continue;
+        if (ref.runner === "bun" || ref.runner === "yarn") {
+          const isLocalFile = dirRel !== "." && (yield* fsSvc.exists(path2.join(repoDir, dirRel, ref.name))) || (yield* fsSvc.exists(path2.join(repoDir, ref.name)));
+          if (isLocalFile)
+            continue;
+          const isLocalBin = dirRel !== "." && (yield* fsSvc.exists(path2.join(repoDir, dirRel, "node_modules", ".bin", ref.name))) || (yield* fsSvc.exists(path2.join(repoDir, "node_modules", ".bin", ref.name)));
+          if (isLocalBin)
+            continue;
         }
+        pushFinding("docs-missing-script", "error", `${agentsRel} references script \`${ref.name}\`, which is not defined in package.json.`, agentsRel);
       }
     }
   }
@@ -739,17 +760,14 @@ var IGNORED_DIRS2 = new Set([
   ".venv",
   "venv",
   "__pycache__",
-  ".worktrees",
-  ".t3",
-  ".alchemy",
-  "tasks",
   "coverage"
 ]);
 var WIP_FILENAME_RE2 = /(?:^|\/)(?:.*-(?:research|plan|transition)\.md)$/iu;
 var WIP_SUBDIRS2 = new Set(["research", "setup-evidence", "reviews"]);
 var URI_SCHEME_RE2 = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
 var MARKDOWN_LINK_RE2 = /!?\[(?:[^[\]]|\[[^\]]*\])*\]\(([^)]+)\)/gu;
-var SCRIPT_REF_RE2 = /`(?:bun|npm|pnpm|yarn)\s+run\s+([A-Za-z0-9:._-]+)(?:\s[^`]*)?`/gu;
+var MARKDOWN_REF_DEF_RE2 = /^\s{0,3}\[[^\]]+\]:\s*(\S+)/gmu;
+var SCRIPT_REF_RE2 = /`(bun|npm|pnpm|yarn)\s+run\s+([A-Za-z0-9:._/-]+)(?:\s[^`]*)?`/gu;
 function toPosix2(relPath) {
   return relPath.split(path3.sep).join("/");
 }
@@ -799,22 +817,28 @@ function cleanLinkTarget2(raw) {
   return spaceIndex === -1 ? trimmed : trimmed.slice(0, spaceIndex);
 }
 function extractMarkdownLinks2(markdown) {
-  const body = stripInlineCode2(stripCodeFences2(markdown));
+  const withoutFences = stripCodeFences2(markdown);
+  const body = stripInlineCode2(withoutFences);
   const targets = [];
-  for (const match of body.matchAll(MARKDOWN_LINK_RE2)) {
-    const raw = match[1];
+  const pushTarget = (raw) => {
     if (raw === undefined)
-      continue;
+      return;
     const cleaned = cleanLinkTarget2(raw);
     if (cleaned.length === 0)
-      continue;
+      return;
     if (cleaned.startsWith("#"))
-      continue;
+      return;
     if (URI_SCHEME_RE2.test(cleaned))
-      continue;
+      return;
     if (cleaned.startsWith("//"))
-      continue;
+      return;
     targets.push(cleaned);
+  };
+  for (const match of body.matchAll(MARKDOWN_LINK_RE2)) {
+    pushTarget(match[1]);
+  }
+  for (const match of withoutFences.matchAll(MARKDOWN_REF_DEF_RE2)) {
+    pushTarget(match[1]);
   }
   return targets;
 }
@@ -822,14 +846,16 @@ function extractBacktickScripts2(markdown) {
   const body = stripCodeFences2(markdown);
   const scripts = [];
   for (const match of body.matchAll(SCRIPT_REF_RE2)) {
-    const name = match[1];
-    if (name === undefined)
+    const runner = match[1];
+    const name = match[2];
+    if (runner !== "bun" && runner !== "npm" && runner !== "pnpm" && runner !== "yarn" || name === undefined) {
       continue;
+    }
     if (name.startsWith("-"))
       continue;
     if (/[<>$*{}]/u.test(name))
       continue;
-    scripts.push(name);
+    scripts.push({ runner, name });
   }
   return scripts;
 }
@@ -881,11 +907,13 @@ var walkRepo2 = Effect3.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
     const entriesResult = yield* Effect3.result(fsSvc.readDirEntries(absDir));
     if (Result2.isFailure(entriesResult))
       continue;
+    const insideDocsOrAgents = relDir === "docs" || relDir.startsWith("docs/") || relDir === ".agents" || relDir.startsWith(".agents/");
     for (const entry of entriesResult.success) {
       if (entry.isSymbolicLink)
         continue;
-      if (entry.isDirectory && IGNORED_DIRS2.has(entry.name))
+      if (entry.isDirectory && !insideDocsOrAgents && IGNORED_DIRS2.has(entry.name)) {
         continue;
+      }
       const relPath = relDir.length === 0 ? entry.name : `${relDir}/${entry.name}`;
       if (isIgnoredRelPath2(relPath, ignorePrefixes))
         continue;
@@ -960,6 +988,11 @@ var inspectRepoDocs2 = Effect3.fn("inspectRepoDocs")(function* (rawDir, options)
   const pushFinding = (code, severity, message, file) => {
     findings.push({ code, severity, message, file });
   };
+  const rootCheck = yield* Effect3.result(fsSvc.readDirEntries(repoDir));
+  if (Result2.isFailure(rootCheck)) {
+    pushFinding("docs-dir-missing", "error", `Target directory ${repoDir} does not exist or cannot be read: ${rootCheck.failure.message}`);
+    return findings;
+  }
   let config = {};
   const configPath = path3.join(repoDir, DOCS_CONFIG_FILENAME2);
   if (yield* fsSvc.exists(configPath)) {
@@ -1046,13 +1079,22 @@ var inspectRepoDocs2 = Effect3.fn("inspectRepoDocs")(function* (rawDir, options)
     if (rootScripts !== undefined || localScripts !== undefined) {
       const referenced = extractBacktickScripts2(text);
       const checked = new Set;
-      for (const scriptName of referenced) {
-        if (checked.has(scriptName))
+      for (const ref of referenced) {
+        const key = `${ref.runner}:${ref.name}`;
+        if (checked.has(key))
           continue;
-        checked.add(scriptName);
-        if (!availableScripts.has(scriptName)) {
-          pushFinding("docs-missing-script", "error", `${agentsRel} references script \`${scriptName}\`, which is not defined in package.json.`, agentsRel);
+        checked.add(key);
+        if (availableScripts.has(ref.name))
+          continue;
+        if (ref.runner === "bun" || ref.runner === "yarn") {
+          const isLocalFile = dirRel !== "." && (yield* fsSvc.exists(path3.join(repoDir, dirRel, ref.name))) || (yield* fsSvc.exists(path3.join(repoDir, ref.name)));
+          if (isLocalFile)
+            continue;
+          const isLocalBin = dirRel !== "." && (yield* fsSvc.exists(path3.join(repoDir, dirRel, "node_modules", ".bin", ref.name))) || (yield* fsSvc.exists(path3.join(repoDir, "node_modules", ".bin", ref.name)));
+          if (isLocalBin)
+            continue;
         }
+        pushFinding("docs-missing-script", "error", `${agentsRel} references script \`${ref.name}\`, which is not defined in package.json.`, agentsRel);
       }
     }
   }
@@ -2886,8 +2928,8 @@ function parseCliArgs(argv) {
       allowPublicGuides = true;
     } else if (arg === "--max-agents-bytes") {
       const next = argv[i + 1];
-      const parsedNum = next !== undefined ? Number(next) : Number.NaN;
-      if (!Number.isInteger(parsedNum) || parsedNum <= 0) {
+      const parsedNum = next !== undefined && /^[1-9]\d*$/u.test(next) ? Number(next) : Number.NaN;
+      if (!Number.isSafeInteger(parsedNum) || parsedNum <= 0) {
         error = `--max-agents-bytes requires a positive integer (got ${next ?? "nothing"}).`;
         break;
       }

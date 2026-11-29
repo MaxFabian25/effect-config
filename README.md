@@ -137,9 +137,9 @@ bunx effect-doctor --json ../app-a
 Audit any repository (TypeScript, Rust, Python, or config repos) against the 4-class Markdown contract without spending LLM tokens:
 
 ```bash
-bunx effect-doctor docs --strict .
-bunx effect-doctor --docs --strict .
-bunx effect-doctor docs --json ../app-a ../app-b
+bunx --package effect-config effect-doctor docs --strict .
+bunx --bun effect-doctor --docs --strict .
+bunx --package effect-config effect-doctor docs --json ../app-a ../app-b
 ```
 
 ### Doc checks

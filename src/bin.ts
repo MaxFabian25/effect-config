@@ -54,8 +54,11 @@ function parseCliArgs(argv: ReadonlyArray<string>): CliArgs {
       allowPublicGuides = true;
     } else if (arg === "--max-agents-bytes") {
       const next = argv[i + 1];
-      const parsedNum = next !== undefined ? Number(next) : Number.NaN;
-      if (!Number.isInteger(parsedNum) || parsedNum <= 0) {
+      const parsedNum =
+        next !== undefined && /^[1-9]\d*$/u.test(next)
+          ? Number(next)
+          : Number.NaN;
+      if (!Number.isSafeInteger(parsedNum) || parsedNum <= 0) {
         error = `--max-agents-bytes requires a positive integer (got ${next ?? "nothing"}).`;
         break;
       }

@@ -11,7 +11,9 @@ import {
   parseYamlFrontmatter,
   stripCodeFences,
 } from "../src/docs.ts";
+import { inspectRepositories } from "../src/doctor.ts";
 import { DoctorFileSystem, DoctorFsError } from "../src/fs.ts";
+import { DoctorGitHub } from "../src/github.ts";
 
 function makeMemoryFs(files: Readonly<Record<string, string>>) {
   const normalized = new Map<string, string>();
@@ -52,6 +54,9 @@ function makeMemoryFs(files: Readonly<Record<string, string>>) {
           if (first !== undefined && first.length > 0) entries.add(first);
         }
       }
+      if (entries.size === 0) {
+        return new DoctorFsError({ path: resolved, message: "ENOENT" });
+      }
       return Effect.succeed([...entries]);
     },
     readDirEntries: (dirPath) => {
@@ -71,6 +76,9 @@ function makeMemoryFs(files: Readonly<Record<string, string>>) {
             entryMap.set(first, prev === true || isDir);
           }
         }
+      }
+      if (entryMap.size === 0) {
+        return new DoctorFsError({ path: resolved, message: "ENOENT" });
       }
       return Effect.succeed(
         [...entryMap.entries()].map(([name, isDirectory]) => ({
@@ -123,19 +131,30 @@ function makeClean4ClassRepo(root: string): Record<string, string> {
 }
 
 describe("effect-doctor docs", () => {
-  test("pure markdown parsers ignore fenced blocks and external URIs", () => {
+  test("pure markdown parsers ignore fenced blocks, external URIs, and support reference links", () => {
     const md = [
-      "See [ADR](docs/adr/0001.md#top) and [Web](https://example.com) and `inline [Fake](missing.md)`.",
-      "Run `bun run verify` and `bun run <placeholder>`.",
+      "See [ADR](docs/adr/0001.md#top), [Ref][adr2], [Web](https://example.com) and `inline [Fake](missing.md)`.",
+      "Run `bun run verify`, `npm run check`, and `bun run <placeholder>`.",
+      "",
+      "[adr2]: docs/adr/0002.md",
+      "[ext]: https://example.com/docs",
+      "",
       "```md",
       "[Ignored](does-not-exist.md)",
+      "[ignored-ref]: docs/adr/phantom.md",
       "`bun run phantom-in-fence`",
       "```",
     ].join("\n");
 
     expect(stripCodeFences(md)).not.toContain("does-not-exist.md");
-    expect(extractMarkdownLinks(md)).toEqual(["docs/adr/0001.md#top"]);
-    expect(extractBacktickScripts(md)).toEqual(["verify"]);
+    expect(extractMarkdownLinks(md)).toEqual([
+      "docs/adr/0001.md#top",
+      "docs/adr/0002.md",
+    ]);
+    expect(extractBacktickScripts(md)).toEqual([
+      { runner: "bun", name: "verify" },
+      { runner: "npm", name: "check" },
+    ]);
     expect(
       parseYamlFrontmatter(
         "---\nsource: vendor\ncaptured_at: 2026-11-29\n---\n",
@@ -159,36 +178,254 @@ describe("effect-doctor docs", () => {
       ),
     ));
 
-  test("detects AGENTS.md byte budget overflow and missing package scripts", () =>
+  test("fails closed when target directory does not exist", () =>
     Effect.runPromise(
       Effect.gen(function* () {
-        const root = "/virtual/oversized";
-        const findings = yield* inspectRepoDocs(root, { maxAgentsBytes: 200 });
-        const codes = findings.map((f) => f.code);
-        expect(codes).toContain("docs-agents-size");
-        expect(codes).toContain("docs-missing-script");
+        const report = yield* inspectDocsRepositories(
+          ["/virtual/does-not-exist"],
+          { strict: true },
+        );
+        expect(report.exitCode).toBe(1);
+        expect(report.totalErrors).toBe(1);
+        expect(report.repos[0]?.findings[0]?.code).toBe("docs-dir-missing");
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs({}))),
+    ));
+
+  test("allows bun run <file> and bun run <bin> while keeping npm/pnpm strict", () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const root = "/virtual/bun-run";
+        const findings = yield* inspectRepoDocs(root);
+        const missing = findings
+          .filter((f) => f.code === "docs-missing-script")
+          .map((f) => f.message);
+        expect(missing).toHaveLength(2);
+        expect(missing.some((m) => m.includes("`tsc`"))).toBe(true);
+        expect(missing.some((m) => m.includes("`really-missing`"))).toBe(true);
+        expect(missing.some((m) => m.includes("`index.ts`"))).toBe(false);
+        expect(missing.some((m) => m.includes("`oxlint`"))).toBe(false);
       }).pipe(
         Effect.provideService(
           DoctorFileSystem,
           makeMemoryFs({
-            ...makeClean4ClassRepo("/virtual/oversized"),
-            "/virtual/oversized/AGENTS.md": `${"x".repeat(250)}\nRun \`bun run nonexistent-script\`.\n`,
+            "/virtual/bun-run/package.json": JSON.stringify({
+              name: "bun-run-app",
+              scripts: { test: "bun test" },
+            }),
+            "/virtual/bun-run/index.ts": "export const ok = true;\n",
+            "/virtual/bun-run/node_modules/.bin/oxlint": "#!/bin/sh\n",
+            "/virtual/bun-run/node_modules/.bin/tsc": "#!/bin/sh\n",
+            "/virtual/bun-run/AGENTS.md": [
+              "# bun-run-app",
+              "- `bun run test`",
+              "- `bun run index.ts`",
+              "- `bun run oxlint --type-aware`",
+              "- `npm run tsc`",
+              "- `bun run really-missing`",
+            ].join("\n"),
           }),
         ),
       ),
     ));
 
-  test("detects disallowed docs/wiki, research/plan WIP docs, root docs files, and verify feature shadows", () =>
+  test("resolves reference-style Markdown links for both reachability and broken-link checks", () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const root = "/virtual/ref-links";
+        const findings = yield* inspectRepoDocs(root);
+        expect(findings.some((f) => f.code === "docs-orphan-file")).toBe(false);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-broken-link" &&
+              f.message.includes("docs/adr/missing.md"),
+          ),
+        ).toBe(true);
+      }).pipe(
+        Effect.provideService(
+          DoctorFileSystem,
+          makeMemoryFs({
+            "/virtual/ref-links/README.md": [
+              "See [the ADR][adr1] and [gone][g].",
+              "",
+              "[adr1]: docs/adr/0001-x.md",
+              "[g]: docs/adr/missing.md",
+            ].join("\n"),
+            "/virtual/ref-links/docs/adr/0001-x.md": "# ADR 1\n",
+          }),
+        ),
+      ),
+    ));
+
+  test("does not ignore build/tasks subdirs inside docs/ or nested tasks/AGENTS.md", () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const root = "/virtual/depth-ignore";
+        const findings = yield* inspectRepoDocs(root, { maxAgentsBytes: 100 });
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-taxonomy-unknown-subdir" &&
+              f.file === "docs/build/howto.md",
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-taxonomy-unknown-subdir" &&
+              f.file === "docs/tasks/todo.md",
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-reference-missing-metadata" &&
+              f.file === "docs/reference/build/spec.md",
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-agents-size" && f.file === "tasks/AGENTS.md",
+          ),
+        ).toBe(true);
+      }).pipe(
+        Effect.provideService(
+          DoctorFileSystem,
+          makeMemoryFs({
+            "/virtual/depth-ignore/AGENTS.md":
+              "See [ref](docs/reference/build/spec.md).\n",
+            "/virtual/depth-ignore/docs/build/howto.md": "# Build\n",
+            "/virtual/depth-ignore/docs/tasks/todo.md": "# Todo\n",
+            "/virtual/depth-ignore/docs/reference/build/spec.md": "# Spec\n",
+            "/virtual/depth-ignore/tasks/AGENTS.md": "x".repeat(150),
+          }),
+        ),
+      ),
+    ));
+
+  test("detects AGENTS.md byte budget overflow, nested AGENTS.md, and SKILL.md byte budget", () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const root = "/virtual/oversized";
+        const findings = yield* inspectRepoDocs(root, { maxAgentsBytes: 200 });
+        expect(
+          findings.some(
+            (f) => f.code === "docs-agents-size" && f.file === "AGENTS.md",
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) => f.code === "docs-agents-size" && f.file === "app/AGENTS.md",
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-missing-script" && f.file === "app/AGENTS.md",
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-skill-size" &&
+              f.file === ".agents/skills/verify-app/SKILL.md",
+          ),
+        ).toBe(true);
+      }).pipe(
+        Effect.provideService(
+          DoctorFileSystem,
+          makeMemoryFs({
+            ...makeClean4ClassRepo("/virtual/oversized"),
+            "/virtual/oversized/AGENTS.md": `${"x".repeat(250)}\n`,
+            "/virtual/oversized/app/package.json": JSON.stringify({
+              name: "subapp",
+              scripts: { test: "bun test" },
+            }),
+            "/virtual/oversized/app/AGENTS.md": `${"y".repeat(250)}\nRun \`bun run app-missing\`.\n`,
+            "/virtual/oversized/.agents/skills/verify-app/SKILL.md": "s".repeat(
+              16_000,
+            ),
+          }),
+        ),
+      ),
+    ));
+
+  test("detects wiki, WIP subdirs/filenames in allowed subdirs, root docs, unknown subdirs, and shadow features", () =>
     Effect.runPromise(
       Effect.gen(function* () {
         const root = "/virtual/messy";
         const findings = yield* inspectRepoDocs(root);
-        const byCode = new Map(findings.map((f) => [f.code, f]));
-        expect(byCode.has("docs-disallowed-wiki")).toBe(true);
-        expect(byCode.has("docs-wip-research-file")).toBe(true);
-        expect(byCode.has("docs-taxonomy-root-file")).toBe(true);
-        expect(byCode.has("docs-shadow-verify-feature")).toBe(true);
-        expect(byCode.has("docs-taxonomy-unknown-subdir")).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-disallowed-wiki" &&
+              f.file === "docs/wiki/notes.md",
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-wip-research-file" &&
+              f.file === "docs/billing-research.md",
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-wip-research-file" &&
+              f.file === "docs/research/spike.md",
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-wip-research-file" &&
+              f.file === "docs/reviews/r1.md",
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-wip-research-file" &&
+              f.file === "docs/setup-evidence/e1.md",
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-wip-research-file" &&
+              f.file === "docs/adr/0002-rollout-plan.md",
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-taxonomy-root-file" &&
+              f.file === "docs/operations.md",
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-shadow-verify-feature" &&
+              f.file === "docs/invoices.md",
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-shadow-verify-feature" &&
+              f.file === "docs/features/invoices.md",
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-taxonomy-unknown-subdir" &&
+              f.file === "docs/misc/foo.md",
+          ),
+        ).toBe(true);
       }).pipe(
         Effect.provideService(
           DoctorFileSystem,
@@ -196,32 +433,83 @@ describe("effect-doctor docs", () => {
             ...makeClean4ClassRepo("/virtual/messy"),
             "/virtual/messy/docs/wiki/notes.md": "# Wiki\n",
             "/virtual/messy/docs/billing-research.md": "# Research\n",
+            "/virtual/messy/docs/research/spike.md": "# Spike\n",
+            "/virtual/messy/docs/reviews/r1.md": "# Review\n",
+            "/virtual/messy/docs/setup-evidence/e1.md": "# Evidence\n",
+            "/virtual/messy/docs/adr/0002-rollout-plan.md": "# Plan\n",
             "/virtual/messy/docs/operations.md": "# Ops\n",
-            "/virtual/messy/docs/invoices.md": "# Shadow\n",
+            "/virtual/messy/docs/invoices.md": "# Shadow root\n",
+            "/virtual/messy/docs/features/invoices.md": "# Shadow subdir\n",
             "/virtual/messy/docs/misc/foo.md": "# Unknown subdir\n",
           }),
         ),
       ),
     ));
 
-  test("detects broken links, orphan docs, orphan verify features, and missing reference metadata", () =>
+  test("detects broken/escaping links, orphan docs, missing verify features, orphan features, and per-file vs missing reference metadata", () =>
     Effect.runPromise(
       Effect.gen(function* () {
         const root = "/virtual/broken";
         const findings = yield* inspectRepoDocs(root);
-        const codes = new Set(findings.map((f) => f.code));
-        expect(codes.has("docs-broken-link")).toBe(true);
-        expect(codes.has("docs-orphan-file")).toBe(true);
-        expect(codes.has("docs-orphan-feature-file")).toBe(true);
-        expect(codes.has("docs-reference-missing-metadata")).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-broken-link" &&
+              f.message.includes("docs/adr/nope.md"),
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-broken-link" &&
+              f.message.includes("resolves outside the repository"),
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-orphan-file" &&
+              f.file === "docs/adr/0001-orphan.md",
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-orphan-feature-file" &&
+              f.file === ".agents/skills/verify-app/features/unlinked.md",
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-verify-skill-missing-features" &&
+              f.file === ".agents/skills/verify-empty/SKILL.md",
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-reference-missing-metadata" &&
+              f.file === "docs/reference/untagged.md",
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-reference-missing-metadata" &&
+              f.file === "docs/reference/tagged.md",
+          ),
+        ).toBe(false);
       }).pipe(
         Effect.provideService(
           DoctorFileSystem,
           makeMemoryFs({
             "/virtual/broken/AGENTS.md":
-              "# Broken\n\nSee [Missing](docs/adr/nope.md) and [Ref](docs/reference/untagged.md).\n",
+              "# Broken\n\nSee [Missing](docs/adr/nope.md), [Escape](../../outside.md), [Ref](docs/reference/untagged.md), and [Tagged](docs/reference/tagged.md).\n",
             "/virtual/broken/docs/adr/0001-orphan.md": "# Orphan ADR\n",
             "/virtual/broken/docs/reference/untagged.md": "# No frontmatter\n",
+            "/virtual/broken/docs/reference/tagged.md":
+              "---\nsource_url: https://example.com/spec\ncaptured_at: 2026-11-29\n---\n# Tagged\n",
             "/virtual/broken/.agents/skills/verify-app/SKILL.md":
               "---\nname: verify-app\ndescription: Verify\n---\n",
             "/virtual/broken/.agents/skills/verify-app/features/README.md":
@@ -229,6 +517,47 @@ describe("effect-doctor docs", () => {
             "/virtual/broken/.agents/skills/verify-app/features/a.md": "# A\n",
             "/virtual/broken/.agents/skills/verify-app/features/unlinked.md":
               "# Unlinked\n",
+            "/virtual/broken/.agents/skills/verify-empty/SKILL.md":
+              "---\nname: verify-empty\ndescription: Empty\n---\n",
+          }),
+        ),
+      ),
+    ));
+
+  test("inspectRepositories with { docs: true } merges doc findings with TS/Effect findings", () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const root = "/virtual/combined";
+        const withoutDocs = yield* inspectRepositories([root], { docs: false });
+        const withDocs = yield* inspectRepositories([root], { docs: true });
+
+        expect(
+          withoutDocs.repos[0]?.findings.some(
+            (f) => f.code === "docs-disallowed-wiki",
+          ),
+        ).toBe(false);
+        expect(
+          withDocs.repos[0]?.findings.some(
+            (f) => f.code === "docs-disallowed-wiki",
+          ),
+        ).toBe(true);
+      }).pipe(
+        Effect.provideService(
+          DoctorFileSystem,
+          makeMemoryFs({
+            "/virtual/combined/package.json": JSON.stringify({
+              name: "combined-app",
+              dependencies: { effect: "4.1.7" },
+            }),
+            "/virtual/combined/AGENTS.md":
+              "Read `node_modules/effect/AGENTS.md`.\n",
+            "/virtual/combined/docs/wiki/legacy.md": "# Legacy\n",
+          }),
+        ),
+        Effect.provideService(
+          DoctorGitHub,
+          DoctorGitHub.of({
+            inspectDefaultBranchProtection: () => Effect.die("unused"),
           }),
         ),
       ),
@@ -278,7 +607,7 @@ describe("effect-doctor docs", () => {
       ),
     ));
 
-  test("CLI `effect-doctor docs --strict --json` runs end-to-end on real disk fixture", async () => {
+  test("CLI supports docs, --docs, --max-agents-bytes, --allow-public-guides, and fails closed on bad flags or missing dirs", async () => {
     const tmpDir = await fs.mkdtemp(
       path.join(os.tmpdir(), "effect-doctor-docs-cli-"),
     );
@@ -290,22 +619,84 @@ describe("effect-doctor docs", () => {
       }
 
       const binPath = path.resolve(import.meta.dir, "../src/bin.ts");
-      const proc = Bun.spawn(
-        ["bun", binPath, "docs", "--strict", "--json", tmpDir],
-        { stdout: "pipe", stderr: "pipe" },
-      );
-      const exitCode = await proc.exited;
-      const stdout = await new Response(proc.stdout).text();
-      expect(exitCode).toBe(0);
-      const parsed: unknown = JSON.parse(stdout);
-      expect(parsed).toMatchObject({ totalErrors: 0, totalWarnings: 0 });
+      const runBin = async (args: ReadonlyArray<string>) => {
+        const proc = Bun.spawn(["bun", binPath, ...args], {
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const exitCode = await proc.exited;
+        const stdout = await new Response(proc.stdout).text();
+        const stderr = await new Response(proc.stderr).text();
+        return { exitCode, stdout, stderr };
+      };
 
-      // Unknown flag fails closed with exit code 2
-      const badProc = Bun.spawn(["bun", binPath, "docs", "--bogus-flag"], {
-        stdout: "pipe",
-        stderr: "pipe",
+      const clean = await runBin(["docs", "--strict", "--json", tmpDir]);
+      expect(clean.exitCode).toBe(0);
+      expect(JSON.parse(clean.stdout)).toMatchObject({
+        totalErrors: 0,
+        totalWarnings: 0,
       });
-      expect(await badProc.exited).toBe(2);
+
+      // Missing target directory fails closed
+      const missingDir = await runBin([
+        "docs",
+        "--strict",
+        path.join(tmpDir, "nope"),
+      ]);
+      expect(missingDir.exitCode).toBe(1);
+      expect(missingDir.stdout).toContain("docs-dir-missing");
+
+      // --max-agents-bytes actually overrides budget
+      const tightBudget = await runBin([
+        "docs",
+        "--strict",
+        "--max-agents-bytes",
+        "20",
+        tmpDir,
+      ]);
+      expect(tightBudget.exitCode).toBe(1);
+      expect(tightBudget.stdout).toContain("docs-agents-size");
+
+      // --allow-public-guides toggles docs/guide/
+      await fs.mkdir(path.join(tmpDir, "docs", "guide"), { recursive: true });
+      await fs.writeFile(
+        path.join(tmpDir, "docs", "guide", "start.md"),
+        "# Start\n",
+        "utf8",
+      );
+      await fs.appendFile(
+        path.join(tmpDir, "AGENTS.md"),
+        "- Guide: [Start](docs/guide/start.md)\n",
+        "utf8",
+      );
+      const guideBlocked = await runBin(["docs", "--strict", tmpDir]);
+      expect(guideBlocked.exitCode).toBe(1);
+      expect(guideBlocked.stdout).toContain("docs-taxonomy-unknown-subdir");
+
+      const guideAllowed = await runBin([
+        "docs",
+        "--strict",
+        "--allow-public-guides",
+        tmpDir,
+      ]);
+      expect(guideAllowed.exitCode).toBe(0);
+
+      // Combined --docs mode surfaces doc errors alongside TS checks
+      const combined = await runBin(["--docs", tmpDir]);
+      expect(combined.exitCode).toBe(1);
+      expect(combined.stdout).toContain("docs-taxonomy-unknown-subdir");
+
+      // Invalid --max-agents-bytes and unknown flags exit 2
+      for (const badArgs of [
+        ["docs", "--bogus-flag"],
+        ["docs", "--max-agents-bytes", "abc"],
+        ["docs", "--max-agents-bytes", "0"],
+        ["docs", "--max-agents-bytes", "-1"],
+        ["docs", "--max-agents-bytes", "1e3"],
+      ]) {
+        const res = await runBin(badArgs);
+        expect(res.exitCode).toBe(2);
+      }
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
