@@ -569,6 +569,59 @@ const findSupportedTsgolintVersions = Effect.fn(
 });
 
 const UNTYPED_JS_TEST_RE = /\.(?:test|spec)\.(?:m?js|cjs)$/u;
+const PRODUCTION_BUN_INSTALL_RE =
+  /\bbun\s+(?:install|i)\b[^\n;&|]*--production\b/u;
+
+function findProductionBunInstallsWithoutIgnoreScripts(text: string): boolean {
+  const unfolded = text.replace(/\\\r?\n/gu, " ");
+  for (const segment of unfolded.split(/\r?\n|&&|\|\||;/u)) {
+    if (
+      PRODUCTION_BUN_INSTALL_RE.test(segment) &&
+      !/--ignore-scripts\b/u.test(segment)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const findDockerfiles = Effect.fn("findDockerfiles")(function* (
+  rootDir: string,
+) {
+  const fsSvc = yield* DoctorFileSystem;
+  const found: Array<string> = [];
+
+  const walk = (
+    currentDir: string,
+    depth: number,
+  ): Effect.Effect<void, never, DoctorFileSystem> =>
+    Effect.gen(function* () {
+      if (depth > 3) return;
+      const emptyEntries: ReadonlyArray<string> = [];
+      const entries = yield* fsSvc
+        .listDir(currentDir)
+        .pipe(Effect.orElseSucceed(() => emptyEntries));
+      for (const entry of entries) {
+        if (
+          entry === "node_modules" ||
+          entry === "dist" ||
+          entry === "out" ||
+          entry.startsWith(".")
+        ) {
+          continue;
+        }
+        const fullPath = path.join(currentDir, entry);
+        if (entry === "Dockerfile" || entry.startsWith("Dockerfile.")) {
+          found.push(fullPath);
+        } else if (!entry.includes(".")) {
+          yield* walk(fullPath, depth + 1);
+        }
+      }
+    });
+
+  yield* walk(rootDir, 0);
+  return found.sort();
+});
 
 const findUntypedJsTests = Effect.fn("findUntypedJsTests")(function* (
   repoDir: string,
@@ -1529,6 +1582,41 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
       "Git repository has no `.github/workflows/*.yml` CI workflows.",
       ".github/workflows",
     );
+  }
+
+  // 11b. Production `bun install --production` without `--ignore-scripts` when `prepare` exists
+  if (scripts.prepare !== undefined && scripts.prepare.trim().length > 0) {
+    const scanRoot = parentHasGit ? parentDir : repoDir;
+    const dockerfiles = yield* findDockerfiles(scanRoot);
+    for (const dockerfilePath of dockerfiles) {
+      const dfText = yield* fsSvc
+        .readText(dockerfilePath)
+        .pipe(Effect.orElseSucceed(() => ""));
+      if (findProductionBunInstallsWithoutIgnoreScripts(dfText)) {
+        const relFile = path.relative(repoDir, dockerfilePath);
+        pushFinding(
+          "production-install-missing-ignore-scripts",
+          "error",
+          `Production \`bun install\` in ${relFile} omits \`--ignore-scripts\`, so package.json \`prepare\` will fail when devDependencies are excluded.`,
+          relFile,
+        );
+      }
+    }
+    for (const wfName of workflowFiles) {
+      const wfPath = path.join(workflowsRoot, wfName);
+      const wfText = yield* fsSvc
+        .readText(wfPath)
+        .pipe(Effect.orElseSucceed(() => ""));
+      if (findProductionBunInstallsWithoutIgnoreScripts(wfText)) {
+        const relFile = path.relative(repoDir, wfPath);
+        pushFinding(
+          "production-install-missing-ignore-scripts",
+          "error",
+          `Production \`bun install\` in ${relFile} omits \`--ignore-scripts\`, so package.json \`prepare\` will fail when devDependencies are excluded.`,
+          relFile,
+        );
+      }
+    }
   }
 
   // 12. Optional live GitHub ruleset and required status check audit (--github)

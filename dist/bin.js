@@ -764,6 +764,39 @@ var findSupportedTsgolintVersions = Effect2.fn("findSupportedTsgolintVersions")(
   return KNOWN_TSGO_TSGOLINT_COMPAT[declaredTsgoVersion];
 });
 var UNTYPED_JS_TEST_RE = /\.(?:test|spec)\.(?:m?js|cjs)$/u;
+var PRODUCTION_BUN_INSTALL_RE = /\bbun\s+(?:install|i)\b[^\n;&|]*--production\b/u;
+function findProductionBunInstallsWithoutIgnoreScripts(text) {
+  const unfolded = text.replace(/\\\r?\n/gu, " ");
+  for (const segment of unfolded.split(/\r?\n|&&|\|\||;/u)) {
+    if (PRODUCTION_BUN_INSTALL_RE.test(segment) && !/--ignore-scripts\b/u.test(segment)) {
+      return true;
+    }
+  }
+  return false;
+}
+var findDockerfiles = Effect2.fn("findDockerfiles")(function* (rootDir) {
+  const fsSvc = yield* DoctorFileSystem;
+  const found = [];
+  const walk = (currentDir, depth) => Effect2.gen(function* () {
+    if (depth > 3)
+      return;
+    const emptyEntries = [];
+    const entries = yield* fsSvc.listDir(currentDir).pipe(Effect2.orElseSucceed(() => emptyEntries));
+    for (const entry of entries) {
+      if (entry === "node_modules" || entry === "dist" || entry === "out" || entry.startsWith(".")) {
+        continue;
+      }
+      const fullPath = path.join(currentDir, entry);
+      if (entry === "Dockerfile" || entry.startsWith("Dockerfile.")) {
+        found.push(fullPath);
+      } else if (!entry.includes(".")) {
+        yield* walk(fullPath, depth + 1);
+      }
+    }
+  });
+  yield* walk(rootDir, 0);
+  return found.sort();
+});
 var findUntypedJsTests = Effect2.fn("findUntypedJsTests")(function* (repoDir) {
   const fsSvc = yield* DoctorFileSystem;
   const found = [];
@@ -1230,6 +1263,25 @@ ${allScriptsText}`);
     }
   } else if ((yield* fsSvc.exists(path.join(repoDir, ".git"))) || parentHasGit) {
     pushFinding("ci-workflow-missing", "warn", "Git repository has no `.github/workflows/*.yml` CI workflows.", ".github/workflows");
+  }
+  if (scripts.prepare !== undefined && scripts.prepare.trim().length > 0) {
+    const scanRoot = parentHasGit ? parentDir : repoDir;
+    const dockerfiles = yield* findDockerfiles(scanRoot);
+    for (const dockerfilePath of dockerfiles) {
+      const dfText = yield* fsSvc.readText(dockerfilePath).pipe(Effect2.orElseSucceed(() => ""));
+      if (findProductionBunInstallsWithoutIgnoreScripts(dfText)) {
+        const relFile = path.relative(repoDir, dockerfilePath);
+        pushFinding("production-install-missing-ignore-scripts", "error", `Production \`bun install\` in ${relFile} omits \`--ignore-scripts\`, so package.json \`prepare\` will fail when devDependencies are excluded.`, relFile);
+      }
+    }
+    for (const wfName of workflowFiles) {
+      const wfPath = path.join(workflowsRoot, wfName);
+      const wfText = yield* fsSvc.readText(wfPath).pipe(Effect2.orElseSucceed(() => ""));
+      if (findProductionBunInstallsWithoutIgnoreScripts(wfText)) {
+        const relFile = path.relative(repoDir, wfPath);
+        pushFinding("production-install-missing-ignore-scripts", "error", `Production \`bun install\` in ${relFile} omits \`--ignore-scripts\`, so package.json \`prepare\` will fail when devDependencies are excluded.`, relFile);
+      }
+    }
   }
   if (options?.github === true) {
     const githubSvcOption = yield* Effect2.serviceOption(DoctorGitHub);

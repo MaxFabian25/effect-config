@@ -592,6 +592,43 @@ describe("effect-doctor", () => {
     );
   });
 
+  test("detects production bun install without --ignore-scripts when package.json defines prepare", () => {
+    const badFiles = makeCleanRepoFiles("/repo-bad");
+    badFiles["/repo-bad/Dockerfile"] =
+      "FROM oven/bun:1.4.5\nRUN bun run build && bun install --frozen-lockfile --production\n";
+    badFiles["/repo-bad/.github/workflows/deploy.yml"] =
+      "name: Deploy\non: [workflow_dispatch]\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - run: bun install --frozen-lockfile --production\n";
+
+    const goodFiles = makeCleanRepoFiles("/repo-good");
+    goodFiles["/repo-good/Dockerfile"] =
+      "FROM oven/bun:1.4.5\nRUN bun run build && bun install --frozen-lockfile --production --ignore-scripts\n";
+    goodFiles["/repo-good/.github/workflows/deploy.yml"] =
+      "name: Deploy\non: [workflow_dispatch]\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - run: bun install --frozen-lockfile --production --ignore-scripts\n";
+
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const badSummary = yield* inspectRepository("/repo-bad");
+        const badHits = badSummary.findings.filter(
+          (f) => f.code === "production-install-missing-ignore-scripts",
+        );
+        expect(badHits.length).toBe(2);
+        expect(badHits.map((f) => f.file)).toContain("Dockerfile");
+        expect(badHits.map((f) => f.file)).toContain(
+          ".github/workflows/deploy.yml",
+        );
+
+        const goodSummary = yield* inspectRepository("/repo-good");
+        expect(goodSummary.errorCount).toBe(0);
+        expect(goodSummary.warnCount).toBe(0);
+      }).pipe(
+        Effect.provideService(
+          DoctorFileSystem,
+          makeMemoryFs({ ...badFiles, ...goodFiles }),
+        ),
+      ),
+    );
+  });
+
   test("CLI binary runs end-to-end with --json on a real temp fixture", async () => {
     const tmpDir = await fs.mkdtemp(
       path.join(os.tmpdir(), "effect-doctor-cli-"),

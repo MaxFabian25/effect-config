@@ -119,6 +119,11 @@ function baseFixtureFiles(): Readonly<Record<string, string>> {
       "      run-faults: true",
       "",
     ].join("\n"),
+    Dockerfile: [
+      "FROM oven/bun:1.4.5",
+      "RUN bun install --frozen-lockfile --production --ignore-scripts",
+      "",
+    ].join("\n"),
     "tsconfig.json": JSON.stringify(
       {
         extends: path.join(ROOT, "tsconfig", "base.json"),
@@ -276,6 +281,14 @@ const PLANTS: ReadonlyArray<PlantCase> = [
     find: "uses: MaxFabian25/effect-config/.github/workflows/effect-verify.yml@main",
     replace: "runs-on: ubuntu-latest\n    steps:\n      - run: bun test",
     expectedSubstring: "ci-missing-effect-tsgo-tsc",
+  },
+  {
+    id: "doctor-production-install-missing-ignore-scripts",
+    kind: "doctor",
+    targetFile: "Dockerfile",
+    find: "RUN bun install --frozen-lockfile --production --ignore-scripts",
+    replace: "RUN bun install --frozen-lockfile --production",
+    expectedSubstring: "production-install-missing-ignore-scripts",
   },
 ];
 
