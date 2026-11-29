@@ -27,10 +27,11 @@ interface CommandResult {
 
 interface PlantCase {
   readonly id: string;
-  readonly kind: "oxlint" | "tsgo" | "doctor";
+  readonly kind: "oxlint" | "tsgo" | "doctor" | "docs";
   readonly targetFile: string;
   readonly find: string;
   readonly replace: string;
+  readonly addFile?: { readonly path: string; readonly content: string };
   readonly expectedSubstring: string;
 }
 
@@ -314,6 +315,53 @@ const PLANTS: ReadonlyArray<PlantCase> = [
     replace: "      run-faults: true\n      run-audit: false",
     expectedSubstring: "ci-missing-bun-audit",
   },
+  {
+    id: "docs-disallowed-wiki",
+    kind: "docs",
+    targetFile: "AGENTS.md",
+    find: "Read `node_modules/effect/AGENTS.md`",
+    replace: "Read `node_modules/effect/AGENTS.md`",
+    addFile: { path: "docs/wiki/stale.md", content: "# Stale wiki\n" },
+    expectedSubstring: "docs-disallowed-wiki",
+  },
+  {
+    id: "docs-wip-research",
+    kind: "docs",
+    targetFile: "AGENTS.md",
+    find: "Read `node_modules/effect/AGENTS.md`",
+    replace: "Read `node_modules/effect/AGENTS.md`",
+    addFile: {
+      path: "docs/billing-research.md",
+      content: "# Billing research\n",
+    },
+    expectedSubstring: "docs-wip-research-file",
+  },
+  {
+    id: "docs-broken-link",
+    kind: "docs",
+    targetFile: "AGENTS.md",
+    find: "Read `node_modules/effect/AGENTS.md` before writing Effect code.",
+    replace:
+      "Read `node_modules/effect/AGENTS.md` before writing Effect code.\nSee [Gone](docs/adr/missing.md).",
+    expectedSubstring: "docs-broken-link",
+  },
+  {
+    id: "docs-missing-script",
+    kind: "docs",
+    targetFile: "AGENTS.md",
+    find: "Read `node_modules/effect/AGENTS.md` before writing Effect code.",
+    replace:
+      "Read `node_modules/effect/AGENTS.md` before writing Effect code.\nRun `bun run ghost-script`.",
+    expectedSubstring: "docs-missing-script",
+  },
+  {
+    id: "docs-agents-oversized",
+    kind: "docs",
+    targetFile: "AGENTS.md",
+    find: "Read `node_modules/effect/AGENTS.md` before writing Effect code.",
+    replace: `Read \`node_modules/effect/AGENTS.md\` before writing Effect code.\n${"a".repeat(6_500)}`,
+    expectedSubstring: "docs-agents-size",
+  },
 ];
 
 const createTempFixture = Effect.fn("createTempFixture")(function* (
@@ -380,6 +428,14 @@ const main = Effect.gen(function* () {
       yield* Console.error(`CLEAN DOCTOR FAILED:\n${cleanDoctor.output}`);
       return 1;
     }
+    const cleanDocs = yield* runCmd(
+      ["bun", DOCTOR_BIN, "docs", "--strict", cleanDir],
+      cleanDir,
+    );
+    if (cleanDocs.exitCode !== 0) {
+      yield* Console.error(`CLEAN DOCS FAILED:\n${cleanDocs.output}`);
+      return 1;
+    }
   } finally {
     yield* removeDir(cleanDir);
   }
@@ -389,19 +445,23 @@ const main = Effect.gen(function* () {
 
   for (const plant of PLANTS) {
     const files: Record<string, string> = { ...baseFixtureFiles() };
-    const original = files[plant.targetFile];
-    if (original === undefined || !original.includes(plant.find)) {
-      failures.push(
-        `${plant.id}: NOT APPLIED (target text missing in ${plant.targetFile})`,
-      );
-      continue;
+    if (plant.addFile !== undefined) {
+      files[plant.addFile.path] = plant.addFile.content;
+    } else {
+      const original = files[plant.targetFile];
+      if (original === undefined || !original.includes(plant.find)) {
+        failures.push(
+          `${plant.id}: NOT APPLIED (target text missing in ${plant.targetFile})`,
+        );
+        continue;
+      }
+      const mutated = original.replace(plant.find, plant.replace);
+      if (mutated === original) {
+        failures.push(`${plant.id}: NO CHANGE`);
+        continue;
+      }
+      files[plant.targetFile] = mutated;
     }
-    const mutated = original.replace(plant.find, plant.replace);
-    if (mutated === original) {
-      failures.push(`${plant.id}: NO CHANGE`);
-      continue;
-    }
-    files[plant.targetFile] = mutated;
 
     const plantDir = yield* createTempFixture(files);
     try {
@@ -414,6 +474,13 @@ const main = Effect.gen(function* () {
         ]),
         Match.when("tsgo", () => [EFFECT_TSGO_BIN, "tsc", "--noEmit"]),
         Match.when("doctor", () => ["bun", DOCTOR_BIN, "--strict", plantDir]),
+        Match.when("docs", () => [
+          "bun",
+          DOCTOR_BIN,
+          "docs",
+          "--strict",
+          plantDir,
+        ]),
         Match.exhaustive,
       );
       const res = yield* runCmd(cmd, plantDir);

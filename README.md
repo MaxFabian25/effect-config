@@ -131,3 +131,38 @@ bunx effect-doctor --json ../app-a
 11. Absence of untyped `.js` / `.mjs` test files under `tests/` or `test/`.
 12. CI workflow coverage of `effect-tsgo tsc`, `effect-tsgo oxlint`, formatting (`bun fmt` / `format:check`), `bun audit`, `actionlint`, and planted-fault checks (`verify:faults`).
 13. Optional `--github` audit of default-branch rulesets, pull-request requirements, and required TypeScript/Effect status checks.
+
+## `effect-doctor docs` (4-class Markdown gardening)
+
+Audit any repository (TypeScript, Rust, Python, or config repos) against the 4-class Markdown contract without spending LLM tokens:
+
+```bash
+bunx effect-doctor docs --strict .
+bunx effect-doctor --docs --strict .
+bunx effect-doctor docs --json ../app-a ../app-b
+```
+
+### Doc checks
+
+1. `AGENTS.md` byte budget (default 6,144 bytes) and `package.json` script verification for backticked `bun run` / `npm run` / `pnpm run` commands.
+2. Strict `docs/` taxonomy: allows `docs/adr/`, `docs/reference/`, and optional `docs/guide/` (with `--allow-public-guides` or `.effect-docs.json`); rejects `docs/wiki/`, `*-research.md`, `*-plan.md`, `*-transition.md`, and uncategorised root `docs/*.md` files.
+3. Duplicate product truth detection: rejects static `docs/<name>.md` files that shadow live-verified `.agents/skills/verify-*/features/<name>.md` files.
+4. Broken relative Markdown link detection across `AGENTS.md`, `README.md`, `docs/**`, and `.agents/skills/**` (ignoring fenced code blocks and external URIs).
+5. Orphan detection for `docs/**` files unreachable from `AGENTS.md` or `README.md`, and unindexed files in `.agents/skills/verify-*/features/`.
+6. Provenance frontmatter (`source` or `source_url` plus `captured_at` or `captured`) on `docs/reference/` files or their ancestor `README.md`.
+7. Project skill `SKILL.md` byte budget (default 15,000 bytes).
+
+Optional `.effect-docs.json` overrides (validated strictly with `{ onExcessProperty: "error" }`):
+
+```json
+{
+  "maxAgentsBytes": 6144,
+  "maxSkillBytes": 15000,
+  "allowPublicGuides": false,
+  "allowedDocsSubdirs": [],
+  "ignorePaths": [],
+  "requireReferenceMetadata": true
+}
+```
+
+Pass `run-docs: true` to `.github/workflows/effect-verify.yml` to enforce `effect-doctor docs --strict .` in CI.

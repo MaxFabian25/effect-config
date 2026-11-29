@@ -15,6 +15,9 @@ on:
       run-doctor:
         type: boolean
         default: true
+      run-docs:
+        type: boolean
+        default: false
       run-format:
         type: boolean
         default: true
@@ -83,6 +86,11 @@ jobs:
       - name: Audit repository contract with effect-doctor
         if: ${{ inputs.run-doctor }}
         run: bunx --bun effect-doctor --strict .
+
+      - name: Audit Markdown docs contract with effect-doctor docs
+        if: ${{ inputs.run-docs }}
+        working-directory: .
+        run: bunx --bun effect-doctor docs --strict .
 
       - name: Validate GitHub Actions workflows with actionlint
         if: ${{ inputs.run-actionlint }}

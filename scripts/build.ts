@@ -104,6 +104,11 @@ const main = Effect.gen(function* () {
     external: ["effect"],
   });
   yield* buildEntry({
+    entrypoint: "src/docs.ts",
+    outdir: ".",
+    external: ["effect"],
+  });
+  yield* buildEntry({
     entrypoint: "src/github.ts",
     outdir: ".",
     external: ["effect"],

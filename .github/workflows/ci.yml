@@ -36,6 +36,7 @@ jobs:
       - name: Verify Node compatibility for compiled CLI and plugin
         run: |
           node dist/bin.js --strict .
+          node dist/bin.js docs --strict .
           node -e 'import("./dist/anti-slop/index.js").then((m) => { const n = Object.keys(m.default.rules).length; if (n < 9) process.exit(1); console.log("anti-slop rules:", n); })'
 
       - name: Check formatting with bun fmt
@@ -45,7 +46,9 @@ jobs:
         run: bun audit --audit-level=high
 
       - name: Run effect-doctor on self
-        run: bun run doctor -- --strict .
+        run: |
+          bun run doctor -- --strict .
+          bun run doctor:docs -- --strict .
 
       - name: Validate workflows with actionlint
         run: |
