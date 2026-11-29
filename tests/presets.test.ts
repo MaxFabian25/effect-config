@@ -116,6 +116,7 @@ describe("effect-config presets", () => {
       "effecttsgo/missing-concurrency-option",
       "effecttsgo/crypto-random-uuid-in-effect",
       "effecttsgo/deterministic-keys",
+      "effecttsgo/sql-tagged-row-type-to-sql-schema",
       "anti-slop/no-chained-type-assertions",
       "anti-slop/no-cloud-sdk-in-src",
       "anti-slop/require-disable-comment-reason",

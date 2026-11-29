@@ -66,6 +66,7 @@
     "effecttsgo/missing-concurrency-option": "error",
     "effecttsgo/crypto-random-uuid-in-effect": "error",
     "effecttsgo/deterministic-keys": "error",
+    "effecttsgo/sql-tagged-row-type-to-sql-schema": "error",
     "anti-slop/no-chained-type-assertions": "error",
     "anti-slop/no-cloud-sdk-in-src": "error",
     "anti-slop/require-disable-comment-reason": "error",

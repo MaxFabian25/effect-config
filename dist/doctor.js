@@ -450,7 +450,7 @@ var EFFECT_UI_PACKAGES = new Set([
 var KNOWN_TSGO_TSGOLINT_COMPAT = {
   "0.73.7": ["7.0.2006", "7.0.2008"],
   "0.74.0": ["7.0.2009"],
-  "0.74.1": ["7.0.2009"]
+  "0.74.1": ["7.0.2006", "7.0.2009"]
 };
 var EXACT_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u;
 var PKG_PR_NEW_UI_RE = /^https:\/\/pkg\.pr\.new\/Effect-TS\/ui\/(@effect\/ui(?:-kit|-devtools)?)@([0-9a-f]{7,40})$/u;
