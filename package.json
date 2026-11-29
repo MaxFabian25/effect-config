@@ -33,14 +33,12 @@
     "./oxlint/react.json": "./oxlint/react.json",
     "./oxlint/anti-slop": "./dist/anti-slop/index.js",
     "./oxlint/anti-slop/index.ts": "./oxlint/anti-slop/index.ts",
-    "./oxfmt/base.json": "./oxfmt/base.json",
     "./vscode/settings.json": "./vscode/settings.json"
   },
   "files": [
     "dist",
     "tsconfig",
     "oxlint",
-    "oxfmt",
     "vscode",
     "src",
     "AGENTS.md",
@@ -53,8 +51,8 @@
     "prepack": "bun run build",
     "typecheck": "effect-tsgo tsc --noEmit",
     "lint": "effect-tsgo oxlint --type-aware",
-    "format": "oxfmt --write .",
-    "format:check": "oxfmt --check .",
+    "format": "bun fmt",
+    "format:check": "bun fmt --check",
     "check": "bun run typecheck && bun run lint",
     "test": "bun test",
     "doctor": "bun src/bin.ts",
@@ -87,7 +85,6 @@
     "@oxlint/plugins": "1.95.0",
     "@types/bun": "1.4.5",
     "effect": "4.1.7",
-    "oxfmt": "0.80.0",
     "oxlint": "1.95.0",
     "oxlint-tsgolint": "7.0.2009",
     "typescript": "7.0.2"

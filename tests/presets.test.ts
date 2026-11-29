@@ -159,11 +159,7 @@ describe("effect-config presets", () => {
     ]);
   });
 
-  test("oxfmt/base.json and vscode/settings.json expose shared formatter and TS 7 editor settings", async () => {
-    const oxfmt = await readJson("oxfmt/base.json");
-    expect(oxfmt.printWidth).toBe(80);
-    expect(oxfmt.sortPackageJson).toBe(false);
-
+  test("vscode/settings.json exposes TS 7 editor settings", async () => {
     const vscode = await readJson("vscode/settings.json");
     expect(vscode["js/ts.experimental.useTsgo"]).toBe(true);
     expect(vscode["js/ts.tsdk.path"]).toBe("./node_modules/typescript/bin");

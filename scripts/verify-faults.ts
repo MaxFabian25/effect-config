@@ -75,7 +75,8 @@ function baseFixtureFiles(): Readonly<Record<string, string>> {
           prepare: "effect-tsgo patch --typescript --oxlint",
           typecheck: "effect-tsgo tsc --noEmit",
           lint: "effect-tsgo oxlint --type-aware",
-          "format:check": "oxfmt --check .",
+          format: "bun fmt",
+          "format:check": "bun fmt --check",
           "verify:faults": "bun scripts/verify-faults.ts",
           check: "bun run typecheck && bun run lint",
         },
@@ -86,7 +87,6 @@ function baseFixtureFiles(): Readonly<Record<string, string>> {
           "@effect/tsgo": "0.74.1",
           "@oxlint/plugins": "1.95.0",
           "effect-config": "0.1.0",
-          oxfmt: "0.80.0",
           oxlint: "1.95.0",
           "oxlint-tsgolint": "7.0.2009",
           typescript: "7.0.2",
@@ -106,7 +106,7 @@ function baseFixtureFiles(): Readonly<Record<string, string>> {
       2,
     ),
     "bunfig.toml":
-      "[run]\nbun = true\n\n[install]\nminimumReleaseAge = 86400\n",
+      "[run]\nbun = true\n\n[install]\nminimumReleaseAge = 86400\n\n[fmt]\nprintWidth = 80\n",
     "AGENTS.md":
       "Read `node_modules/effect/AGENTS.md` before writing Effect code.\n",
     ".github/workflows/ci.yml": [
@@ -290,6 +290,30 @@ const PLANTS: ReadonlyArray<PlantCase> = [
     replace: "RUN bun install --frozen-lockfile --production",
     expectedSubstring: "production-install-missing-ignore-scripts",
   },
+  {
+    id: "doctor-bunfig-fmt-print-width",
+    kind: "doctor",
+    targetFile: "bunfig.toml",
+    find: "[fmt]\nprintWidth = 80\n",
+    replace: "",
+    expectedSubstring: "bunfig-fmt-print-width",
+  },
+  {
+    id: "doctor-legacy-oxfmt",
+    kind: "doctor",
+    targetFile: "package.json",
+    find: '"format:check": "bun fmt --check"',
+    replace: '"format:check": "oxfmt --check ."',
+    expectedSubstring: "formatter-oxfmt-legacy",
+  },
+  {
+    id: "doctor-ci-missing-bun-audit",
+    kind: "doctor",
+    targetFile: ".github/workflows/ci.yml",
+    find: "      run-faults: true",
+    replace: "      run-faults: true\n      run-audit: false",
+    expectedSubstring: "ci-missing-bun-audit",
+  },
 ];
 
 const createTempFixture = Effect.fn("createTempFixture")(function* (
@@ -347,7 +371,10 @@ const main = Effect.gen(function* () {
       yield* Console.error(`CLEAN TSGO FAILED:\n${cleanTsgo.output}`);
       return 1;
     }
-    const cleanDoctor = yield* runCmd(["bun", DOCTOR_BIN, cleanDir], cleanDir);
+    const cleanDoctor = yield* runCmd(
+      ["bun", DOCTOR_BIN, "--strict", cleanDir],
+      cleanDir,
+    );
     if (cleanDoctor.exitCode !== 0) {
       yield* Console.error(`CLEAN DOCTOR FAILED:\n${cleanDoctor.output}`);
       return 1;
@@ -385,7 +412,7 @@ const main = Effect.gen(function* () {
           "src/app.ts",
         ]),
         Match.when("tsgo", () => [EFFECT_TSGO_BIN, "tsc", "--noEmit"]),
-        Match.when("doctor", () => ["bun", DOCTOR_BIN, plantDir]),
+        Match.when("doctor", () => ["bun", DOCTOR_BIN, "--strict", plantDir]),
         Match.exhaustive,
       );
       const res = yield* runCmd(cmd, plantDir);

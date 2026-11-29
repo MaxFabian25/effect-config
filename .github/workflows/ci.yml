@@ -38,8 +38,11 @@ jobs:
           node dist/bin.js --strict .
           node -e 'import("./dist/anti-slop/index.js").then((m) => { const n = Object.keys(m.default.rules).length; if (n < 9) process.exit(1); console.log("anti-slop rules:", n); })'
 
-      - name: Check formatting with oxfmt
+      - name: Check formatting with bun fmt
         run: bun run format:check
+
+      - name: Audit locked dependencies with bun audit
+        run: bun audit --audit-level=high
 
       - name: Run effect-doctor on self
         run: bun run doctor -- --strict .

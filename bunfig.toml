@@ -3,3 +3,7 @@ bun = true
 
 [install]
 minimumReleaseAge = 86400
+
+[fmt]
+printWidth = 80
+ignorePatterns = ["dist/**"]
