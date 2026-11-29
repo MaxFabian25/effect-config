@@ -64,7 +64,8 @@ function makeCleanRepoFiles(root: string): Record<string, string> {
         prepare: "effect-tsgo patch --typescript --oxlint",
         typecheck: "effect-tsgo tsc --noEmit",
         lint: "effect-tsgo oxlint --type-aware",
-        "format:check": "oxfmt --check .",
+        format: "bun fmt",
+        "format:check": "bun fmt --check",
         "verify:faults": "bun scripts/verify-faults.ts",
         check: "bun run typecheck && bun run lint",
       },
@@ -83,7 +84,6 @@ function makeCleanRepoFiles(root: string): Record<string, string> {
         "@oxlint/plugins": "1.95.0",
         alchemy: "2.0.0-beta.87",
         "effect-config": "0.1.0",
-        oxfmt: "0.80.0",
         oxlint: "1.95.0",
         "oxlint-tsgolint": "7.0.2008",
         typescript: "7.0.2",
@@ -95,7 +95,7 @@ function makeCleanRepoFiles(root: string): Record<string, string> {
       "js/ts.tsdk.promptToUseWorkspaceVersion": true,
       "js/ts.tsdk.additionalLocations": ["./node_modules/typescript/bin"],
     }),
-    [`${root}/bunfig.toml`]: `[run]\nbun = true\n\n[install]\nminimumReleaseAge = 86400\n`,
+    [`${root}/bunfig.toml`]: `[run]\nbun = true\n\n[install]\nminimumReleaseAge = 86400\n\n[fmt]\nprintWidth = 80\n`,
     [`${root}/tsconfig.json`]: `// JSONC comment\n{\n  "extends": "effect-config/tsconfig/ui.json",\n  "compilerOptions": {\n    "types": ["bun"],\n  },\n}\n`,
     [`${root}/node_modules/effect-config/tsconfig/base.json`]: JSON.stringify({
       compilerOptions: {
@@ -325,6 +325,7 @@ describe("effect-doctor", () => {
         const codes = summary.findings.map((finding) => finding.code);
         expect(codes).toContain("bunfig-run-bun");
         expect(codes).toContain("bunfig-minimum-release-age");
+        expect(codes).toContain("bunfig-fmt-print-width");
       }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
     );
   });
@@ -453,13 +454,14 @@ describe("effect-doctor", () => {
         expect(codes).toContain("ci-missing-effect-tsgo-tsc");
         expect(codes).toContain("ci-missing-oxlint");
         expect(codes).toContain("ci-missing-format-check");
+        expect(codes).toContain("ci-missing-bun-audit");
         expect(codes).toContain("ci-missing-actionlint");
         expect(codes).toContain("ci-missing-fault-checks");
       }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
     );
   });
 
-  test("detects missing prepare tsgo patch, missing or incomplete .vscode/settings.json, legacy prettier, and missing format:check", () => {
+  test("detects missing prepare tsgo patch, missing or incomplete .vscode/settings.json, legacy prettier and oxfmt, and missing format:check", () => {
     const missingFiles = makeCleanRepoFiles("/repo");
     delete missingFiles["/repo/.vscode/settings.json"];
     missingFiles["/repo/package.json"] = JSON.stringify({
@@ -487,6 +489,9 @@ describe("effect-doctor", () => {
     incompleteFiles["/repo-b/.vscode/settings.json"] = JSON.stringify({
       "js/ts.experimental.useTsgo": false,
     });
+    incompleteFiles["/repo-b/.oxfmtrc.json"] = JSON.stringify({
+      printWidth: 80,
+    });
     incompleteFiles["/repo-b/package.json"] = JSON.stringify({
       name: "partial-app",
       packageManager: "bun@1.4.5",
@@ -502,6 +507,7 @@ describe("effect-doctor", () => {
         "@effect/tsgo": "0.73.7",
         "@oxlint/plugins": "1.95.0",
         "effect-config": "0.1.0",
+        oxfmt: "0.80.0",
         oxlint: "1.95.0",
         "oxlint-tsgolint": "7.0.2008",
         typescript: "7.0.2",
@@ -525,7 +531,7 @@ describe("effect-doctor", () => {
         );
         expect(incompleteCodes).toContain("scripts-prepare-no-tsgo-patch");
         expect(incompleteCodes).toContain("vscode-ts7-settings-incomplete");
-        expect(incompleteCodes).toContain("formatter-oxfmt-missing-dep");
+        expect(incompleteCodes).toContain("formatter-oxfmt-legacy");
       }).pipe(
         Effect.provideService(
           DoctorFileSystem,

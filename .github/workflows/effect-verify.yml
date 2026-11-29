@@ -18,6 +18,12 @@ on:
       run-format:
         type: boolean
         default: true
+      run-audit:
+        type: boolean
+        default: true
+      audit-level:
+        type: string
+        default: "high"
       run-actionlint:
         type: boolean
         default: true
@@ -59,14 +65,20 @@ jobs:
       - name: Lint with Oxlint and @effect/tsgo
         run: bunx --bun effect-tsgo oxlint --type-aware
 
-      - name: Check formatting with oxfmt
+      - name: Check formatting with bun fmt
         if: ${{ inputs.run-format }}
         run: |
           if bun -e "const p=await Bun.file('./package.json').json(); process.exit(p.scripts?.['format:check'] ? 0 : 1)"; then
             bun run format:check
           else
-            bunx --bun oxfmt --check .
+            bun fmt --check
           fi
+
+      - name: Audit locked dependencies with bun audit
+        if: ${{ inputs.run-audit }}
+        env:
+          AUDIT_LEVEL: ${{ inputs.audit-level }}
+        run: bun audit --audit-level="$AUDIT_LEVEL"
 
       - name: Audit repository contract with effect-doctor
         if: ${{ inputs.run-doctor }}

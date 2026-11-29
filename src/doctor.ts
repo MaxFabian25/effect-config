@@ -923,7 +923,6 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
     "oxlint",
     "oxlint-tsgolint",
     "@oxlint/plugins",
-    "oxfmt",
   ] as const;
 
   for (const toolPkg of lintToolchainPackages) {
@@ -986,7 +985,7 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
       pushFinding(
         "bunfig-missing",
         "error",
-        "Bun project is missing bunfig.toml with [run] bun = true and [install] minimumReleaseAge = 86400.",
+        "Bun project is missing bunfig.toml with [run] bun = true, [install] minimumReleaseAge = 86400, and [fmt] printWidth = 80.",
         "bunfig.toml",
       );
     } else {
@@ -996,6 +995,7 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
       const parsedToml = parseSimpleToml(bunfigText);
       const runSection = parsedToml.run;
       const installSection = parsedToml.install;
+      const fmtSection = parsedToml.fmt;
       if (runSection?.bun !== true) {
         pushFinding(
           "bunfig-run-bun",
@@ -1010,6 +1010,14 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
           "bunfig-minimum-release-age",
           "error",
           "bunfig.toml must set `minimumReleaseAge = 86400` (or higher) under `[install]`.",
+          "bunfig.toml",
+        );
+      }
+      if (fmtSection?.printWidth !== 80) {
+        pushFinding(
+          "bunfig-fmt-print-width",
+          "error",
+          "bunfig.toml must set `printWidth = 80` under `[fmt]` for consistent `bun fmt` output.",
           "bunfig.toml",
         );
       }
@@ -1287,8 +1295,24 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
     pushFinding(
       "formatter-prettier-legacy",
       "warn",
-      'Repository still references `prettier`. Migrate to `oxfmt` (`"format": "oxfmt --write ."`, `"format:check": "oxfmt --check ."`).',
+      'Repository still references `prettier`. Migrate to built-in `bun fmt` (`[fmt] printWidth = 80` in `bunfig.toml`, `"format": "bun fmt"`, `"format:check": "bun fmt --check"`).',
       "package.json",
+    );
+  }
+
+  const hasOxfmtConfig = yield* fsSvc.exists(
+    path.join(repoDir, ".oxfmtrc.json"),
+  );
+  const usesOxfmt =
+    allDepsFlat.oxfmt !== undefined ||
+    Object.values(scripts).some((script) => /\boxfmt\b/u.test(script)) ||
+    hasOxfmtConfig;
+  if (usesOxfmt) {
+    pushFinding(
+      "formatter-oxfmt-legacy",
+      "warn",
+      'Repository still references `oxfmt`. Migrate to built-in `bun fmt` (`[fmt] printWidth = 80` in `bunfig.toml`, `"format": "bun fmt"`, `"format:check": "bun fmt --check"`) and remove `oxfmt` and `.oxfmtrc.json`.',
+      hasOxfmtConfig ? ".oxfmtrc.json" : "package.json",
     );
   }
 
@@ -1297,17 +1321,7 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
     pushFinding(
       "scripts-missing-format-check",
       "warn",
-      'package.json is missing a `format:check` script (recommended: `"oxfmt --check ."`).',
-      "package.json",
-    );
-  } else if (
-    allDepsFlat.oxfmt === undefined &&
-    /\boxfmt\b/u.test(formatCheckScript)
-  ) {
-    pushFinding(
-      "formatter-oxfmt-missing-dep",
-      "warn",
-      "package.json `format:check` runs `oxfmt`, but `oxfmt` is not pinned in `devDependencies`.",
+      'package.json is missing a `format:check` script (recommended: `"bun fmt --check"`).',
       "package.json",
     );
   }
@@ -1499,6 +1513,8 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
       );
     const reusableDisablesFormat =
       usesReusableVerify && /run-format:\s*false\b/u.test(combinedWorkflowText);
+    const reusableDisablesAudit =
+      usesReusableVerify && /run-audit:\s*false\b/u.test(combinedWorkflowText);
     const reusableDisablesActionlint =
       usesReusableVerify &&
       /run-actionlint:\s*false\b/u.test(combinedWorkflowText);
@@ -1533,13 +1549,26 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
 
     const hasFormatInCi =
       (usesReusableVerify && !reusableDisablesFormat) ||
-      /\b(oxfmt|prettier)\b/u.test(expandedCiText) ||
+      /\bbun\s+fmt\b/u.test(expandedCiText) ||
       /\bformat:check\b/u.test(combinedWorkflowText);
     if (!hasFormatInCi) {
       pushFinding(
         "ci-missing-format-check",
         "warn",
-        "No CI workflow checks formatting (expected `oxfmt` / `bun run format:check`).",
+        "No CI workflow checks formatting (expected `bun fmt --check` / `bun run format:check`).",
+        ".github/workflows",
+      );
+    }
+
+    const hasAuditInCi =
+      !isBunProject ||
+      (usesReusableVerify && !reusableDisablesAudit) ||
+      /\bbun\s+audit\b/u.test(expandedCiText);
+    if (!hasAuditInCi) {
+      pushFinding(
+        "ci-missing-bun-audit",
+        "warn",
+        "No CI workflow runs `bun audit` to check locked dependencies for vulnerabilities.",
         ".github/workflows",
       );
     }

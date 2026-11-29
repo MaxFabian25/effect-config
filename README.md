@@ -1,6 +1,6 @@
 # effect-config
 
-Shared TypeScript 7, Oxlint, oxfmt, VS Code, and Effect 4 configuration presets plus the `effect-doctor` repository health CLI.
+Shared TypeScript 7, Oxlint, VS Code, and Effect 4 configuration presets plus the `effect-doctor` repository health CLI.
 
 ## Install
 
@@ -13,7 +13,6 @@ bun add -D "github:MaxFabian25/effect-config#<sha>"
 Pair with exact-pinned toolchain packages in `devDependencies`:
 
 - `@effect/tsgo`
-- `oxfmt`
 - `oxlint`
 - `oxlint-tsgolint`
 - `@oxlint/plugins` (matching `oxlint`)
@@ -74,22 +73,29 @@ effect-tsgo tsc --noEmit
 effect-tsgo oxlint --type-aware
 ```
 
-## Formatting with `oxfmt`
+## Formatting with `bun fmt`
 
-Use `oxfmt` instead of Prettier. Copy `effect-config/oxfmt/base.json` to `.oxfmtrc.json` (`printWidth: 80`, `sortPackageJson: false`) and add:
+Use Bun's built-in `bun fmt` instead of Prettier or `oxfmt` (zero formatter `devDependencies`). Configure `[fmt]` in `bunfig.toml`:
+
+```toml
+[fmt]
+printWidth = 80
+```
+
+Add `ignorePatterns = [...]` under `[fmt]` when a repository needs to skip generated or vendored folders, and add:
 
 ```json
 {
   "scripts": {
-    "format": "oxfmt --write .",
-    "format:check": "oxfmt --check ."
+    "format": "bun fmt",
+    "format:check": "bun fmt --check"
   }
 }
 ```
 
 ## Reusable CI workflow
 
-Call `.github/workflows/effect-verify.yml` from consumer repositories to run `effect-tsgo tsc --noEmit`, `effect-tsgo oxlint --type-aware`, `oxfmt`, `effect-doctor --strict`, `actionlint`, tests, and optional planted-fault checks (`verify:faults`) in one required job:
+Call `.github/workflows/effect-verify.yml` from consumer repositories to run `effect-tsgo tsc --noEmit`, `effect-tsgo oxlint --type-aware`, `bun fmt --check`, `bun audit --audit-level=high`, `effect-doctor --strict`, `actionlint`, tests, and optional planted-fault checks (`verify:faults`) in one required job:
 
 ```yaml
 jobs:
@@ -101,7 +107,7 @@ jobs:
 
 ## `effect-doctor` CLI
 
-Inspect one or more repositories for Effect 4, TypeScript 7, Bun, Oxlint, oxfmt, VS Code, CI, and GitHub ruleset drift:
+Inspect one or more repositories for Effect 4, TypeScript 7, Bun, Oxlint, VS Code, CI, and GitHub ruleset drift:
 
 ```bash
 bunx effect-doctor .
@@ -113,15 +119,15 @@ bunx effect-doctor --json ../app-a
 ### Checks
 
 1. Exact pins and version parity across `effect` and co-released `@effect/*` packages.
-2. Exact pins (`@effect/tsgo`, `oxlint`, `oxlint-tsgolint`, `@oxlint/plugins`, `oxfmt`), `oxlint` / `@oxlint/plugins` parity, and `@effect/tsgo` / `oxlint-tsgolint` lockstep compatibility.
+2. Exact pins (`@effect/tsgo`, `oxlint`, `oxlint-tsgolint`, `@oxlint/plugins`), `oxlint` / `@oxlint/plugins` parity, and `@effect/tsgo` / `oxlint-tsgolint` lockstep compatibility.
 3. `@effect/ui`, `@effect/ui-kit`, and `@effect/ui-devtools` single-SHA parity (plus cross-repo drift when multiple directories are passed).
-4. `bunfig.toml` presence, `[run] bun = true`, and `[install] minimumReleaseAge = 86400` on Bun projects.
+4. `bunfig.toml` presence, `[run] bun = true`, `[install] minimumReleaseAge = 86400`, and `[fmt] printWidth = 80` on Bun projects.
 5. Resolved `tsconfig.json` (`extends` followed) for `strict`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, and the `@effect/language-service` plugin.
 6. `.oxlintrc.json` absence of per-file grandfathering `overrides`, vendored `tools/oxlint/anti-slop/` copies, and global disables of `effecttsgo/experimental-api-usage` or `effecttsgo/unstable-api-usage`.
-7. `package.json` `prepare` (`effect-tsgo patch`), `typecheck`, `lint`, `check`, and `format:check` scripts, plus legacy `prettier` detection.
+7. `package.json` `prepare` (`effect-tsgo patch`), `typecheck`, `lint`, `check`, and `format:check` scripts, plus legacy `prettier` and `oxfmt` detection.
 8. `.vscode/settings.json` TypeScript 7 editor settings (`js/ts.experimental.useTsgo` and `js/ts.tsdk.path`).
 9. `.gitignore` coverage of `.env` / `.env.*` (and `.alchemy/`) when Alchemy or `.env.example` is present.
 10. `AGENTS.md` pointer to `node_modules/effect/AGENTS.md`.
 11. Absence of untyped `.js` / `.mjs` test files under `tests/` or `test/`.
-12. CI workflow coverage of `effect-tsgo tsc`, `effect-tsgo oxlint`, formatting (`oxfmt` / `format:check`), `actionlint`, and planted-fault checks (`verify:faults`).
+12. CI workflow coverage of `effect-tsgo tsc`, `effect-tsgo oxlint`, formatting (`bun fmt` / `format:check`), `bun audit`, `actionlint`, and planted-fault checks (`verify:faults`).
 13. Optional `--github` audit of default-branch rulesets, pull-request requirements, and required TypeScript/Effect status checks.
