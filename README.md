@@ -107,13 +107,13 @@ jobs:
 
 ## `effect-doctor` CLI
 
-Inspect one or more repositories for Effect 4, TypeScript 7, Bun, Oxlint, VS Code, CI, and GitHub ruleset drift:
+Inspect one or more repositories for Effect 4, TypeScript 7, Bun, Oxlint, VS Code, CI, and GitHub ruleset drift (in a repo with `effect-config` installed):
 
 ```bash
-bunx effect-doctor .
-bunx effect-doctor --strict ../app-a ../app-b
-bunx effect-doctor --github ../app-a
-bunx effect-doctor --json ../app-a
+bunx --no-install --bun effect-doctor .
+bunx --no-install --bun effect-doctor --strict ../app-a ../app-b
+bunx --no-install --bun effect-doctor --github ../app-a
+bunx --no-install --bun effect-doctor --json ../app-a
 ```
 
 ### Checks
@@ -132,3 +132,40 @@ bunx effect-doctor --json ../app-a
 12. CI workflow coverage of `effect-tsgo tsc`, `effect-tsgo oxlint`, formatting (`bun fmt` / `format:check`), `bun audit`, `actionlint`, and planted-fault checks (`verify:faults`).
 13. Vite boundary enforcement: blocks `vite` / `@tailwindcss/vite` in non-web packages (`vite-in-non-web-package`) and blocks Vite-only imports (`vite`, `virtual:*`, `@tailwindcss/vite`, `@effect/ui/html/HtmlServerVite`, `@effect/ui/html/MarkdownVite`, `@effect/ui-devtools/DevToolsVite`, `@effect/ui-devtools/node`) inside source files outside `entry.server.*` / `vite-entry.*` / `vite.config.*` (`vite-import-outside-entry`).
 14. Optional `--github` audit of default-branch rulesets, pull-request requirements, and required TypeScript/Effect status checks.
+
+## `effect-doctor docs` (4-class Markdown gardening)
+
+Audit any repository (TypeScript, Rust, Python, or config repos) against the 4-class Markdown contract without spending LLM tokens. In a repo with `effect-config` installed:
+
+```bash
+bunx --no-install --bun effect-doctor docs --strict .
+bunx --no-install --bun effect-doctor --docs --strict .
+bunx --no-install --bun effect-doctor docs --json ../app-a ../app-b
+```
+
+For non-JavaScript repos without `effect-config` in `node_modules`, run the CLI from a pinned clone of `github:MaxFabian25/effect-config#<sha>` (or a local launcher pointing at it) rather than unscoped `bunx effect-doctor`.
+
+### Doc checks
+
+1. `AGENTS.md` byte budget (default 6,144 bytes) and `package.json` script verification for backticked `bun run` / `npm run` / `pnpm run` commands.
+2. Strict `docs/` taxonomy: allows `docs/adr/`, `docs/reference/`, and optional `docs/guide/` (with `--allow-public-guides` or `.effect-docs.json`); rejects `docs/wiki/`, `*-research.md`, `*-plan.md`, `*-transition.md`, and uncategorised root `docs/*.md` files.
+3. Duplicate product truth detection: rejects static `docs/<name>.md` files that shadow live-verified `.agents/skills/verify-*/features/<name>.md` files.
+4. Broken relative Markdown link detection across `AGENTS.md`, `README.md`, `docs/**`, and `.agents/skills/**` (ignoring fenced code blocks and external URIs).
+5. Orphan detection for `docs/**` files unreachable from `AGENTS.md` or `README.md`, and unindexed files in `.agents/skills/verify-*/features/`.
+6. Provenance frontmatter (`source` or `source_url` plus `captured_at` or `captured`) on `docs/reference/` files or their ancestor `README.md`.
+7. Project skill `SKILL.md` byte budget (default 15,000 bytes).
+
+Optional `.effect-docs.json` overrides (validated strictly with `{ onExcessProperty: "error" }`):
+
+```json
+{
+  "maxAgentsBytes": 6144,
+  "maxSkillBytes": 15000,
+  "allowPublicGuides": false,
+  "allowedDocsSubdirs": [],
+  "ignorePaths": [],
+  "requireReferenceMetadata": true
+}
+```
+
+Pass `run-docs: true` to `.github/workflows/effect-verify.yml` to enforce `effect-doctor docs --strict .` in CI.

@@ -1,15 +1,14 @@
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import {
-  Context,
-  Effect,
-  Layer,
-  Match,
-  Option,
-  Predicate,
-  Result,
-  Schema,
-} from "effect";
+import { Effect, Option, Predicate, Result } from "effect";
+import { inspectRepoDocs } from "./docs.ts";
+import { DoctorFileSystem, DoctorFsError, formatReport } from "./fs.ts";
+import type {
+  DirEntry,
+  DoctorReport,
+  Finding,
+  RepoSummary,
+  Severity,
+} from "./fs.ts";
 import {
   DoctorGitHub,
   findMissingTypeScriptStatusChecks,
@@ -18,89 +17,8 @@ import {
 import { parseJsonc } from "./jsonc.ts";
 import { parseSimpleToml } from "./toml.ts";
 
-export type Severity = "error" | "warn";
-
-export interface Finding {
-  readonly code: string;
-  readonly severity: Severity;
-  readonly message: string;
-  readonly file?: string | undefined;
-}
-
-export interface RepoSummary {
-  readonly path: string;
-  readonly name: string;
-  readonly effectVersion?: string | undefined;
-  readonly effectUiSha?: string | undefined;
-  readonly findings: ReadonlyArray<Finding>;
-  readonly errorCount: number;
-  readonly warnCount: number;
-}
-
-export interface DoctorReport {
-  readonly repos: ReadonlyArray<RepoSummary>;
-  readonly crossRepoFindings: ReadonlyArray<Finding>;
-  readonly totalErrors: number;
-  readonly totalWarnings: number;
-  readonly exitCode: number;
-}
-
-export class DoctorFsError extends Schema.TaggedError<
-  DoctorFsError,
-  { readonly brand: unique symbol }
->()("DoctorFsError", {
-  path: Schema.String,
-  message: Schema.String,
-}) {}
-
-export class DoctorFileSystem extends Context.Service<
-  DoctorFileSystem,
-  {
-    readonly exists: (filePath: string) => Effect.Effect<boolean>;
-    readonly readText: (
-      filePath: string,
-    ) => Effect.Effect<string, DoctorFsError>;
-    readonly listDir: (
-      dirPath: string,
-    ) => Effect.Effect<ReadonlyArray<string>, DoctorFsError>;
-    readonly resolve: (...segments: ReadonlyArray<string>) => string;
-  }
->()("effect-config/doctor/DoctorFileSystem") {
-  static readonly live = Layer.succeed(
-    DoctorFileSystem,
-    DoctorFileSystem.of({
-      exists: (filePath) =>
-        Effect.tryPromise({
-          // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- node:fs/promises fs.access has no AbortSignal parameter
-          try: async () => {
-            await fs.access(filePath);
-            return true;
-          },
-          catch: () => false,
-        }).pipe(Effect.orElseSucceed(() => false)),
-      readText: (filePath) =>
-        Effect.tryPromise({
-          try: (signal) => fs.readFile(filePath, { encoding: "utf8", signal }),
-          catch: (error) =>
-            new DoctorFsError({
-              path: filePath,
-              message: error instanceof Error ? error.message : String(error),
-            }),
-        }),
-      listDir: (dirPath) =>
-        Effect.tryPromise({
-          // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- node:fs/promises fs.readdir has no AbortSignal parameter
-          try: () => fs.readdir(dirPath),
-          catch: (error) =>
-            new DoctorFsError({
-              path: dirPath,
-              message: error instanceof Error ? error.message : String(error),
-            }),
-        }),
-      resolve: (...segments) => path.resolve(...segments),
-    }),
-  );
-}
+export { DoctorFileSystem, DoctorFsError, formatReport };
+export type { DirEntry, DoctorReport, Finding, RepoSummary, Severity };
 
 const INDEPENDENT_EFFECT_PACKAGES = new Set<string>([
   "@effect/tsgo",
@@ -1008,6 +926,9 @@ const readGitOriginUrl = Effect.fn("readGitOriginUrl")(function* (
 
 export interface InspectRepositoryOptions {
   readonly github?: boolean | undefined;
+  readonly docs?: boolean | undefined;
+  readonly maxAgentsBytes?: number | undefined;
+  readonly allowPublicGuides?: boolean | undefined;
 }
 
 export const inspectRepository = Effect.fn("inspectRepository")(function* (
@@ -2056,6 +1977,16 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
     }
   }
 
+  if (options?.docs === true) {
+    const docFindings = yield* inspectRepoDocs(repoDir, {
+      maxAgentsBytes: options.maxAgentsBytes,
+      allowPublicGuides: options.allowPublicGuides,
+    });
+    for (const finding of docFindings) {
+      findings.push(finding);
+    }
+  }
+
   let errorCount = 0;
   let warnCount = 0;
   for (const finding of findings) {
@@ -2080,6 +2011,9 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
 export interface InspectOptions {
   readonly strict?: boolean | undefined;
   readonly github?: boolean | undefined;
+  readonly docs?: boolean | undefined;
+  readonly maxAgentsBytes?: number | undefined;
+  readonly allowPublicGuides?: boolean | undefined;
 }
 
 export const inspectRepositories = Effect.fn("inspectRepositories")(function* (
@@ -2090,7 +2024,12 @@ export const inspectRepositories = Effect.fn("inspectRepositories")(function* (
   const repos: Array<RepoSummary> = [];
 
   for (const dir of targets) {
-    const summary = yield* inspectRepository(dir, { github: options?.github });
+    const summary = yield* inspectRepository(dir, {
+      github: options?.github,
+      docs: options?.docs,
+      maxAgentsBytes: options?.maxAgentsBytes,
+      allowPublicGuides: options?.allowPublicGuides,
+    });
     repos.push(summary);
   }
 
@@ -2160,57 +2099,3 @@ export const inspectRepositories = Effect.fn("inspectRepositories")(function* (
     exitCode,
   } satisfies DoctorReport;
 });
-
-function formatSeverityLabel(severity: Severity): string {
-  return Match.value(severity).pipe(
-    Match.when("error", () => "ERROR"),
-    Match.when("warn", () => "WARN "),
-    Match.exhaustive,
-  );
-}
-
-export function formatReport(report: DoctorReport): string {
-  const lines: Array<string> = [];
-
-  for (const repo of report.repos) {
-    const status =
-      repo.errorCount > 0 ? "FAIL" : repo.warnCount > 0 ? "WARN" : "OK";
-    const metaParts: Array<string> = [];
-    if (repo.effectVersion !== undefined) {
-      metaParts.push(`effect@${repo.effectVersion}`);
-    }
-    if (repo.effectUiSha !== undefined) {
-      metaParts.push(`@effect/ui@${repo.effectUiSha}`);
-    }
-    const metaSuffix = metaParts.length > 0 ? ` [${metaParts.join(", ")}]` : "";
-    lines.push(`${status}  ${repo.name} (${repo.path})${metaSuffix}`);
-
-    if (repo.findings.length === 0) {
-      lines.push("  No issues found.");
-    } else {
-      for (const finding of repo.findings) {
-        const fileTag = finding.file !== undefined ? ` (${finding.file})` : "";
-        lines.push(
-          `  ${formatSeverityLabel(finding.severity)} [${finding.code}]${fileTag}: ${finding.message}`,
-        );
-      }
-    }
-    lines.push("");
-  }
-
-  if (report.crossRepoFindings.length > 0) {
-    lines.push("CROSS-REPO");
-    for (const finding of report.crossRepoFindings) {
-      lines.push(
-        `  ${formatSeverityLabel(finding.severity)} [${finding.code}]: ${finding.message}`,
-      );
-    }
-    lines.push("");
-  }
-
-  lines.push(
-    `Summary: ${report.repos.length} repo(s), ${report.totalErrors} error(s), ${report.totalWarnings} warning(s).`,
-  );
-
-  return lines.join("\n");
-}

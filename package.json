@@ -21,6 +21,11 @@
       "bun": "./src/doctor.ts",
       "default": "./dist/doctor.js"
     },
+    "./docs": {
+      "types": "./src/docs.ts",
+      "bun": "./src/docs.ts",
+      "default": "./dist/docs.js"
+    },
     "./github": {
       "types": "./src/github.ts",
       "bun": "./src/github.ts",
@@ -56,6 +61,7 @@
     "check": "bun run typecheck && bun run lint",
     "test": "bun test",
     "doctor": "bun src/bin.ts",
+    "doctor:docs": "bun src/bin.ts docs",
     "verify:faults": "bun scripts/verify-faults.ts",
     "verify": "bun run build && bun run check && bun test"
   },

@@ -49,6 +49,32 @@ function makeMemoryFs(files: Readonly<Record<string, string>>) {
       }
       return Effect.succeed([...entries]);
     },
+    readDirEntries: (dirPath) => {
+      const resolved = path.resolve(dirPath);
+      const prefix = resolved.endsWith(path.sep)
+        ? resolved
+        : `${resolved}${path.sep}`;
+      const entryMap = new Map<string, boolean>();
+      for (const fileKey of normalized.keys()) {
+        if (fileKey.startsWith(prefix)) {
+          const rest = fileKey.slice(prefix.length);
+          const parts = rest.split(path.sep);
+          const firstSegment = parts[0];
+          if (firstSegment !== undefined && firstSegment.length > 0) {
+            const isDir = parts.length > 1;
+            const prev = entryMap.get(firstSegment);
+            entryMap.set(firstSegment, prev === true || isDir);
+          }
+        }
+      }
+      return Effect.succeed(
+        [...entryMap.entries()].map(([name, isDirectory]) => ({
+          name,
+          isDirectory,
+          isSymbolicLink: false,
+        })),
+      );
+    },
     resolve: (...segments) => path.resolve(...segments),
   });
 }
