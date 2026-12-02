@@ -98,22 +98,18 @@ function makeCleanRepoFiles(root: string): Record<string, string> {
         check: "bun run typecheck && bun run lint",
       },
       dependencies: {
-        effect: "4.1.6",
-        "@effect/platform-bun": "4.1.6",
-        "@effect/sql-pg": "4.1.6",
-        "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@d795fa2",
-        "@effect/ui-kit":
-          "https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@d795fa2",
+        effect: "4.2.0",
+        "@effect/platform-bun": "4.2.0",
+        "@effect/sql-pg": "4.2.0",
       },
       devDependencies: {
-        "@effect/tsgo": "0.73.7",
-        "@effect/ui-devtools":
-          "https://pkg.pr.new/Effect-TS/ui/@effect/ui-devtools@d795fa2",
+        "@effect/tsgo": "0.74.1",
+        "@effect/ui-devtools": "4.2.0",
         "@oxlint/plugins": "1.95.0",
         alchemy: "2.0.0-beta.87",
         "effect-config": "0.1.0",
         oxlint: "1.95.0",
-        "oxlint-tsgolint": "7.0.2008",
+        "oxlint-tsgolint": "7.0.2009",
         typescript: "7.0.2",
       },
     }),
@@ -148,14 +144,11 @@ function makeCleanRepoFiles(root: string): Record<string, string> {
         plugins: [
           {
             name: "@effect/language-service",
-            allowedExperimentalApis: [
-              "@effect/ui",
-              "@effect/ui-kit",
-              "@effect/ui-devtools",
-            ],
+            allowedExperimentalApis: ["@effect/ui-devtools"],
             allowedUnstableApis: [
               "effect/http",
               "effect/sql",
+              "effect/ui",
               "@effect/sql-pg",
             ],
           },
@@ -200,8 +193,7 @@ describe("effect-doctor", () => {
         expect(report.totalErrors).toBe(0);
         expect(report.totalWarnings).toBe(0);
         expect(report.exitCode).toBe(0);
-        expect(report.repos[0]?.effectVersion).toBe("4.1.6");
-        expect(report.repos[0]?.effectUiSha).toBe("d795fa2");
+        expect(report.repos[0]?.effectVersion).toBe("4.2.0");
       }).pipe(
         Effect.provideService(
           DoctorFileSystem,
@@ -272,7 +264,7 @@ describe("effect-doctor", () => {
     );
   });
 
-  test("detects @effect/ui* floating pin, single-repo SHA mismatch, and multi-repo SHA/version drift", () => {
+  test("detects retired @effect/ui*, archived pkg.pr.new tarballs, @effect/ui-devtools parity, and multi-repo effect version drift", () => {
     const files: Record<string, string> = {
       ...makeCleanRepoFiles("/repo-a"),
       ...makeCleanRepoFiles("/repo-b"),
@@ -286,16 +278,14 @@ describe("effect-doctor", () => {
           check: "bun run typecheck && bun run lint",
         },
         dependencies: {
-          effect: "4.1.5",
-          "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@22128c6",
-          "@effect/ui-kit":
-            "https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@22128c6",
+          effect: "4.1.7",
         },
         devDependencies: {
-          "@effect/tsgo": "0.73.7",
+          "@effect/tsgo": "0.74.1",
+          "@effect/ui-devtools": "4.2.0",
           oxlint: "1.95.0",
           "@oxlint/plugins": "1.95.0",
-          "oxlint-tsgolint": "7.0.2008",
+          "oxlint-tsgolint": "7.0.2009",
         },
       }),
       "/repo-c/package.json": JSON.stringify({
@@ -307,7 +297,7 @@ describe("effect-doctor", () => {
           check: "bun run typecheck && bun run lint",
         },
         dependencies: {
-          effect: "4.1.6",
+          effect: "4.2.0",
           "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@main",
           "@effect/ui-kit":
             "https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@d795fa2",
@@ -327,17 +317,68 @@ describe("effect-doctor", () => {
             strict: true,
           },
         );
-        const crossCodes = report.crossRepoFindings.map(
-          (finding) => finding.code,
-        );
-        expect(crossCodes).toContain("cross-repo-effect-ui-sha-drift");
-        expect(crossCodes).toContain("cross-repo-effect-version-drift");
+        const repoBCodes =
+          report.repos[1]?.findings.map((finding) => finding.code) ?? [];
+        expect(repoBCodes).toContain("effect-version-parity");
 
         const repoCCodes =
           report.repos[2]?.findings.map((finding) => finding.code) ?? [];
-        expect(repoCCodes).toContain("effect-ui-floating-pin");
-        expect(repoCCodes).toContain("effect-ui-sha-parity");
+        expect(repoCCodes).toContain("effect-ui-retired-package");
+        expect(repoCCodes).toContain("effect-ui-retired-tarball");
         expect(report.exitCode).toBe(1);
+
+        // Multi-repo effect version drift check
+        const driftFiles: Record<string, string> = {
+          ...makeCleanRepoFiles("/drift-a"),
+          ...makeCleanRepoFiles("/drift-b"),
+          "/drift-b/package.json": JSON.stringify({
+            name: "drift-b",
+            packageManager: "bun@1.4.5",
+            scripts: {
+              prepare: "effect-tsgo patch --typescript --oxlint",
+              typecheck: "effect-tsgo tsc --noEmit",
+              lint: "effect-tsgo oxlint --type-aware",
+              "format:check": "bun fmt --check",
+              check: "bun run typecheck && bun run lint",
+            },
+            dependencies: {
+              effect: "4.1.7",
+            },
+            devDependencies: {
+              "@effect/tsgo": "0.74.1",
+              oxlint: "1.95.0",
+              "@oxlint/plugins": "1.95.0",
+              "oxlint-tsgolint": "7.0.2009",
+            },
+          }),
+        };
+        const driftReport = yield* inspectRepositories(
+          ["/drift-a", "/drift-b"],
+          { strict: true },
+        ).pipe(
+          Effect.provideService(DoctorFileSystem, makeMemoryFs(driftFiles)),
+        );
+        expect(
+          driftReport.crossRepoFindings.map((finding) => finding.code),
+        ).toContain("cross-repo-effect-version-drift");
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
+    );
+  });
+
+  test("warns when effect/ui or @effect/ui-devtools stability allowlists are missing from tsconfig.json", () => {
+    const files = makeCleanRepoFiles("/repo");
+    files["/repo/tsconfig.json"] = JSON.stringify({
+      extends: "effect-config/tsconfig/base.json",
+    });
+    files["/repo/src/view.ts"] =
+      'import { Component } from "effect/ui";\nexport { Component };\n';
+
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const summary = yield* inspectRepository("/repo");
+        const codes = summary.findings.map((finding) => finding.code);
+        expect(codes).toContain("tsconfig-effect-ui-allowlist");
+        expect(codes).toContain("tsconfig-effect-ui-devtools-allowlist");
       }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
     );
   });
@@ -672,28 +713,40 @@ describe("effect-doctor", () => {
       'const cfg = { from: "vite" };',
       'const ignored = loader.import("vite");',
       'import { describe } from "vitest";',
-      'import { document } from "virtual:@effect/ui/document";',
+      'import { document } from "virtual:effect/ui/document";',
+      'import { legacyDocument } from "virtual:@effect/ui/document";',
       'import type { Plugin } from "vite";',
-      'export { plugin } from "@effect/ui/html/HtmlServerVite";',
+      'export { plugin } from "effect/ui/html/HtmlServerVite";',
+      'export { md } from "effect/ui/html/MarkdownVite";',
+      'export { legacyPlugin } from "@effect/ui/html/HtmlServerVite";',
+      'export { dev } from "@effect/ui-devtools/node/DevToolsVite";',
       'import "virtual:side-effect";',
       'const dyn = await import("vite/client");',
-      "export { doc, tmpl, cfg, ignored, describe, document, dyn };",
+      "export { doc, tmpl, cfg, ignored, describe, document, legacyDocument, dyn };",
       "export type { Plugin };",
     ].join("\n");
 
     const specs = extractImportedSpecifiers(source);
     expect(specs).toEqual([
       "vitest",
+      "virtual:effect/ui/document",
       "virtual:@effect/ui/document",
       "vite",
+      "effect/ui/html/HtmlServerVite",
+      "effect/ui/html/MarkdownVite",
       "@effect/ui/html/HtmlServerVite",
+      "@effect/ui-devtools/node/DevToolsVite",
       "virtual:side-effect",
       "vite/client",
     ]);
     expect(specs.filter(isViteBoundarySpecifier)).toEqual([
+      "virtual:effect/ui/document",
       "virtual:@effect/ui/document",
       "vite",
+      "effect/ui/html/HtmlServerVite",
+      "effect/ui/html/MarkdownVite",
       "@effect/ui/html/HtmlServerVite",
+      "@effect/ui-devtools/node/DevToolsVite",
       "virtual:side-effect",
       "vite/client",
     ]);
@@ -712,8 +765,7 @@ describe("effect-doctor", () => {
         check: "bun run typecheck && bun run lint",
       },
       dependencies: {
-        effect: "4.1.7",
-        "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@d795fa2",
+        effect: "4.2.0",
       },
       devDependencies: {
         "@effect/tsgo": "0.74.1",
@@ -727,13 +779,41 @@ describe("effect-doctor", () => {
       },
     });
     cleanWebFiles["/web-app/vite.config.ts"] =
-      'import { defineConfig } from "vite";\nimport { plugin } from "@effect/ui/html/HtmlServerVite";\nexport default defineConfig({ plugins: [plugin()] });\n';
+      'import { defineConfig } from "vite";\nimport { plugin } from "effect/ui/html/HtmlServerVite";\nexport default defineConfig({ plugins: [plugin()] });\n';
     cleanWebFiles["/web-app/src/entry.server.ts"] =
-      'import { document } from "virtual:@effect/ui/document";\nexport { document };\n';
+      'import { document } from "virtual:effect/ui/document";\nexport { document };\n';
     cleanWebFiles["/web-app/server/vite-entry.ts"] =
-      'import { document } from "virtual:@effect/ui/document";\nexport { document };\n';
+      'import { document } from "virtual:effect/ui/document";\nexport { document };\n';
     cleanWebFiles["/web-app/src/server.ts"] =
-      '// docs mention: import { document } from "virtual:@effect/ui/document"\nimport { Effect } from "effect";\nexport const ok = Effect.succeed(1);\n';
+      '// docs mention: import { document } from "virtual:effect/ui/document"\nimport { Effect } from "effect";\nexport const ok = Effect.succeed(1);\n';
+
+    const devtoolsWebFiles = makeCleanRepoFiles("/devtools-web");
+    devtoolsWebFiles["/devtools-web/package.json"] = JSON.stringify({
+      name: "devtools-web-app",
+      packageManager: "bun@1.4.5",
+      scripts: {
+        prepare: "effect-tsgo patch --typescript --oxlint",
+        typecheck: "effect-tsgo tsc --noEmit",
+        lint: "effect-tsgo oxlint --type-aware",
+        "format:check": "bun fmt --check",
+        check: "bun run typecheck && bun run lint",
+      },
+      dependencies: {
+        effect: "4.2.0",
+      },
+      devDependencies: {
+        "@effect/tsgo": "0.74.1",
+        "@effect/ui-devtools": "4.2.0",
+        "@oxlint/plugins": "1.95.0",
+        "effect-config": "0.1.0",
+        oxlint: "1.95.0",
+        "oxlint-tsgolint": "7.0.2009",
+        typescript: "7.0.2",
+        vite: "8.4.0",
+      },
+    });
+    devtoolsWebFiles["/devtools-web/vite.config.ts"] =
+      'import { defineConfig } from "vite";\nexport default defineConfig({});\n';
 
     const leakedWebFiles = { ...cleanWebFiles };
     const leakedFiles: Record<string, string> = {};
@@ -741,9 +821,9 @@ describe("effect-doctor", () => {
       leakedFiles[k.replace("/web-app", "/leaked-web")] = v;
     }
     leakedFiles["/leaked-web/src/server.ts"] =
-      'import { document } from "virtual:@effect/ui/document";\nexport { document };\n';
+      'import { document } from "virtual:effect/ui/document";\nexport { document };\n';
     leakedFiles["/leaked-web/ui/view.ts"] =
-      'import type { ViteDevServer } from "vite";\nexport type S = ViteDevServer;\n';
+      'import type { ViteDevServer } from "vite";\nimport { dev } from "@effect/ui-devtools/node/DevToolsVite";\nexport { dev };\nexport type S = ViteDevServer;\n';
 
     const nonWebViteFiles = makeCleanRepoFiles("/non-web");
     nonWebViteFiles["/non-web/package.json"] = JSON.stringify({
@@ -756,7 +836,7 @@ describe("effect-doctor", () => {
         "format:check": "bun fmt --check",
         check: "bun run typecheck && bun run lint",
       },
-      dependencies: { effect: "4.1.7" },
+      dependencies: { effect: "4.2.0" },
       devDependencies: {
         "@effect/tsgo": "0.74.1",
         "@oxlint/plugins": "1.95.0",
@@ -775,6 +855,10 @@ describe("effect-doctor", () => {
         const cleanSummary = yield* inspectRepository("/web-app");
         expect(cleanSummary.errorCount).toBe(0);
         expect(cleanSummary.warnCount).toBe(0);
+
+        const devtoolsSummary = yield* inspectRepository("/devtools-web");
+        expect(devtoolsSummary.errorCount).toBe(0);
+        expect(devtoolsSummary.warnCount).toBe(0);
 
         const leakedSummary = yield* inspectRepository("/leaked-web");
         const leakFindings = leakedSummary.findings.filter(
@@ -795,6 +879,7 @@ describe("effect-doctor", () => {
           DoctorFileSystem,
           makeMemoryFs({
             ...cleanWebFiles,
+            ...devtoolsWebFiles,
             ...leakedFiles,
             ...nonWebViteFiles,
           }),
