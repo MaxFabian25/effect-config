@@ -15,7 +15,6 @@ export interface RepoSummary {
   readonly path: string;
   readonly name: string;
   readonly effectVersion?: string | undefined;
-  readonly effectUiSha?: string | undefined;
   readonly findings: ReadonlyArray<Finding>;
   readonly errorCount: number;
   readonly warnCount: number;
@@ -129,9 +128,6 @@ export function formatReport(report: DoctorReport): string {
     const metaParts: Array<string> = [];
     if (repo.effectVersion !== undefined) {
       metaParts.push(`effect@${repo.effectVersion}`);
-    }
-    if (repo.effectUiSha !== undefined) {
-      metaParts.push(`@effect/ui@${repo.effectUiSha}`);
     }
     const metaSuffix = metaParts.length > 0 ? ` [${metaParts.join(", ")}]` : "";
     lines.push(`${status}  ${repo.name} (${repo.path})${metaSuffix}`);

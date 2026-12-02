@@ -82,7 +82,7 @@ function baseFixtureFiles(): Readonly<Record<string, string>> {
           check: "bun run typecheck && bun run lint",
         },
         dependencies: {
-          effect: "4.1.7",
+          effect: "4.2.0",
         },
         devDependencies: {
           "@effect/tsgo": "0.74.1",
@@ -271,9 +271,27 @@ const PLANTS: ReadonlyArray<PlantCase> = [
     id: "doctor-range-pin",
     kind: "doctor",
     targetFile: "package.json",
-    find: '"effect": "4.1.7"',
-    replace: '"effect": "^4.1.7"',
+    find: '"effect": "4.2.0"',
+    replace: '"effect": "^4.2.0"',
     expectedSubstring: "effect-pin-range",
+  },
+  {
+    id: "doctor-retired-effect-ui-package",
+    kind: "doctor",
+    targetFile: "package.json",
+    find: '"effect": "4.2.0"',
+    replace:
+      '"effect": "4.2.0",\n    "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@d795fa2"',
+    expectedSubstring: "effect-ui-retired-package",
+  },
+  {
+    id: "doctor-retired-effect-ui-tarball",
+    kind: "doctor",
+    targetFile: "package.json",
+    find: '"effect": "4.2.0"',
+    replace:
+      '"effect": "4.2.0",\n    "@effect/ui-devtools": "https://pkg.pr.new/Effect-TS/ui/@effect/ui-devtools@d795fa2"',
+    expectedSubstring: "effect-ui-retired-tarball",
   },
   {
     id: "doctor-ci-missing-tsgo",
@@ -321,7 +339,7 @@ const PLANTS: ReadonlyArray<PlantCase> = [
     targetFile: "src/app.ts",
     find: 'import { Effect, Schema } from "effect";',
     replace:
-      'import { Effect, Schema } from "effect";\nimport { document } from "virtual:@effect/ui/document";\nexport const leakedDoc = document;',
+      'import { Effect, Schema } from "effect";\nimport { document } from "virtual:effect/ui/document";\nexport const leakedDoc = document;',
     expectedSubstring: "vite-import-outside-entry",
   },
   {

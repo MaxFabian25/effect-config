@@ -68,9 +68,6 @@ function formatReport(report) {
     if (repo.effectVersion !== undefined) {
       metaParts.push(`effect@${repo.effectVersion}`);
     }
-    if (repo.effectUiSha !== undefined) {
-      metaParts.push(`@effect/ui@${repo.effectUiSha}`);
-    }
     const metaSuffix = metaParts.length > 0 ? ` [${metaParts.join(", ")}]` : "";
     lines.push(`${status}  ${repo.name} (${repo.path})${metaSuffix}`);
     if (repo.findings.length === 0) {
@@ -1125,14 +1122,12 @@ var INDEPENDENT_EFFECT_PACKAGES = new Set([
   "@effect/language-service",
   "@effect/ui",
   "@effect/ui-kit",
-  "@effect/ui-devtools",
   "@effect/build-utils",
   "@effect/docgen"
 ]);
-var EFFECT_UI_PACKAGES = new Set([
+var RETIRED_EFFECT_UI_PACKAGES = new Set([
   "@effect/ui",
-  "@effect/ui-kit",
-  "@effect/ui-devtools"
+  "@effect/ui-kit"
 ]);
 var KNOWN_TSGO_TSGOLINT_COMPAT = {
   "0.73.7": ["7.0.2006", "7.0.2008"],
@@ -1140,7 +1135,7 @@ var KNOWN_TSGO_TSGOLINT_COMPAT = {
   "0.74.1": ["7.0.2006", "7.0.2009"]
 };
 var EXACT_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u;
-var PKG_PR_NEW_UI_RE = /^https:\/\/pkg\.pr\.new\/Effect-TS\/ui\/(@effect\/ui(?:-kit|-devtools)?)@([0-9a-f]{7,40})$/u;
+var RETIRED_EFFECT_UI_TARBALL_RE = /pkg\.pr\.new\/Effect-TS\/ui\b/u;
 var JS_LANGUAGE_BOUNDARY_GLOB_RE = /^(?:\*\*\/)?(?:\*\.)?(?:m?js|cjs|jsx)$|^\*\*\/\*\.(?:m?js|cjs|jsx)$|^\*\.(?:m?js|cjs|jsx)$/u;
 function isRecord3(value) {
   return Predicate3.isObject(value) && !Array.isArray(value);
@@ -1448,7 +1443,7 @@ var UNTYPED_JS_TEST_RE = /\.(?:test|spec)\.(?:m?js|cjs)$/u;
 var PRODUCTION_BUN_INSTALL_RE = /\bbun\s+(?:install|i)\b[^\n;&|]*--production\b/u;
 var VITE_PACKAGES = new Set(["vite", "@tailwindcss/vite"]);
 var WEB_UI_FRAMEWORK_PACKAGES = new Set([
-  "@effect/ui",
+  "@effect/ui-devtools",
   "astro",
   "react",
   "react-dom",
@@ -1478,11 +1473,20 @@ var ALLOWED_VITE_ENTRY_BASENAME_RE = /^(?:entry\.server|vite-entry|entry\.vite|v
 var VITE_BOUNDARY_EXACT_SPECIFIERS = new Set([
   "vite",
   "@tailwindcss/vite",
+  "effect/ui/html/HtmlServerVite",
+  "effect/ui/html/MarkdownVite",
   "@effect/ui/html/HtmlServerVite",
   "@effect/ui/html/MarkdownVite",
   "@effect/ui-devtools/DevToolsVite",
-  "@effect/ui-devtools/node"
+  "@effect/ui-devtools/node",
+  "@effect/ui-devtools/node/DevToolsVite"
 ]);
+function isEffectUiSpecifier(specifier) {
+  return specifier === "effect/ui" || specifier.startsWith("effect/ui/") || specifier === "virtual:effect/ui/document";
+}
+function isEffectUiDevtoolsSpecifier(specifier) {
+  return specifier === "@effect/ui-devtools" || specifier.startsWith("@effect/ui-devtools/");
+}
 function isViteBoundarySpecifier(specifier) {
   return VITE_BOUNDARY_EXACT_SPECIFIERS.has(specifier) || specifier.startsWith("vite/") || specifier.startsWith("virtual:") || specifier.startsWith("@tailwindcss/vite/");
 }
@@ -1820,7 +1824,6 @@ var inspectRepository = Effect4.fn("inspectRepository")(function* (rawDir, optio
   const workspacePkgs = yield* collectWorkspacePackageJsons(repoDir, rootPkg.workspaces);
   const allPkgs = [rootPkg, ...workspacePkgs];
   const effectVersions = new Map;
-  const uiShas = new Map;
   const allDepsFlat = {};
   for (const pkg of allPkgs) {
     const relFile = path3.relative(repoDir, pkg.filePath) || "package.json";
@@ -1830,6 +1833,15 @@ var inspectRepository = Effect4.fn("inspectRepository")(function* (rawDir, optio
     ];
     for (const [depName, spec] of combined) {
       allDepsFlat[depName] ??= spec;
+      if (RETIRED_EFFECT_UI_PACKAGES.has(depName)) {
+        const replacement = depName === "@effect/ui-kit" ? "effect/ui/kit" : "effect/ui";
+        pushFinding("effect-ui-retired-package", "error", `${depName} is a retired standalone package (merged into effect@4.2.0). Remove ${depName} and import from \`${replacement}\` instead.`, relFile);
+        continue;
+      }
+      if (RETIRED_EFFECT_UI_TARBALL_RE.test(spec)) {
+        pushFinding("effect-ui-retired-tarball", "error", `${depName} uses archived pkg.pr.new tarball "${spec}". Effect-TS/ui was merged into effect@4.2.0; pin ${depName} to an exact npm version matching \`effect\`.`, relFile);
+        continue;
+      }
       if (isCoReleasedEffectPackage(depName)) {
         if (!isExactSemver(spec)) {
           pushFinding("effect-pin-range", "error", `${depName} is pinned to "${spec}"; pin effect and co-released @effect/* packages to an exact version.`, relFile);
@@ -1837,19 +1849,6 @@ var inspectRepository = Effect4.fn("inspectRepository")(function* (rawDir, optio
           const list = effectVersions.get(spec) ?? [];
           list.push({ pkg: depName, file: relFile });
           effectVersions.set(spec, list);
-        }
-      }
-      if (EFFECT_UI_PACKAGES.has(depName)) {
-        const shaMatch = PKG_PR_NEW_UI_RE.exec(spec);
-        if (shaMatch === null) {
-          pushFinding("effect-ui-floating-pin", "error", `${depName} uses "${spec}"; pin @effect/ui* packages to a commit SHA via https://pkg.pr.new/Effect-TS/ui/${depName}@<sha>.`, relFile);
-        } else {
-          const sha = shaMatch[2];
-          if (sha !== undefined) {
-            const list = uiShas.get(sha) ?? [];
-            list.push({ pkg: depName, file: relFile });
-            uiShas.set(sha, list);
-          }
         }
       }
     }
@@ -1860,13 +1859,6 @@ var inspectRepository = Effect4.fn("inspectRepository")(function* (rawDir, optio
   } else if (effectVersions.size > 1) {
     const summary = [...effectVersions.entries()].map(([ver, items]) => `${ver} (${items.map((item) => item.pkg).join(", ")})`).join("; ");
     pushFinding("effect-version-parity", "error", `Co-released Effect packages disagree on version: ${summary}. Pin them to one exact version.`, "package.json");
-  }
-  let detectedUiSha;
-  if (uiShas.size === 1) {
-    detectedUiSha = uiShas.keys().next().value;
-  } else if (uiShas.size > 1) {
-    const summary = [...uiShas.entries()].map(([sha, items]) => `${sha} (${items.map((item) => item.pkg).join(", ")})`).join("; ");
-    pushFinding("effect-ui-sha-parity", "error", `@effect/ui* packages disagree on commit SHA: ${summary}. Pin all @effect/ui* packages to one SHA.`, "package.json");
   }
   const lintToolchainPackages = [
     "@effect/tsgo",
@@ -1916,8 +1908,44 @@ var inspectRepository = Effect4.fn("inspectRepository")(function* (rawDir, optio
       }
     }
   }
+  const pkgImportScans = new Map;
+  for (const pkg of allPkgs) {
+    const pkgDir = path3.dirname(pkg.filePath);
+    let viteConfigPath;
+    for (const cfgName of VITE_CONFIG_FILENAMES) {
+      const candidate = path3.join(pkgDir, cfgName);
+      if (yield* fsSvc.exists(candidate)) {
+        viteConfigPath = candidate;
+        break;
+      }
+    }
+    const viteConfigSpecifiers = viteConfigPath !== undefined ? extractImportedSpecifiers(yield* fsSvc.readText(viteConfigPath).pipe(Effect4.orElseSucceed(() => ""))) : [];
+    const sourceFilePaths = yield* findSourceFilesForViteBoundary(pkgDir);
+    const sourceFiles = [];
+    for (const fullPath of sourceFilePaths) {
+      const sourceText = yield* fsSvc.readText(fullPath).pipe(Effect4.orElseSucceed(() => ""));
+      sourceFiles.push({
+        fullPath,
+        specifiers: extractImportedSpecifiers(sourceText)
+      });
+    }
+    pkgImportScans.set(pkg.filePath, {
+      viteConfigPath,
+      viteConfigSpecifiers,
+      sourceFiles
+    });
+  }
   const hasEffect = allDepsFlat.effect !== undefined || allDepsFlat["@effect/tsgo"] !== undefined || Object.keys(allDepsFlat).some((dep) => dep.startsWith("@effect/"));
-  const hasEffectUi = Object.keys(allDepsFlat).some((dep) => EFFECT_UI_PACKAGES.has(dep));
+  const hasEffectUiDevtools = allDepsFlat["@effect/ui-devtools"] !== undefined;
+  let usesEffectUi = hasEffectUiDevtools;
+  if (!usesEffectUi) {
+    for (const scan of pkgImportScans.values()) {
+      if (scan.viteConfigSpecifiers.some(isEffectUiSpecifier) || scan.sourceFiles.some((file) => file.specifiers.some(isEffectUiSpecifier))) {
+        usesEffectUi = true;
+        break;
+      }
+    }
+  }
   const tsconfigPath = path3.join(repoDir, "tsconfig.json");
   if (yield* fsSvc.exists(tsconfigPath)) {
     const resolvedResult = yield* resolveTsconfig(tsconfigPath).pipe(Effect4.map((value) => Result4.succeed(value)), Effect4.catchTag("DoctorFsError", (error) => Effect4.succeed(Result4.fail(error.message))));
@@ -1941,10 +1969,18 @@ var inspectRepository = Effect4.fn("inspectRepository")(function* (rawDir, optio
         const plugin = findEffectLanguageServicePlugin(compilerOptions);
         if (plugin === undefined) {
           pushFinding("tsconfig-effect-plugin", "error", 'tsconfig.json (including extended presets) must configure the `"@effect/language-service"` plugin in `compilerOptions.plugins`.', "tsconfig.json");
-        } else if (hasEffectUi) {
-          const allowedExperimental = getStringArray(plugin.allowedExperimentalApis);
-          if (!allowedExperimental.includes("@effect/ui")) {
-            pushFinding("tsconfig-effect-ui-allowlist", "warn", 'Repo depends on @effect/ui, but `@effect/language-service` `allowedExperimentalApis` does not include `"@effect/ui"`.', "tsconfig.json");
+        } else {
+          if (usesEffectUi) {
+            const allowedUnstable = getStringArray(plugin.allowedUnstableApis);
+            if (!allowedUnstable.includes("effect/ui")) {
+              pushFinding("tsconfig-effect-ui-allowlist", "warn", 'Repo uses effect/ui, but `@effect/language-service` `allowedUnstableApis` does not include `"effect/ui"`.', "tsconfig.json");
+            }
+          }
+          if (hasEffectUiDevtools) {
+            const allowedExperimental = getStringArray(plugin.allowedExperimentalApis);
+            if (!allowedExperimental.includes("@effect/ui-devtools")) {
+              pushFinding("tsconfig-effect-ui-devtools-allowlist", "warn", 'Repo depends on @effect/ui-devtools, but `@effect/language-service` `allowedExperimentalApis` does not include `"@effect/ui-devtools"`.', "tsconfig.json");
+            }
           }
         }
       }
@@ -2176,14 +2212,8 @@ ${allScriptsText}`);
   }
   const hasViteWebAppInDir = Effect4.fn("hasViteWebAppInDir")(function* (pkg) {
     const pkgDir = path3.dirname(pkg.filePath);
-    let hasViteConfig = false;
-    for (const cfgName of VITE_CONFIG_FILENAMES) {
-      if (yield* fsSvc.exists(path3.join(pkgDir, cfgName))) {
-        hasViteConfig = true;
-        break;
-      }
-    }
-    if (!hasViteConfig) {
+    const scan = pkgImportScans.get(pkg.filePath);
+    if (scan?.viteConfigPath === undefined) {
       return false;
     }
     const depNames = [
@@ -2198,10 +2228,12 @@ ${allScriptsText}`);
         return true;
       }
     }
+    if (scan.viteConfigSpecifiers.some((spec) => isEffectUiSpecifier(spec) || isEffectUiDevtoolsSpecifier(spec)) || scan.sourceFiles.some((file) => file.specifiers.some(isEffectUiSpecifier))) {
+      return true;
+    }
     return false;
   });
   for (const pkg of allPkgs) {
-    const pkgDir = path3.dirname(pkg.filePath);
     const relPkgFile = path3.relative(repoDir, pkg.filePath) || "package.json";
     const viteDeps = [
       ...Object.keys(pkg.dependencies),
@@ -2218,19 +2250,18 @@ ${allScriptsText}`);
         }
       }
       if (!isHostedViteWebApp) {
-        pushFinding("vite-in-non-web-package", "error", `Package \`${pkg.name}\` declares Vite tooling (${viteDeps.join(", ")}) without a hosted web-app setup (requires \`vite.config.*\` plus a web UI framework or \`index.html\`). Remove Vite and use \`Bun.build\` for CLIs, APIs, containers, and libraries.`, relPkgFile);
+        pushFinding("vite-in-non-web-package", "error", `Package \`${pkg.name}\` declares Vite tooling (${viteDeps.join(", ")}) without a hosted web-app setup (requires \`vite.config.*\` plus \`effect/ui\`, a web UI framework, or \`index.html\`). Remove Vite and use \`Bun.build\` for CLIs, APIs, containers, and libraries.`, relPkgFile);
       }
     }
-    const sourceFiles = yield* findSourceFilesForViteBoundary(pkgDir);
-    for (const fullPath of sourceFiles) {
-      const baseName = path3.basename(fullPath);
+    const scan = pkgImportScans.get(pkg.filePath);
+    for (const file of scan?.sourceFiles ?? []) {
+      const baseName = path3.basename(file.fullPath);
       if (ALLOWED_VITE_ENTRY_BASENAME_RE.test(baseName)) {
         continue;
       }
-      const sourceText = yield* fsSvc.readText(fullPath).pipe(Effect4.orElseSucceed(() => ""));
-      const leaked = extractImportedSpecifiers(sourceText).filter(isViteBoundarySpecifier);
+      const leaked = file.specifiers.filter(isViteBoundarySpecifier);
       if (leaked.length > 0) {
-        const relFile = path3.relative(repoDir, fullPath);
+        const relFile = path3.relative(repoDir, file.fullPath);
         pushFinding("vite-import-outside-entry", "error", `File \`${relFile}\` imports Vite-only module(s) (${leaked.join(", ")}) outside the thin Vite entry wrapper (\`entry.server.*\` or \`vite-entry.*\`). Move Vite wiring into the entry file or \`vite.config.*\` so application code stays bundler-agnostic.`, relFile);
       }
     }
@@ -2289,7 +2320,6 @@ ${allScriptsText}`);
     path: repoDir,
     name: rootPkg.name,
     effectVersion: detectedEffectVersion,
-    effectUiSha: detectedUiSha,
     findings,
     errorCount,
     warnCount
@@ -2309,27 +2339,13 @@ var inspectRepositories = Effect4.fn("inspectRepositories")(function* (dirs, opt
   }
   const crossRepoFindings = [];
   if (repos.length > 1) {
-    const uiShaByRepo = new Map;
     const effectVerByRepo = new Map;
     for (const repo of repos) {
-      if (repo.effectUiSha !== undefined) {
-        const list = uiShaByRepo.get(repo.effectUiSha) ?? [];
-        list.push(repo.name);
-        uiShaByRepo.set(repo.effectUiSha, list);
-      }
       if (repo.effectVersion !== undefined) {
         const list = effectVerByRepo.get(repo.effectVersion) ?? [];
         list.push(repo.name);
         effectVerByRepo.set(repo.effectVersion, list);
       }
-    }
-    if (uiShaByRepo.size > 1) {
-      const detail = [...uiShaByRepo.entries()].map(([sha, names]) => `${sha}: ${names.join(", ")}`).join(" | ");
-      crossRepoFindings.push({
-        code: "cross-repo-effect-ui-sha-drift",
-        severity: "warn",
-        message: `@effect/ui* SHAs differ across repositories (${detail}).`
-      });
     }
     if (effectVerByRepo.size > 1) {
       const detail = [...effectVerByRepo.entries()].map(([ver, names]) => `${ver}: ${names.join(", ")}`).join(" | ");

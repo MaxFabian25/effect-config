@@ -23,7 +23,7 @@ Pair with exact-pinned toolchain packages in `devDependencies`:
 Extend one of the bundled presets from `tsconfig.json`:
 
 - `effect-config/tsconfig/base.json`: Strict TypeScript 7 (`strict`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, `verbatimModuleSyntax`, `isolatedModules`, `erasableSyntaxOnly`, `moduleDetection: "force"`, `noFallthroughCasesInSwitch`, `noImplicitOverride`, `noErrorTruncation`) plus the `@effect/language-service` plugin (`diagnostics: false`, `allowedUnstableApis: ["effect/http", "effect/sql", "@effect/sql-pg"]`).
-- `effect-config/tsconfig/ui.json`: Extends `base.json`, adds DOM libs (`ESNext`, `DOM`, `DOM.Iterable`), and declares both `allowedExperimentalApis` (`@effect/ui`, `@effect/ui-kit`, `@effect/ui-devtools`) and `allowedUnstableApis`.
+- `effect-config/tsconfig/ui.json`: Extends `base.json`, adds DOM libs (`ESNext`, `DOM`, `DOM.Iterable`), and declares `allowedExperimentalApis` (`@effect/ui-devtools`) and `allowedUnstableApis` (`effect/http`, `effect/sql`, `effect/ui`, `@effect/sql-pg`).
 - `effect-config/tsconfig/lib.json`: Extends `base.json` and enables `declaration`, `declarationMap`, and `sourceMap`.
 
 `diagnostics: false` avoids duplicate Effect diagnostics in VS Code/Cursor while keeping TS 7 quickinfo, refactors, and completions active; `effect-tsgo oxlint --type-aware` remains the single owner of Effect diagnostics (including `floating-effect` and stability allowlists).
@@ -120,7 +120,7 @@ bunx --no-install --bun effect-doctor --json ../app-a
 
 1. Exact pins and version parity across `effect` and co-released `@effect/*` packages.
 2. Exact pins (`@effect/tsgo`, `oxlint`, `oxlint-tsgolint`, `@oxlint/plugins`), `oxlint` / `@oxlint/plugins` parity, and `@effect/tsgo` / `oxlint-tsgolint` lockstep compatibility.
-3. `@effect/ui`, `@effect/ui-kit`, and `@effect/ui-devtools` single-SHA parity (plus cross-repo drift when multiple directories are passed).
+3. Retired standalone `@effect/ui`, `@effect/ui-kit`, and `pkg.pr.new/Effect-TS/ui` tarball detection, plus `@effect/ui-devtools` exact-pin parity with `effect` (and cross-repo `effect` version drift when multiple directories are passed).
 4. `bunfig.toml` presence, `[run] bun = true`, `[install] minimumReleaseAge = 86400`, and `[fmt] printWidth = 80` on Bun projects.
 5. Resolved `tsconfig.json` (`extends` followed) for `strict`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, and the `@effect/language-service` plugin.
 6. `.oxlintrc.json` absence of per-file grandfathering `overrides`, vendored `tools/oxlint/anti-slop/` copies, and global disables of `effecttsgo/experimental-api-usage` or `effecttsgo/unstable-api-usage`.
@@ -130,7 +130,7 @@ bunx --no-install --bun effect-doctor --json ../app-a
 10. `AGENTS.md` pointer to `node_modules/effect/AGENTS.md`.
 11. Absence of untyped `.js` / `.mjs` test files under `tests/` or `test/`.
 12. CI workflow coverage of `effect-tsgo tsc`, `effect-tsgo oxlint`, formatting (`bun fmt` / `format:check`), `bun audit`, `actionlint`, and planted-fault checks (`verify:faults`).
-13. Vite boundary enforcement: blocks `vite` / `@tailwindcss/vite` in non-web packages (`vite-in-non-web-package`) and blocks Vite-only imports (`vite`, `virtual:*`, `@tailwindcss/vite`, `@effect/ui/html/HtmlServerVite`, `@effect/ui/html/MarkdownVite`, `@effect/ui-devtools/DevToolsVite`, `@effect/ui-devtools/node`) inside source files outside `entry.server.*` / `vite-entry.*` / `vite.config.*` (`vite-import-outside-entry`).
+13. Vite boundary enforcement: blocks `vite` / `@tailwindcss/vite` in non-web packages (`vite-in-non-web-package`) and blocks Vite-only imports (`vite`, `virtual:*`, `@tailwindcss/vite`, `effect/ui/html/HtmlServerVite`, `effect/ui/html/MarkdownVite`, `@effect/ui-devtools/node`, `@effect/ui-devtools/node/DevToolsVite`, `@effect/ui-devtools/DevToolsVite`, and legacy `@effect/ui/html/*` specifiers) inside source files outside `entry.server.*` / `vite-entry.*` / `vite.config.*` (`vite-import-outside-entry`).
 14. Optional `--github` audit of default-branch rulesets, pull-request requirements, and required TypeScript/Effect status checks.
 
 ## `effect-doctor docs` (4-class Markdown gardening)
