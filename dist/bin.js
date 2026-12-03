@@ -1776,7 +1776,8 @@ var RETIRED_EFFECT_UI_PACKAGES = new Set([
 var KNOWN_TSGO_TSGOLINT_COMPAT = {
   "0.73.7": ["7.0.2006", "7.0.2008"],
   "0.74.0": ["7.0.2009"],
-  "0.74.1": ["7.0.2006", "7.0.2009"]
+  "0.74.1": ["7.0.2006", "7.0.2009"],
+  "0.74.3": ["7.0.2006", "7.0.2009"]
 };
 var EXACT_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u;
 var RETIRED_EFFECT_UI_TARBALL_RE = /pkg\.pr\.new\/Effect-TS\/ui\b/u;

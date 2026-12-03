@@ -235,34 +235,40 @@ describe("effect-doctor", () => {
     );
   });
 
-  test("detects @effect/tsgo vs oxlint-tsgolint lockstep incompatibility and oxlint/@oxlint/plugins mismatch", () => {
-    const files = makeCleanRepoFiles("/repo");
-    files["/repo/package.json"] = JSON.stringify({
-      name: "bad-lint-pins",
-      packageManager: "bun@1.4.5",
-      scripts: {
-        typecheck: "effect-tsgo tsc --noEmit",
-        lint: "effect-tsgo oxlint --type-aware",
-        check: "bun run typecheck && bun run lint",
-      },
-      dependencies: { effect: "4.1.6" },
-      devDependencies: {
-        "@effect/tsgo": "0.73.7",
-        oxlint: "1.95.0",
-        "@oxlint/plugins": "1.94.0",
-        "oxlint-tsgolint": "7.0.2009",
-      },
-    });
+  test.each([
+    ["0.73.7", "7.0.2009"],
+    ["0.74.3", "7.0.2008"],
+  ])(
+    "detects lint toolchain version mismatches for @effect/tsgo %s without installed dependencies",
+    (tsgoVersion, tsgolintVersion) => {
+      const files = makeCleanRepoFiles("/repo");
+      files["/repo/package.json"] = JSON.stringify({
+        name: "bad-lint-pins",
+        packageManager: "bun@1.4.5",
+        scripts: {
+          typecheck: "effect-tsgo tsc --noEmit",
+          lint: "effect-tsgo oxlint --type-aware",
+          check: "bun run typecheck && bun run lint",
+        },
+        dependencies: { effect: "4.1.6" },
+        devDependencies: {
+          "@effect/tsgo": tsgoVersion,
+          oxlint: "1.95.0",
+          "@oxlint/plugins": "1.94.0",
+          "oxlint-tsgolint": tsgolintVersion,
+        },
+      });
 
-    return Effect.runPromise(
-      Effect.gen(function* () {
-        const summary = yield* inspectRepository("/repo");
-        const codes = summary.findings.map((finding) => finding.code);
-        expect(codes).toContain("oxlint-plugins-mismatch");
-        expect(codes).toContain("tsgo-tsgolint-incompatible");
-      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
-    );
-  });
+      return Effect.runPromise(
+        Effect.gen(function* () {
+          const summary = yield* inspectRepository("/repo");
+          const codes = summary.findings.map((finding) => finding.code);
+          expect(codes).toContain("oxlint-plugins-mismatch");
+          expect(codes).toContain("tsgo-tsgolint-incompatible");
+        }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
+      );
+    },
+  );
 
   test("detects retired @effect/ui*, archived pkg.pr.new tarballs, @effect/ui-devtools parity, and multi-repo effect version drift", () => {
     const files: Record<string, string> = {
