@@ -71,7 +71,7 @@ export const isReasonTagMember = (node: ESTree.MemberExpression): boolean =>
       node.object.property.value === "reason"));
 
 export const propertyName = (
-  property: ESTree.ObjectProperty,
+  property: Pick<ESTree.ObjectProperty, "computed" | "key">,
 ): string | undefined => {
   if (!property.computed && property.key.type === "Identifier") {
     return property.key.name;

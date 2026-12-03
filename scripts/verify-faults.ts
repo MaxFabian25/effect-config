@@ -8,6 +8,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Console, Effect, Match, Schema } from "effect";
+import { devDependencies } from "../package.json" with { type: "json" };
 
 class FaultHarnessError extends Schema.TaggedError<
   FaultHarnessError,
@@ -85,11 +86,11 @@ function baseFixtureFiles(): Readonly<Record<string, string>> {
           effect: "4.2.0",
         },
         devDependencies: {
-          "@effect/tsgo": "0.74.1",
-          "@oxlint/plugins": "1.95.0",
+          "@effect/tsgo": devDependencies["@effect/tsgo"],
+          "@oxlint/plugins": devDependencies["@oxlint/plugins"],
           "effect-config": "0.1.0",
-          oxlint: "1.95.0",
-          "oxlint-tsgolint": "7.0.2009",
+          oxlint: devDependencies.oxlint,
+          "oxlint-tsgolint": devDependencies["oxlint-tsgolint"],
           typescript: "7.0.2",
         },
       },
