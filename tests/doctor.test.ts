@@ -454,6 +454,24 @@ describe("effect-doctor", () => {
     );
   });
 
+  test("flags retired node_modules/@effect/ui*/AGENTS.md pointers", () => {
+    const files = makeCleanRepoFiles("/repo");
+    files["/repo/AGENTS.md"] =
+      "Read `node_modules/effect/AGENTS.md` and `node_modules/@effect/ui/AGENTS.md`.\n";
+
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const summary = yield* inspectRepository("/repo");
+        const finding = summary.findings.find(
+          (f) => f.code === "agents-md-retired-effect-ui-pointer",
+        );
+        expect(finding).toBeDefined();
+        expect(finding?.severity).toBe("error");
+        expect(finding?.file).toBe("AGENTS.md");
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
+    );
+  });
+
   test("allows tightening-only overrides on TypeScript files when no rules are disabled", () => {
     const files = makeCleanRepoFiles("/repo");
     files["/repo/.oxlintrc.json"] = JSON.stringify({

@@ -366,6 +366,39 @@ describe("effect-doctor docs", () => {
       ),
     ));
 
+  test("detects missing SKILL.md entrypoints under .agents/skills and shadow .codex/skills trees", () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const root = "/virtual/skill-hygiene";
+        const findings = yield* inspectRepoDocs(root);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-skill-missing-entrypoint" &&
+              f.file === ".agents/skills/retired-lane",
+          ),
+        ).toBe(true);
+        expect(
+          findings.some(
+            (f) =>
+              f.code === "docs-shadow-codex-skills" &&
+              f.file === ".codex/skills/legacy-helper/SKILL.md",
+          ),
+        ).toBe(true);
+      }).pipe(
+        Effect.provideService(
+          DoctorFileSystem,
+          makeMemoryFs({
+            ...makeClean4ClassRepo("/virtual/skill-hygiene"),
+            "/virtual/skill-hygiene/.agents/skills/retired-lane/notes.md":
+              "# Leftover notes without SKILL.md\n",
+            "/virtual/skill-hygiene/.codex/skills/legacy-helper/SKILL.md":
+              "---\nname: legacy-helper\n---\n",
+          }),
+        ),
+      ),
+    ));
+
   test("detects wiki, WIP subdirs/filenames in allowed subdirs, root docs, unknown subdirs, and shadow features", () =>
     Effect.runPromise(
       Effect.gen(function* () {

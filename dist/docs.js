@@ -432,6 +432,16 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
       pushFinding("docs-skill-size", "warn", `${skillRel} is ${String(bytes)} bytes (limit ${String(maxSkillBytes)}). Move branch-only detail into references/ behind conditional pointers.`, skillRel);
     }
   }
+  for (const dirRel of [...dirs].sort()) {
+    if (/^\.agents\/skills\/[^/]+$/u.test(dirRel)) {
+      if (!fileSet.has(`${dirRel}/SKILL.md`)) {
+        pushFinding("docs-skill-missing-entrypoint", "warn", `${dirRel} is missing SKILL.md. Remove retired skill folders or restore ${dirRel}/SKILL.md.`, dirRel);
+      }
+    } else if (/^\.codex\/skills\/[^/]+$/u.test(dirRel)) {
+      const skillFile = `${dirRel}/SKILL.md`;
+      pushFinding("docs-shadow-codex-skills", "warn", `${dirRel} lives under .codex/skills/, a Codex-only shadow skill surface. Move active repo-local skills to .agents/skills/<name>/SKILL.md or delete retired ones.`, fileSet.has(skillFile) ? skillFile : dirRel);
+    }
+  }
   const verifySkillDirs = new Set;
   for (const skillRel of skillMdFiles) {
     const match = /^(\.agents\/skills\/verify-[^/]+)\/SKILL\.md$/u.exec(skillRel);
