@@ -470,6 +470,16 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
       pushFinding("docs-skill-size", "warn", `${skillRel} is ${String(bytes)} bytes (limit ${String(maxSkillBytes)}). Move branch-only detail into references/ behind conditional pointers.`, skillRel);
     }
   }
+  for (const dirRel of [...dirs].sort()) {
+    if (/^\.agents\/skills\/[^/]+$/u.test(dirRel)) {
+      if (!fileSet.has(`${dirRel}/SKILL.md`)) {
+        pushFinding("docs-skill-missing-entrypoint", "warn", `${dirRel} is missing SKILL.md. Remove retired skill folders or restore ${dirRel}/SKILL.md.`, dirRel);
+      }
+    } else if (/^\.codex\/skills\/[^/]+$/u.test(dirRel)) {
+      const skillFile = `${dirRel}/SKILL.md`;
+      pushFinding("docs-shadow-codex-skills", "warn", `${dirRel} lives under .codex/skills/, a Codex-only shadow skill surface. Move active repo-local skills to .agents/skills/<name>/SKILL.md or delete retired ones.`, fileSet.has(skillFile) ? skillFile : dirRel);
+    }
+  }
   const verifySkillDirs = new Set;
   for (const skillRel of skillMdFiles) {
     const match = /^(\.agents\/skills\/verify-[^/]+)\/SKILL\.md$/u.exec(skillRel);
@@ -1138,6 +1148,7 @@ var KNOWN_TSGO_TSGOLINT_COMPAT = {
 };
 var EXACT_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u;
 var RETIRED_EFFECT_UI_TARBALL_RE = /pkg\.pr\.new\/Effect-TS\/ui\b/u;
+var RETIRED_EFFECT_UI_AGENTS_MD_RE = /node_modules\/@effect\/ui(?:-kit)?\/AGENTS\.md\b/u;
 var JS_LANGUAGE_BOUNDARY_GLOB_RE = /^(?:\*\*\/)?(?:\*\.)?(?:m?js|cjs|jsx)$|^\*\*\/\*\.(?:m?js|cjs|jsx)$|^\*\.(?:m?js|cjs|jsx)$/u;
 function isRecord3(value) {
   return Predicate3.isObject(value) && !Array.isArray(value);
@@ -2135,6 +2146,9 @@ ${text}`;
     }
     if (!hasAgents || !agentsText.includes("node_modules/effect/AGENTS.md")) {
       pushFinding("agents-md-missing-effect-pointer", "warn", "AGENTS.md is missing or does not point agents to `node_modules/effect/AGENTS.md`.", "AGENTS.md");
+    }
+    if (hasAgents && RETIRED_EFFECT_UI_AGENTS_MD_RE.test(agentsText)) {
+      pushFinding("agents-md-retired-effect-ui-pointer", "error", "AGENTS.md points to a retired `node_modules/@effect/ui*/AGENTS.md` path (merged into effect@4.2.0). Point agents to `node_modules/effect/AGENTS.md` instead.", "AGENTS.md");
     }
   }
   const untypedJsTests = yield* findUntypedJsTests(repoDir);

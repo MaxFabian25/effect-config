@@ -47,6 +47,8 @@ const KNOWN_TSGO_TSGOLINT_COMPAT: Readonly<
 const EXACT_SEMVER_RE =
   /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u;
 const RETIRED_EFFECT_UI_TARBALL_RE = /pkg\.pr\.new\/Effect-TS\/ui\b/u;
+const RETIRED_EFFECT_UI_AGENTS_MD_RE =
+  /node_modules\/@effect\/ui(?:-kit)?\/AGENTS\.md\b/u;
 const JS_LANGUAGE_BOUNDARY_GLOB_RE =
   /^(?:\*\*\/)?(?:\*\.)?(?:m?js|cjs|jsx)$|^\*\*\/\*\.(?:m?js|cjs|jsx)$|^\*\.(?:m?js|cjs|jsx)$/u;
 
@@ -1698,6 +1700,15 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
         "agents-md-missing-effect-pointer",
         "warn",
         "AGENTS.md is missing or does not point agents to `node_modules/effect/AGENTS.md`.",
+        "AGENTS.md",
+      );
+    }
+
+    if (hasAgents && RETIRED_EFFECT_UI_AGENTS_MD_RE.test(agentsText)) {
+      pushFinding(
+        "agents-md-retired-effect-ui-pointer",
+        "error",
+        "AGENTS.md points to a retired `node_modules/@effect/ui*/AGENTS.md` path (merged into effect@4.2.0). Point agents to `node_modules/effect/AGENTS.md` instead.",
         "AGENTS.md",
       );
     }

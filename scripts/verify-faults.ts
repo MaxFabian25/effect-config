@@ -352,6 +352,15 @@ const PLANTS: ReadonlyArray<PlantCase> = [
     expectedSubstring: "vite-in-non-web-package",
   },
   {
+    id: "doctor-retired-effect-ui-agents-pointer",
+    kind: "doctor",
+    targetFile: "AGENTS.md",
+    find: "Read `node_modules/effect/AGENTS.md` before writing Effect code.",
+    replace:
+      "Read `node_modules/effect/AGENTS.md` and `node_modules/@effect/ui/AGENTS.md` before writing Effect code.",
+    expectedSubstring: "agents-md-retired-effect-ui-pointer",
+  },
+  {
     id: "docs-disallowed-wiki",
     kind: "docs",
     targetFile: "AGENTS.md",
@@ -359,6 +368,30 @@ const PLANTS: ReadonlyArray<PlantCase> = [
     replace: "Read `node_modules/effect/AGENTS.md`",
     addFile: { path: "docs/wiki/stale.md", content: "# Stale wiki\n" },
     expectedSubstring: "docs-disallowed-wiki",
+  },
+  {
+    id: "docs-skill-missing-entrypoint",
+    kind: "docs",
+    targetFile: "AGENTS.md",
+    find: "Read `node_modules/effect/AGENTS.md`",
+    replace: "Read `node_modules/effect/AGENTS.md`",
+    addFile: {
+      path: ".agents/skills/retired-lane/notes.md",
+      content: "# Leftover\n",
+    },
+    expectedSubstring: "docs-skill-missing-entrypoint",
+  },
+  {
+    id: "docs-shadow-codex-skills",
+    kind: "docs",
+    targetFile: "AGENTS.md",
+    find: "Read `node_modules/effect/AGENTS.md`",
+    replace: "Read `node_modules/effect/AGENTS.md`",
+    addFile: {
+      path: ".codex/skills/legacy-helper/SKILL.md",
+      content: "---\nname: legacy-helper\n---\n",
+    },
+    expectedSubstring: "docs-shadow-codex-skills",
   },
   {
     id: "docs-wip-research",
