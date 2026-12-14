@@ -67,7 +67,7 @@
   },
   "peerDependencies": {
     "effect": "^4.2.0",
-    "@effect/tsgo": "^0.74.3",
+    "@effect/tsgo": "^0.77.1",
     "@oxlint/plugins": "^1.0.0",
     "oxlint": "^1.0.0",
     "oxlint-tsgolint": "^7.0.0"
