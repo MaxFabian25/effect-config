@@ -71,6 +71,7 @@ describe("effect-config presets", () => {
     expect(plugins).toHaveLength(1);
     expect(plugins[0]?.diagnostics).toBe(false);
     expect(plugins[0]?.allowedExperimentalApis).toEqual([
+      "effect/ui",
       "@effect/ui-devtools",
     ]);
     expect(plugins[0]?.allowedUnstableApis).toEqual([

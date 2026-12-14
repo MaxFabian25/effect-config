@@ -10,7 +10,7 @@
         "diagnosticSeverity": {
           "floatingEffect": "error"
         },
-        "allowedExperimentalApis": ["@effect/ui-devtools"],
+        "allowedExperimentalApis": ["effect/ui", "@effect/ui-devtools"],
         "allowedUnstableApis": [
           "effect/http",
           "effect/sql",
