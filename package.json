@@ -87,11 +87,11 @@
     }
   },
   "devDependencies": {
-    "@effect/tsgo": "0.74.3",
-    "@oxlint/plugins": "1.96.0",
+    "@effect/tsgo": "0.77.1",
+    "@oxlint/plugins": "1.97.0",
     "@types/bun": "1.4.5",
-    "effect": "4.2.0",
-    "oxlint": "1.96.0",
+    "effect": "4.2.1",
+    "oxlint": "1.97.0",
     "oxlint-tsgolint": "7.0.2009",
     "typescript": "7.0.2"
   }
