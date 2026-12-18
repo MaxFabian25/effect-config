@@ -4,64 +4,73 @@ import type { ESTree } from "@oxlint/plugins";
 
 type FnNode = ESTree.ArrowFunctionExpression | ESTree.Function;
 
-function isEffectMemberCall(
-  node: ESTree.CallExpression,
-  methodName: string,
-): boolean {
-  const callee = node.callee;
-  return (
-    callee.type === "MemberExpression" &&
-    !callee.computed &&
-    callee.object.type === "Identifier" &&
-    callee.object.name === "Effect" &&
-    callee.property.type === "Identifier" &&
-    callee.property.name === methodName
-  );
-}
+/** Steps that can still interrupt the work before them inside Effect.uninterruptible, which aborts its signal. */
+const INTERRUPTING: ReadonlySet<string> = new Set([
+  "interruptible",
+  "race",
+  "raceAll",
+  "raceAllFirst",
+  "raceFirst",
+  "timeout",
+  "timeoutOption",
+  "timeoutOrElse",
+]);
 
-function isUninterruptibleReference(node: ESTree.Node): boolean {
-  return (
-    node.type === "MemberExpression" &&
+/** The `name` in a plain `Effect.name`. */
+function effectMember(node: ESTree.Node): string | undefined {
+  return node.type === "MemberExpression" &&
     !node.computed &&
     node.object.type === "Identifier" &&
     node.object.name === "Effect" &&
-    node.property.type === "Identifier" &&
-    node.property.name === "uninterruptible"
-  );
+    node.property.type === "Identifier"
+    ? node.property.name
+    : undefined;
 }
 
-/** Whether `call` pipes `piped` into Effect.uninterruptible, as `piped.pipe(...)` or `pipe(piped, ...)`. */
-function pipesIntoUninterruptible(
-  call: ESTree.CallExpression,
-  piped: ESTree.Node,
-): boolean {
-  const { callee } = call;
-  const isPipeMethod =
-    callee === piped &&
-    callee.type === "MemberExpression" &&
-    !callee.computed &&
-    callee.property.type === "Identifier" &&
-    callee.property.name === "pipe";
-  const isPipeFunction =
-    callee.type === "Identifier" &&
-    callee.name === "pipe" &&
-    call.arguments[0] === piped;
+/** The `name` in a step written as `Effect.name` or `Effect.name(...)`. */
+function stepName(step: ESTree.Node): string | undefined {
+  return effectMember(step.type === "CallExpression" ? step.callee : step);
+}
+
+/** Whether `callee` runs its arguments one after another: `x.pipe`, `pipe`, `flow`, `Effect.fn` or `Effect.fn("name")`. */
+function isPipeline(callee: ESTree.Node): boolean {
+  if (callee.type === "Identifier") {
+    return callee.name === "pipe" || callee.name === "flow";
+  }
+  const name = stepName(callee);
   return (
-    (isPipeMethod || isPipeFunction) &&
-    call.arguments.some(isUninterruptibleReference)
+    name === "fn" ||
+    name === "fnUntraced" ||
+    (callee.type === "MemberExpression" &&
+      !callee.computed &&
+      callee.property.type === "Identifier" &&
+      callee.property.name === "pipe")
   );
 }
 
-function isInsideUninterruptible(node: ESTree.Node): boolean {
-  let child: ESTree.Node = node;
-  let current: ESTree.Node | null | undefined = node.parent;
+/** The steps that `call` applies to the result of `child`, in the order they apply. */
+function stepsAfter(
+  call: ESTree.CallExpression,
+  child: ESTree.Node,
+): ReadonlyArray<string | undefined> {
+  // An options object, as in `Effect.timeoutOrElse({ orElse })`, holds work that runs beside the step.
+  const around =
+    child.type === "ObjectExpression" ? [] : [effectMember(call.callee)];
+  if (!isPipeline(call.callee)) return around;
+  const position = call.arguments.findIndex((argument) => argument === child);
+  return call.arguments.slice(position + 1).map(stepName);
+}
+
+/** Whether the work runs uninterruptibly, which the first step around it that says either way decides. */
+function isUninterruptible(work: ESTree.Node): boolean {
+  let child: ESTree.Node = work;
+  let current: ESTree.Node | null | undefined = work.parent;
   while (current !== null && current !== undefined) {
-    if (
-      current.type === "CallExpression" &&
-      (isEffectMemberCall(current, "uninterruptible") ||
-        pipesIntoUninterruptible(current, child))
-    ) {
-      return true;
+    if (current.type === "CallExpression") {
+      for (const name of stepsAfter(current, child)) {
+        if (name === "uninterruptible") return true;
+        if (name !== undefined && INTERRUPTING.has(name)) return false;
+      }
     }
     child = current;
     current = current.parent;
@@ -183,8 +192,8 @@ export const requireTryPromiseAbortSignalRule = defineRule({
   createOnce(context) {
     return {
       CallExpression(node) {
-        if (!isEffectMemberCall(node, "tryPromise")) return;
-        if (isInsideUninterruptible(node)) return;
+        if (effectMember(node.callee) !== "tryPromise") return;
+        if (isUninterruptible(node)) return;
 
         const fn = extractTryFunction(node);
         if (fn === undefined) return;

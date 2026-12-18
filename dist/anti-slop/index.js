@@ -705,25 +705,47 @@ var requireExcessPropertyErrorRule = defineRule({
 });
 
 // oxlint/anti-slop/effect/rules/require-try-promise-abort-signal.ts
-function isEffectMemberCall(node, methodName) {
-  const callee = node.callee;
-  return callee.type === "MemberExpression" && !callee.computed && callee.object.type === "Identifier" && callee.object.name === "Effect" && callee.property.type === "Identifier" && callee.property.name === methodName;
+var INTERRUPTING = new Set([
+  "interruptible",
+  "race",
+  "raceAll",
+  "raceAllFirst",
+  "raceFirst",
+  "timeout",
+  "timeoutOption",
+  "timeoutOrElse"
+]);
+function effectMember(node) {
+  return node.type === "MemberExpression" && !node.computed && node.object.type === "Identifier" && node.object.name === "Effect" && node.property.type === "Identifier" ? node.property.name : undefined;
 }
-function isUninterruptibleReference(node) {
-  return node.type === "MemberExpression" && !node.computed && node.object.type === "Identifier" && node.object.name === "Effect" && node.property.type === "Identifier" && node.property.name === "uninterruptible";
+function stepName(step) {
+  return effectMember(step.type === "CallExpression" ? step.callee : step);
 }
-function pipesIntoUninterruptible(call, piped) {
-  const { callee } = call;
-  const isPipeMethod = callee === piped && callee.type === "MemberExpression" && !callee.computed && callee.property.type === "Identifier" && callee.property.name === "pipe";
-  const isPipeFunction = callee.type === "Identifier" && callee.name === "pipe" && call.arguments[0] === piped;
-  return (isPipeMethod || isPipeFunction) && call.arguments.some(isUninterruptibleReference);
+function isPipeline(callee) {
+  if (callee.type === "Identifier") {
+    return callee.name === "pipe" || callee.name === "flow";
+  }
+  const name = stepName(callee);
+  return name === "fn" || name === "fnUntraced" || callee.type === "MemberExpression" && !callee.computed && callee.property.type === "Identifier" && callee.property.name === "pipe";
 }
-function isInsideUninterruptible(node) {
-  let child = node;
-  let current = node.parent;
+function stepsAfter(call, child) {
+  const around = child.type === "ObjectExpression" ? [] : [effectMember(call.callee)];
+  if (!isPipeline(call.callee))
+    return around;
+  const position = call.arguments.findIndex((argument) => argument === child);
+  return call.arguments.slice(position + 1).map(stepName);
+}
+function isUninterruptible(work) {
+  let child = work;
+  let current = work.parent;
   while (current !== null && current !== undefined) {
-    if (current.type === "CallExpression" && (isEffectMemberCall(current, "uninterruptible") || pipesIntoUninterruptible(current, child))) {
-      return true;
+    if (current.type === "CallExpression") {
+      for (const name of stepsAfter(current, child)) {
+        if (name === "uninterruptible")
+          return true;
+        if (name !== undefined && INTERRUPTING.has(name))
+          return false;
+      }
     }
     child = current;
     current = current.parent;
@@ -815,9 +837,9 @@ var requireTryPromiseAbortSignalRule = defineRule({
   createOnce(context) {
     return {
       CallExpression(node) {
-        if (!isEffectMemberCall(node, "tryPromise"))
+        if (effectMember(node.callee) !== "tryPromise")
           return;
-        if (isInsideUninterruptible(node))
+        if (isUninterruptible(node))
           return;
         const fn = extractTryFunction(node);
         if (fn === undefined)

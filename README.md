@@ -65,7 +65,7 @@ Oxlint resolves `extends` entries relative to each config file (not via Node pac
 
 The four boundary-enforcement `anti-slop` rules prevent recurring agent mistakes mechanically:
 
-- `anti-slop/require-try-promise-abort-signal`: requires `Effect.tryPromise` callbacks to accept and forward the `AbortSignal`, unless the work is wrapped in or piped into `Effect.uninterruptible`. When the API you call takes no signal, disable the rule on that line and say so.
+- `anti-slop/require-try-promise-abort-signal`: requires `Effect.tryPromise` callbacks to accept and forward the `AbortSignal`, unless the work is wrapped in or piped into `Effect.uninterruptible`. A timeout, a race or `Effect.interruptible` between the two can still interrupt the work, so the rule reports that. When the API you call takes no signal, disable the rule on that line and say so.
 - `anti-slop/require-excess-property-error`: requires `Schema.decode*` calls to pass `{ onExcessProperty: "error" }`.
 - `anti-slop/no-cloud-sdk-in-src`: blocks cloud-vendor and infrastructure SDK imports inside `src/` so application code stays cloud-free.
 - `anti-slop/require-disable-comment-reason`: requires `-- <reason>` on every `oxlint-disable` or `eslint-disable` directive.
