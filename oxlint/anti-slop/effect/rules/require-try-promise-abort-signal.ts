@@ -11,6 +11,7 @@ const INTERRUPTING: ReadonlySet<string> = new Set([
   "forkIn",
   "forkScoped",
   "interruptible",
+  "interruptibleMask",
   "race",
   "raceAll",
   "raceAllFirst",

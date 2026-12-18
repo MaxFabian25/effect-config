@@ -173,6 +173,7 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
       "Effect.uninterruptible(Effect.raceAll([Effect.tryPromise(() => save()), other]))",
       "Effect.uninterruptible(Effect.raceAllFirst([Effect.tryPromise(() => save()), other]))",
       "Effect.uninterruptible(Effect.interruptible(Effect.tryPromise(() => save())))",
+      "Effect.uninterruptible(Effect.interruptibleMask(() => Effect.tryPromise(() => save())))",
       "Effect.fn('late')(function* () { yield* Effect.tryPromise(() => save()); }, Effect.timeout(1000), Effect.uninterruptible)",
       "other.map(() => Effect.tryPromise(() => save()), Effect.uninterruptible)",
     ];

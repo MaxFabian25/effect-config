@@ -711,6 +711,7 @@ var INTERRUPTING = new Set([
   "forkIn",
   "forkScoped",
   "interruptible",
+  "interruptibleMask",
   "race",
   "raceAll",
   "raceAllFirst",
