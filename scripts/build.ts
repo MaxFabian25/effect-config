@@ -5,6 +5,7 @@ import { Console, Effect, Schema } from "effect";
 
 const ROOT = path.resolve(import.meta.dir, "..");
 const DIST = path.join(ROOT, "dist");
+const doctorExternals = ["effect", "smol-toml"];
 
 class BuildError extends Schema.TaggedError<
   BuildError,
@@ -95,13 +96,13 @@ const main = Effect.gen(function* () {
   yield* buildEntry({
     entrypoint: "src/bin.ts",
     outdir: ".",
-    external: ["effect"],
+    external: doctorExternals,
     executable: true,
   });
   yield* buildEntry({
     entrypoint: "src/doctor.ts",
     outdir: ".",
-    external: ["effect"],
+    external: doctorExternals,
   });
   yield* buildEntry({
     entrypoint: "src/docs.ts",

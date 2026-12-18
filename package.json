@@ -65,6 +65,9 @@
     "verify:faults": "bun scripts/verify-faults.ts",
     "verify": "bun run build && bun run check && bun test"
   },
+  "dependencies": {
+    "smol-toml": "1.9.1"
+  },
   "peerDependencies": {
     "effect": "^4.2.0",
     "@effect/tsgo": "^0.77.1",

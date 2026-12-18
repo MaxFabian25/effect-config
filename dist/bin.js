@@ -742,7 +742,7 @@ var inspectDocsRepositories = Effect2.fn("inspectDocsRepositories")(function* (d
 
 // src/doctor.ts
 import * as path4 from "node:path";
-import { Effect as Effect5, Option, Predicate as Predicate4, Result as Result5 } from "effect";
+import { Effect as Effect5, Option, Predicate as Predicate4, Result as Result6 } from "effect";
 
 // src/docs.ts
 import * as path3 from "node:path";
@@ -1692,92 +1692,36 @@ function findMissingTypeScriptStatusChecks(state, workflowJobNames) {
 }
 
 // src/toml.ts
-function stripInlineComment(raw) {
-  let inDouble = false;
-  let inSingle = false;
-  let escaping = false;
-  for (let i = 0;i < raw.length; i += 1) {
-    const ch = raw[i];
-    if (inDouble) {
-      if (escaping) {
-        escaping = false;
-      } else if (ch === "\\") {
-        escaping = true;
-      } else if (ch === '"') {
-        inDouble = false;
-      }
-      continue;
-    }
-    if (inSingle) {
-      if (ch === "'") {
-        inSingle = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      continue;
-    }
-    if (ch === "#") {
-      return raw.slice(0, i).trim();
-    }
-  }
-  return raw.trim();
-}
-function parseTomlValue(raw) {
-  const value = stripInlineComment(raw);
-  if (value === "true")
-    return true;
-  if (value === "false")
-    return false;
-  if (value.startsWith('"') && value.endsWith('"') && value.length >= 2 || value.startsWith("'") && value.endsWith("'") && value.length >= 2) {
-    return value.slice(1, -1);
-  }
-  const normalizedNumber = value.replaceAll("_", "");
-  if (/^-?\d+(?:\.\d+)?$/u.test(normalizedNumber)) {
-    const parsed = Number(normalizedNumber);
-    if (Number.isFinite(parsed)) {
-      return parsed;
-    }
-  }
-  return;
-}
-function parseSimpleToml(input) {
-  const sections = {
-    "": {}
+import { Result as Result5, Schema as Schema5 } from "effect";
+import { parse, TomlError } from "smol-toml";
+var runsWithBun = Schema5.is(Schema5.Struct({ bun: Schema5.Literal(true) }));
+var hasMinimumReleaseAge = Schema5.is(Schema5.Struct({
+  minimumReleaseAge: Schema5.Finite.check(Schema5.isGreaterThanOrEqualTo(86400))
+}));
+var hasPrintWidth = Schema5.is(Schema5.Struct({ printWidth: Schema5.Literal(80) }));
+function inspectBunfig(input) {
+  const findings = [];
+  const report = (code, message) => {
+    findings.push({ code, severity: "error", message, file: "bunfig.toml" });
   };
-  let currentSection = "";
-  for (const rawLine of input.split(/\r?\n/u)) {
-    const trimmed = rawLine.trim();
-    if (trimmed.length === 0 || trimmed.startsWith("#")) {
-      continue;
-    }
-    const sectionMatch = /^\[([A-Za-z0-9_.-]+)\](?:\s*#.*)?$/u.exec(trimmed);
-    if (sectionMatch !== null) {
-      const sectionName = sectionMatch[1];
-      if (sectionName !== undefined) {
-        currentSection = sectionName;
-        sections[currentSection] ??= {};
-      }
-      continue;
-    }
-    const eqIndex = trimmed.indexOf("=");
-    if (eqIndex <= 0) {
-      continue;
-    }
-    const key = trimmed.slice(0, eqIndex).trim().replace(/^["']|["']$/gu, "");
-    const rawValue = trimmed.slice(eqIndex + 1).trim();
-    const parsed = parseTomlValue(rawValue);
-    if (key.length > 0 && parsed !== undefined) {
-      const target = sections[currentSection] ??= {};
-      target[key] = parsed;
-    }
+  const parsed = Result5.try(() => parse(input));
+  if (Result5.isFailure(parsed)) {
+    const error = parsed.failure;
+    const location = error instanceof TomlError ? ` at line ${error.line}, column ${error.column}` : "";
+    report("bunfig-invalid", `Invalid TOML${location}.`);
+    return findings;
   }
-  return sections;
+  const { run, install, fmt } = parsed.success;
+  if (!runsWithBun(run)) {
+    report("bunfig-run-bun", "bunfig.toml must set `bun = true` under `[run]`.");
+  }
+  if (!hasMinimumReleaseAge(install)) {
+    report("bunfig-minimum-release-age", "bunfig.toml must set `minimumReleaseAge = 86400` (or higher) under `[install]`.");
+  }
+  if (!hasPrintWidth(fmt)) {
+    report("bunfig-fmt-print-width", "bunfig.toml must set `printWidth = 80` under `[fmt]` for consistent `bun fmt` output.");
+  }
+  return findings;
 }
 
 // src/doctor.ts
@@ -1895,7 +1839,7 @@ var readJsoncFile = Effect5.fn("readJsoncFile")(function* (filePath) {
   const fsSvc = yield* DoctorFileSystem;
   const text = yield* fsSvc.readText(filePath);
   const parsed = parseJsonc(text);
-  if (Result5.isFailure(parsed)) {
+  if (Result6.isFailure(parsed)) {
     return yield* new DoctorFsError({
       path: filePath,
       message: `Invalid JSON/JSONC: ${parsed.failure}`
@@ -2476,8 +2420,8 @@ var inspectRepository = Effect5.fn("inspectRepository")(function* (rawDir, optio
       warnCount: 0
     };
   }
-  const rootPkgResult = yield* readPackageJson(pkgPath).pipe(Effect5.map((value) => Result5.succeed(value)), Effect5.catchTag("DoctorFsError", (error) => Effect5.succeed(Result5.fail(error.message))));
-  if (Result5.isFailure(rootPkgResult)) {
+  const rootPkgResult = yield* readPackageJson(pkgPath).pipe(Effect5.map((value) => Result6.succeed(value)), Effect5.catchTag("DoctorFsError", (error) => Effect5.succeed(Result6.fail(error.message))));
+  if (Result6.isFailure(rootPkgResult)) {
     pushFinding("package-json-invalid", "error", rootPkgResult.failure, "package.json");
     return {
       path: repoDir,
@@ -2559,20 +2503,7 @@ var inspectRepository = Effect5.fn("inspectRepository")(function* (rawDir, optio
       pushFinding("bunfig-missing", "error", "Bun project is missing bunfig.toml with [run] bun = true, [install] minimumReleaseAge = 86400, and [fmt] printWidth = 80.", "bunfig.toml");
     } else {
       const bunfigText = yield* fsSvc.readText(bunfigPath).pipe(Effect5.orElseSucceed(() => ""));
-      const parsedToml = parseSimpleToml(bunfigText);
-      const runSection = parsedToml.run;
-      const installSection = parsedToml.install;
-      const fmtSection = parsedToml.fmt;
-      if (runSection?.bun !== true) {
-        pushFinding("bunfig-run-bun", "error", "bunfig.toml must set `bun = true` under `[run]`.", "bunfig.toml");
-      }
-      const releaseAge = installSection?.minimumReleaseAge;
-      if (!Predicate4.isNumber(releaseAge) || releaseAge < 86400) {
-        pushFinding("bunfig-minimum-release-age", "error", "bunfig.toml must set `minimumReleaseAge = 86400` (or higher) under `[install]`.", "bunfig.toml");
-      }
-      if (fmtSection?.printWidth !== 80) {
-        pushFinding("bunfig-fmt-print-width", "error", "bunfig.toml must set `printWidth = 80` under `[fmt]` for consistent `bun fmt` output.", "bunfig.toml");
-      }
+      findings.push(...inspectBunfig(bunfigText));
     }
   }
   const pkgImportScans = new Map;
@@ -2615,8 +2546,8 @@ var inspectRepository = Effect5.fn("inspectRepository")(function* (rawDir, optio
   }
   const tsconfigPath = path4.join(repoDir, "tsconfig.json");
   if (yield* fsSvc.exists(tsconfigPath)) {
-    const resolvedResult = yield* resolveTsconfig(tsconfigPath).pipe(Effect5.map((value) => Result5.succeed(value)), Effect5.catchTag("DoctorFsError", (error) => Effect5.succeed(Result5.fail(error.message))));
-    if (Result5.isFailure(resolvedResult)) {
+    const resolvedResult = yield* resolveTsconfig(tsconfigPath).pipe(Effect5.map((value) => Result6.succeed(value)), Effect5.catchTag("DoctorFsError", (error) => Effect5.succeed(Result6.fail(error.message))));
+    if (Result6.isFailure(resolvedResult)) {
       pushFinding("tsconfig-invalid", "error", resolvedResult.failure, "tsconfig.json");
     } else {
       const { compilerOptions, unresolvedExtends } = resolvedResult.success;
@@ -2657,8 +2588,8 @@ var inspectRepository = Effect5.fn("inspectRepository")(function* (rawDir, optio
   }
   const oxlintPath = path4.join(repoDir, ".oxlintrc.json");
   if (yield* fsSvc.exists(oxlintPath)) {
-    const oxlintResult = yield* readJsoncFile(oxlintPath).pipe(Effect5.map((value) => Result5.succeed(value)), Effect5.catchTag("DoctorFsError", (error) => Effect5.succeed(Result5.fail(error.message))));
-    if (Result5.isFailure(oxlintResult)) {
+    const oxlintResult = yield* readJsoncFile(oxlintPath).pipe(Effect5.map((value) => Result6.succeed(value)), Effect5.catchTag("DoctorFsError", (error) => Effect5.succeed(Result6.fail(error.message))));
+    if (Result6.isFailure(oxlintResult)) {
       pushFinding("oxlint-config-invalid", "error", oxlintResult.failure, ".oxlintrc.json");
     } else if (isRecord4(oxlintResult.success)) {
       const cfg = oxlintResult.success;
@@ -2746,9 +2677,9 @@ var inspectRepository = Effect5.fn("inspectRepository")(function* (rawDir, optio
     if (vscodeSettingsPath === undefined) {
       pushFinding("vscode-ts7-settings-missing", "warn", 'Missing `.vscode/settings.json` configuring TypeScript 7 (`"js/ts.experimental.useTsgo": true` and `"js/ts.tsdk.path": "./node_modules/typescript/bin"`). Copy from `effect-config/vscode/settings.json`.', ".vscode/settings.json");
     } else {
-      const vscodeResult = yield* readJsoncFile(vscodeSettingsPath).pipe(Effect5.map((value) => Result5.succeed(value)), Effect5.catchTag("DoctorFsError", (error) => Effect5.succeed(Result5.fail(error.message))));
-      if (Result5.isFailure(vscodeResult) || !isRecord4(vscodeResult.success)) {
-        pushFinding("vscode-ts7-settings-invalid", "warn", Result5.isFailure(vscodeResult) ? vscodeResult.failure : ".vscode/settings.json root must be a JSON object.", ".vscode/settings.json");
+      const vscodeResult = yield* readJsoncFile(vscodeSettingsPath).pipe(Effect5.map((value) => Result6.succeed(value)), Effect5.catchTag("DoctorFsError", (error) => Effect5.succeed(Result6.fail(error.message))));
+      if (Result6.isFailure(vscodeResult) || !isRecord4(vscodeResult.success)) {
+        pushFinding("vscode-ts7-settings-invalid", "warn", Result6.isFailure(vscodeResult) ? vscodeResult.failure : ".vscode/settings.json root must be a JSON object.", ".vscode/settings.json");
       } else {
         const settings = vscodeResult.success;
         const missingKeys = [];
@@ -2944,8 +2875,8 @@ ${allScriptsText}`);
       if (repoRef === undefined) {
         pushFinding("github-repository-url-missing", "warn", "Cannot audit GitHub rulesets because neither package.json `repository.url` nor `.git/config` origin URL could be parsed.", "package.json");
       } else {
-        const ghResult = yield* githubSvcOption.value.inspectDefaultBranchProtection(repoRef).pipe(Effect5.map((state) => Result5.succeed(state)), Effect5.catchTag("DoctorGitHubError", (err) => Effect5.succeed(Result5.fail(err.message))));
-        if (Result5.isFailure(ghResult)) {
+        const ghResult = yield* githubSvcOption.value.inspectDefaultBranchProtection(repoRef).pipe(Effect5.map((state) => Result6.succeed(state)), Effect5.catchTag("DoctorGitHubError", (err) => Effect5.succeed(Result6.fail(err.message))));
+        if (Result6.isFailure(ghResult)) {
           pushFinding("github-audit-failed", "warn", `GitHub ruleset check failed for ${repoRef.owner}/${repoRef.repo}: ${ghResult.failure}`);
         } else {
           const state = ghResult.success;
@@ -3052,10 +2983,10 @@ var inspectRepositories = Effect5.fn("inspectRepositories")(function* (dirs, opt
 
 // src/github.ts
 import { spawn as spawn2 } from "node:child_process";
-import { Context as Context3, Effect as Effect6, Layer as Layer3, Predicate as Predicate5, Result as Result6, Schema as Schema5 } from "effect";
-class DoctorGitHubError2 extends Schema5.TaggedError()("DoctorGitHubError", {
-  repo: Schema5.String,
-  message: Schema5.String
+import { Context as Context3, Effect as Effect6, Layer as Layer3, Predicate as Predicate5, Result as Result7, Schema as Schema6 } from "effect";
+class DoctorGitHubError2 extends Schema6.TaggedError()("DoctorGitHubError", {
+  repo: Schema6.String,
+  message: Schema6.String
 }) {
 }
 
@@ -3098,14 +3029,14 @@ var runGhApi2 = Effect6.fn("runGhApi")(function* (host, endpoint) {
 });
 function parseJsonObject2(text) {
   const parsed = parseJsonc(text);
-  if (Result6.isFailure(parsed) || !isRecord5(parsed.success)) {
+  if (Result7.isFailure(parsed) || !isRecord5(parsed.success)) {
     return;
   }
   return parsed.success;
 }
 function parseJsonArray2(text) {
   const parsed = parseJsonc(text);
-  if (Result6.isFailure(parsed) || !Array.isArray(parsed.success)) {
+  if (Result7.isFailure(parsed) || !Array.isArray(parsed.success)) {
     return;
   }
   const items = [];

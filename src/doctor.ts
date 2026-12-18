@@ -15,7 +15,7 @@ import {
   parseGitHubRepositoryUrl,
 } from "./github.ts";
 import { parseJsonc } from "./jsonc.ts";
-import { parseSimpleToml } from "./toml.ts";
+import { inspectBunfig } from "./toml.ts";
 
 export { DoctorFileSystem, DoctorFsError, formatReport };
 export type { DirEntry, DoctorReport, Finding, RepoSummary, Severity };
@@ -1163,35 +1163,7 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
       const bunfigText = yield* fsSvc
         .readText(bunfigPath)
         .pipe(Effect.orElseSucceed(() => ""));
-      const parsedToml = parseSimpleToml(bunfigText);
-      const runSection = parsedToml.run;
-      const installSection = parsedToml.install;
-      const fmtSection = parsedToml.fmt;
-      if (runSection?.bun !== true) {
-        pushFinding(
-          "bunfig-run-bun",
-          "error",
-          "bunfig.toml must set `bun = true` under `[run]`.",
-          "bunfig.toml",
-        );
-      }
-      const releaseAge = installSection?.minimumReleaseAge;
-      if (!Predicate.isNumber(releaseAge) || releaseAge < 86400) {
-        pushFinding(
-          "bunfig-minimum-release-age",
-          "error",
-          "bunfig.toml must set `minimumReleaseAge = 86400` (or higher) under `[install]`.",
-          "bunfig.toml",
-        );
-      }
-      if (fmtSection?.printWidth !== 80) {
-        pushFinding(
-          "bunfig-fmt-print-width",
-          "error",
-          "bunfig.toml must set `printWidth = 80` under `[fmt]` for consistent `bun fmt` output.",
-          "bunfig.toml",
-        );
-      }
+      findings.push(...inspectBunfig(bunfigText));
     }
   }
 
