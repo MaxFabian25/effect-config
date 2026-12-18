@@ -59,7 +59,8 @@
     "src",
     "AGENTS.md",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "THIRD_PARTY_LICENSES.md"
   ],
   "scripts": {
     "prepare": "effect-tsgo patch --typescript --oxlint",
