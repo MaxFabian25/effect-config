@@ -1,107 +1,54 @@
-export type TomlValue = string | number | boolean;
+import { Result, Schema } from "effect";
+import { parse, TomlError } from "smol-toml";
+import type { Finding } from "./fs.ts";
 
-export type TomlDocument = Readonly<
-  Record<string, Readonly<Record<string, TomlValue>>>
->;
+const runsWithBun = Schema.is(Schema.Struct({ bun: Schema.Literal(true) }));
+const hasMinimumReleaseAge = Schema.is(
+  Schema.Struct({
+    minimumReleaseAge: Schema.Finite.check(
+      Schema.isGreaterThanOrEqualTo(86400),
+    ),
+  }),
+);
+const hasPrintWidth = Schema.is(
+  Schema.Struct({ printWidth: Schema.Literal(80) }),
+);
 
-function stripInlineComment(raw: string): string {
-  let inDouble = false;
-  let inSingle = false;
-  let escaping = false;
-
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i];
-    if (inDouble) {
-      if (escaping) {
-        escaping = false;
-      } else if (ch === "\\") {
-        escaping = true;
-      } else if (ch === '"') {
-        inDouble = false;
-      }
-      continue;
-    }
-    if (inSingle) {
-      if (ch === "'") {
-        inSingle = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      continue;
-    }
-    if (ch === "#") {
-      return raw.slice(0, i).trim();
-    }
-  }
-
-  return raw.trim();
-}
-
-function parseTomlValue(raw: string): TomlValue | undefined {
-  const value = stripInlineComment(raw);
-  if (value === "true") return true;
-  if (value === "false") return false;
-  if (
-    (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
-    (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
-  ) {
-    return value.slice(1, -1);
-  }
-  const normalizedNumber = value.replaceAll("_", "");
-  if (/^-?\d+(?:\.\d+)?$/u.test(normalizedNumber)) {
-    const parsed = Number(normalizedNumber);
-    if (Number.isFinite(parsed)) {
-      return parsed;
-    }
-  }
-  return undefined;
-}
-
-/** Parse flat and `[section]` key/value entries from `bunfig.toml`. */
-export function parseSimpleToml(input: string): TomlDocument {
-  const sections: Record<string, Record<string, TomlValue>> = {
-    "": {},
+export function inspectBunfig(input: string): ReadonlyArray<Finding> {
+  const findings: Array<Finding> = [];
+  const report = (code: string, message: string) => {
+    findings.push({ code, severity: "error", message, file: "bunfig.toml" });
   };
-  let currentSection = "";
 
-  for (const rawLine of input.split(/\r?\n/u)) {
-    const trimmed = rawLine.trim();
-    if (trimmed.length === 0 || trimmed.startsWith("#")) {
-      continue;
-    }
-
-    const sectionMatch = /^\[([A-Za-z0-9_.-]+)\](?:\s*#.*)?$/u.exec(trimmed);
-    if (sectionMatch !== null) {
-      const sectionName = sectionMatch[1];
-      if (sectionName !== undefined) {
-        currentSection = sectionName;
-        sections[currentSection] ??= {};
-      }
-      continue;
-    }
-
-    const eqIndex = trimmed.indexOf("=");
-    if (eqIndex <= 0) {
-      continue;
-    }
-
-    const key = trimmed
-      .slice(0, eqIndex)
-      .trim()
-      .replace(/^["']|["']$/gu, "");
-    const rawValue = trimmed.slice(eqIndex + 1).trim();
-    const parsed = parseTomlValue(rawValue);
-    if (key.length > 0 && parsed !== undefined) {
-      const target = (sections[currentSection] ??= {});
-      target[key] = parsed;
-    }
+  const parsed = Result.try(() => parse(input));
+  if (Result.isFailure(parsed)) {
+    const error = parsed.failure;
+    const location =
+      error instanceof TomlError
+        ? ` at line ${error.line}, column ${error.column}`
+        : "";
+    report("bunfig-invalid", `Invalid TOML${location}.`);
+    return findings;
   }
 
-  return sections;
+  const { run, install, fmt } = parsed.success;
+  if (!runsWithBun(run)) {
+    report(
+      "bunfig-run-bun",
+      "bunfig.toml must set `bun = true` under `[run]`.",
+    );
+  }
+  if (!hasMinimumReleaseAge(install)) {
+    report(
+      "bunfig-minimum-release-age",
+      "bunfig.toml must set `minimumReleaseAge = 86400` (or higher) under `[install]`.",
+    );
+  }
+  if (!hasPrintWidth(fmt)) {
+    report(
+      "bunfig-fmt-print-width",
+      "bunfig.toml must set `printWidth = 80` under `[fmt]` for consistent `bun fmt` output.",
+    );
+  }
+  return findings;
 }

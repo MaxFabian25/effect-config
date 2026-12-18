@@ -389,10 +389,77 @@ describe("effect-doctor", () => {
     );
   });
 
-  test("detects missing or incomplete bunfig.toml in Bun repos", () => {
+  const withAge = (age: string, extra = "") => `[run]
+bun = true
+[fmt]
+printWidth = 80
+[install]
+minimumReleaseAge = ${age}
+${extra}
+`;
+  const ageError = ["bunfig-minimum-release-age"];
+  test.each<[string, string, string[]]>([
+    [
+      "rejects 60 seconds despite a one-day multiline example",
+      withAge("60", 'example = """\nminimumReleaseAge = 86400\n"""'),
+      ageError,
+    ],
+    [
+      "accepts one day despite a 60-second multiline example",
+      withAge("86400", 'example = """\nminimumReleaseAge = 60\n"""'),
+      [],
+    ],
+    [
+      "accepts a leading plus and other keys",
+      withAge("+86400", "exact = true"),
+      [],
+    ],
+    ["rejects just under one day", withAge("86399"), ageError],
+    ["accepts more than one day", withAge("86401"), []],
+    ["rejects a quoted number", withAge('"86400"'), ageError],
+    ["rejects infinity", withAge("inf"), ageError],
+  ])("bunfig.toml %s", (_name, toml, expected) => {
     const files = makeCleanRepoFiles("/repo");
-    files["/repo/bunfig.toml"] =
-      "[run]\nbun = false\n[install]\nminimumReleaseAge = 60\n";
+    files["/repo/bunfig.toml"] = toml;
+
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const { findings, errorCount } = yield* inspectRepository("/repo");
+        expect(findings.map(({ code }) => code)).toEqual(expected);
+        expect(errorCount).toBe(expected.length);
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
+    );
+  });
+
+  test("locates invalid TOML without printing configuration values", () => {
+    const files = makeCleanRepoFiles("/repo");
+    files["/repo/bunfig.toml"] = withAge(
+      "86400",
+      'registry = "example-unclosed',
+    );
+
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const { findings } = yield* inspectRepository("/repo");
+        expect(findings).toHaveLength(1);
+        expect(findings[0]).toMatchObject({
+          code: "bunfig-invalid",
+          severity: "error",
+          file: "bunfig.toml",
+        });
+        expect(findings[0]?.message).toContain("line 7");
+        expect(findings[0]?.message).not.toContain("example-unclosed");
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
+    );
+  });
+
+  test.each([
+    "[run]\nbun = false\n[install]\nminimumReleaseAge = 60\n",
+    '[run]\nbun = "true"\n[fmt]\nprintWidth = "80"\n',
+    "",
+  ])("reports each wrong or absent bunfig.toml setting (%#)", (toml) => {
+    const files = makeCleanRepoFiles("/repo");
+    files["/repo/bunfig.toml"] = toml;
 
     return Effect.runPromise(
       Effect.gen(function* () {
