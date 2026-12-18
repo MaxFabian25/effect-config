@@ -77,6 +77,8 @@ effect-tsgo tsc --noEmit
 effect-tsgo oxlint --type-aware
 ```
 
+List `node_modules/` in `.gitignore` before you lint. Without it, Oxlint also reads your dependencies, and a run on a small project can take minutes instead of a second.
+
 ## Formatting with `bun fmt`
 
 Use Bun's built-in `bun fmt` instead of Prettier or `oxfmt` (zero formatter `devDependencies`). Configure `[fmt]` in `bunfig.toml`:
