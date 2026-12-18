@@ -3210,8 +3210,8 @@ function parseCliArgs(argv) {
 }
 var USAGE = [
   "Usage:",
-  "  effect-doctor [options] [dir...]",
-  "  effect-doctor docs [options] [dir...]",
+  "  effect-config [options] [dir...]",
+  "  effect-config docs [options] [dir...]",
   "",
   "Inspect one or more repositories for TypeScript/Effect 4 config drift or Markdown doc hygiene.",
   "",

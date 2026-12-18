@@ -120,6 +120,44 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
     expect(unused.output).toContain("require-try-promise-abort-signal");
   });
 
+  test("require-try-promise-abort-signal accepts every way of piping into Effect.uninterruptible", async () => {
+    const piped = await runOxlintFixture({
+      "src/clean.ts": [
+        'import { Effect, pipe } from "effect";',
+        "declare const save: () => Promise<void>;",
+        "export const method = Effect.tryPromise(() => save()).pipe(Effect.uninterruptible);",
+        "export const later = Effect.tryPromise(() => save()).pipe(Effect.asVoid, Effect.uninterruptible);",
+        "export const chained = Effect.tryPromise(() => save()).pipe(Effect.asVoid).pipe(Effect.uninterruptible);",
+        "export const called = pipe(Effect.tryPromise(() => save()), Effect.uninterruptible);",
+        "export const inside = Effect.gen(function* () {",
+        "  yield* Effect.tryPromise(() => save());",
+        "}).pipe(Effect.uninterruptible);",
+        "",
+      ].join("\n"),
+    });
+    expect(piped.output).not.toContain("require-try-promise-abort-signal");
+    expect(piped.exitCode).toBe(0);
+  });
+
+  test("require-try-promise-abort-signal still reports work piped into anything else", async () => {
+    const res = await runOxlintFixture({
+      "src/bad.ts": [
+        'import { Effect, pipe } from "effect";',
+        "declare const save: () => Promise<void>;",
+        "declare const other: { readonly pipe: (...steps: ReadonlyArray<unknown>) => void };",
+        "export const timed = Effect.tryPromise(() => save()).pipe(Effect.timeout(1000));",
+        "export const called = pipe(Effect.tryPromise(() => save()), Effect.interruptible);",
+        "export const argument = other.pipe(Effect.tryPromise(() => save()), Effect.uninterruptible);",
+        "",
+      ].join("\n"),
+    });
+    expect(res.exitCode).toBe(1);
+    expect(
+      res.output.split("anti-slop(require-try-promise-abort-signal)").length -
+        1,
+    ).toBe(3);
+  });
+
   test("require-excess-property-error catches Schema.decode* calls omitting onExcessProperty", async () => {
     const res = await runOxlintFixture({
       "src/bad.ts": [

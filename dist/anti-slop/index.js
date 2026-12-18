@@ -709,12 +709,23 @@ function isEffectMemberCall(node, methodName) {
   const callee = node.callee;
   return callee.type === "MemberExpression" && !callee.computed && callee.object.type === "Identifier" && callee.object.name === "Effect" && callee.property.type === "Identifier" && callee.property.name === methodName;
 }
+function isUninterruptibleReference(node) {
+  return node.type === "MemberExpression" && !node.computed && node.object.type === "Identifier" && node.object.name === "Effect" && node.property.type === "Identifier" && node.property.name === "uninterruptible";
+}
+function pipesIntoUninterruptible(call, piped) {
+  const { callee } = call;
+  const isPipeMethod = callee === piped && callee.type === "MemberExpression" && !callee.computed && callee.property.type === "Identifier" && callee.property.name === "pipe";
+  const isPipeFunction = callee.type === "Identifier" && callee.name === "pipe" && call.arguments[0] === piped;
+  return (isPipeMethod || isPipeFunction) && call.arguments.some(isUninterruptibleReference);
+}
 function isInsideUninterruptible(node) {
+  let child = node;
   let current = node.parent;
   while (current !== null && current !== undefined) {
-    if (current.type === "CallExpression" && isEffectMemberCall(current, "uninterruptible")) {
+    if (current.type === "CallExpression" && (isEffectMemberCall(current, "uninterruptible") || pipesIntoUninterruptible(current, child))) {
       return true;
     }
+    child = current;
     current = current.parent;
   }
   return false;
