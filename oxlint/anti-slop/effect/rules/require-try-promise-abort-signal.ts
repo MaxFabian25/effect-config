@@ -6,6 +6,10 @@ type FnNode = ESTree.ArrowFunctionExpression | ESTree.Function;
 
 /** Steps that can still interrupt the work before them inside Effect.uninterruptible, which aborts its signal. */
 const INTERRUPTING: ReadonlySet<string> = new Set([
+  "forkChild",
+  "forkDetach",
+  "forkIn",
+  "forkScoped",
   "interruptible",
   "race",
   "raceAll",

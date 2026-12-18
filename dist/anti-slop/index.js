@@ -706,6 +706,10 @@ var requireExcessPropertyErrorRule = defineRule({
 
 // oxlint/anti-slop/effect/rules/require-try-promise-abort-signal.ts
 var INTERRUPTING = new Set([
+  "forkChild",
+  "forkDetach",
+  "forkIn",
+  "forkScoped",
   "interruptible",
   "race",
   "raceAll",

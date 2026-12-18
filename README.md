@@ -14,13 +14,13 @@ To try a commit that isn't on npm yet, pin its SHA:
 bun add -D "github:MaxFabian25/effect-config#<sha>"
 ```
 
-Pair with exact-pinned toolchain packages in `devDependencies`:
+Pair with exact-pinned toolchain packages in `devDependencies`. These versions work together, and a newer one can refuse to run with the others:
 
-- `@effect/tsgo`
-- `oxlint`
-- `oxlint-tsgolint`
-- `@oxlint/plugins` (matching `oxlint`)
-- `typescript`
+- `@effect/tsgo` 0.77.1
+- `oxlint` 1.97.0
+- `oxlint-tsgolint` 7.0.2009
+- `@oxlint/plugins` 1.97.0 (the same version as `oxlint`)
+- `typescript` 7.0.2
 
 ## TypeScript presets and TS 7 editor setup
 
@@ -65,7 +65,7 @@ Oxlint resolves `extends` entries relative to each config file (not via Node pac
 
 The four boundary-enforcement `anti-slop` rules prevent recurring agent mistakes mechanically:
 
-- `anti-slop/require-try-promise-abort-signal`: requires `Effect.tryPromise` callbacks to accept and forward the `AbortSignal`, unless the work is wrapped in or piped into `Effect.uninterruptible`. A timeout, a race or `Effect.interruptible` between the two can still interrupt the work, so the rule reports that. When the API you call takes no signal, disable the rule on that line and say so.
+- `anti-slop/require-try-promise-abort-signal`: requires `Effect.tryPromise` callbacks to accept and forward the `AbortSignal`, unless the work is wrapped in or piped into `Effect.uninterruptible`. A timeout, a race, a fork or `Effect.interruptible` between the two can still interrupt the work, so the rule reports that. Disable the rule on a line, and say why, when the API you call takes no signal or the work is uninterruptible in another way, as in the acquire step of `Effect.acquireRelease`.
 - `anti-slop/require-excess-property-error`: requires `Schema.decode*` calls to pass `{ onExcessProperty: "error" }`.
 - `anti-slop/no-cloud-sdk-in-src`: blocks cloud-vendor and infrastructure SDK imports inside `src/` so application code stays cloud-free.
 - `anti-slop/require-disable-comment-reason`: requires `-- <reason>` on every `oxlint-disable` or `eslint-disable` directive.
