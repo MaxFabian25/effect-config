@@ -125,19 +125,19 @@ export default defineConfig(
 ```json
 {
   "scripts": {
-    "test": "bun --no-env-file --bun vp test run",
-    "test:affected": "bun --no-env-file --bun vp run --no-bail affected-tests"
+    "test": "bun --bun vp test run",
+    "test:affected": "bun --bun vp run --no-bail affected-tests"
   },
   "overrides": {
-    "@oxlint/plugins": "1.97.0",
-    "oxlint": "1.97.0",
+    "@oxlint/plugins": "$@oxlint/plugins",
+    "oxlint": "$oxlint",
     "vite": "npm:@voidzero-dev/vite-plus-core@8.4.4001",
     "vitest": "5.1.2"
   }
 }
 ```
 
-The overrides keep the Oxlint version that `@effect/tsgo` accepts, and one copy of Vite and Vitest. Set `flavor = "prettier"` under `[fmt]` in `bunfig.toml` as well, because `bun fmt` switches to another style when it finds `vite-plus`. It then skips TOML files.
+The overrides keep one copy of Oxlint, Vite and Vitest. `$oxlint` takes the version in your own `devDependencies`, which has to be one that `@effect/tsgo` accepts. Copy the versions of `vite` and `vitest` from the `package.json` of the `vite-plus` that you install. Set `flavor = "prettier"` under `[fmt]` in `bunfig.toml` as well, because `bun fmt` switches to another style when it finds `vite-plus`. It then skips TOML files. Vitest starts processes of its own, which read `.env` even with `bun --no-env-file`. Set `env = false` in `bunfig.toml` to keep it out of the tests.
 
 A saved result counts only for the same processor and Bun version, as long as `vp` itself runs under Bun as above. A failure is never saved. These changes also rerun tests:
 
