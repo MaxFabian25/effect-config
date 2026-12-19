@@ -183,12 +183,28 @@ describe.each(WORKFLOWS)("%s", (workflow, job) => {
       }
     });
 
-    test("gets no second try when the pull request's files are unknown", () => {
+    test.each([
+      [
+        "the commit has one parent, the branch's previous commit",
+        (box: Sandbox) => {
+          box.write({ a: "x" });
+          box.commit();
+        },
+      ],
+      [
+        "the checkout lacks the target branch's files",
+        (box: Sandbox) => {
+          box.pullRequest({ a: "x" });
+          const tree = box.git("rev-parse", "HEAD^1^{tree}");
+          fs.rmSync(
+            `${box.root}/.git/objects/${tree.slice(0, 2)}/${tree.slice(2)}`,
+          );
+        },
+      ],
+    ])("gets no second try when %s", (_, change) => {
       using box = new Sandbox({ a: "" });
       box.commit();
-      box.write({ a: "x" });
-      // Its only parent is the branch's previous commit.
-      box.commit();
+      change(box);
       const env = { GITHUB_EVENT_NAME: "pull_request" };
       const ran = runTests(box, failing(1), env);
       expect(ran).toMatchObject({ exitCode: 3, tries: 1 });
