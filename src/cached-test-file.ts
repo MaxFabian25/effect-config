@@ -10,12 +10,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve, sep } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { createVitest } from "vite-plus/test/node";
-import { CACHED_TEST, GIT_STATE } from "./cached-tests.ts";
+import { CACHED_TEST, GIT_STATE, git } from "./cached-tests.ts";
 
 const file = process.argv[2] ?? "";
-const root = realpathSync(process.cwd());
+const checkout = git(".", "rev-parse", "--show-toplevel").trimEnd();
 const scratch = mkdtempSync(join(realpathSync(tmpdir()), "cached-test-"));
 const trace = join(scratch, "trace");
 const bin = join(scratch, "bin");
@@ -29,11 +29,11 @@ delete process.env.FORCE_COLOR;
 // A test that gives Git an environment of its own drops the variable above. Such a test still finds this `git` first.
 // oxlint-disable-next-line effecttsgo/process-env -- the tests read this process's own environment
 const searchPath = (process.env.PATH ?? "").split(delimiter);
-const git = searchPath.map((dir) => join(dir, "git")).find(existsSync);
-if (git !== undefined) {
+const program = searchPath.map((dir) => join(dir, "git")).find(existsSync);
+if (program !== undefined) {
   writeFileSync(
     join(bin, "git"),
-    `#!/bin/sh\nGIT_TRACE2_EVENT="\${GIT_TRACE2_EVENT:-${trace}}" exec '${git}' "$@"\n`,
+    `#!/bin/sh\nGIT_TRACE2_EVENT="\${GIT_TRACE2_EVENT:-${trace}}" exec '${program}' "$@"\n`,
     { mode: 0o755 },
   );
   process.env.PATH = [bin, ...searchPath].join(delimiter);
@@ -51,17 +51,15 @@ const { testModules, unhandledErrors } = await vitest.runTestSpecifications([
 ]);
 await vitest.close();
 
-// Git names the checkout that each command worked in. A test that asked about this one depends on its Git state, so
-// reading that file makes it an input of the test.
-const worktrees = readdirSync(trace).flatMap((name) =>
-  [
-    ...readFileSync(join(trace, name), "utf8").matchAll(
-      /"event":"def_repo".*"worktree":("(?:[^"\\]|\\.)*")/gu,
-    ),
-  ].map((match) => String(JSON.parse(match[1] ?? '""'))),
+// Git's trace names the checkout that each command worked in, or cloned. A test that asked about this one depends on its
+// Git state, so reading that file makes it an input of the test.
+const asked = readdirSync(trace).some((name) =>
+  readFileSync(join(trace, name), "utf8").includes(
+    JSON.stringify(checkout).slice(1, -1),
+  ),
 );
 rmSync(scratch, { recursive: true, force: true });
-if (worktrees.some((path) => `${root}${sep}`.startsWith(`${path}${sep}`))) {
+if (asked) {
   readFileSync(GIT_STATE);
 }
 

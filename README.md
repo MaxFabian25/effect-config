@@ -101,7 +101,9 @@ Add `ignorePatterns = [...]` under `[fmt]` when a repository needs to skip gener
 
 ## Tests with Vitest, and a run of only the affected ones
 
-`effect-config/cached-tests` wraps a Vite+ config. `vp test run` still runs every test. `vp run affected-tests` runs only the test files that read something that changed, and replays the saved result of the others. Vite+ records what each test file reads, including what its child processes read, so you maintain no list of paths.
+`effect-config/cached-tests` wraps a Vite+ config. `vp test run` still runs every test. On Linux, `vp run affected-tests` runs only the test files that read something that changed, and replays the saved result of the others. Vite+ records what each test file reads, including what its child processes read, so you maintain no list of paths.
+
+Use it for a slow suite. Each test file gets a process of its own, so a small suite finishes sooner with `vp test run`.
 
 ```bash
 bun add -D --exact vite-plus @effect/vitest
@@ -115,7 +117,7 @@ import { cachedTests } from "effect-config/cached-tests";
 export default defineConfig(
   cachedTests(
     { test: { include: ["tests/**/*.test.ts"], testTimeout: 30_000 } },
-    { alwaysRun: ["tests/network.test.ts"] },
+    { folder: import.meta.dirname, alwaysRun: ["tests/network.test.ts"] },
   ),
 );
 ```
@@ -137,13 +139,24 @@ export default defineConfig(
 
 The overrides keep the Oxlint version that `@effect/tsgo` accepts, and one copy of Vite and Vitest. Set `flavor = "prettier"` under `[fmt]` in `bunfig.toml` as well, because `bun fmt` switches to another style when it finds `vite-plus`.
 
-A saved result counts only for the same operating system, processor and Bun version. A failure is never saved. These changes also rerun tests:
+A saved result counts only for the same processor and Bun version, as long as `vp` itself runs under Bun as above. A failure is never saved. These changes also rerun tests:
 
-- A commit, a new branch or a staged file reruns the tests that ask Git about the project.
+- A commit, a new branch or a staged file reruns the tests that run `git` on the checkout.
 - A file that becomes executable, or stops being so, reruns everything.
 - A new file in the root folder can rerun tests that don't need it.
 
-Vite+ can't see files outside the project, answers from the network or the clock. List test files that depend on those in `alwaysRun`, and run the full suite from an empty cache on `main`. A cached test also gets only a small part of your environment, so one that needs a variable such as `DATABASE_URL` belongs in that list too.
+`affected-tests` runs the whole suite, and saves nothing, in three cases:
+
+- On macOS and Windows. On macOS, Vite+ can't record what Apple's own programs read, such as `/usr/bin/git`.
+- Outside Git, or before the first commit.
+- When the config sets `root`, `test.dir`, `test.root`, `test.projects`, `test.includeSource` or `test.typecheck`, because only Vitest can then name every test.
+
+A saved pass can be out of date when a test depends on something that Vite+ doesn't record. Run the full suite on `main` without the cache, and list these test files in `alwaysRun`:
+
+- Tests that read files outside the project, which is the workspace root in a monorepo, or that use the network or the clock.
+- Tests that need an environment variable such as `DATABASE_URL`. A cached test gets only a small part of your environment.
+- Tests that reach Git in another way than by running `git` from `PATH`. Examples are `/usr/bin/git` with an environment of its own, a file inside `.git`, and Git's own settings.
+- Tests that write a file which they also read. Vite+ then misses that the file was deleted.
 
 ## Reusable CI workflow
 

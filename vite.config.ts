@@ -10,7 +10,10 @@ export default defineConfig(
         hookTimeout: 30_000,
       },
     },
-    // Vite+ can't record files inside a task that it already records.
-    { alwaysRun: ["tests/cached-tests.test.ts"] },
+    {
+      folder: import.meta.dirname,
+      // Vite+ can't record files inside a task that it already records.
+      alwaysRun: ["tests/cached-tests.test.ts"],
+    },
   ),
 );
