@@ -18,14 +18,15 @@ interface Run {
   readonly number: number;
   readonly event: string;
   verdict: Verdict;
-  /** A dropped run was cancelled before any of its jobs started. */
-  state: "testing" | "reporting" | "done" | "dropped";
+  /** A waiting or dropped run has no jobs. A dropped one never gets any. */
+  state: "waiting" | "testing" | "reporting" | "done" | "dropped";
 }
 
 /** What GitHub says about a run. While it works, it has no conclusion. */
 const CONCLUSION: Readonly<
   Record<Run["state"], (verdict: Verdict) => Verdict | null>
 > = {
+  waiting: () => null,
   testing: () => null,
   reporting: () => null,
   done: (verdict) => verdict,
@@ -97,12 +98,12 @@ class GitHub {
     );
   }
 
-  addRun(event = "push"): Run {
+  addRun(event = "push", state: Run["state"] = "testing"): Run {
     const run: Run = {
       number: this.runs.length + 1,
       event,
       verdict: "success",
-      state: "testing",
+      state,
     };
     this.runs.push(run);
     return run;
@@ -157,9 +158,11 @@ class GitHub {
                 .reverse(),
             })),
           listJobsForWorkflowRun: ({ run_id }: { run_id: number }) =>
-            call(() => ({
-              total_count: this.runs[run_id - 1]?.state === "dropped" ? 0 : 2,
-            })),
+            call(() => {
+              const state = this.runs[run_id - 1]?.state;
+              const jobless = state === "waiting" || state === "dropped";
+              return { total_count: jobless ? 0 : 2 };
+            }),
         },
         issues: {
           listForRepo: () =>
@@ -283,7 +286,6 @@ async function simulate(
   const github = new GitHub(random, true);
   const total = 2 + Math.floor(random() * 4);
   let reruns = 2;
-  let drops = 1;
   let active = 0;
   let queue: Array<Run> = [];
   const jobs: Array<Promise<void>> = [];
@@ -303,15 +305,17 @@ async function simulate(
     }
   };
   for (let step = 0; step < 4000; step += 1) {
+    const waiting = github.runs.filter(({ state }) => state === "waiting");
     const testing = github.runs.filter(({ state }) => state === "testing");
     const done = github.runs.filter(({ state }) => state === "done");
     const moves: Array<() => void> = [];
-    if (github.runs.length < total) moves.push(() => github.addRun());
-    if (drops > 0) {
+    if (github.runs.length < total) {
+      moves.push(() => github.addRun("push", "waiting"));
+    }
+    const next = pick(waiting);
+    if (next !== undefined) {
       moves.push(() => {
-        drops -= 1;
-        // Half of the histories have a run that was dropped.
-        if (random() < 0.5) github.addRun().state = "dropped";
+        next.state = random() < 0.7 ? "testing" : "dropped";
       });
     }
     const ending = pick(testing);
@@ -432,13 +436,25 @@ describe("the issue about a failing main", () => {
     expect(github.open()).toHaveLength(1);
   });
 
-  test("a newer run that was cancelled while it waited does not silence main", async () => {
+  test.each(["waiting", "dropped"] as const)(
+    "a newer run that is %s does not silence main",
+    async (state) => {
+      const github = new GitHub();
+      const run = github.addRun();
+      run.verdict = "failure";
+      github.addRun("push", state);
+      await github.settle(github.execute("issue", run));
+      expect(github.open()).toHaveLength(1);
+    },
+  );
+
+  test("a newer run that has started reports instead", async () => {
     const github = new GitHub();
     const run = github.addRun();
     run.verdict = "failure";
-    github.addRun().state = "dropped";
+    github.addRun();
     await github.settle(github.execute("issue", run));
-    expect(github.open()).toHaveLength(1);
+    expect(github.open()).toEqual([]);
   });
 
   test("a newer run that was cancelled while it tested speaks for main", async () => {

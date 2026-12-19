@@ -108,7 +108,7 @@ Add `ignorePatterns = [...]` under `[fmt]` when a repository needs to skip gener
 
 ### Add it to a repository
 
-A Bun repository with `effect-config` in `devDependencies` needs this file, `.github/workflows/ci.yml`. Pin both workflows to one commit.
+A Bun repository with `effect-config` in `devDependencies` needs this file, `.github/workflows/ci.yml`. Pin both workflows and the dependency (`github:MaxFabian25/effect-config#<sha>`) to one commit.
 
 ```yaml
 name: CI
@@ -179,7 +179,7 @@ On `main` and on a run by hand, `test-command` always runs. It finds what a wron
 
 ### Run Rust, Swift, Python or browser checks only when their files change
 
-List them in `.effect-checks.json`. `effect-verify.yml` runs them before the tests, and `bunx --no-install --bun effect-config checks` runs the same choice on your computer.
+List them in `.effect-checks.json`. `effect-verify.yml` runs them before the tests, and `bunx --no-install effect-config checks` runs the same choice on your computer. Leave out `--bun` there, because it makes every `node` that a check starts Bun.
 
 ```json
 {
@@ -209,18 +209,19 @@ List them in `.effect-checks.json`. `effect-verify.yml` runs them before the tes
 
 ### Unreliable tests
 
-One unreliable test on `main` would hold back every deployment. So `effect-config test`, which `effect-verify.yml` uses, gives failing tests a second try:
+One unreliable test on `main` would hold back every deployment. So when a test command or a check fails, both workflows run the same command once more, unchanged. If it passes, the step passes with a warning called "Unreliable test". If it fails again, the step fails. This works for a command in any language.
 
-1. The files of the failing tests run again in a new process. A test that fails or is skipped there fails the run.
-2. When they all pass, the whole command runs once more and has to pass. The first failure can have hidden another one, for example behind `--bail`, in a `posttest` script or in a coverage limit.
-3. The log and the job summary name each test that needed this as unreliable.
+There is no second try in these cases, and the log says which one it was:
 
-This works for `bun test` and for `vitest run`, also behind `bun run` and between `&&`. Other commands get one try. So does an error that the runner reports outside the tests, such as an unhandled rejection, or a file that Bun can't load. A pull request gets no second try for a test file that it changes, because that is where an unreliable test comes in.
+- **The pull request changes a test file.** That is where an unreliable test comes in, so it has to pass the first time. The workflow goes by the usual names, such as `tests/`, `queue.test.ts`, `test_queue.py` and `QueueTests.swift`. When an older test is the one that failed, run the job again.
+- **The checkout holds new or changed files after the first try.** Some test tools write a missing snapshot and fail, and would then pass. Files that Git ignores don't count.
+
+Both tries share the step's time limit. The second one starts in the same checkout, so a test that fails only in a fresh one gets the warning on every run.
 
 ### Runners, time limits and permissions
 
-- **Runner:** the workflows use the runner that the repository variable `CI_RUNNER` names. Without it they use `ubuntu-latest`, which costs paid minutes in a private repository and nothing in a public one. The input `runs-on` overrides both. A fork's pull request never uses `CI_RUNNER`. GitHub lets a repository with another owner use these workflows, but only on GitHub's runners or on that owner's.
-- **Time limits:** time in GitHub's queue doesn't count towards a job's limit. When several runners share one computer and a runner takes a job before its turn, that wait does count. So the job gets 240 minutes (`timeout-minutes`), each step that runs tests or your setup gets 45 (`test-timeout-minutes`), and each step that only downloads gets 15. A run that never gets its turn on the runner can't open an issue when the reporting job waits for the same runner. `tested` stays where it is, and the next push to `main` tests everything again.
+- **Runner:** the workflows use the runner that the repository variable `CI_RUNNER` names. Without it they use `ubuntu-latest`, which costs paid minutes in a private repository and nothing in a public one. The input `runs-on` overrides both. A fork's pull request never uses `CI_RUNNER`. A repository with another owner can use these workflows on GitHub's runners only, so it leaves `CI_RUNNER` empty.
+- **Time limits:** time in GitHub's queue doesn't count towards a job's limit. When several runners share one computer and a runner takes a job before its turn, that wait does count. So the job gets 240 minutes (`timeout-minutes`), each step that runs tests or your setup gets 45 (`test-timeout-minutes`), which has to hold both tries, and each step that only downloads gets 15. A run that never gets its turn on the runner can't open an issue when the reporting job waits for the same runner. `tested` stays where it is, and the next push to `main` tests everything again.
 - **Permissions:** the jobs that run your code can only read. One job may write issues and another may move `tested`. Neither checks out the repository, and neither runs for a pull request.
 
 ## Check a repository

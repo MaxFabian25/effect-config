@@ -1,8 +1,8 @@
-/** What `effect-config test` and `effect-config checks` share: shell, Git and GitHub. */
-import { spawn, spawnSync } from "node:child_process";
+/** What `effect-config checks` needs from the shell, Git and GitHub Actions. */
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Effect, Option, Result, Schema } from "effect";
+import { Option, Result, Schema } from "effect";
 import { parseJsonc } from "./jsonc.ts";
 
 export class CiError extends Schema.TaggedError<
@@ -16,51 +16,16 @@ export interface Place {
   readonly env: Readonly<Record<string, string | undefined>>;
 }
 
-export interface Finished {
-  readonly exitCode: number;
-  /** What the command wrote to stderr, which this also shows. */
-  readonly stderr: string;
-}
-
-/** Runs a Bash command and shows its output. `args` become `"$@"`. */
-export const runShell = (
-  place: Place,
-  command: string,
-  args: ReadonlyArray<string> = [],
-): Effect.Effect<Finished, CiError> =>
-  Effect.callback((resume, signal) => {
-    const bin = path.join(place.cwd, "node_modules", ".bin");
-    const child = spawn(
-      "bash",
-      ["-euo", "pipefail", "-c", command, "bash", ...args],
-      {
-        cwd: place.cwd,
-        // `bun run` finds a package's commands, so a rerun without it must too.
-        env: {
-          ...place.env,
-          PATH: `${bin}${path.delimiter}${place.env["PATH"] ?? ""}`,
-        },
-        stdio: ["inherit", "inherit", "pipe"],
-        signal,
-      },
-    );
-    const chunks: Array<Buffer> = [];
-    child.stderr.on("data", (chunk: Buffer) => {
-      chunks.push(chunk);
-      process.stderr.write(chunk);
-    });
-    child.once("error", (error) => {
-      resume(Effect.fail(new CiError({ message: error.message })));
-    });
-    const finish = (code: number | null) => {
-      // A program that the command left running can hold stderr open.
-      child.stderr.destroy();
-      const stderr = Buffer.concat(chunks).toString("utf8");
-      resume(Effect.succeed({ exitCode: code ?? 1, stderr }));
-    };
-    child.once("exit", (code) => setTimeout(finish, 2_000, code).unref());
-    child.once("close", finish);
+/** Runs a Bash command, shows its output and returns its exit code. */
+export function runShell(place: Place, command: string): number {
+  const ran = spawnSync("bash", ["-euo", "pipefail", "-c", command], {
+    cwd: place.cwd,
+    env: place.env,
+    stdio: "inherit",
   });
+  // Without a status, a signal ended the command or Bash did not start.
+  return ran.status ?? 1;
+}
 
 export function git(
   place: Place,

@@ -40,6 +40,7 @@ const decode = Schema.decodeUnknownSync(
       ),
     }),
     concurrency: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+    env: Schema.optional(Schema.Record(Schema.String, Schema.String)),
     permissions: Schema.Record(Schema.String, Schema.String),
     jobs: Schema.Record(Schema.String, Job),
   }),

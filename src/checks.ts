@@ -215,7 +215,7 @@ export const runChecks = Effect.fn("runChecks")(function* (
       continue;
     }
     yield* Console.log(`\n${name}: ${run}`);
-    const { exitCode } = yield* runShell({ ...place, env }, run);
+    const exitCode = runShell({ ...place, env }, run);
     if (exitCode !== 0) {
       yield* Console.error(`The check ${name} failed.`);
       return exitCode;

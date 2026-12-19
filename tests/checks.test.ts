@@ -69,6 +69,8 @@ describe("the checks that a pull request runs", () => {
     "src/.github/workflows/ci.yml",
     "src/package.json",
     "src/bun.lock",
+    "src/uv.lock",
+    "src/Package.resolved",
     "src/Cargo.toml",
     "src/tsconfig.build.json",
   ])("are all of them when %s changes", (file) => {
@@ -173,6 +175,16 @@ describe("effect-config checks", () => {
     expect(ran.exitCode).toBe(5);
     expect(ran.output).toContain("The check first failed.");
     expect(ran.output).not.toContain("unreached\n");
+  });
+
+  test("fails when any part of a check's command fails", () => {
+    const check = { name: "a", paths: ["a"], run: "false | cat" };
+    using box = new Sandbox({
+      ".effect-checks.json": JSON.stringify({ checks: [check] }),
+      a: "",
+    });
+    box.commit();
+    expect(box.cli(["checks", "--all"]).exitCode).toBe(1);
   });
 
   test.each([

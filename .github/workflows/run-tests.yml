@@ -41,11 +41,16 @@ on:
 permissions:
   contents: read
 
+env:
+  # The files of tests, by their usual names. A pull request that changes one
+  # gets no second try, because that is where an unreliable test comes in.
+  TEST_FILES: '(^|/)(tests?|__tests__|specs?|e2e|[^/]*Tests)/|[._-](test|spec)\.[^/]*$|(^|/)(test_[^/]*|conftest)\.py$|Tests?\.(swift|java|kt|cs)$'
+
 jobs:
   test:
     name: Test
     # A fork's code never reaches a self-hosted runner through CI_RUNNER.
-    runs-on: ${{ inputs.runs-on || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest') || vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ inputs.runs-on || (github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest') || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     defaults:
       run:
@@ -85,14 +90,32 @@ jobs:
             echo "::warning::The checkout is not a pull request's merge, so the full suite runs."
           fi
 
-      # On main and on a run by hand the base is empty. Then the full suite runs
-      # and Vite+ uses no shared cache, because main may not trust a result that a
-      # pull request wrote.
       - name: Run test suite
         timeout-minutes: ${{ inputs.test-timeout-minutes }}
         env:
           TEST_CMD: ${{ steps.base.outputs.sha != '' && inputs.pull-request-test-command || inputs.test-command }}
           BASE_SHA: ${{ steps.base.outputs.sha }}
+        # The same as in effect-verify.yml.
         run: |
+          # A pull request without a base, main and a run by hand run the full
+          # suite. Vite+ then uses no shared cache, because main may not trust a
+          # result that a pull request wrote.
           if [ -z "$BASE_SHA" ]; then export VP_REMOTE_CACHE=off; fi
+          if bash -euo pipefail -c "$TEST_CMD"; then exit 0; else code=$?; fi
+
+          stop() {
+            echo "::notice::No second try, because $1."
+            exit "$code"
+          }
+          left="$(git status --porcelain)" || stop "Git can't read the checkout"
+          if [ -n "$left" ]; then stop "the checkout now holds other files: ${left%%$'\n'*}"; fi
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            changed="$(git rev-parse --verify --quiet 'HEAD^2' > /dev/null && git -c core.quotePath=false diff --name-only --no-renames 'HEAD^1' HEAD)" ||
+              stop "the pull request's files are unknown"
+            if own="$(grep -m 1 -E "$TEST_FILES" <<< "$changed")"; then stop "this pull request changes $own"; fi
+          fi
+
+          echo "::notice::The first try failed with exit code $code. The same command runs once more."
           bash -euo pipefail -c "$TEST_CMD"
+          echo "::warning title=Unreliable test::The second try passed. The log of the first try names the failure."
+          echo "**Unreliable:** \`$TEST_CMD\` failed, and passed on the second try. The log of the first try names the failure." >> "$GITHUB_STEP_SUMMARY"

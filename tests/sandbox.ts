@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-const BIN = path.resolve(import.meta.dir, "../src/bin.ts");
+export const BIN = path.resolve(import.meta.dir, "../src/bin.ts");
 
 export interface Ran {
   readonly exitCode: number;
@@ -43,10 +43,6 @@ export class Sandbox implements Disposable {
   read(file: string): string {
     const target = path.join(this.root, file);
     return fs.existsSync(target) ? fs.readFileSync(target, "utf8") : "";
-  }
-
-  remove(file: string): void {
-    fs.rmSync(path.join(this.root, file));
   }
 
   run(
