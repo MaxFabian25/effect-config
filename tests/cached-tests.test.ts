@@ -65,6 +65,7 @@ test("has the environment of Vitest's own command", () => {
   "tests/.hidden/it's $HOME & more.test.ts": PASSES,
   "tests/old/broken.test.ts": FAILS,
   "elsewhere/linked.test.ts": PASSES,
+  "other/linked.test.ts": PASSES,
   "packages/inner/package.json": JSON.stringify({
     name: "inner",
     type: "module",
@@ -238,7 +239,6 @@ describe.runIf(process.platform === "linux")("a cached run", () => {
     {
       name: "runs everything when a link points elsewhere",
       change: () => {
-        write("other/linked.test.ts", PASSES);
         fs.unlinkSync(path.join(project, "tests/linked"));
         fs.symlinkSync("../other", path.join(project, "tests/linked"));
       },

@@ -15,7 +15,8 @@
           "effect/http",
           "effect/sql",
           "effect/ui",
-          "@effect/sql-pg"
+          "@effect/sql-pg",
+          "@effect/vitest"
         ]
       }
     ]

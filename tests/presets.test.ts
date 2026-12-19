@@ -58,6 +58,7 @@ describe("effect-config presets", () => {
       "effect/http",
       "effect/sql",
       "@effect/sql-pg",
+      "@effect/vitest",
     ]);
   });
 
@@ -79,6 +80,7 @@ describe("effect-config presets", () => {
       "effect/sql",
       "effect/ui",
       "@effect/sql-pg",
+      "@effect/vitest",
     ]);
   });
 
