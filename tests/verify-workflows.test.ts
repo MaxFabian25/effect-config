@@ -127,14 +127,16 @@ describe.each(WORKFLOWS)("%s", (workflow, job) => {
     expect(runner("macos-26", "own", "owner/app")).toBe("macos-26");
   });
 
-  test("limits the steps that test apart from the job, which may have to wait", () => {
+  test("limits the steps that test or download apart from the job, which may have to wait", () => {
     expect(definition()["timeout-minutes"]).toBe(
       "${{ inputs.timeout-minutes }}",
     );
     for (const { name = "", "timeout-minutes": limit } of definition().steps ??
       []) {
-      if (!/test suite|checks whose|planted-fault/u.test(name)) continue;
-      expect(limit).toBe("${{ inputs.test-timeout-minutes }}");
+      if (/^Install|^Set up uv|bun audit|actionlint/u.test(name))
+        expect(limit).toBe(15);
+      if (/test suite|checks whose|planted-fault|^Set up$/u.test(name))
+        expect(limit).toBe("${{ inputs.test-timeout-minutes }}");
     }
   });
 });

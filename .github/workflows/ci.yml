@@ -9,10 +9,11 @@ on:
 permissions:
   contents: read
 
-# A new push ends a pull request's older run. Every run on main ends by itself.
+# A new push ends a pull request's older run. On main a run always finishes, and
+# only the newest one waits behind it.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: true
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify:

@@ -76,7 +76,9 @@ jobs:
         with:
           bun-version: ${{ inputs.bun-version }}
 
+      # A download that stalls would keep a shared runner busy, so it gets a short limit.
       - name: Install locked dependencies
+        timeout-minutes: 15
         run: bun install --frozen-lockfile
 
       - name: Check Effect types
@@ -96,6 +98,7 @@ jobs:
 
       - name: Audit locked dependencies with bun audit
         if: ${{ inputs.run-audit }}
+        timeout-minutes: 15
         env:
           AUDIT_LEVEL: ${{ inputs.audit-level }}
         run: bun audit --audit-level="$AUDIT_LEVEL"
@@ -110,6 +113,7 @@ jobs:
 
       - name: Validate GitHub Actions workflows with actionlint
         if: ${{ inputs.run-actionlint }}
+        timeout-minutes: 15
         working-directory: .
         run: |
           if ! command -v actionlint >/dev/null 2>&1; then

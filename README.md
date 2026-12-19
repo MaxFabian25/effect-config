@@ -120,8 +120,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: true
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   verify:
     uses: MaxFabian25/effect-config/.github/workflows/effect-verify.yml@<sha>
@@ -138,6 +138,8 @@ jobs:
     with:
       results: ${{ toJSON(needs) }}
 ```
+
+The `concurrency` lines let a new push end a pull request's older run. On `main` a run always finishes, and only the newest one waits behind it. GitHub drops an older waiting run, which loses nothing, because the newest commit contains its changes.
 
 `effect-verify.yml` checks types, lint, format, dependencies, the repository's setup and its workflows, and then runs the tests. Set `run-docs: true` to check the Markdown too, and `run-faults: true` to run `verify:faults`.
 
@@ -214,7 +216,7 @@ This works for `bun test` and `vitest run`, also behind `bun run` and between `&
 ### Runners, time limits and permissions
 
 - **Runner:** the workflows use the runner that the repository variable `CI_RUNNER` names. Without it they use `ubuntu-latest`, which costs paid minutes in a private repository and nothing in a public one. The input `runs-on` overrides both. A fork's pull request never uses `CI_RUNNER`.
-- **Time limits:** GitHub counts the wait for a shared runner towards a job's limit. So the job gets 240 minutes (`timeout-minutes`), and each step that runs tests gets 45 (`test-timeout-minutes`).
+- **Time limits:** GitHub counts the wait for a shared runner towards a job's limit. So the job gets 240 minutes (`timeout-minutes`), each step that runs tests or your setup gets 45 (`test-timeout-minutes`), and each step that only downloads gets 15. A run that never gets its turn on the runner can't open an issue when the reporting job waits for the same runner. `tested` stays where it is, and the next push to `main` tests everything again.
 - **Permissions:** the jobs that run your code can only read. One job may write issues and another may move `tested`. Neither checks out the repository, and neither runs for a pull request.
 
 ## Check a repository

@@ -34,7 +34,7 @@ on:
         type: number
         default: 240
       test-timeout-minutes:
-        description: "The step that runs the tests"
+        description: "The setup step, and the step that runs the tests"
         type: number
         default: 45
 
@@ -61,12 +61,14 @@ jobs:
 
       - name: Set up uv and Python
         if: ${{ inputs.python-version != '' }}
+        timeout-minutes: 15
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ inputs.python-version }}
 
       - name: Set up
         if: ${{ inputs.setup-command != '' }}
+        timeout-minutes: ${{ inputs.test-timeout-minutes }}
         env:
           SETUP_CMD: ${{ inputs.setup-command }}
         run: bash -euo pipefail -c "$SETUP_CMD"
