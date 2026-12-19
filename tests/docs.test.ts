@@ -513,6 +513,9 @@ describe("effect-doctor docs", () => {
               f.message.includes("resolves outside the repository"),
           ),
         ).toBe(true);
+        const inApp = findings.filter((f) => f.file === "apps/web/README.md");
+        expect(inApp.map((f) => f.code)).toEqual(["docs-broken-link"]);
+        expect(inApp[0]?.message).toContain("apps/web/missing.md");
         expect(
           findings.some(
             (f) =>
@@ -554,6 +557,10 @@ describe("effect-doctor docs", () => {
           makeMemoryFs({
             "/virtual/broken/AGENTS.md":
               "# Broken\n\nSee [Missing](docs/adr/nope.md), [Escape](../../outside.md), [Ref](docs/reference/untagged.md), and [Tagged](docs/reference/tagged.md).\n",
+            // Nothing links to this README, so the ADR that it links to stays an orphan.
+            "/virtual/broken/apps/web/README.md":
+              "# Web\n\nSee [Missing](missing.md), the [tool](../../packages/tool/README.md) and the [ADR](../../docs/adr/0001-orphan.md).\n",
+            "/virtual/broken/packages/tool/README.md": "# Tool\n",
             "/virtual/broken/docs/adr/0001-orphan.md": "# Orphan ADR\n",
             "/virtual/broken/docs/reference/untagged.md": "# No frontmatter\n",
             "/virtual/broken/docs/reference/tagged.md":

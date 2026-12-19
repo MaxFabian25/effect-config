@@ -692,10 +692,10 @@ export const inspectRepoDocs = Effect.fn("inspectRepoDocs")(function* (
     }
   }
 
-  // 5. Link integrity across AGENTS.md, README.md, docs/**, and .agents/skills/**
+  // 5. Link integrity across every AGENTS.md and README.md, docs/**, and .agents/skills/**
   const linkCheckedFiles = new Set<string>([
     ...agentsFiles,
-    ...(fileSet.has("README.md") ? ["README.md"] : []),
+    ...files.filter((rel) => path.basename(rel) === "README.md"),
     ...docsFiles,
     ...files.filter(
       (rel) =>
