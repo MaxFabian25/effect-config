@@ -39,7 +39,7 @@ var list = async () => {
   const named = found.every(({ pool, project }) => project === root && pool !== "typescript");
   const files = named ? found.map(({ moduleId }) => moduleId) : [];
   const names = files.map((file) => relative2(process.cwd(), file)).sort();
-  process.stdout.write(`${JSON.stringify(names)}
+  process.stdout.write(`${JSON.stringify({ allowOnly: vitest.config.allowOnly, files: names })}
 `);
 };
 var run = async (file) => {

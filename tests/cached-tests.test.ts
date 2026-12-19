@@ -302,6 +302,83 @@ export default cachedTests(
     expect(output).toMatch(/Test Files\s+9 passed/u);
     commit();
   });
+
+  test("notices executable bits and link targets even in ignored build output", () => {
+    const folder = "packages/metadata";
+    write(`${folder}/package.json`, '{"name":"metadata","type":"module"}');
+    write(
+      `${folder}/vite.config.ts`,
+      `import { cachedTests } from "effect-config/cached-tests";
+export default cachedTests({ test: { include: ["*.test.ts"] } }, { folder: import.meta.dirname });
+`,
+    );
+    write(`${folder}/.gitignore`, "generated/\n");
+    write(`${folder}/generated/a`, "same");
+    write(`${folder}/generated/b`, "same");
+    const tool = path.join(project, folder, "generated/a");
+    const link = path.join(project, folder, "generated/link");
+    fs.chmodSync(tool, 0o755);
+    fs.symlinkSync("a", link);
+    write(
+      `${folder}/metadata.test.ts`,
+      `import { accessSync, constants, readlinkSync } from "node:fs";
+import { expect, test } from "vite-plus/test";
+test("can execute", () => accessSync("generated/a", constants.X_OK));
+test("points to a", () => expect(readlinkSync("generated/link")).toBe("a"));
+`,
+    );
+    commit();
+    expect(affected(folder).exit).toBe(0);
+    expect(affected(folder).ran).toEqual([]);
+    fs.chmodSync(tool, 0o644);
+    const mode = affected(folder);
+    expect(mode.exit, mode.output).toBe(1);
+    expect(mode.output).toContain("EACCES");
+    fs.chmodSync(tool, 0o755);
+    fs.unlinkSync(link);
+    fs.symlinkSync("b", link);
+    const target = affected(folder);
+    expect(target.exit, target.output).toBe(1);
+    expect(target.output).toContain("points to a");
+  });
+
+  test("rejects a focused test on CI after a pass with CI set to an empty string", () => {
+    const folder = "packages/focused";
+    write(`${folder}/package.json`, '{"name":"focused","type":"module"}');
+    write(
+      `${folder}/vite.config.ts`,
+      `import { cachedTests } from "effect-config/cached-tests";
+export default cachedTests({ test: { include: ["*.test.ts"] } }, { folder: import.meta.dirname });
+`,
+    );
+    write(`${folder}/focused.test.ts`, PASSES.replace("test(", "test.only("));
+    commit();
+    const run = (CI: string) =>
+      spawnSync(
+        "bun",
+        [
+          "--bun",
+          path.join(ROOT, "node_modules/.bin/vp"),
+          "run",
+          "affected-tests",
+        ],
+        {
+          cwd: path.join(project, folder),
+          env: {
+            PATH: process.env.PATH,
+            HOME: process.env.HOME,
+            NO_COLOR: "1",
+            CI,
+          },
+          encoding: "utf8",
+        },
+      );
+    const local = run("");
+    expect(local.status, local.stdout + local.stderr).toBe(0);
+    const ci = run("1");
+    expect(ci.status, ci.stdout + ci.stderr).toBe(1);
+    expect(ci.stdout + ci.stderr).toContain("Unexpected .only");
+  });
 });
 
 describe("a config that finds tests in its own way", () => {

@@ -1,6 +1,6 @@
 /**
  * Runs the one test file that a cached task names: `bun cached-test-file.ts <file>`.
- * Without a file it prints the test files that can each have a task, as JSON on the last line.
+ * Without a file it prints Vitest's focused-test policy and the files that can each have a task.
  */
 import {
   existsSync,
@@ -37,7 +37,9 @@ const list = async () => {
   );
   const files = named ? found.map(({ moduleId }) => moduleId) : [];
   const names = files.map((file) => relative(process.cwd(), file)).sort();
-  process.stdout.write(`${JSON.stringify(names)}\n`);
+  process.stdout.write(
+    `${JSON.stringify({ allowOnly: vitest.config.allowOnly, files: names })}\n`,
+  );
 };
 
 const run = async (file: string) => {

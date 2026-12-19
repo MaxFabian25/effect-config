@@ -1,7 +1,7 @@
 // src/cached-tests.ts
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readlinkSync, writeFileSync } from "node:fs";
 import { dirname, extname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 var CACHED_TEST = "CACHED_TEST";
@@ -30,13 +30,28 @@ var separateFiles = (folder) => {
     maxBuffer: 1 << 28,
     stdio: ["ignore", "pipe", "inherit"]
   });
-  const files = JSON.parse(printed.trimEnd().split(`
+  const result = JSON.parse(printed.trimEnd().split(`
 `).at(-1) ?? "");
-  if (!Array.isArray(files))
-    throw new Error("Vitest listed no test files.");
-  return files.map(String);
+  if (typeof result !== "object" || result === null || !("allowOnly" in result) || typeof result.allowOnly !== "boolean" || !("files" in result) || !Array.isArray(result.files))
+    throw new Error("Invalid test list from Vitest.");
+  return { files: result.files.map(String), allowOnly: result.allowOnly };
 };
-var testTasks = (folder, files, alwaysRun) => {
+var executableAndLinkState = (checkout) => {
+  const files = git(checkout, "ls-files", "-z", "--cached", "--others", "--exclude=node_modules/");
+  const state = [];
+  for (const file of files.split("\x00")) {
+    if (!file)
+      continue;
+    const path = join(checkout, file);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (stat?.isSymbolicLink())
+      state.push([file, readlinkSync(path)]);
+    else if (stat?.isFile() && (stat.mode & 73) !== 0)
+      state.push([file, stat.mode]);
+  }
+  return digest(JSON.stringify(state));
+};
+var testTasks = (folder, { files, allowOnly }, alwaysRun) => {
   const unknown = alwaysRun.find((file) => !files.includes(file));
   if (unknown !== undefined) {
     throw new Error(`alwaysRun: Vitest has no test file "${unknown}".`);
@@ -50,18 +65,11 @@ var testTasks = (folder, files, alwaysRun) => {
     git(checkout, "for-each-ref")
   ].join(`
 `)));
-  const programsAndLinks = git(checkout, "ls-files", "--stage").split(`
-`).flatMap((line) => {
-    if (line.startsWith("120000"))
-      return [line];
-    return line.startsWith("100755") ? [line.split("\t")[1]] : [];
-  });
   const host = [
     process.arch,
     process.versions.bun ?? process.version,
-    process.env.CI === undefined ? "local" : "ci",
-    digest(programsAndLinks.join(`
-`))
+    allowOnly ? "allow-only" : "reject-only",
+    executableAndLinkState(checkout)
   ].join("-");
   const runner = shellQuote(relative(folder, SCRIPT));
   return {
@@ -87,8 +95,8 @@ var cachedTests = (config, { folder, alwaysRun = [] }) => {
   if (cachedTest !== undefined) {
     return { ...config, test: { ...config.test, include: [] } };
   }
-  const files = process.platform === "linux" && isCleanCheckout(folder) ? separateFiles(folder) : [];
-  const tasks = files.length === 0 ? { "affected-tests": { command: "vp test run", cache: false } } : testTasks(folder, files, alwaysRun);
+  const discovery = process.platform === "linux" && isCleanCheckout(folder) ? separateFiles(folder) : undefined;
+  const tasks = discovery === undefined || discovery.files.length === 0 ? { "affected-tests": { command: "vp test run", cache: false } } : testTasks(folder, discovery, alwaysRun);
   return {
     ...config,
     run: { ...config.run, tasks: { ...config.run?.tasks, ...tasks } }

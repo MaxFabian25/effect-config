@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readlinkSync, writeFileSync } from "node:fs";
 import { dirname, extname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { UserConfig } from "vite-plus";
@@ -34,7 +34,6 @@ const digest = (text: string) =>
 
 const shellQuote = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`;
 
-/** Whether the last commit says everything about the files here, as it does in a fresh checkout on CI. */
 const isCleanCheckout = (folder: string) => {
   try {
     git(folder, "rev-parse", "--verify", "HEAD");
@@ -45,7 +44,7 @@ const isCleanCheckout = (folder: string) => {
 };
 
 /** The test files that can each have a task of their own. Vitest names them, because plugins and other configs add some. */
-const separateFiles = (folder: string): ReadonlyArray<string> => {
+const separateFiles = (folder: string) => {
   const printed = execFileSync("bun", ["--no-env-file", SCRIPT], {
     cwd: folder,
     encoding: "utf8",
@@ -53,14 +52,46 @@ const separateFiles = (folder: string): ReadonlyArray<string> => {
     maxBuffer: 1 << 28,
     stdio: ["ignore", "pipe", "inherit"],
   });
-  const files: unknown = JSON.parse(printed.trimEnd().split("\n").at(-1) ?? "");
-  if (!Array.isArray(files)) throw new Error("Vitest listed no test files.");
-  return files.map(String);
+  const result: unknown = JSON.parse(
+    printed.trimEnd().split("\n").at(-1) ?? "",
+  );
+  if (
+    typeof result !== "object" ||
+    result === null ||
+    !("allowOnly" in result) ||
+    typeof result.allowOnly !== "boolean" ||
+    !("files" in result) ||
+    !Array.isArray(result.files)
+  )
+    throw new Error("Invalid test list from Vitest.");
+  return { files: result.files.map(String), allowOnly: result.allowOnly };
+};
+
+// Vite+ tracks file contents. Git's index omits ignored build products and their permissions.
+const executableAndLinkState = (checkout: string) => {
+  const files = git(
+    checkout,
+    "ls-files",
+    "-z",
+    "--cached",
+    "--others",
+    "--exclude=node_modules/",
+  );
+  const state = [];
+  for (const file of files.split("\0")) {
+    if (!file) continue;
+    const path = join(checkout, file);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (stat?.isSymbolicLink()) state.push([file, readlinkSync(path)]);
+    else if (stat?.isFile() && (stat.mode & 0o111) !== 0)
+      state.push([file, stat.mode]);
+  }
+  return digest(JSON.stringify(state));
 };
 
 const testTasks = (
   folder: string,
-  files: ReadonlyArray<string>,
+  { files, allowOnly }: ReturnType<typeof separateFiles>,
   alwaysRun: ReadonlyArray<string>,
 ) => {
   const unknown = alwaysRun.find((file) => !files.includes(file));
@@ -80,19 +111,11 @@ const testTasks = (
       ].join("\n"),
     ),
   );
-  // The cache sees what a file holds, but not that it may run as a program or where a link points.
-  const programsAndLinks = git(checkout, "ls-files", "--stage")
-    .split("\n")
-    .flatMap((line) => {
-      if (line.startsWith("120000")) return [line];
-      return line.startsWith("100755") ? [line.split("\t")[1]] : [];
-    });
   const host = [
     process.arch,
     process.versions.bun ?? process.version,
-    // oxlint-disable-next-line effecttsgo/process-env -- Vitest itself behaves differently on CI
-    process.env.CI === undefined ? "local" : "ci",
-    digest(programsAndLinks.join("\n")),
+    allowOnly ? "allow-only" : "reject-only",
+    executableAndLinkState(checkout),
   ].join("-");
   const runner = shellQuote(relative(folder, SCRIPT));
   return {
@@ -136,14 +159,14 @@ export const cachedTests = (
     return { ...config, test: { ...config.test, include: [] } };
   }
   // On macOS, Vite+ can't record what Apple's own programs read, such as /usr/bin/git and /usr/bin/grep.
-  const files =
+  const discovery =
     process.platform === "linux" && isCleanCheckout(folder)
       ? separateFiles(folder)
-      : [];
+      : undefined;
   const tasks =
-    files.length === 0
+    discovery === undefined || discovery.files.length === 0
       ? { "affected-tests": { command: "vp test run", cache: false as const } }
-      : testTasks(folder, files, alwaysRun);
+      : testTasks(folder, discovery, alwaysRun);
   return {
     ...config,
     run: { ...config.run, tasks: { ...config.run?.tasks, ...tasks } },

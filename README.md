@@ -141,10 +141,10 @@ The overrides keep one copy of Oxlint, Vite and Vitest. `$oxlint` takes the vers
 
 If tests must ignore local `.env` files, disable both loaders. Set `env = false` at the top of `bunfig.toml` for Bun and its workers. In the first argument to `cachedTests`, set `envDir: false` next to `test` for Vite. These settings apply to other commands that share those configs. Pass test inputs through the shell.
 
-A saved result counts only for the same processor and Bun version, as long as `vp` itself runs under Bun as above. A failure is never saved. These changes also rerun tests:
+A saved result counts only for the same processor architecture, Bun version and Vitest policy on focused tests (`.only`). Run `vp` under Bun as above. A failure is never saved. These changes also rerun tests:
 
 - A commit or another branch reruns the tests that run `git` on the checkout.
-- A link, or a file that becomes executable or stops being so, reruns everything when it changes.
+- Changing a link target or an executable bit in the checkout reruns every file. This includes generated files that Git ignores, except installed dependencies under `node_modules`.
 - A new file in the root folder can rerun tests that don't need it.
 
 `affected-tests` runs the whole suite, and saves nothing, in three cases:
@@ -156,6 +156,7 @@ A saved result counts only for the same processor and Bun version, as long as `v
 A saved pass can be out of date when a test depends on something that Vite+ doesn't record. List these test files in `alwaysRun`:
 
 - Tests that read files outside the project, which is the workspace root in a monorepo, or that use the network or the clock.
+- Tests that inspect link targets or permissions in `node_modules`.
 - Tests that need an environment variable such as `DATABASE_URL`. A cached test gets only a small part of your environment.
 - Tests that reach Git in another way than by running `git` with the `PATH` that they inherited. Examples are `git` with another `PATH` or with no `PATH`, a file inside `.git`, and Git's own settings.
 - Tests that write files in the project. Vite+ then misses that one was deleted, or that a file was added beside them.
