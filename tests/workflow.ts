@@ -30,6 +30,12 @@ const decode = Schema.decodeUnknownSync(
     on: Schema.Struct({
       workflow_call: Schema.optional(
         Schema.Struct({
+          inputs: Schema.optional(
+            Schema.Record(
+              Schema.String,
+              Schema.Struct({ default: Schema.optional(Schema.Unknown) }),
+            ),
+          ),
           outputs: Schema.optional(
             Schema.Record(
               Schema.String,
