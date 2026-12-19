@@ -103,7 +103,7 @@ Add `ignorePatterns = [...]` under `[fmt]` when a repository needs to skip gener
 
 `effect-config/cached-tests` wraps a Vite+ config. `vp test run` still runs every test. In a clean checkout on Linux, such as one on CI, `vp run affected-tests` runs only the test files that read something that changed, and replays the saved result of the others. Vite+ records what each test file reads, including what its child processes read, so you maintain no list of paths.
 
-Use it for the pull requests of a repository with a slow suite. Each test file gets a process of its own, so a small suite finishes sooner with `vp test run`. Run the full suite on `main`, because a saved pass can be out of date in the cases below.
+Use it for pull requests in repositories with slow suites. Each test file gets a process of its own, so a small suite can finish sooner with `vp test run`. Have CI run the full suite on `main` and on manual runs. The helper itself checks the platform and working tree, so select the command in the workflow.
 
 ```bash
 bun add -D --exact vite-plus @effect/vitest
@@ -137,7 +137,9 @@ export default defineConfig(
 }
 ```
 
-The overrides keep one copy of Oxlint, Vite and Vitest. `$oxlint` takes the version in your own `devDependencies`, which has to be one that `@effect/tsgo` accepts. Copy the versions of `vite` and `vitest` from the `package.json` of the `vite-plus` that you install. Set `flavor = "prettier"` under `[fmt]` in `bunfig.toml` as well, because `bun fmt` switches to another style when it finds `vite-plus`. It then skips TOML files. Vitest starts processes of its own, which read `.env` even with `bun --no-env-file`. Set `env = false` in `bunfig.toml` to keep it out of the tests.
+The overrides keep one copy of Oxlint, Vite and Vitest. `$oxlint` takes the version in your own `devDependencies`, which has to be one that `@effect/tsgo` accepts. Copy the versions of `vite` and `vitest` from the `package.json` of the `vite-plus` that you install. Set `flavor = "prettier"` under `[fmt]` in `bunfig.toml` as well, because `bun fmt` switches to another style when it finds `vite-plus`. It then skips TOML files.
+
+If tests must ignore local `.env` files, disable both loaders. Set `env = false` at the top of `bunfig.toml` for Bun and its workers. In the first argument to `cachedTests`, set `envDir: false` next to `test` for Vite. These settings apply to other commands that share those configs. Pass test inputs through the shell.
 
 A saved result counts only for the same processor and Bun version, as long as `vp` itself runs under Bun as above. A failure is never saved. These changes also rerun tests:
 
