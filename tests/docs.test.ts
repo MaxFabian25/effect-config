@@ -513,6 +513,11 @@ describe("effect-doctor docs", () => {
               f.message.includes("resolves outside the repository"),
           ),
         ).toBe(true);
+        const inPackage = findings.filter(
+          (f) => f.file === "packages/tool/README.md",
+        );
+        expect(inPackage.map((f) => f.code)).toEqual(["docs-broken-link"]);
+        expect(inPackage[0]?.message).toContain("packages/tool/missing.md");
         expect(
           findings.some(
             (f) =>
@@ -554,6 +559,9 @@ describe("effect-doctor docs", () => {
           makeMemoryFs({
             "/virtual/broken/AGENTS.md":
               "# Broken\n\nSee [Missing](docs/adr/nope.md), [Escape](../../outside.md), [Ref](docs/reference/untagged.md), and [Tagged](docs/reference/tagged.md).\n",
+            "/virtual/broken/packages/tool/README.md":
+              "# Tool\n\nSee [Missing](missing.md) and the [other package](../other/README.md).\n",
+            "/virtual/broken/packages/other/README.md": "# Other\n",
             "/virtual/broken/docs/adr/0001-orphan.md": "# Orphan ADR\n",
             "/virtual/broken/docs/reference/untagged.md": "# No frontmatter\n",
             "/virtual/broken/docs/reference/tagged.md":
