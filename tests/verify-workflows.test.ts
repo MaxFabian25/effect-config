@@ -1,0 +1,327 @@
+import { describe, expect, setDefaultTimeout, test } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { BIN, Sandbox } from "./sandbox.ts";
+import { evaluate, readStep, readWorkflow } from "./workflow.ts";
+
+// These start processes, which a busy computer slows down.
+setDefaultTimeout(30_000);
+
+/** Both workflows that run tests, with the name of their job. */
+const WORKFLOWS = [
+  ["effect-verify.yml", "effect-verify"],
+  ["run-tests.yml", "test"],
+] as const;
+
+/** A command that writes down each try and fails the first `times`. */
+const failing = (times: number, code = 3) =>
+  `echo try >> .git/tries; [ "$(wc -l < .git/tries)" -gt ${times} ] || exit ${code}`;
+
+describe.each(WORKFLOWS)("%s", (workflow, job) => {
+  const definition = () => {
+    const found = readWorkflow(workflow).jobs[job];
+    if (found === undefined) throw new Error(`${workflow} has no job ${job}`);
+    return found;
+  };
+  const runStep = (
+    box: Sandbox,
+    name: string,
+    env: Readonly<Record<string, string>>,
+  ) =>
+    box.run(["bash", "-e", "-c", readStep(workflow, job, name).run ?? ""], {
+      ...readWorkflow(workflow).env,
+      GITHUB_STEP_SUMMARY: `${box.root}/.git/summary`,
+      ...env,
+    });
+  const runTests = (
+    box: Sandbox,
+    TEST_CMD: string,
+    env: Readonly<Record<string, string>> = {},
+  ) => {
+    const ran = runStep(box, "Run test suite", {
+      GITHUB_EVENT_NAME: "push",
+      BASE_SHA: "",
+      TEST_CMD,
+      ...env,
+    });
+    const tries = box.read(".git/tries").split("\n").length - 1;
+    return { ...ran, tries, summary: box.read(".git/summary") };
+  };
+
+  test("can only read", () => {
+    expect(readWorkflow(workflow).permissions).toEqual({ contents: "read" });
+    expect(definition().permissions).toBeUndefined();
+  });
+
+  test("checks out both parents and leaves no token behind", () => {
+    const checkout = definition().steps?.find(({ uses }) =>
+      uses?.startsWith("actions/checkout@"),
+    );
+    expect(checkout?.with?.["persist-credentials"]).toBe(false);
+    // A pull request's merge and both its parents.
+    expect(checkout?.with?.["fetch-depth"]).toBe(2);
+  });
+
+  test("finds a pull request's base only in GitHub's merge commit", () => {
+    const step = "Find what the pull request changes";
+    using box = new Sandbox({ a: "" });
+    const base = box.commit();
+    const env = { GITHUB_OUTPUT: `${box.root}/.git/output` };
+    const alone = runStep(box, step, env);
+    expect(alone.output).toContain("so the full suite runs");
+    expect(box.read(".git/output")).toBe("");
+    box.pullRequest({ a: "x" });
+    expect(runStep(box, step, env).exitCode).toBe(0);
+    expect(box.read(".git/output")).toBe(`sha=${base}\n`);
+  });
+
+  test("runs the pull request's command only with a base", () => {
+    const { TEST_CMD = "" } =
+      readStep(workflow, job, "Run test suite").env ?? {};
+    const choose = (sha: string, own: string) =>
+      evaluate(TEST_CMD, {
+        steps: { base: { outputs: { sha } } },
+        inputs: { "test-command": "full", "pull-request-test-command": own },
+      });
+    expect(choose("abc", "some")).toBe("some");
+    // A push, a run by hand and a pull request without a base look the same.
+    expect(choose("", "some")).toBe("full");
+    expect(choose("", "")).toBe("full");
+    const condition = readStep(
+      workflow,
+      job,
+      "Find what the pull request changes",
+    ).if;
+    const asks = (event_name: string, own: string) =>
+      evaluate(condition ?? "", {
+        github: { event_name },
+        inputs: { "pull-request-test-command": own },
+      });
+    expect(asks("pull_request", "some")).toBe("true");
+    expect(asks("pull_request", "")).toBe("false");
+    expect(asks("push", "some")).toBe("false");
+    expect(asks("workflow_dispatch", "some")).toBe("false");
+  });
+
+  test("turns the shared cache off for the full suite and leaves it to a pull request", () => {
+    using box = new Sandbox({ a: "" });
+    const command = 'echo "remote=${VP_REMOTE_CACHE-unset} base=$BASE_SHA"';
+    const run = (BASE_SHA: string) => runTests(box, command, { BASE_SHA });
+    expect(run("").output).toContain("remote=off base=\n");
+    expect(run("abc").output).toContain("remote=unset base=abc\n");
+  });
+
+  describe("a failing test command", () => {
+    test("that passes on the second try passes with a warning", () => {
+      using box = new Sandbox({ a: "" });
+      box.commit();
+      const ran = runTests(box, failing(1));
+      expect(ran).toMatchObject({ exitCode: 0, tries: 2 });
+      expect(ran.output).toContain("::warning title=Unreliable test::");
+      expect(ran.summary).toContain("passed on the second try");
+    });
+
+    test("that fails again fails with the second exit code", () => {
+      using box = new Sandbox({ a: "" });
+      box.commit();
+      const command = `${failing(1, 3)}; exit 4`;
+      expect(runTests(box, command)).toMatchObject({
+        exitCode: 4,
+        tries: 2,
+        summary: "",
+      });
+    });
+
+    test("fails when only a part of it fails", () => {
+      using box = new Sandbox({ a: "" });
+      box.commit();
+      expect(runTests(box, "false | cat").exitCode).toBe(1);
+      const command = `${failing(1)}; false | cat`;
+      expect(runTests(box, command).exitCode).toBe(1);
+    });
+
+    test("that passes the first time runs once", () => {
+      using box = new Sandbox({ a: "" });
+      box.commit();
+      const ran = runTests(box, failing(0));
+      expect(ran).toMatchObject({ exitCode: 0, tries: 1, summary: "" });
+      expect(ran.output).not.toContain("::");
+    });
+
+    test.each([
+      ["a new file", "echo x > new.snap"],
+      ["a changed file", "echo x > a"],
+    ])("gets no second try after it leaves %s", (_, change) => {
+      using box = new Sandbox({ a: "" });
+      box.commit();
+      const ran = runTests(box, `${change}; ${failing(1)}`);
+      expect(ran).toMatchObject({ exitCode: 3, tries: 1, summary: "" });
+      expect(ran.output).toContain("the checkout now holds other files");
+    });
+
+    test.each([
+      ["tests/report.ts", 1],
+      ["app/__tests__/a.tsx", 1],
+      ["app/src/queue.test.ts", 1],
+      ["app/queue_test.go", 1],
+      ["scripts/test_report.py", 1],
+      ["AppUITests/Launch.swift", 1],
+      ["Sources/QueueTests.swift", 1],
+      ["tests/æble.ts", 1],
+      ["src/latest/queue.ts", 2],
+      ["src/contest.py", 2],
+      ["src/spec.ts", 2],
+    ])("of a pull request that changes %s gets %d", (file, tries) => {
+      using box = new Sandbox({ a: "" });
+      box.commit();
+      const env = box.pullRequest({ [file]: "x" });
+      const ran = runTests(box, failing(1), env);
+      expect(ran).toMatchObject({ exitCode: tries === 1 ? 3 : 0, tries });
+      if (tries === 1) {
+        expect(ran.output).toContain(`this pull request changes ${file}.`);
+      }
+    });
+
+    test("gets no second try when the pull request's files are unknown", () => {
+      using box = new Sandbox({ a: "" });
+      box.commit();
+      box.write({ a: "x" });
+      // Its only parent is the branch's previous commit.
+      box.commit();
+      const env = { GITHUB_EVENT_NAME: "pull_request" };
+      const ran = runTests(box, failing(1), env);
+      expect(ran).toMatchObject({ exitCode: 3, tries: 1 });
+      expect(ran.output).toContain("the pull request's files are unknown");
+    });
+  });
+
+  test("takes CI_RUNNER, but never for a fork's pull request", () => {
+    const expression = definition()["runs-on"] ?? "";
+    const runner = (input: string, CI_RUNNER: string, from: string) =>
+      evaluate(expression, {
+        inputs: { "runs-on": input },
+        vars: { CI_RUNNER },
+        github: {
+          repository: "owner/app",
+          event:
+            from === ""
+              ? {}
+              : { pull_request: { head: { repo: { full_name: from } } } },
+        },
+      });
+    expect(runner("", "own", "")).toBe("own");
+    expect(runner("", "own", "owner/app")).toBe("own");
+    expect(runner("", "own", "someone/app")).toBe("ubuntu-latest");
+    expect(runner("", "", "")).toBe("ubuntu-latest");
+    expect(runner("macos-26", "own", "owner/app")).toBe("macos-26");
+  });
+
+  test("limits the steps that test or download apart from the job, which may have to wait", () => {
+    expect(definition()["timeout-minutes"]).toBe(
+      "${{ inputs.timeout-minutes }}",
+    );
+    for (const { name = "", "timeout-minutes": limit } of definition().steps ??
+      []) {
+      if (/^Install|^Set up uv|bun audit|actionlint/u.test(name))
+        expect(limit).toBe(15);
+      if (/test suite|checks whose|planted-fault|^Set up$/u.test(name))
+        expect(limit).toBe("${{ inputs.test-timeout-minutes }}");
+    }
+  });
+});
+
+describe("the checks whose paths changed", () => {
+  const step = readStep(
+    "effect-verify.yml",
+    "effect-verify",
+    "Run the checks whose paths changed",
+  );
+  const run = (files: Readonly<Record<string, string>>) => {
+    using box = new Sandbox(files);
+    box.commit();
+    fs.mkdirSync(`${box.root}/node_modules/.bin`, { recursive: true });
+    fs.symlinkSync(BIN, `${box.root}/node_modules/.bin/effect-config`);
+    fs.chmodSync(`${box.root}/bin/node`, 0o755);
+    return box.run(["bash", "-e", "-c", step.run ?? ""], {
+      ...step.env,
+      BASE_SHA: "",
+      GITHUB_EVENT_NAME: "push",
+      PATH: `${box.root}/bin:${box.env["PATH"] ?? ""}`,
+    });
+  };
+  const files = {
+    ".gitignore": "node_modules\n",
+    "bin/node": "#!/bin/sh\necho the real node\n",
+  };
+
+  test("find the computer's own Node.js", () => {
+    const checks = [{ name: "node", paths: ["bin/**"], run: "node" }];
+    const ran = run({
+      ...files,
+      ".effect-checks.json": JSON.stringify({ checks }),
+    });
+    expect(ran.exitCode).toBe(0);
+    expect(ran.output).toContain("the real node");
+  });
+
+  test("are none without a configuration", () => {
+    expect(run(files)).toEqual({ exitCode: 0, output: "" });
+  });
+});
+
+test("every step with a second try runs the same script", () => {
+  const steps = [
+    readStep("effect-verify.yml", "effect-verify", "Run test suite"),
+    readStep(
+      "effect-verify.yml",
+      "effect-verify",
+      "Run the checks whose paths changed",
+    ),
+    readStep("run-tests.yml", "test", "Run test suite"),
+  ];
+  expect(new Set(steps.map(({ run }) => run)).size).toBe(1);
+  expect(readWorkflow("run-tests.yml").env).toEqual(
+    readWorkflow("effect-verify.yml").env,
+  );
+});
+
+describe("this repository's ci.yml", () => {
+  const { concurrency, jobs } = readWorkflow("ci.yml");
+  const group = String(concurrency?.["group"]);
+  const groupOf = (run_attempt: number, run_id: number) =>
+    evaluate(group.slice(group.indexOf("$")), {
+      github: { run_attempt, run_id, ref: "refs/heads/main" },
+    });
+
+  test("keeps a run that someone starts again from dropping the one that waits", () => {
+    expect(groupOf(1, 7)).toBe("refs/heads/main");
+    expect(groupOf(2, 7)).toBe("7");
+  });
+
+  test("ends an older run of a pull request, and never one on main", () => {
+    const ends = (event_name: string) =>
+      evaluate(String(concurrency?.["cancel-in-progress"]), {
+        github: { event_name },
+      });
+    expect(ends("pull_request")).toBe("true");
+    expect(ends("push")).toBe("false");
+    expect(ends("workflow_dispatch")).toBe("false");
+  });
+
+  test("reports after a failure too", () => {
+    expect(jobs["main"]?.if).toBe("always()");
+  });
+
+  test("has the lines that the README tells others to copy", async () => {
+    const readme = await Bun.file(
+      path.resolve(import.meta.dir, "../README.md"),
+    ).text();
+    for (const line of [
+      `  group: ${group}`,
+      `  cancel-in-progress: ${String(concurrency?.["cancel-in-progress"])}`,
+      "    if: always()",
+    ]) {
+      expect(readme).toContain(`${line}\n`);
+    }
+  });
+});
