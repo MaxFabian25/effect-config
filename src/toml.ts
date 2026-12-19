@@ -52,3 +52,4 @@ export function inspectBunfig(input: string): ReadonlyArray<Finding> {
   }
   return findings;
 }
+// proof: one changed source file
