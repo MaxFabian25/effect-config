@@ -84,6 +84,8 @@ class GitHub {
   readonly waiting: Array<() => void> = [];
   readonly log: Array<string> = [];
   readonly outputs = new Map<string, string>();
+  branch = "main";
+  ref = "refs/heads/main";
   readonly #random: () => number;
   readonly #faults: boolean;
 
@@ -228,6 +230,7 @@ class GitHub {
     };
     const context = {
       repo: REPO,
+      ref: this.ref,
       runId: run.number,
       sha: `commit${run.number}`,
       serverUrl: "https://example.com",
@@ -239,7 +242,7 @@ class GitHub {
         this.outputs.set(name, value);
       },
     };
-    const env = { RESULTS: JSON.stringify(results), BRANCH: "main" };
+    const env = { RESULTS: JSON.stringify(results), BRANCH: this.branch };
     const source = `export default async (github, context, core, process, setTimeout) => {${SCRIPTS[job]}\n}`;
     const loaded: unknown = await import(
       `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`
@@ -535,6 +538,47 @@ describe("the tested branch", () => {
       expect(github.tested).toBe(2);
     }
   });
+});
+
+describe("the exact branch of a manual run", () => {
+  test.each(["refs/heads/Main", "refs/heads/MAIN", ""])(
+    "%s cannot report a failure or close a real one",
+    async (ref) => {
+      const github = new GitHub();
+      github.ref = ref;
+      const run = github.addRun("workflow_dispatch");
+      run.verdict = "failure";
+      await github.settle(github.execute("issue", run));
+      expect(github.open()).toHaveLength(0);
+      github.ref = "refs/heads/main";
+      await github.settle(github.execute("issue", run));
+      expect(github.open()).toHaveLength(1);
+      github.ref = ref;
+      run.verdict = "success";
+      await github.settle(github.execute("issue", run));
+      expect(github.open()).toHaveLength(1);
+    },
+  );
+
+  test.each(["refs/heads/Master", "refs/heads/main", ""])(
+    "%s cannot advance tested for master",
+    async (ref) => {
+      const github = new GitHub();
+      github.branch = "master";
+      github.ref = ref;
+      const run = github.addRun("workflow_dispatch");
+      await github.settle(github.execute("tested", run));
+      expect(github.tested).toBeUndefined();
+      expect(github.outputs.get("tested")).toBe("false");
+      github.ref = "refs/heads/master";
+      await github.settle(github.execute("tested", run));
+      expect(github.tested).toBe(1);
+      expect(github.outputs.get("tested")).toBe("true");
+      run.verdict = "failure";
+      await github.settle(github.execute("issue", run));
+      expect(github.open()[0]?.title).toBe("CI fails on master");
+    },
+  );
 });
 
 describe("the permissions of main-status.yml", () => {
