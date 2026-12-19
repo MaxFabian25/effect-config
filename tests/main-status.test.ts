@@ -79,8 +79,10 @@ class GitHub {
   readonly runs: Array<Run> = [];
   readonly issues: Array<Issue> = [];
   tested: number | undefined;
-  /** Why GitHub refuses to move the branch, if it does. */
+  /** Why GitHub refuses to make or move the branch, if it does. */
   refuses: string | undefined;
+  /** Someone rewrote `main`, so no move of the branch is forward. */
+  diverged = false;
   readonly waiting: Array<() => void> = [];
   readonly log: Array<string> = [];
   readonly outputs = new Map<string, string>();
@@ -211,12 +213,16 @@ class GitHub {
           createRef: ({ sha }: { sha: string }) =>
             call(() => {
               if (this.tested !== undefined) throw httpError(422, "exists");
+              if (this.refuses !== undefined) {
+                throw httpError(403, this.refuses);
+              }
               this.tested = commit(sha);
             }),
         },
         repos: {
           compareCommits: (pair: { base: string; head: string }) =>
             call(() => {
+              if (this.diverged) return { status: "diverged" };
               const by = commit(pair.head) - commit(pair.base);
               return {
                 status: by > 0 ? "ahead" : by < 0 ? "behind" : "identical",
@@ -526,6 +532,27 @@ describe("the tested branch", () => {
     github.addRun();
     expect(await move(github, second)).toBe("false");
     expect(github.tested).toBe(1);
+  });
+
+  test("a refused first creation goes the same way", async () => {
+    const github = new GitHub();
+    const first = github.addRun();
+    github.refuses = "refusing to allow a workflow change";
+    expect(await failure(move(github, first))).toContain("refusing");
+    expect(github.outputs.get("tested")).toBe("false");
+    github.addRun();
+    expect(await move(github, first)).toBe("false");
+    expect(github.tested).toBeUndefined();
+  });
+
+  test("a branch that went another way than main is an error, also with a newer commit", async () => {
+    const github = new GitHub();
+    const [first, second] = [github.addRun(), github.addRun()];
+    await move(github, first);
+    github.addRun();
+    github.refuses = "Update is not a fast forward";
+    github.diverged = true;
+    expect(await failure(move(github, second))).toContain("not a fast forward");
   });
 
   test("moves forward after GitHub was busy, also when a newer commit exists", async () => {

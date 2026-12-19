@@ -146,19 +146,26 @@ jobs:
 
             async function move(lastTry) {
               const ref = "heads/tested";
+              let refused;
               try {
                 // GitHub refuses a move that is not forward, so a run that ends late can't take the branch back.
                 await github.rest.git.updateRef({ ...repo, ref, sha, force: false });
                 return "true";
-              } catch (refused) {
-                const found = await github.rest.git.getRef({ ...repo, ref }).catch((error) => {
-                  if (error.status === 404) return undefined;
-                  throw error;
-                });
-                if (found === undefined) {
+              } catch (error) {
+                refused = error;
+              }
+              const found = await github.rest.git.getRef({ ...repo, ref }).catch((error) => {
+                if (error.status === 404) return undefined;
+                throw error;
+              });
+              if (found === undefined) {
+                try {
                   await github.rest.git.createRef({ ...repo, ref: `refs/${ref}`, sha });
                   return "true";
+                } catch (error) {
+                  refused = error;
                 }
+              } else {
                 const at = found.data.object.sha;
                 if (at === sha) return "true";
                 const { status } = (await github.rest.repos.compareCommits({ ...repo, base: sha, head: at })).data;
@@ -166,17 +173,18 @@ jobs:
                   core.info(`\`tested\` is already at the newer ${at}.`);
                   return "false";
                 }
-                // The move is forward, so GitHub was busy, another run just made the
-                // branch, or GitHub refuses each time, such as for a workflow change.
-                if (lastTry && status === "behind") {
-                  const newest = (await github.rest.repos.getCommit({ ...repo, ref: BRANCH })).data.sha;
-                  if (newest !== sha) {
-                    core.info(`GitHub refused the move (${refused.message}). The run of the newer ${newest} moves the branch.`);
-                    return "false";
-                  }
-                }
-                throw refused;
+                if (status !== "behind") throw refused;
               }
+              // The move is forward, so GitHub was busy, another run just made the
+              // branch, or GitHub refuses each time, such as for a workflow change.
+              if (lastTry) {
+                const newest = (await github.rest.repos.getCommit({ ...repo, ref: BRANCH })).data.sha;
+                if (newest !== sha) {
+                  core.info(`GitHub refused the move (${refused.message}). The run of the newer ${newest} moves the branch.`);
+                  return "false";
+                }
+              }
+              throw refused;
             }
 
             for (let attempt = 1; ; attempt += 1) {

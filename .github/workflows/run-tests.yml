@@ -89,6 +89,13 @@ jobs:
           fetch-depth: 2
           lfs: ${{ inputs.lfs }}
 
+      # A self-hosted runner keeps its checkout. If an earlier job left a pointer
+      # there, Git calls the file unchanged and the checkout doesn't replace it.
+      - name: Replace leftover Git LFS pointers
+        if: ${{ inputs.lfs }}
+        working-directory: .
+        run: git lfs checkout
+
       - name: Set up uv and Python
         if: ${{ inputs.python-version != '' }}
         timeout-minutes: 15

@@ -81,14 +81,16 @@ export class Sandbox implements Disposable {
   }
 
   /**
-   * Checks out the merge that GitHub makes of a pull request with `files`, and
-   * returns what a job for that pull request finds in its environment.
+   * Checks out the merge that GitHub makes of a pull request with `files` and
+   * without `removed`, and returns what a job for that pull request finds in its environment.
    */
   pullRequest(
     files: Readonly<Record<string, string>>,
+    removed: ReadonlyArray<string> = [],
   ): Readonly<Record<string, string>> {
     this.git("switch", "-q", "-c", "topic");
     this.write(files);
+    for (const file of removed) fs.rmSync(path.join(this.root, file));
     const sha = this.commit();
     this.git("switch", "-q", "main");
     this.git("merge", "-q", "--no-ff", "--no-edit", "topic");

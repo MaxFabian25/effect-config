@@ -183,6 +183,17 @@ describe.each(WORKFLOWS)("%s", (workflow, job) => {
       }
     });
 
+    test("gets no second try when one of several changed files is a test, or a test moved away", () => {
+      const tries = (files: Record<string, string>, ...removed: string[]) => {
+        using box = new Sandbox({ a: "", "tests/old.ts": "some test\n" });
+        box.commit();
+        return runTests(box, failing(1), box.pullRequest(files, removed)).tries;
+      };
+      expect(tries({ "src/a.ts": "x", "src/b.ts": "x" })).toBe(2);
+      expect(tries({ "src/a.ts": "x", "tests/b.ts": "x" })).toBe(1);
+      expect(tries({ "src/z.ts": "some test\n" }, "tests/old.ts")).toBe(1);
+    });
+
     test.each([
       [
         "the commit has one parent, the branch's previous commit",
@@ -305,13 +316,28 @@ describe("the tools that run-tests.yml installs", () => {
     expect(index).toBeLessThan(before);
   });
 
+  test("no tool is on unless a caller names it, and Node.js caches nothing", () => {
+    const { workflow_call } = readWorkflow("run-tests.yml").on;
+    const off = ["python-version", "node-version", "bun-version", "lfs"].map(
+      (input) => workflow_call?.inputs?.[input]?.default,
+    );
+    expect(off).toEqual(["", "", "", false]);
+    const node = steps.find(({ name }) => name === "Set up Node.js");
+    expect(node?.with?.["package-manager-cache"]).toBe(false);
+  });
+
   test("Git LFS is there before the checkout that needs it", () => {
     const names = steps.map(({ name }) => name);
-    expect(names.slice(0, 2)).toEqual([
+    expect(names.slice(0, 3)).toEqual([
       "Install Git LFS",
       "Check out repository",
+      "Replace leftover Git LFS pointers",
     ]);
-    expect(steps[0]?.if).toBe("${{ inputs.lfs }}");
+    // The job's folder doesn't exist before the checkout, and holds only a part of the repository after it.
+    for (const step of [steps[0], steps[2]]) {
+      expect(step?.if).toBe("${{ inputs.lfs }}");
+      expect(step?.["working-directory"]).toBe(".");
+    }
     expect(steps[1]?.with?.["lfs"]).toBe("${{ inputs.lfs }}");
     using box = new Sandbox({
       "bin/git-lfs": "#!/bin/sh\n",
@@ -324,8 +350,35 @@ describe("the tools that run-tests.yml installs", () => {
       box.run([bash, "-e", "-c", steps[0]?.run ?? ""], { PATH });
     expect(run(`${box.root}/bin`).output).toBe("");
     fs.rmSync(`${box.root}/bin/git-lfs`);
-    expect(run(`${box.root}/bin`).output).toContain("install -y -qq git-lfs");
+    // A self-hosted runner's image holds no package lists.
+    expect(run(`${box.root}/bin`).output).toBe(
+      "sudo apt-get update -qq\nsudo apt-get install -y -qq git-lfs\n",
+    );
   });
+
+  test.skipIf(Bun.which("git-lfs") === null)(
+    "a pointer that an earlier job left becomes the stored file",
+    () => {
+      using box = new Sandbox({
+        ".gitattributes": "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+        a: "",
+      });
+      box.commit();
+      box.git("lfs", "install", "--local");
+      box.write({ "data.bin": "stored content" });
+      box.commit();
+      fs.rmSync(path.join(box.root, "data.bin"));
+      box.run(["git", "checkout", "-q", "--", "data.bin"], {
+        GIT_LFS_SKIP_SMUDGE: "1",
+      });
+      expect(box.read("data.bin")).toContain("git-lfs.github.com");
+      expect(box.git("status", "--porcelain")).toBe("");
+      const ran = box.run(["bash", "-e", "-c", steps[2]?.run ?? ""]);
+      expect(ran.exitCode).toBe(0);
+      expect(box.read("data.bin")).toBe("stored content");
+      expect(box.git("status", "--porcelain")).toBe("");
+    },
+  );
 });
 
 test("every step with a second try runs the same script", () => {

@@ -194,6 +194,25 @@ describe("effect-config checks", () => {
     expect(box.cli(["checks", "--all"]).exitCode).toBe(1);
   });
 
+  test("accepts everything except a folder, which Node.js and Bun read alike", () => {
+    const check = { name: "a", paths: ["!(docs)/**"], run: "echo ran" };
+    using box = new Sandbox({
+      ".effect-checks.json": JSON.stringify({
+        checks: [check],
+        ignore: ["docs/**"],
+      }),
+      "docs/a": "",
+      "src/a": "",
+    });
+    box.commit();
+    const listed = (file: string) =>
+      box.cli(["checks"], box.pullRequest({ [file]: "x" })).output;
+    expect(listed("docs/a")).not.toContain("ran\n");
+    box.git("switch", "-q", "main");
+    box.git("branch", "-q", "-D", "topic");
+    expect(listed("src/a")).toContain("ran\n");
+  });
+
   test.each([
     [{ checks: [{ name: "a", paths: ["gone/**"] }] }, "gone/**, which matches"],
     [{ checks: [{ name: "a", paths: ["a"], command: "b" }] }, "command"],

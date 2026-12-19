@@ -179,7 +179,7 @@ function appendToActions(place, name, text) {
 
 // src/checks.ts
 var CHECKS_FILE = ".effect-checks.json";
-var Globs = Schema2.Array(Schema2.NonEmptyString.check(Schema2.makeFilter((glob) => glob.startsWith("!") ? "a pattern can't start with !" : undefined)));
+var Globs = Schema2.Array(Schema2.NonEmptyString.check(Schema2.makeFilter((glob) => /^!(?!\()/u.test(glob) ? "a pattern can't start with !" : undefined)));
 var ChecksConfig = Schema2.Struct({
   $schema: Schema2.optional(Schema2.String),
   checks: Schema2.Array(Schema2.Struct({

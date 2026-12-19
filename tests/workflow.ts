@@ -8,6 +8,7 @@ const Step = Schema.Struct({
   id: Schema.optional(Schema.String),
   uses: Schema.optional(Schema.String),
   run: Schema.optional(Schema.String),
+  "working-directory": Schema.optional(Schema.String),
   if: Schema.optional(Schema.String),
   env: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   with: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
@@ -31,6 +32,12 @@ const decode = Schema.decodeUnknownSync(
     on: Schema.Struct({
       workflow_call: Schema.optional(
         Schema.Struct({
+          inputs: Schema.optional(
+            Schema.Record(
+              Schema.String,
+              Schema.Struct({ default: Schema.optional(Schema.Unknown) }),
+            ),
+          ),
           outputs: Schema.optional(
             Schema.Record(
               Schema.String,
