@@ -118,7 +118,7 @@ const main = Effect.gen(function* () {
     yield* buildEntry({
       entrypoint: `src/${name}.ts`,
       outdir: ".",
-      external: ["tinyglobby", "vite-plus"],
+      external: ["vite-plus"],
     });
   }
   yield* Console.log(

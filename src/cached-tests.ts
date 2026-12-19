@@ -3,28 +3,22 @@ import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, extname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { globSync } from "tinyglobby";
 import type { UserConfig } from "vite-plus";
 
-/** Holds the one test file that a cached task runs. */
+/** Holds the one test file that a cached task runs. It is empty while Vitest lists every test file. */
 export const CACHED_TEST = "CACHED_TEST";
 
-/** Changes with every commit, branch and staged file, because the cache can't see Git's own data. */
+/** Changes with every commit and branch, because the cache can't see Git's own data. */
 export const GIT_STATE = "node_modules/.git-state";
 
-/** Settings that make Vitest look for tests beyond `include`, so that only Vitest can name every file. */
-const OTHER_SEARCHES = [
-  "dir",
-  "includeSource",
-  "projects",
-  "root",
-  "typecheck",
-] as const;
+const SCRIPT = fileURLToPath(
+  new URL(`./cached-test-file${extname(import.meta.url)}`, import.meta.url),
+);
 
 interface Options {
   /** The config's own folder, `import.meta.dirname`. Vite+ can load the config from another folder. */
   readonly folder: string;
-  /** Test files that depend on something that Vite+ can't record. */
+  /** Test files that depend on something that Vite+ can't record, as paths from `folder`. */
   readonly alwaysRun?: ReadonlyArray<string>;
 }
 
@@ -40,37 +34,28 @@ const digest = (text: string) =>
 
 const shellQuote = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`;
 
-const hasCommit = (folder: string) => {
+/** Whether the last commit says everything about the files here, as it does in a fresh checkout on CI. */
+const isCleanCheckout = (folder: string) => {
   try {
-    return git(folder, "rev-parse", "--verify", "HEAD") !== "";
+    git(folder, "rev-parse", "--verify", "HEAD");
+    return git(folder, "status", "--porcelain") === "";
   } catch {
     return false;
   }
 };
 
-/** Finds files the way Vitest does. */
-const find = (
-  folder: string,
-  patterns: ReadonlyArray<string>,
-  ignore: ReadonlyArray<string> = ["**/node_modules/**", "**/.git/**"],
-) =>
-  globSync([...patterns], {
+/** The test files that can each have a task of their own. Vitest names them, because plugins and other configs add some. */
+const separateFiles = (folder: string): ReadonlyArray<string> => {
+  const printed = execFileSync("bun", ["--no-env-file", SCRIPT], {
     cwd: folder,
-    dot: true,
-    expandDirectories: false,
-    ignore: [...ignore],
-  }).sort();
-
-/** The test files that can each have a task of their own, or none when the whole suite has to run. */
-const separateFiles = (folder: string, config: UserConfig) => {
-  const test = config.test ?? {};
-  // On macOS, Vite+ can't record what Apple's own programs read, such as /usr/bin/git and /usr/bin/grep.
-  return process.platform === "linux" &&
-    hasCommit(folder) &&
-    config.root === undefined &&
-    OTHER_SEARCHES.every((name) => test[name] === undefined)
-    ? find(folder, test.include ?? [], test.exclude)
-    : [];
+    encoding: "utf8",
+    env: { ...process.env, [CACHED_TEST]: "" },
+    maxBuffer: 1 << 28,
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  const files: unknown = JSON.parse(printed.trimEnd().split("\n").at(-1) ?? "");
+  if (!Array.isArray(files)) throw new Error("Vitest listed no test files.");
+  return files.map(String);
 };
 
 const testTasks = (
@@ -78,8 +63,11 @@ const testTasks = (
   files: ReadonlyArray<string>,
   alwaysRun: ReadonlyArray<string>,
 ) => {
+  const unknown = alwaysRun.find((file) => !files.includes(file));
+  if (unknown !== undefined) {
+    throw new Error(`alwaysRun: Vitest has no test file "${unknown}".`);
+  }
   const checkout = git(folder, "rev-parse", "--show-toplevel").trimEnd();
-  const index = git(checkout, "ls-files", "--stage");
   const state = join(folder, GIT_STATE);
   mkdirSync(dirname(state), { recursive: true });
   writeFileSync(
@@ -87,43 +75,33 @@ const testTasks = (
     digest(
       [
         git(checkout, "rev-parse", "HEAD"),
+        git(checkout, "rev-parse", "--symbolic-full-name", "HEAD"),
         git(checkout, "for-each-ref"),
-        index,
       ].join("\n"),
     ),
   );
-  // The cache ignores which files may run as programs, so the host names them.
-  const programs = index
+  // The cache sees what a file holds, but not that it may run as a program or where a link points.
+  const programsAndLinks = git(checkout, "ls-files", "--stage")
     .split("\n")
-    .filter((line) => line.startsWith("100755"))
-    .map((line) => line.split("\t")[1]);
+    .flatMap((line) => {
+      if (line.startsWith("120000")) return [line];
+      return line.startsWith("100755") ? [line.split("\t")[1]] : [];
+    });
   const host = [
     process.arch,
     process.versions.bun ?? process.version,
-    digest(programs.join("\n")),
+    // oxlint-disable-next-line effecttsgo/process-env -- Vitest itself behaves differently on CI
+    process.env.CI === undefined ? "local" : "ci",
+    digest(programsAndLinks.join("\n")),
   ].join("-");
-  const runner = relative(
-    folder,
-    fileURLToPath(
-      new URL(`./cached-test-file${extname(import.meta.url)}`, import.meta.url),
-    ),
-  );
-  const uncached = new Set(
-    alwaysRun.flatMap((pattern) => {
-      const found = find(folder, [pattern]);
-      if (found.length === 0) {
-        throw new Error(`alwaysRun: no file matches "${pattern}".`);
-      }
-      return found;
-    }),
-  );
+  const runner = shellQuote(relative(folder, SCRIPT));
   return {
     ...Object.fromEntries(
       files.map((file) => [
         `test:${file}`,
         {
-          command: `TEST_HOST=${host} bun --no-env-file ${shellQuote(runner)} ${shellQuote(file)}`,
-          cache: uncached.has(file)
+          command: `TEST_HOST=${host} bun --no-env-file ${runner} ${shellQuote(file)}`,
+          cache: alwaysRun.includes(file)
             ? (false as const)
             : { input: [{ auto: true as const }], output: [] },
         },
@@ -145,17 +123,23 @@ const testTasks = (
  * depends on something else that Vite+ can't record, such as a file outside the project or an answer from the network.
  */
 export const cachedTests = (
-  config: UserConfig & { readonly test: { readonly include: Array<string> } },
+  config: UserConfig,
   { folder, alwaysRun = [] }: Options,
 ): UserConfig => {
   // Oxlint ignores .oxlintrc.json when it inherits this variable from vp, so a test that runs it would always pass.
   delete process.env.VP_VERSION;
-  // A search for tests lists their folders, and a new test would then count as a change for every other test.
   // oxlint-disable-next-line effecttsgo/process-env -- Vite loads its config outside any Effect
-  if (process.env[CACHED_TEST] !== undefined) {
+  const cachedTest = process.env[CACHED_TEST];
+  if (cachedTest === "") return config;
+  // A search for tests lists their folders, and a new test would then count as a change for every other test.
+  if (cachedTest !== undefined) {
     return { ...config, test: { ...config.test, include: [] } };
   }
-  const files = separateFiles(folder, config);
+  // On macOS, Vite+ can't record what Apple's own programs read, such as /usr/bin/git and /usr/bin/grep.
+  const files =
+    process.platform === "linux" && isCleanCheckout(folder)
+      ? separateFiles(folder)
+      : [];
   const tasks =
     files.length === 0
       ? { "affected-tests": { command: "vp test run", cache: false as const } }

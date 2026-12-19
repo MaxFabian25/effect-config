@@ -1,5 +1,8 @@
 #!/usr/bin/env bun
-import { Console, Effect, Layer } from "effect";
+import { parseArgs } from "node:util";
+import { Console, Effect, Layer, Result } from "effect";
+import { runChecks } from "./checks.ts";
+import type { CiError, Place } from "./ci.ts";
 import { inspectDocsRepositories } from "./docs.ts";
 import {
   DoctorFileSystem,
@@ -99,11 +102,13 @@ const USAGE = [
   "Usage:",
   "  effect-config [options] [dir...]",
   "  effect-config docs [options] [dir...]",
+  "  effect-config checks [--base <revision>] [--all] [--list]",
   "",
   "Inspect one or more repositories for TypeScript/Effect 4 config drift or Markdown doc hygiene.",
   "",
   "Subcommands:",
   "  docs                     Audit AGENTS.md budgets, 4-class docs/ taxonomy, links, scripts, orphans, and verify-* feature maps (works on any repo)",
+  "  checks                   Run the commands in .effect-checks.json whose paths a change touches",
   "",
   "Options:",
   "  --docs                   Also run Markdown doc checks alongside TypeScript/Effect checks",
@@ -149,9 +154,45 @@ const runCli = Effect.fn("effect-doctor")(function* (args: CliArgs) {
   return report.exitCode;
 });
 
-const parsed = parseCliArgs(process.argv.slice(2));
-const runtimeLayer = Layer.merge(DoctorFileSystem.live, DoctorGitHub.live);
-const exitCode = await Effect.runPromise(
-  runCli(parsed).pipe(Effect.provide(runtimeLayer)),
+const usageError = (message: string) =>
+  Effect.as(Console.error(`Error: ${message}\n\n${USAGE}`), 2);
+
+/** `effect-config checks`, or undefined for another command. */
+function checksCommand(
+  argv: ReadonlyArray<string>,
+): Effect.Effect<number, CiError> | undefined {
+  const [name, ...args] = argv;
+  if (args.includes("--help") || args.includes("-h")) return undefined;
+  if (name !== "checks") return undefined;
+  const place: Place = { cwd: process.cwd(), env: process.env };
+  const parsed = Result.try(() =>
+    parseArgs({
+      args,
+      options: {
+        base: { type: "string" },
+        all: { type: "boolean", default: false },
+        list: { type: "boolean", default: false },
+      },
+    }),
+  );
+  return Result.isSuccess(parsed)
+    ? runChecks(place, {
+        ...parsed.success.values,
+        base: parsed.success.values.base,
+      })
+    : usageError(String(parsed.failure));
+}
+
+const argv = process.argv.slice(2);
+const checks = checksCommand(argv)?.pipe(
+  Effect.catch((error) =>
+    Effect.as(Console.error(`Error: ${error.message}`), 2),
+  ),
 );
-process.exitCode = exitCode;
+const runtimeLayer = Layer.merge(DoctorFileSystem.live, DoctorGitHub.live);
+process.exitCode =
+  checks === undefined
+    ? await Effect.runPromise(
+        runCli(parseCliArgs(argv)).pipe(Effect.provide(runtimeLayer)),
+      )
+    : await Effect.runPromise(checks);

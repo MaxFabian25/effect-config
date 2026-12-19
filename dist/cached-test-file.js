@@ -10,14 +10,16 @@ import {
   writeFileSync
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, join as join2, relative as relative2, resolve } from "node:path";
 import { createVitest } from "vite-plus/test/node";
 
 // src/cached-tests.ts
 import { execFileSync } from "node:child_process";
-import { globSync } from "tinyglobby";
+import { dirname, extname, join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 var CACHED_TEST = "CACHED_TEST";
 var GIT_STATE = "node_modules/.git-state";
+var SCRIPT = fileURLToPath(new URL(`./cached-test-file${extname(import.meta.url)}`, import.meta.url));
 var git = (folder, ...args) => execFileSync("git", ["-C", folder, ...args], {
   encoding: "utf8",
   maxBuffer: 1 << 28,
@@ -25,38 +27,50 @@ var git = (folder, ...args) => execFileSync("git", ["-C", folder, ...args], {
 });
 
 // src/cached-test-file.ts
-var file = process.argv[2] ?? "";
-var checkout = git(".", "rev-parse", "--show-toplevel").trimEnd();
-var scratch = mkdtempSync(join(realpathSync(tmpdir()), "cached-test-"));
-var trace = join(scratch, "trace");
-var bin = join(scratch, "bin");
-mkdirSync(trace);
-mkdirSync(bin);
-process.env[CACHED_TEST] = file;
-process.env.GIT_TRACE2_EVENT = trace;
-delete process.env.FORCE_COLOR;
-var searchPath = (process.env.PATH ?? "").split(delimiter);
-var program = searchPath.map((dir) => join(dir, "git")).find(existsSync);
-if (program !== undefined) {
-  writeFileSync(join(bin, "git"), `#!/bin/sh
+process.env.TEST = "true";
+process.env.VITEST = "true";
+process.env.NODE_ENV ??= "test";
+var openVitest = () => createVitest({ watch: false, cache: false, fsModuleCache: false });
+var list = async () => {
+  const vitest = await openVitest();
+  const root = vitest.getRootProject();
+  const found = await vitest.globTestSpecifications();
+  await vitest.close();
+  const named = found.every(({ pool, project }) => project === root && pool !== "typescript");
+  const files = named ? found.map(({ moduleId }) => moduleId) : [];
+  const names = files.map((file) => relative2(process.cwd(), file)).sort();
+  process.stdout.write(`${JSON.stringify(names)}
+`);
+};
+var run = async (file) => {
+  const checkout = git(".", "rev-parse", "--show-toplevel").trimEnd();
+  const scratch = mkdtempSync(join2(realpathSync(tmpdir()), "cached-test-"));
+  const trace = join2(scratch, "trace");
+  const bin = join2(scratch, "bin");
+  mkdirSync(trace);
+  mkdirSync(bin);
+  process.env[CACHED_TEST] = file;
+  process.env.GIT_TRACE2_EVENT = trace;
+  delete process.env.FORCE_COLOR;
+  const searchPath = (process.env.PATH ?? "").split(delimiter);
+  const program = searchPath.map((dir) => join2(dir, "git")).find(existsSync);
+  if (program !== undefined) {
+    writeFileSync(join2(bin, "git"), `#!/bin/sh
 GIT_TRACE2_EVENT="\${GIT_TRACE2_EVENT:-${trace}}" exec '${program}' "$@"
 `, { mode: 493 });
-  process.env.PATH = [bin, ...searchPath].join(delimiter);
-}
-var vitest = await createVitest({
-  watch: false,
-  cache: false,
-  fsModuleCache: false
-});
-await vitest.standalone();
-var { testModules, unhandledErrors } = await vitest.runTestSpecifications([
-  vitest.getRootProject().createSpecification(resolve(file))
-]);
-await vitest.close();
-var asked = readdirSync(trace).some((name) => readFileSync(join(trace, name), "utf8").includes(JSON.stringify(checkout).slice(1, -1)));
-rmSync(scratch, { recursive: true, force: true });
-if (asked) {
-  readFileSync(GIT_STATE);
-}
-var passed = testModules.length > 0 && unhandledErrors.length === 0 && testModules.every((module) => module.ok() && module.children.allTests().next().done !== true);
-process.exit(passed ? 0 : 1);
+    process.env.PATH = [bin, ...searchPath].join(delimiter);
+  }
+  const vitest = await openVitest();
+  await vitest.standalone();
+  const { testModules } = await vitest.runTestSpecifications([
+    vitest.getRootProject().createSpecification(resolve(file))
+  ]);
+  await vitest.close();
+  const asked = readdirSync(trace).some((name) => readFileSync(join2(trace, name), "utf8").includes(JSON.stringify(checkout).slice(1, -1)));
+  rmSync(scratch, { recursive: true, force: true });
+  if (asked)
+    readFileSync(GIT_STATE);
+  process.exit(testModules.length === 0 ? 1 : undefined);
+};
+var file = process.argv[2];
+await (file === undefined ? list() : run(file));

@@ -1,6 +1,6 @@
 # effect-config
 
-Shared TypeScript 7, Oxlint, VS Code, and Effect 4 configuration presets plus a command that checks a repository against them.
+Shared TypeScript 7, Oxlint, VS Code, and Effect 4 configuration presets, a command that checks a repository against them, and one CI pattern for every repository.
 
 ## Install
 
@@ -101,9 +101,9 @@ Add `ignorePatterns = [...]` under `[fmt]` when a repository needs to skip gener
 
 ## Tests with Vitest, and a run of only the affected ones
 
-`effect-config/cached-tests` wraps a Vite+ config. `vp test run` still runs every test. On Linux, `vp run affected-tests` runs only the test files that read something that changed, and replays the saved result of the others. Vite+ records what each test file reads, including what its child processes read, so you maintain no list of paths.
+`effect-config/cached-tests` wraps a Vite+ config. `vp test run` still runs every test. In a clean checkout on Linux, such as one on CI, `vp run affected-tests` runs only the test files that read something that changed, and replays the saved result of the others. Vite+ records what each test file reads, including what its child processes read, so you maintain no list of paths.
 
-Use it for a slow suite. Each test file gets a process of its own, so a small suite finishes sooner with `vp test run`.
+Use it for the pull requests of a repository with a slow suite. Each test file gets a process of its own, so a small suite finishes sooner with `vp test run`. Run the full suite on `main`, because a saved pass can be out of date in the cases below.
 
 ```bash
 bun add -D --exact vite-plus @effect/vitest
@@ -137,38 +137,153 @@ export default defineConfig(
 }
 ```
 
-The overrides keep the Oxlint version that `@effect/tsgo` accepts, and one copy of Vite and Vitest. Set `flavor = "prettier"` under `[fmt]` in `bunfig.toml` as well, because `bun fmt` switches to another style when it finds `vite-plus`.
+The overrides keep the Oxlint version that `@effect/tsgo` accepts, and one copy of Vite and Vitest. Set `flavor = "prettier"` under `[fmt]` in `bunfig.toml` as well, because `bun fmt` switches to another style when it finds `vite-plus`. It then skips TOML files.
 
 A saved result counts only for the same processor and Bun version, as long as `vp` itself runs under Bun as above. A failure is never saved. These changes also rerun tests:
 
-- A commit, a new branch or a staged file reruns the tests that run `git` on the checkout.
-- A file that becomes executable, or stops being so, reruns everything.
+- A commit or another branch reruns the tests that run `git` on the checkout.
+- A link, or a file that becomes executable or stops being so, reruns everything when it changes.
 - A new file in the root folder can rerun tests that don't need it.
 
 `affected-tests` runs the whole suite, and saves nothing, in three cases:
 
 - On macOS and Windows. On macOS, Vite+ can't record what Apple's own programs read, such as `/usr/bin/git`.
-- Outside Git, or before the first commit.
-- When the config sets `root`, `test.dir`, `test.root`, `test.projects`, `test.includeSource` or `test.typecheck`, because only Vitest can then name every test.
+- Outside Git, or while `git status` shows a change that isn't committed.
+- When the suite has several Vitest projects or type tests, because the name of such a file doesn't say how to run it.
 
-A saved pass can be out of date when a test depends on something that Vite+ doesn't record. Run the full suite on `main` without the cache, and list these test files in `alwaysRun`:
+A saved pass can be out of date when a test depends on something that Vite+ doesn't record. List these test files in `alwaysRun`:
 
 - Tests that read files outside the project, which is the workspace root in a monorepo, or that use the network or the clock.
 - Tests that need an environment variable such as `DATABASE_URL`. A cached test gets only a small part of your environment.
-- Tests that reach Git in another way than by running `git` from `PATH`. Examples are `/usr/bin/git` with an environment of its own, a file inside `.git`, and Git's own settings.
-- Tests that write a file which they also read. Vite+ then misses that the file was deleted.
+- Tests that reach Git in another way than by running `git` with the `PATH` that they inherited. Examples are `git` with another `PATH` or with no `PATH`, a file inside `.git`, and Git's own settings.
+- Tests that write files in the project. Vite+ then misses that one was deleted, or that a file was added beside them.
 
-## Reusable CI workflow
+With `isolate: false`, a test that fails only after another test file passes here, because each file runs alone.
 
-Call `.github/workflows/effect-verify.yml` from consumer repositories to run `effect-tsgo tsc --noEmit`, `effect-tsgo oxlint --type-aware`, `bun fmt --check`, `bun audit --audit-level=high`, `effect-doctor --strict`, `actionlint`, tests, and optional planted-fault checks (`verify:faults`) in one required job:
+## One CI pattern for every repository
+
+1. A pull request runs the quick checks and the tests that its change can affect.
+2. `main` runs everything right after each merge.
+3. While the newest run on `main` fails, one open issue says so. It closes when `main` passes.
+4. Nothing installs, releases or deploys a commit of `main` before its full run has passed.
+
+### Add it to a repository
+
+A Bun repository with `effect-config` in `devDependencies` needs this file, `.github/workflows/ci.yml`. Pin both workflows and the dependency (`github:MaxFabian25/effect-config#<sha>`) to one commit.
 
 ```yaml
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.run_attempt > 1 && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   verify:
-    uses: MaxFabian25/effect-config/.github/workflows/effect-verify.yml@main
+    uses: MaxFabian25/effect-config/.github/workflows/effect-verify.yml@<sha>
     with:
-      run-faults: true
+      test-command: bun run test
+  main:
+    needs: verify
+    if: always()
+    permissions:
+      actions: read
+      contents: write
+      issues: write
+    uses: MaxFabian25/effect-config/.github/workflows/main-status.yml@<sha>
+    with:
+      results: ${{ toJSON(needs) }}
 ```
+
+The `concurrency` lines let a new push end a pull request's older run. On `main` a run always finishes, and only the newest one waits behind it. GitHub drops an older waiting run, and the newer run tests its changes too. A run that someone starts again gets a group of its own. In the shared group it would count as the newest, and GitHub would drop the waiting run of a newer commit.
+
+`effect-verify.yml` checks types, lint, format, dependencies, the repository's setup and its workflows, and then runs the tests. Set `run-docs: true` to check the Markdown too, and `run-faults: true` to run `verify:faults`. The setup check fails in a repository without a `verify:faults` script, which plants errors and proves that the tests notice them. `run-doctor: false` leaves that check out.
+
+In a repository with another language, only the `verify` job differs. This is one for Python and one for Swift:
+
+```yaml
+verify:
+  uses: MaxFabian25/effect-config/.github/workflows/run-tests.yml@<sha>
+  with:
+    python-version: "3.14"
+    test-command: uv run --with pytest pytest -q
+```
+
+```yaml
+verify:
+  uses: MaxFabian25/effect-config/.github/workflows/run-tests.yml@<sha>
+  with:
+    runs-on: macos-latest
+    test-command: swift test
+```
+
+When neither workflow fits, write your own jobs and keep `main` as it is, with every job of the full run in `needs`. Keep the full run in one workflow, because each workflow that calls `main-status.yml` moves `tested` by itself. A job that is skipped on `main` counts as not passed.
+
+### Choose the tests of a pull request
+
+Without more settings, a pull request runs the full `test-command`. That is right for a small repository. A larger one names its own command, which compares with `$BASE_SHA`, the commit of `main` that the pull request was merged with:
+
+```yaml
+with:
+  test-command: bun run test
+  pull-request-test-command: bun run verify:affected --base "$BASE_SHA"
+```
+
+The workflow doesn't care how that command chooses. A task cache plugs in the same way, for example `vp run test`.
+
+On `main` and on a run by hand, `test-command` always runs. It finds what a wrong choice missed, so it must trust no earlier result. The workflow sets `VP_REMOTE_CACHE=off` for it, but only `vp run --no-cache test` turns off every cache of Vite+. Write the command that way.
+
+### Run Rust, Swift, Python or browser checks only when their files change
+
+List them in `.effect-checks.json`. `effect-verify.yml` runs them before the tests, and `bunx --no-install effect-config checks` runs the same choice on your computer. Leave out `--bun` there, because it makes every `node` that a check starts Bun.
+
+```json
+{
+  "checks": [
+    {
+      "name": "rust",
+      "paths": ["crates/**"],
+      "run": "cargo test --locked --workspace"
+    },
+    { "name": "ios", "paths": ["apps/ios/**"] }
+  ],
+  "ignore": ["src/**", "tests/**", "docs/**", "**/*.md"]
+}
+```
+
+- **`paths`** are the files that the check reads. **`ignore`** lists files that none of the checks reads.
+- **Any doubt runs them all:** a file in neither list, a workflow, a lockfile, a manifest, compiler settings, this file, a base that can't be compared, or a run that is not for a pull request.
+- **A path that matches no file is an error**, so a rename can't quietly switch a check off.
+- **A check without `run`** belongs to a job of its own, for example on another runner. `effect-config checks --list` writes the chosen names to the step output `checks`. Put the condition on that job's steps, not on the job, so that it still passes on `main`.
+
+### Use what has passed
+
+`main-status.yml` moves the branch `tested` to each commit whose full run passed, and only forward. It creates the branch the first time.
+
+- **Outside GitHub Actions**, let the installer or the host read `tested` instead of `main`.
+- **In GitHub Actions**, put the release or deployment in the same workflow, with `needs: main` and `if: needs.main.outputs.tested == 'true'`. A workflow on `push` to `tested` never starts, because GitHub starts none for a push that a workflow makes.
+
+### Unreliable tests
+
+One unreliable test on `main` would hold back every deployment. So when a test command or a check fails, both workflows run the same command once more, unchanged. If it passes, the step passes with a warning called "Unreliable test". If it fails again, the step fails. This works for a command in any language.
+
+There is no second try in these cases, and the log says which one it was:
+
+- **The pull request changes a test file.** That is where an unreliable test comes in, so it has to pass the first time. The workflow goes by the usual names, such as `tests/`, `queue.test.ts`, `test_queue.py` and `QueueTests.swift`. When an older test is the one that failed, run the job again.
+- **The checkout holds new or changed files after the first try.** Some test tools write a missing snapshot and fail, and would then pass. Files that Git ignores don't count.
+
+Both tries share the step's time limit. The second one starts in the same checkout, so a test that fails only in a fresh one gets the warning on every run.
+
+### Runners, time limits and permissions
+
+- **Runner:** the workflows use the runner that the repository variable `CI_RUNNER` names. Without it they use `ubuntu-latest`, which costs paid minutes in a private repository and nothing in a public one. The input `runs-on` overrides both. A fork's pull request never uses `CI_RUNNER`. A repository with another owner can use these workflows on GitHub's runners only, so it leaves `CI_RUNNER` empty.
+- **Time limits:** time in GitHub's queue doesn't count towards a job's limit. When several runners share one computer and a runner takes a job before its turn, that wait does count. So the job gets 240 minutes (`timeout-minutes`), each step that runs tests or your setup gets 45 (`test-timeout-minutes`), which has to hold both tries, and each step that only downloads gets 15. A run that never gets its turn on the runner can't open an issue when the reporting job waits for the same runner. `tested` stays where it is, and the next push to `main` tests everything again.
+- **Permissions:** the jobs that run your code can only read. One job may write issues and another may move `tested`. Neither checks out the repository, and neither runs for a pull request.
 
 ## Check a repository
 

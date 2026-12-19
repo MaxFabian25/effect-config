@@ -2,49 +2,339 @@
 // @bun
 
 // src/bin.ts
-import { Console, Effect as Effect7, Layer as Layer4 } from "effect";
+import { parseArgs } from "util";
+import { Console as Console2, Effect as Effect8, Layer as Layer4, Result as Result10 } from "effect";
+
+// src/checks.ts
+import * as fs2 from "node:fs";
+import * as path2 from "node:path";
+import { Console, Effect, Result as Result3, Schema as Schema2 } from "effect";
+
+// src/ci.ts
+import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { Option, Result as Result2, Schema } from "effect";
+
+// src/jsonc.ts
+import { Result } from "effect";
+function stripJsonCommentsAndTrailingCommas(input) {
+  let out = "";
+  let inString = false;
+  let escaping = false;
+  let i = 0;
+  while (i < input.length) {
+    const ch = input[i];
+    const next = input[i + 1];
+    if (inString) {
+      out += ch ?? "";
+      if (escaping) {
+        escaping = false;
+      } else if (ch === "\\") {
+        escaping = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < input.length && input[i] !== `
+` && input[i] !== "\r") {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < input.length) {
+        if (input[i] === "*" && input[i + 1] === "/") {
+          i += 2;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    out += ch ?? "";
+    i += 1;
+  }
+  let cleaned = "";
+  inString = false;
+  escaping = false;
+  for (let j = 0;j < out.length; j += 1) {
+    const ch = out[j];
+    if (inString) {
+      cleaned += ch ?? "";
+      if (escaping) {
+        escaping = false;
+      } else if (ch === "\\") {
+        escaping = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let k = j + 1;
+      while (k < out.length) {
+        const look = out[k];
+        if (look === " " || look === "\t" || look === `
+` || look === "\r") {
+          k += 1;
+          continue;
+        }
+        break;
+      }
+      const nextToken = out[k];
+      if (nextToken === "}" || nextToken === "]") {
+        continue;
+      }
+    }
+    cleaned += ch ?? "";
+  }
+  return cleaned;
+}
+function parseJsonc(input) {
+  const sanitized = stripJsonCommentsAndTrailingCommas(input);
+  try {
+    const parsed = JSON.parse(sanitized);
+    return Result.succeed(parsed);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return Result.fail(message);
+  }
+}
+
+// src/ci.ts
+class CiError extends Schema.TaggedError()("CiError", { message: Schema.String }) {
+}
+function runShell(place, command) {
+  const ran = spawnSync("bash", ["-euo", "pipefail", "-c", command], {
+    cwd: place.cwd,
+    env: place.env,
+    stdio: "inherit"
+  });
+  return ran.status ?? 1;
+}
+function git(place, ...args) {
+  const run = spawnSync("git", [...args], {
+    cwd: place.cwd,
+    encoding: "utf8",
+    maxBuffer: 256 * 1024 * 1024
+  });
+  return run.status === 0 ? Result2.succeed(run.stdout) : Result2.fail(`git ${args.join(" ")}: ${run.error?.message ?? run.stderr.trim()}`);
+}
+var decodePullRequest = Schema.decodeUnknownResult(Schema.Struct({
+  pull_request: Schema.Struct({
+    head: Schema.Struct({ sha: Schema.String })
+  })
+}), { onExcessProperty: "ignore" });
+function isPullRequest(place) {
+  return place.env["GITHUB_EVENT_NAME"] === "pull_request";
+}
+function pullRequestBase(place) {
+  return Result2.gen(function* () {
+    const event = yield* Result2.try({
+      try: () => fs.readFileSync(place.env["GITHUB_EVENT_PATH"] ?? "", "utf8"),
+      catch: () => "GITHUB_EVENT_PATH holds no event"
+    });
+    const { pull_request } = yield* Result2.mapError(Result2.flatMap(parseJsonc(event), decodePullRequest), () => "the event names no pull request");
+    const parents = yield* Result2.mapError(git(place, "rev-parse", "--verify", "HEAD^2^{commit}"), () => "the checkout is not the pull request's merge with both parents (fetch-depth: 2)");
+    if (parents.trim() !== pull_request.head.sha) {
+      return yield* Result2.fail("the checked-out merge is not one of this pull request's head");
+    }
+    return (yield* git(place, "rev-parse", "--verify", "HEAD^1^{commit}")).trim();
+  });
+}
+function changedFiles(place, base) {
+  return Result2.gen(function* () {
+    const root = (yield* git(place, "rev-parse", "--show-toplevel")).trim();
+    const here = fs.realpathSync(place.cwd);
+    const differ = yield* git(place, "diff", "--name-only", "--no-renames", "--no-ext-diff", "--no-relative", "-z", base, "--");
+    const added = yield* git(place, "ls-files", "--others", "--exclude-standard", "--full-name", "-z", ":/");
+    const files = `${differ}${added}`.split("\x00").filter((file) => file !== "");
+    return [...new Set(files)].map((file) => path.relative(here, path.join(root, file))).sort();
+  });
+}
+function appendToActions(place, name, text) {
+  const file = Option.fromNullishOr(place.env[name]);
+  if (Option.isSome(file) && file.value !== "") {
+    fs.appendFileSync(file.value, `${text}
+`);
+  }
+}
+
+// src/checks.ts
+var CHECKS_FILE = ".effect-checks.json";
+var Globs = Schema2.Array(Schema2.NonEmptyString);
+var ChecksConfig = Schema2.Struct({
+  $schema: Schema2.optional(Schema2.String),
+  checks: Schema2.Array(Schema2.Struct({
+    name: Schema2.NonEmptyString,
+    paths: Globs,
+    run: Schema2.optional(Schema2.NonEmptyString)
+  })),
+  ignore: Schema2.optional(Globs)
+});
+var GLOBAL = /(?:^|\/)(?:\.github\/(?:workflows|actions)\/.+|\.cargo\/[^/]+|package\.json|bunfig\.toml|bun\.lockb?|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|\.npmrc|[jt]sconfig[^/]*\.json|vite\.config\.\w+|Cargo\.(?:toml|lock)|rust-toolchain(?:\.toml)?|pyproject\.toml|uv\.lock|poetry\.lock|requirements[^/]*\.txt|setup\.(?:py|cfg)|Package\.(?:swift|resolved)|go\.(?:mod|sum)|\.?mise\.toml|\.tool-versions|\.gitattributes|\.gitmodules|\.effect-checks\.json)$/u;
+function matches(globs) {
+  return (file) => globs.some((glob) => path2.posix.matchesGlob(file, glob));
+}
+var decodeConfig = Schema2.decodeUnknownResult(ChecksConfig, {
+  onExcessProperty: "error"
+});
+function parseChecks(text) {
+  return Result3.mapError(Result3.flatMap(parseJsonc(text), (value) => Result3.mapError(decodeConfig(value), (error) => error.message)), (message) => `${CHECKS_FILE}: ${message}`);
+}
+function findDeadGlobs(config, files) {
+  const names = config.checks.map(({ name }) => name);
+  return [
+    ...config.checks.flatMap(({ name, paths }) => paths.filter((glob) => !files.some(matches([glob]))).map((glob) => `${name} lists ${glob}, which matches no file`)),
+    ...names.filter((name, index) => names.indexOf(name) !== index).map((name) => `two checks are called ${name}`)
+  ];
+}
+function selectAll(config, reason) {
+  return {
+    reasons: new Map(config.checks.map(({ name }) => [name, reason])),
+    everything: true
+  };
+}
+function selectChecks(config, changed) {
+  const shared = changed.find((file) => GLOBAL.test(file));
+  if (shared !== undefined)
+    return selectAll(config, `${shared} changed`);
+  const known = matches([
+    ...config.ignore ?? [],
+    ...config.checks.flatMap(({ paths }) => paths)
+  ]);
+  const unknown = changed.find((file) => !known(file));
+  if (unknown !== undefined) {
+    return selectAll(config, `${unknown} changed, and neither a check nor "ignore" lists it`);
+  }
+  const reasons = new Map;
+  for (const { name, paths } of config.checks) {
+    const file = changed.find(matches(paths));
+    if (file !== undefined)
+      reasons.set(name, `${file} changed`);
+  }
+  return { reasons, everything: false };
+}
+function findBase(place, { all, base }) {
+  if (all)
+    return Result3.fail("--all was given");
+  if (base === undefined) {
+    if (isPullRequest(place))
+      return pullRequestBase(place);
+    const event = place.env["GITHUB_EVENT_NAME"];
+    if (event !== undefined && event !== "") {
+      return Result3.fail(`a ${event} run checks everything`);
+    }
+  }
+  const from = (revision) => Result3.map(git(place, "merge-base", revision, "HEAD"), (commit) => commit.trim());
+  return base === undefined ? Result3.orElse(from("origin/HEAD"), () => from("origin/main")) : from(base);
+}
+var runChecks = Effect.fn("runChecks")(function* (place, options) {
+  const file = path2.join(place.cwd, CHECKS_FILE);
+  if (!fs2.existsSync(file)) {
+    yield* Console.log(`No ${CHECKS_FILE}, so there is nothing to run here.`);
+    return 0;
+  }
+  const config = yield* Effect.fromResult(Result3.mapError(parseChecks(fs2.readFileSync(file, "utf8")), (message) => new CiError({ message })));
+  const tracked = yield* Effect.fromResult(Result3.mapError(git(place, "ls-files", "-z", "--cached", "--others", "--exclude-standard"), (message) => new CiError({ message })));
+  const present = tracked.split("\x00").filter((name) => name !== "" && fs2.existsSync(path2.join(place.cwd, name)));
+  const dead = findDeadGlobs(config, present);
+  if (dead.length > 0) {
+    return yield* new CiError({
+      message: `${CHECKS_FILE}: ${dead.join("; ")}`
+    });
+  }
+  const base = findBase(place, options);
+  const changed = Result3.flatMap(base, (commit) => changedFiles(place, commit));
+  const selected = Result3.isSuccess(changed) ? selectChecks(config, changed.success) : selectAll(config, changed.failure);
+  for (const { name } of config.checks) {
+    const reason = selected.reasons.get(name);
+    yield* Console.log(reason === undefined ? `skip ${name}` : `run ${name}: ${reason}`);
+  }
+  appendToActions(place, "GITHUB_OUTPUT", `checks=${JSON.stringify([...selected.reasons.keys()])}`);
+  if (options.list)
+    return 0;
+  const env = {
+    ...place.env,
+    BASE_SHA: selected.everything ? "" : Result3.getOrElse(base, () => "")
+  };
+  for (const { name, run } of config.checks) {
+    if (!selected.reasons.has(name))
+      continue;
+    if (run === undefined) {
+      yield* Console.log(`
+${name} has no command here. Its own job runs it.`);
+      continue;
+    }
+    yield* Console.log(`
+${name}: ${run}`);
+    const exitCode = runShell({ ...place, env }, run);
+    if (exitCode !== 0) {
+      yield* Console.error(`The check ${name} failed.`);
+      return exitCode;
+    }
+  }
+  return 0;
+});
 
 // src/docs.ts
-import * as path2 from "node:path";
-import { Effect as Effect2, Predicate, Result, Schema as Schema2 } from "effect";
+import * as path4 from "node:path";
+import { Effect as Effect3, Predicate, Result as Result4, Schema as Schema4 } from "effect";
 
 // src/fs.ts
-import * as fs from "node:fs/promises";
-import * as path from "node:path";
-import { Context, Effect, Layer, Match, Schema } from "effect";
+import * as fs3 from "node:fs/promises";
+import * as path3 from "node:path";
+import { Context, Effect as Effect2, Layer, Match, Schema as Schema3 } from "effect";
 
-class DoctorFsError extends Schema.TaggedError()("DoctorFsError", {
-  path: Schema.String,
-  message: Schema.String
+class DoctorFsError extends Schema3.TaggedError()("DoctorFsError", {
+  path: Schema3.String,
+  message: Schema3.String
 }) {
 }
 
 class DoctorFileSystem extends Context.Service()("effect-config/fs/DoctorFileSystem") {
   static live = Layer.succeed(DoctorFileSystem, DoctorFileSystem.of({
-    exists: (filePath) => Effect.tryPromise({
+    exists: (filePath) => Effect2.tryPromise({
       try: async () => {
-        await fs.access(filePath);
+        await fs3.access(filePath);
         return true;
       },
       catch: () => false
-    }).pipe(Effect.orElseSucceed(() => false)),
-    readText: (filePath) => Effect.tryPromise({
-      try: (signal) => fs.readFile(filePath, { encoding: "utf8", signal }),
+    }).pipe(Effect2.orElseSucceed(() => false)),
+    readText: (filePath) => Effect2.tryPromise({
+      try: (signal) => fs3.readFile(filePath, { encoding: "utf8", signal }),
       catch: (error) => new DoctorFsError({
         path: filePath,
         message: error instanceof Error ? error.message : String(error)
       })
     }),
-    listDir: (dirPath) => Effect.tryPromise({
-      try: () => fs.readdir(dirPath),
+    listDir: (dirPath) => Effect2.tryPromise({
+      try: () => fs3.readdir(dirPath),
       catch: (error) => new DoctorFsError({
         path: dirPath,
         message: error instanceof Error ? error.message : String(error)
       })
     }),
-    readDirEntries: (dirPath) => Effect.tryPromise({
+    readDirEntries: (dirPath) => Effect2.tryPromise({
       try: async () => {
-        const entries = await fs.readdir(dirPath, { withFileTypes: true });
+        const entries = await fs3.readdir(dirPath, { withFileTypes: true });
         return entries.map((entry) => ({
           name: entry.name,
           isDirectory: entry.isDirectory(),
@@ -56,7 +346,7 @@ class DoctorFileSystem extends Context.Service()("effect-config/fs/DoctorFileSys
         message: error instanceof Error ? error.message : String(error)
       })
     }),
-    resolve: (...segments) => path.resolve(...segments)
+    resolve: (...segments) => path3.resolve(...segments)
   }));
 }
 function formatSeverityLabel(severity) {
@@ -98,14 +388,14 @@ function formatReport(report) {
 var DEFAULT_MAX_AGENTS_BYTES = 6144;
 var DEFAULT_MAX_SKILL_BYTES = 15000;
 var DOCS_CONFIG_FILENAME = ".effect-docs.json";
-var PositiveInt = Schema2.Int.pipe(Schema2.check(Schema2.isGreaterThan(0)));
-var DocsConfigSchema = Schema2.Struct({
-  maxAgentsBytes: Schema2.optional(PositiveInt),
-  maxSkillBytes: Schema2.optional(PositiveInt),
-  allowPublicGuides: Schema2.optional(Schema2.Boolean),
-  allowedDocsSubdirs: Schema2.optional(Schema2.Array(Schema2.String)),
-  ignorePaths: Schema2.optional(Schema2.Array(Schema2.String)),
-  requireReferenceMetadata: Schema2.optional(Schema2.Boolean)
+var PositiveInt = Schema4.Int.pipe(Schema4.check(Schema4.isGreaterThan(0)));
+var DocsConfigSchema = Schema4.Struct({
+  maxAgentsBytes: Schema4.optional(PositiveInt),
+  maxSkillBytes: Schema4.optional(PositiveInt),
+  allowPublicGuides: Schema4.optional(Schema4.Boolean),
+  allowedDocsSubdirs: Schema4.optional(Schema4.Array(Schema4.String)),
+  ignorePaths: Schema4.optional(Schema4.Array(Schema4.String)),
+  requireReferenceMetadata: Schema4.optional(Schema4.Boolean)
 });
 var ALWAYS_IGNORED_DIRS = new Set([
   ".git",
@@ -131,7 +421,7 @@ var MARKDOWN_LINK_RE = /!?\[(?:[^[\]]|\[[^\]]*\])*\]\(([^)]+)\)/gu;
 var MARKDOWN_REF_DEF_RE = /^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>\n]*>|\S+)/gmu;
 var SCRIPT_REF_RE = /`(bun|npm|pnpm|yarn)\s+run\s+([A-Za-z0-9:._/-]+)(?:\s[^`]*)?`/gu;
 function toPosix(relPath) {
-  return relPath.split(path2.sep).join("/");
+  return relPath.split(path4.sep).join("/");
 }
 function isRecord(value) {
   return Predicate.isObject(value) && !Array.isArray(value);
@@ -256,7 +546,7 @@ function isIgnoredRelPath(relPosix, ignorePrefixes) {
   }
   return false;
 }
-var walkRepo = Effect2.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
+var walkRepo = Effect3.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
   const fsSvc = yield* DoctorFileSystem;
   const files = [];
   const dirs = new Set([""]);
@@ -265,9 +555,9 @@ var walkRepo = Effect2.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
     const relDir = stack.pop();
     if (relDir === undefined)
       break;
-    const absDir = relDir.length === 0 ? repoDir : path2.join(repoDir, relDir);
-    const entriesResult = yield* Effect2.result(fsSvc.readDirEntries(absDir));
-    if (Result.isFailure(entriesResult))
+    const absDir = relDir.length === 0 ? repoDir : path4.join(repoDir, relDir);
+    const entriesResult = yield* Effect3.result(fsSvc.readDirEntries(absDir));
+    if (Result4.isFailure(entriesResult))
       continue;
     const insideDocsOrAgents = relDir === "docs" || relDir.startsWith("docs/") || relDir === ".agents" || relDir.startsWith(".agents/");
     for (const entry of entriesResult.success) {
@@ -297,9 +587,9 @@ function resolveLinkRelPath(repoDir, fromFileRel, rawTarget) {
   const withoutHash = rawTarget.split("#")[0] ?? "";
   const withoutQuery = withoutHash.split("?")[0] ?? "";
   const decoded = decodeURIComponentSafe(withoutQuery);
-  const absTarget = decoded.startsWith("/") ? path2.resolve(repoDir, decoded.slice(1)) : path2.resolve(repoDir, path2.dirname(fromFileRel), decoded);
-  const rel = path2.relative(repoDir, absTarget);
-  if (rel.startsWith("..") || path2.isAbsolute(rel)) {
+  const absTarget = decoded.startsWith("/") ? path4.resolve(repoDir, decoded.slice(1)) : path4.resolve(repoDir, path4.dirname(fromFileRel), decoded);
+  const rel = path4.relative(repoDir, absTarget);
+  if (rel.startsWith("..") || path4.isAbsolute(rel)) {
     return { insideRepo: false, relPosix: toPosix(rel) };
   }
   return { insideRepo: true, relPosix: toPosix(rel).replace(/\/+$/u, "") };
@@ -321,10 +611,10 @@ function parseJsonSafe(text) {
     };
   }
 }
-var loadPackageScripts = Effect2.fn("loadPackageScripts")(function* (pkgJsonPath) {
+var loadPackageScripts = Effect3.fn("loadPackageScripts")(function* (pkgJsonPath) {
   const fsSvc = yield* DoctorFileSystem;
-  const textResult = yield* Effect2.result(fsSvc.readText(pkgJsonPath));
-  if (Result.isFailure(textResult))
+  const textResult = yield* Effect3.result(fsSvc.readText(pkgJsonPath));
+  if (Result4.isFailure(textResult))
     return;
   const parsed = parseJsonSafe(textResult.success);
   if (!parsed.ok)
@@ -334,45 +624,45 @@ var loadPackageScripts = Effect2.fn("loadPackageScripts")(function* (pkgJsonPath
   }
   return new Set(Object.keys(parsed.value["scripts"]));
 });
-var loadRepoName = Effect2.fn("loadRepoName")(function* (repoDir) {
+var loadRepoName = Effect3.fn("loadRepoName")(function* (repoDir) {
   const fsSvc = yield* DoctorFileSystem;
-  const pkgPath = path2.join(repoDir, "package.json");
-  const textResult = yield* Effect2.result(fsSvc.readText(pkgPath));
-  if (Result.isSuccess(textResult)) {
+  const pkgPath = path4.join(repoDir, "package.json");
+  const textResult = yield* Effect3.result(fsSvc.readText(pkgPath));
+  if (Result4.isSuccess(textResult)) {
     const parsed = parseJsonSafe(textResult.success);
     if (parsed.ok && isRecord(parsed.value) && Predicate.isString(parsed.value["name"]) && parsed.value["name"].length > 0) {
       return parsed.value["name"];
     }
   }
-  return path2.basename(repoDir);
+  return path4.basename(repoDir);
 });
-var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) {
+var inspectRepoDocs = Effect3.fn("inspectRepoDocs")(function* (rawDir, options) {
   const fsSvc = yield* DoctorFileSystem;
   const repoDir = fsSvc.resolve(rawDir);
   const findings = [];
   const pushFinding = (code, severity, message, file) => {
     findings.push({ code, severity, message, file });
   };
-  const rootCheck = yield* Effect2.result(fsSvc.readDirEntries(repoDir));
-  if (Result.isFailure(rootCheck)) {
+  const rootCheck = yield* Effect3.result(fsSvc.readDirEntries(repoDir));
+  if (Result4.isFailure(rootCheck)) {
     pushFinding("docs-dir-missing", "error", `Target directory ${repoDir} does not exist or cannot be read: ${rootCheck.failure.message}`);
     return findings;
   }
   let config = {};
-  const configPath = path2.join(repoDir, DOCS_CONFIG_FILENAME);
+  const configPath = path4.join(repoDir, DOCS_CONFIG_FILENAME);
   if (yield* fsSvc.exists(configPath)) {
-    const configText = yield* Effect2.result(fsSvc.readText(configPath));
-    if (Result.isFailure(configText)) {
+    const configText = yield* Effect3.result(fsSvc.readText(configPath));
+    if (Result4.isFailure(configText)) {
       pushFinding("docs-config-invalid", "error", `Failed to read ${DOCS_CONFIG_FILENAME}: ${configText.failure.message}`, DOCS_CONFIG_FILENAME);
     } else {
       const parsed = parseJsonSafe(configText.success);
       if (!parsed.ok) {
         pushFinding("docs-config-invalid", "error", `${DOCS_CONFIG_FILENAME} is not valid JSON: ${parsed.message}`, DOCS_CONFIG_FILENAME);
       } else {
-        const decoded = Schema2.decodeUnknownResult(DocsConfigSchema, {
+        const decoded = Schema4.decodeUnknownResult(DocsConfigSchema, {
           onExcessProperty: "error"
         })(parsed.value);
-        if (Result.isFailure(decoded)) {
+        if (Result4.isFailure(decoded)) {
           pushFinding("docs-config-invalid", "error", `${DOCS_CONFIG_FILENAME} failed schema validation: ${String(decoded.failure)}`, DOCS_CONFIG_FILENAME);
         } else {
           config = decoded.success;
@@ -402,17 +692,17 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
   const skillMdFiles = files.filter((rel) => /^\.agents\/skills\/[^/]+\/SKILL\.md$/u.test(rel));
   const verifyFeatureFiles = files.filter((rel) => /^\.agents\/skills\/verify-[^/]+\/features\/[^/]+\.md$/u.test(rel));
   const textCache = new Map;
-  const readCached = Effect2.fn("readCached")(function* (rel) {
+  const readCached = Effect3.fn("readCached")(function* (rel) {
     const existing = textCache.get(rel);
     if (existing !== undefined)
       return existing;
-    const res = yield* Effect2.result(fsSvc.readText(path2.join(repoDir, rel)));
-    if (Result.isFailure(res))
+    const res = yield* Effect3.result(fsSvc.readText(path4.join(repoDir, rel)));
+    if (Result4.isFailure(res))
       return;
     textCache.set(rel, res.success);
     return res.success;
   });
-  const rootScripts = yield* loadPackageScripts(path2.join(repoDir, "package.json"));
+  const rootScripts = yield* loadPackageScripts(path4.join(repoDir, "package.json"));
   const nestedScriptsCache = new Map;
   for (const agentsRel of agentsFiles) {
     const text = yield* readCached(agentsRel);
@@ -422,13 +712,13 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
     if (bytes > maxAgentsBytes) {
       pushFinding("docs-agents-size", "error", `${agentsRel} is ${String(bytes)} bytes (limit ${String(maxAgentsBytes)}). Encode recurring rules in types, linters, hooks, or tests and delete the prose instead of growing AGENTS.md.`, agentsRel);
     }
-    const dirRel = path2.dirname(agentsRel);
+    const dirRel = path4.dirname(agentsRel);
     let localScripts;
     if (dirRel !== ".") {
       if (nestedScriptsCache.has(dirRel)) {
         localScripts = nestedScriptsCache.get(dirRel);
       } else {
-        localScripts = yield* loadPackageScripts(path2.join(repoDir, dirRel, "package.json"));
+        localScripts = yield* loadPackageScripts(path4.join(repoDir, dirRel, "package.json"));
         nestedScriptsCache.set(dirRel, localScripts);
       }
     }
@@ -452,10 +742,10 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
         if (availableScripts.has(ref.name))
           continue;
         if (ref.runner === "bun" || ref.runner === "yarn") {
-          const isLocalFile = dirRel !== "." && (yield* fsSvc.exists(path2.join(repoDir, dirRel, ref.name))) || (yield* fsSvc.exists(path2.join(repoDir, ref.name)));
+          const isLocalFile = dirRel !== "." && (yield* fsSvc.exists(path4.join(repoDir, dirRel, ref.name))) || (yield* fsSvc.exists(path4.join(repoDir, ref.name)));
           if (isLocalFile)
             continue;
-          const isLocalBin = dirRel !== "." && (yield* fsSvc.exists(path2.join(repoDir, dirRel, "node_modules", ".bin", ref.name))) || (yield* fsSvc.exists(path2.join(repoDir, "node_modules", ".bin", ref.name)));
+          const isLocalBin = dirRel !== "." && (yield* fsSvc.exists(path4.join(repoDir, dirRel, "node_modules", ".bin", ref.name))) || (yield* fsSvc.exists(path4.join(repoDir, "node_modules", ".bin", ref.name)));
           if (isLocalBin)
             continue;
         }
@@ -507,7 +797,7 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
         }
       }
       for (const featRel of siblings) {
-        const base = path2.basename(featRel).toLowerCase();
+        const base = path4.basename(featRel).toLowerCase();
         liveFeatureBasenames.set(base, featRel);
         if (!linkedInReadme.has(featRel)) {
           pushFinding("docs-orphan-feature-file", "warn", `Feature map file ${featRel} is not linked from ${readmeRel}.`, featRel);
@@ -523,7 +813,7 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
       if (WIP_FILENAME_RE.test(docRel)) {
         pushFinding("docs-wip-research-file", "error", `${docRel} is an ephemeral research/plan/transition doc. Graduate invariants into code, tests, docs/adr/, or verify-*/features/ and delete it.`, docRel);
       } else if (insideDocs.toLowerCase() !== "readme.md") {
-        const base = path2.basename(docRel).toLowerCase();
+        const base = path4.basename(docRel).toLowerCase();
         const liveFeature = liveFeatureBasenames.get(base);
         if (liveFeature !== undefined) {
           pushFinding("docs-shadow-verify-feature", "error", `${docRel} duplicates live-verified feature map ${liveFeature}. Fold missing edge cases into tests or ${liveFeature} and delete ${docRel}.`, docRel);
@@ -542,7 +832,7 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
       continue;
     }
     if (topSegment !== undefined && !allowedSubdirs.has(topSegment)) {
-      const base = path2.basename(docRel).toLowerCase();
+      const base = path4.basename(docRel).toLowerCase();
       const liveFeature = liveFeatureBasenames.get(base);
       if (liveFeature !== undefined) {
         pushFinding("docs-shadow-verify-feature", "error", `${docRel} duplicates live-verified feature map ${liveFeature}. Fold missing edge cases into tests or ${liveFeature} and delete ${docRel}.`, docRel);
@@ -558,7 +848,7 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
   }
   const linkCheckedFiles = new Set([
     ...agentsFiles,
-    ...files.filter((rel) => path2.basename(rel) === "README.md"),
+    ...files.filter((rel) => path4.basename(rel) === "README.md"),
     ...docsFiles,
     ...files.filter((rel) => rel.startsWith(".agents/skills/") && rel.toLowerCase().endsWith(".md"))
   ]);
@@ -586,7 +876,7 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
         continue;
       const existsAsFile = fileSet.has(targetRel);
       const existsAsDir = dirs.has(targetRel);
-      const existsOnDisk = existsAsFile || existsAsDir || (yield* fsSvc.exists(path2.join(repoDir, targetRel)));
+      const existsOnDisk = existsAsFile || existsAsDir || (yield* fsSvc.exists(path4.join(repoDir, targetRel)));
       if (!existsOnDisk) {
         if (!reported.has(target)) {
           reported.add(target);
@@ -660,7 +950,7 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
   if (requireReferenceMetadata) {
     const referenceFiles = docsFiles.filter((rel) => rel.startsWith("docs/reference/"));
     const dirHasProvenance = new Map;
-    const checkDirProvenance = Effect2.fn("checkDirProvenance")(function* (dirRel) {
+    const checkDirProvenance = Effect3.fn("checkDirProvenance")(function* (dirRel) {
       const cached = dirHasProvenance.get(dirRel);
       if (cached !== undefined)
         return cached;
@@ -675,13 +965,13 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
       return ok;
     });
     for (const refRel of referenceFiles) {
-      if (path2.basename(refRel).toLowerCase() === "readme.md")
+      if (path4.basename(refRel).toLowerCase() === "readme.md")
         continue;
       const text = yield* readCached(refRel);
       if (text !== undefined && hasReferenceProvenance(text))
         continue;
       let inherited = false;
-      let cursor = path2.dirname(refRel);
+      let cursor = path4.dirname(refRel);
       while (cursor.startsWith("docs/reference")) {
         if (yield* checkDirProvenance(cursor)) {
           inherited = true;
@@ -689,7 +979,7 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
         }
         if (cursor === "docs/reference")
           break;
-        cursor = path2.dirname(cursor);
+        cursor = path4.dirname(cursor);
       }
       if (!inherited) {
         pushFinding("docs-reference-missing-metadata", "warn", `${refRel} lacks provenance frontmatter (\`source\` and \`captured_at\`), and no ancestor README.md under docs/reference/ declares it.`, refRel);
@@ -698,7 +988,7 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
   }
   return findings;
 });
-var inspectDocsRepositories = Effect2.fn("inspectDocsRepositories")(function* (dirs, options) {
+var inspectDocsRepositories = Effect3.fn("inspectDocsRepositories")(function* (dirs, options) {
   const fsSvc = yield* DoctorFileSystem;
   const targets = dirs.length > 0 ? dirs : ["."];
   const repos = [];
@@ -741,23 +1031,23 @@ var inspectDocsRepositories = Effect2.fn("inspectDocsRepositories")(function* (d
 });
 
 // src/doctor.ts
-import * as path4 from "node:path";
-import { Effect as Effect5, Option, Predicate as Predicate4, Result as Result6 } from "effect";
+import * as path6 from "node:path";
+import { Effect as Effect6, Option as Option2, Predicate as Predicate4, Result as Result8 } from "effect";
 
 // src/docs.ts
-import * as path3 from "node:path";
-import { Effect as Effect3, Predicate as Predicate2, Result as Result2, Schema as Schema3 } from "effect";
+import * as path5 from "node:path";
+import { Effect as Effect4, Predicate as Predicate2, Result as Result5, Schema as Schema5 } from "effect";
 var DEFAULT_MAX_AGENTS_BYTES2 = 6144;
 var DEFAULT_MAX_SKILL_BYTES2 = 15000;
 var DOCS_CONFIG_FILENAME2 = ".effect-docs.json";
-var PositiveInt2 = Schema3.Int.pipe(Schema3.check(Schema3.isGreaterThan(0)));
-var DocsConfigSchema2 = Schema3.Struct({
-  maxAgentsBytes: Schema3.optional(PositiveInt2),
-  maxSkillBytes: Schema3.optional(PositiveInt2),
-  allowPublicGuides: Schema3.optional(Schema3.Boolean),
-  allowedDocsSubdirs: Schema3.optional(Schema3.Array(Schema3.String)),
-  ignorePaths: Schema3.optional(Schema3.Array(Schema3.String)),
-  requireReferenceMetadata: Schema3.optional(Schema3.Boolean)
+var PositiveInt2 = Schema5.Int.pipe(Schema5.check(Schema5.isGreaterThan(0)));
+var DocsConfigSchema2 = Schema5.Struct({
+  maxAgentsBytes: Schema5.optional(PositiveInt2),
+  maxSkillBytes: Schema5.optional(PositiveInt2),
+  allowPublicGuides: Schema5.optional(Schema5.Boolean),
+  allowedDocsSubdirs: Schema5.optional(Schema5.Array(Schema5.String)),
+  ignorePaths: Schema5.optional(Schema5.Array(Schema5.String)),
+  requireReferenceMetadata: Schema5.optional(Schema5.Boolean)
 });
 var ALWAYS_IGNORED_DIRS2 = new Set([
   ".git",
@@ -783,7 +1073,7 @@ var MARKDOWN_LINK_RE2 = /!?\[(?:[^[\]]|\[[^\]]*\])*\]\(([^)]+)\)/gu;
 var MARKDOWN_REF_DEF_RE2 = /^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>\n]*>|\S+)/gmu;
 var SCRIPT_REF_RE2 = /`(bun|npm|pnpm|yarn)\s+run\s+([A-Za-z0-9:._/-]+)(?:\s[^`]*)?`/gu;
 function toPosix2(relPath) {
-  return relPath.split(path3.sep).join("/");
+  return relPath.split(path5.sep).join("/");
 }
 function isRecord2(value) {
   return Predicate2.isObject(value) && !Array.isArray(value);
@@ -908,7 +1198,7 @@ function isIgnoredRelPath2(relPosix, ignorePrefixes) {
   }
   return false;
 }
-var walkRepo2 = Effect3.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
+var walkRepo2 = Effect4.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
   const fsSvc = yield* DoctorFileSystem;
   const files = [];
   const dirs = new Set([""]);
@@ -917,9 +1207,9 @@ var walkRepo2 = Effect3.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
     const relDir = stack.pop();
     if (relDir === undefined)
       break;
-    const absDir = relDir.length === 0 ? repoDir : path3.join(repoDir, relDir);
-    const entriesResult = yield* Effect3.result(fsSvc.readDirEntries(absDir));
-    if (Result2.isFailure(entriesResult))
+    const absDir = relDir.length === 0 ? repoDir : path5.join(repoDir, relDir);
+    const entriesResult = yield* Effect4.result(fsSvc.readDirEntries(absDir));
+    if (Result5.isFailure(entriesResult))
       continue;
     const insideDocsOrAgents = relDir === "docs" || relDir.startsWith("docs/") || relDir === ".agents" || relDir.startsWith(".agents/");
     for (const entry of entriesResult.success) {
@@ -949,9 +1239,9 @@ function resolveLinkRelPath2(repoDir, fromFileRel, rawTarget) {
   const withoutHash = rawTarget.split("#")[0] ?? "";
   const withoutQuery = withoutHash.split("?")[0] ?? "";
   const decoded = decodeURIComponentSafe2(withoutQuery);
-  const absTarget = decoded.startsWith("/") ? path3.resolve(repoDir, decoded.slice(1)) : path3.resolve(repoDir, path3.dirname(fromFileRel), decoded);
-  const rel = path3.relative(repoDir, absTarget);
-  if (rel.startsWith("..") || path3.isAbsolute(rel)) {
+  const absTarget = decoded.startsWith("/") ? path5.resolve(repoDir, decoded.slice(1)) : path5.resolve(repoDir, path5.dirname(fromFileRel), decoded);
+  const rel = path5.relative(repoDir, absTarget);
+  if (rel.startsWith("..") || path5.isAbsolute(rel)) {
     return { insideRepo: false, relPosix: toPosix2(rel) };
   }
   return { insideRepo: true, relPosix: toPosix2(rel).replace(/\/+$/u, "") };
@@ -973,10 +1263,10 @@ function parseJsonSafe2(text) {
     };
   }
 }
-var loadPackageScripts2 = Effect3.fn("loadPackageScripts")(function* (pkgJsonPath) {
+var loadPackageScripts2 = Effect4.fn("loadPackageScripts")(function* (pkgJsonPath) {
   const fsSvc = yield* DoctorFileSystem;
-  const textResult = yield* Effect3.result(fsSvc.readText(pkgJsonPath));
-  if (Result2.isFailure(textResult))
+  const textResult = yield* Effect4.result(fsSvc.readText(pkgJsonPath));
+  if (Result5.isFailure(textResult))
     return;
   const parsed = parseJsonSafe2(textResult.success);
   if (!parsed.ok)
@@ -986,45 +1276,45 @@ var loadPackageScripts2 = Effect3.fn("loadPackageScripts")(function* (pkgJsonPat
   }
   return new Set(Object.keys(parsed.value["scripts"]));
 });
-var loadRepoName2 = Effect3.fn("loadRepoName")(function* (repoDir) {
+var loadRepoName2 = Effect4.fn("loadRepoName")(function* (repoDir) {
   const fsSvc = yield* DoctorFileSystem;
-  const pkgPath = path3.join(repoDir, "package.json");
-  const textResult = yield* Effect3.result(fsSvc.readText(pkgPath));
-  if (Result2.isSuccess(textResult)) {
+  const pkgPath = path5.join(repoDir, "package.json");
+  const textResult = yield* Effect4.result(fsSvc.readText(pkgPath));
+  if (Result5.isSuccess(textResult)) {
     const parsed = parseJsonSafe2(textResult.success);
     if (parsed.ok && isRecord2(parsed.value) && Predicate2.isString(parsed.value["name"]) && parsed.value["name"].length > 0) {
       return parsed.value["name"];
     }
   }
-  return path3.basename(repoDir);
+  return path5.basename(repoDir);
 });
-var inspectRepoDocs2 = Effect3.fn("inspectRepoDocs")(function* (rawDir, options) {
+var inspectRepoDocs2 = Effect4.fn("inspectRepoDocs")(function* (rawDir, options) {
   const fsSvc = yield* DoctorFileSystem;
   const repoDir = fsSvc.resolve(rawDir);
   const findings = [];
   const pushFinding = (code, severity, message, file) => {
     findings.push({ code, severity, message, file });
   };
-  const rootCheck = yield* Effect3.result(fsSvc.readDirEntries(repoDir));
-  if (Result2.isFailure(rootCheck)) {
+  const rootCheck = yield* Effect4.result(fsSvc.readDirEntries(repoDir));
+  if (Result5.isFailure(rootCheck)) {
     pushFinding("docs-dir-missing", "error", `Target directory ${repoDir} does not exist or cannot be read: ${rootCheck.failure.message}`);
     return findings;
   }
   let config = {};
-  const configPath = path3.join(repoDir, DOCS_CONFIG_FILENAME2);
+  const configPath = path5.join(repoDir, DOCS_CONFIG_FILENAME2);
   if (yield* fsSvc.exists(configPath)) {
-    const configText = yield* Effect3.result(fsSvc.readText(configPath));
-    if (Result2.isFailure(configText)) {
+    const configText = yield* Effect4.result(fsSvc.readText(configPath));
+    if (Result5.isFailure(configText)) {
       pushFinding("docs-config-invalid", "error", `Failed to read ${DOCS_CONFIG_FILENAME2}: ${configText.failure.message}`, DOCS_CONFIG_FILENAME2);
     } else {
       const parsed = parseJsonSafe2(configText.success);
       if (!parsed.ok) {
         pushFinding("docs-config-invalid", "error", `${DOCS_CONFIG_FILENAME2} is not valid JSON: ${parsed.message}`, DOCS_CONFIG_FILENAME2);
       } else {
-        const decoded = Schema3.decodeUnknownResult(DocsConfigSchema2, {
+        const decoded = Schema5.decodeUnknownResult(DocsConfigSchema2, {
           onExcessProperty: "error"
         })(parsed.value);
-        if (Result2.isFailure(decoded)) {
+        if (Result5.isFailure(decoded)) {
           pushFinding("docs-config-invalid", "error", `${DOCS_CONFIG_FILENAME2} failed schema validation: ${String(decoded.failure)}`, DOCS_CONFIG_FILENAME2);
         } else {
           config = decoded.success;
@@ -1054,17 +1344,17 @@ var inspectRepoDocs2 = Effect3.fn("inspectRepoDocs")(function* (rawDir, options)
   const skillMdFiles = files.filter((rel) => /^\.agents\/skills\/[^/]+\/SKILL\.md$/u.test(rel));
   const verifyFeatureFiles = files.filter((rel) => /^\.agents\/skills\/verify-[^/]+\/features\/[^/]+\.md$/u.test(rel));
   const textCache = new Map;
-  const readCached = Effect3.fn("readCached")(function* (rel) {
+  const readCached = Effect4.fn("readCached")(function* (rel) {
     const existing = textCache.get(rel);
     if (existing !== undefined)
       return existing;
-    const res = yield* Effect3.result(fsSvc.readText(path3.join(repoDir, rel)));
-    if (Result2.isFailure(res))
+    const res = yield* Effect4.result(fsSvc.readText(path5.join(repoDir, rel)));
+    if (Result5.isFailure(res))
       return;
     textCache.set(rel, res.success);
     return res.success;
   });
-  const rootScripts = yield* loadPackageScripts2(path3.join(repoDir, "package.json"));
+  const rootScripts = yield* loadPackageScripts2(path5.join(repoDir, "package.json"));
   const nestedScriptsCache = new Map;
   for (const agentsRel of agentsFiles) {
     const text = yield* readCached(agentsRel);
@@ -1074,13 +1364,13 @@ var inspectRepoDocs2 = Effect3.fn("inspectRepoDocs")(function* (rawDir, options)
     if (bytes > maxAgentsBytes) {
       pushFinding("docs-agents-size", "error", `${agentsRel} is ${String(bytes)} bytes (limit ${String(maxAgentsBytes)}). Encode recurring rules in types, linters, hooks, or tests and delete the prose instead of growing AGENTS.md.`, agentsRel);
     }
-    const dirRel = path3.dirname(agentsRel);
+    const dirRel = path5.dirname(agentsRel);
     let localScripts;
     if (dirRel !== ".") {
       if (nestedScriptsCache.has(dirRel)) {
         localScripts = nestedScriptsCache.get(dirRel);
       } else {
-        localScripts = yield* loadPackageScripts2(path3.join(repoDir, dirRel, "package.json"));
+        localScripts = yield* loadPackageScripts2(path5.join(repoDir, dirRel, "package.json"));
         nestedScriptsCache.set(dirRel, localScripts);
       }
     }
@@ -1104,10 +1394,10 @@ var inspectRepoDocs2 = Effect3.fn("inspectRepoDocs")(function* (rawDir, options)
         if (availableScripts.has(ref.name))
           continue;
         if (ref.runner === "bun" || ref.runner === "yarn") {
-          const isLocalFile = dirRel !== "." && (yield* fsSvc.exists(path3.join(repoDir, dirRel, ref.name))) || (yield* fsSvc.exists(path3.join(repoDir, ref.name)));
+          const isLocalFile = dirRel !== "." && (yield* fsSvc.exists(path5.join(repoDir, dirRel, ref.name))) || (yield* fsSvc.exists(path5.join(repoDir, ref.name)));
           if (isLocalFile)
             continue;
-          const isLocalBin = dirRel !== "." && (yield* fsSvc.exists(path3.join(repoDir, dirRel, "node_modules", ".bin", ref.name))) || (yield* fsSvc.exists(path3.join(repoDir, "node_modules", ".bin", ref.name)));
+          const isLocalBin = dirRel !== "." && (yield* fsSvc.exists(path5.join(repoDir, dirRel, "node_modules", ".bin", ref.name))) || (yield* fsSvc.exists(path5.join(repoDir, "node_modules", ".bin", ref.name)));
           if (isLocalBin)
             continue;
         }
@@ -1159,7 +1449,7 @@ var inspectRepoDocs2 = Effect3.fn("inspectRepoDocs")(function* (rawDir, options)
         }
       }
       for (const featRel of siblings) {
-        const base = path3.basename(featRel).toLowerCase();
+        const base = path5.basename(featRel).toLowerCase();
         liveFeatureBasenames.set(base, featRel);
         if (!linkedInReadme.has(featRel)) {
           pushFinding("docs-orphan-feature-file", "warn", `Feature map file ${featRel} is not linked from ${readmeRel}.`, featRel);
@@ -1175,7 +1465,7 @@ var inspectRepoDocs2 = Effect3.fn("inspectRepoDocs")(function* (rawDir, options)
       if (WIP_FILENAME_RE2.test(docRel)) {
         pushFinding("docs-wip-research-file", "error", `${docRel} is an ephemeral research/plan/transition doc. Graduate invariants into code, tests, docs/adr/, or verify-*/features/ and delete it.`, docRel);
       } else if (insideDocs.toLowerCase() !== "readme.md") {
-        const base = path3.basename(docRel).toLowerCase();
+        const base = path5.basename(docRel).toLowerCase();
         const liveFeature = liveFeatureBasenames.get(base);
         if (liveFeature !== undefined) {
           pushFinding("docs-shadow-verify-feature", "error", `${docRel} duplicates live-verified feature map ${liveFeature}. Fold missing edge cases into tests or ${liveFeature} and delete ${docRel}.`, docRel);
@@ -1194,7 +1484,7 @@ var inspectRepoDocs2 = Effect3.fn("inspectRepoDocs")(function* (rawDir, options)
       continue;
     }
     if (topSegment !== undefined && !allowedSubdirs.has(topSegment)) {
-      const base = path3.basename(docRel).toLowerCase();
+      const base = path5.basename(docRel).toLowerCase();
       const liveFeature = liveFeatureBasenames.get(base);
       if (liveFeature !== undefined) {
         pushFinding("docs-shadow-verify-feature", "error", `${docRel} duplicates live-verified feature map ${liveFeature}. Fold missing edge cases into tests or ${liveFeature} and delete ${docRel}.`, docRel);
@@ -1210,7 +1500,7 @@ var inspectRepoDocs2 = Effect3.fn("inspectRepoDocs")(function* (rawDir, options)
   }
   const linkCheckedFiles = new Set([
     ...agentsFiles,
-    ...files.filter((rel) => path3.basename(rel) === "README.md"),
+    ...files.filter((rel) => path5.basename(rel) === "README.md"),
     ...docsFiles,
     ...files.filter((rel) => rel.startsWith(".agents/skills/") && rel.toLowerCase().endsWith(".md"))
   ]);
@@ -1238,7 +1528,7 @@ var inspectRepoDocs2 = Effect3.fn("inspectRepoDocs")(function* (rawDir, options)
         continue;
       const existsAsFile = fileSet.has(targetRel);
       const existsAsDir = dirs.has(targetRel);
-      const existsOnDisk = existsAsFile || existsAsDir || (yield* fsSvc.exists(path3.join(repoDir, targetRel)));
+      const existsOnDisk = existsAsFile || existsAsDir || (yield* fsSvc.exists(path5.join(repoDir, targetRel)));
       if (!existsOnDisk) {
         if (!reported.has(target)) {
           reported.add(target);
@@ -1312,7 +1602,7 @@ var inspectRepoDocs2 = Effect3.fn("inspectRepoDocs")(function* (rawDir, options)
   if (requireReferenceMetadata) {
     const referenceFiles = docsFiles.filter((rel) => rel.startsWith("docs/reference/"));
     const dirHasProvenance = new Map;
-    const checkDirProvenance = Effect3.fn("checkDirProvenance")(function* (dirRel) {
+    const checkDirProvenance = Effect4.fn("checkDirProvenance")(function* (dirRel) {
       const cached = dirHasProvenance.get(dirRel);
       if (cached !== undefined)
         return cached;
@@ -1327,13 +1617,13 @@ var inspectRepoDocs2 = Effect3.fn("inspectRepoDocs")(function* (rawDir, options)
       return ok;
     });
     for (const refRel of referenceFiles) {
-      if (path3.basename(refRel).toLowerCase() === "readme.md")
+      if (path5.basename(refRel).toLowerCase() === "readme.md")
         continue;
       const text = yield* readCached(refRel);
       if (text !== undefined && hasReferenceProvenance2(text))
         continue;
       let inherited = false;
-      let cursor = path3.dirname(refRel);
+      let cursor = path5.dirname(refRel);
       while (cursor.startsWith("docs/reference")) {
         if (yield* checkDirProvenance(cursor)) {
           inherited = true;
@@ -1341,7 +1631,7 @@ var inspectRepoDocs2 = Effect3.fn("inspectRepoDocs")(function* (rawDir, options)
         }
         if (cursor === "docs/reference")
           break;
-        cursor = path3.dirname(cursor);
+        cursor = path5.dirname(cursor);
       }
       if (!inherited) {
         pushFinding("docs-reference-missing-metadata", "warn", `${refRel} lacks provenance frontmatter (\`source\` and \`captured_at\`), and no ancestor README.md under docs/reference/ declares it.`, refRel);
@@ -1350,7 +1640,7 @@ var inspectRepoDocs2 = Effect3.fn("inspectRepoDocs")(function* (rawDir, options)
   }
   return findings;
 });
-var inspectDocsRepositories2 = Effect3.fn("inspectDocsRepositories")(function* (dirs, options) {
+var inspectDocsRepositories2 = Effect4.fn("inspectDocsRepositories")(function* (dirs, options) {
   const fsSvc = yield* DoctorFileSystem;
   const targets = dirs.length > 0 ? dirs : ["."];
   const repos = [];
@@ -1394,114 +1684,10 @@ var inspectDocsRepositories2 = Effect3.fn("inspectDocsRepositories")(function* (
 
 // src/github.ts
 import { spawn } from "node:child_process";
-import { Context as Context2, Effect as Effect4, Layer as Layer2, Predicate as Predicate3, Result as Result4, Schema as Schema4 } from "effect";
-
-// src/jsonc.ts
-import { Result as Result3 } from "effect";
-function stripJsonCommentsAndTrailingCommas(input) {
-  let out = "";
-  let inString = false;
-  let escaping = false;
-  let i = 0;
-  while (i < input.length) {
-    const ch = input[i];
-    const next = input[i + 1];
-    if (inString) {
-      out += ch ?? "";
-      if (escaping) {
-        escaping = false;
-      } else if (ch === "\\") {
-        escaping = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      i += 1;
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      out += ch;
-      i += 1;
-      continue;
-    }
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < input.length && input[i] !== `
-` && input[i] !== "\r") {
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i < input.length) {
-        if (input[i] === "*" && input[i + 1] === "/") {
-          i += 2;
-          break;
-        }
-        i += 1;
-      }
-      continue;
-    }
-    out += ch ?? "";
-    i += 1;
-  }
-  let cleaned = "";
-  inString = false;
-  escaping = false;
-  for (let j = 0;j < out.length; j += 1) {
-    const ch = out[j];
-    if (inString) {
-      cleaned += ch ?? "";
-      if (escaping) {
-        escaping = false;
-      } else if (ch === "\\") {
-        escaping = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      cleaned += ch;
-      continue;
-    }
-    if (ch === ",") {
-      let k = j + 1;
-      while (k < out.length) {
-        const look = out[k];
-        if (look === " " || look === "\t" || look === `
-` || look === "\r") {
-          k += 1;
-          continue;
-        }
-        break;
-      }
-      const nextToken = out[k];
-      if (nextToken === "}" || nextToken === "]") {
-        continue;
-      }
-    }
-    cleaned += ch ?? "";
-  }
-  return cleaned;
-}
-function parseJsonc(input) {
-  const sanitized = stripJsonCommentsAndTrailingCommas(input);
-  try {
-    const parsed = JSON.parse(sanitized);
-    return Result3.succeed(parsed);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return Result3.fail(message);
-  }
-}
-
-// src/github.ts
-class DoctorGitHubError extends Schema4.TaggedError()("DoctorGitHubError", {
-  repo: Schema4.String,
-  message: Schema4.String
+import { Context as Context2, Effect as Effect5, Layer as Layer2, Predicate as Predicate3, Result as Result6, Schema as Schema6 } from "effect";
+class DoctorGitHubError extends Schema6.TaggedError()("DoctorGitHubError", {
+  repo: Schema6.String,
+  message: Schema6.String
 }) {
 }
 
@@ -1537,8 +1723,8 @@ function parseGitHubRepositoryUrl(rawUrl) {
 function isRecord3(value) {
   return Predicate3.isObject(value) && !Array.isArray(value);
 }
-var runGhApi = Effect4.fn("runGhApi")(function* (host, endpoint) {
-  return yield* Effect4.tryPromise({
+var runGhApi = Effect5.fn("runGhApi")(function* (host, endpoint) {
+  return yield* Effect5.tryPromise({
     try: (signal) => {
       const { promise, resolve, reject } = Promise.withResolvers();
       const args = host === "github.com" ? ["api", endpoint] : ["api", "--hostname", host, endpoint];
@@ -1568,14 +1754,14 @@ var runGhApi = Effect4.fn("runGhApi")(function* (host, endpoint) {
 });
 function parseJsonObject(text) {
   const parsed = parseJsonc(text);
-  if (Result4.isFailure(parsed) || !isRecord3(parsed.success)) {
+  if (Result6.isFailure(parsed) || !isRecord3(parsed.success)) {
     return;
   }
   return parsed.success;
 }
 function parseJsonArray(text) {
   const parsed = parseJsonc(text);
-  if (Result4.isFailure(parsed) || !Array.isArray(parsed.success)) {
+  if (Result6.isFailure(parsed) || !Array.isArray(parsed.success)) {
     return;
   }
   const items = [];
@@ -1584,7 +1770,7 @@ function parseJsonArray(text) {
   }
   return items;
 }
-var inspectGitHubViaGh = Effect4.fn("inspectGitHubViaGh")(function* (target) {
+var inspectGitHubViaGh = Effect5.fn("inspectGitHubViaGh")(function* (target) {
   const repoSlug = `${target.owner}/${target.repo}`;
   const repoRes = yield* runGhApi(target.host, `repos/${repoSlug}`);
   if (repoRes.exitCode !== 0) {
@@ -1692,20 +1878,20 @@ function findMissingTypeScriptStatusChecks(state, workflowJobNames) {
 }
 
 // src/toml.ts
-import { Result as Result5, Schema as Schema5 } from "effect";
+import { Result as Result7, Schema as Schema7 } from "effect";
 import { parse, TomlError } from "smol-toml";
-var runsWithBun = Schema5.is(Schema5.Struct({ bun: Schema5.Literal(true) }));
-var hasMinimumReleaseAge = Schema5.is(Schema5.Struct({
-  minimumReleaseAge: Schema5.Finite.check(Schema5.isGreaterThanOrEqualTo(86400))
+var runsWithBun = Schema7.is(Schema7.Struct({ bun: Schema7.Literal(true) }));
+var hasMinimumReleaseAge = Schema7.is(Schema7.Struct({
+  minimumReleaseAge: Schema7.Finite.check(Schema7.isGreaterThanOrEqualTo(86400))
 }));
-var hasPrintWidth = Schema5.is(Schema5.Struct({ printWidth: Schema5.Literal(80) }));
+var hasPrintWidth = Schema7.is(Schema7.Struct({ printWidth: Schema7.Literal(80) }));
 function inspectBunfig(input) {
   const findings = [];
   const report = (code, message) => {
     findings.push({ code, severity: "error", message, file: "bunfig.toml" });
   };
-  const parsed = Result5.try(() => parse(input));
-  if (Result5.isFailure(parsed)) {
+  const parsed = Result7.try(() => parse(input));
+  if (Result7.isFailure(parsed)) {
     const error = parsed.failure;
     const location = error instanceof TomlError ? ` at line ${error.line}, column ${error.column}` : "";
     report("bunfig-invalid", `Invalid TOML${location}.`);
@@ -1835,11 +2021,11 @@ function extractTsgoSupportedTsgolintVersions(bundleText) {
   }
   return versions.length > 0 ? versions : undefined;
 }
-var readJsoncFile = Effect5.fn("readJsoncFile")(function* (filePath) {
+var readJsoncFile = Effect6.fn("readJsoncFile")(function* (filePath) {
   const fsSvc = yield* DoctorFileSystem;
   const text = yield* fsSvc.readText(filePath);
   const parsed = parseJsonc(text);
-  if (Result6.isFailure(parsed)) {
+  if (Result8.isFailure(parsed)) {
     return yield* new DoctorFsError({
       path: filePath,
       message: `Invalid JSON/JSONC: ${parsed.failure}`
@@ -1847,7 +2033,7 @@ var readJsoncFile = Effect5.fn("readJsoncFile")(function* (filePath) {
   }
   return parsed.success;
 });
-var readPackageJson = Effect5.fn("readPackageJson")(function* (filePath) {
+var readPackageJson = Effect6.fn("readPackageJson")(function* (filePath) {
   const raw = yield* readJsoncFile(filePath);
   if (!isRecord4(raw)) {
     return yield* new DoctorFsError({
@@ -1869,7 +2055,7 @@ var readPackageJson = Effect5.fn("readPackageJson")(function* (filePath) {
   }
   const info = {
     filePath,
-    name: Predicate4.isString(raw.name) ? raw.name : path4.basename(path4.dirname(filePath)),
+    name: Predicate4.isString(raw.name) ? raw.name : path6.basename(path6.dirname(filePath)),
     packageManager: Predicate4.isString(raw.packageManager) ? raw.packageManager : undefined,
     repositoryUrl,
     dependencies: getStringMap(raw.dependencies),
@@ -1879,18 +2065,18 @@ var readPackageJson = Effect5.fn("readPackageJson")(function* (filePath) {
   };
   return info;
 });
-var collectWorkspacePackageJsons = Effect5.fn("collectWorkspacePackageJsons")(function* (repoDir, workspaces) {
+var collectWorkspacePackageJsons = Effect6.fn("collectWorkspacePackageJsons")(function* (repoDir, workspaces) {
   const fsSvc = yield* DoctorFileSystem;
   const results = [];
   for (const pattern of workspaces) {
     if (pattern.endsWith("/*")) {
-      const parentDir = path4.join(repoDir, pattern.slice(0, -2));
+      const parentDir = path6.join(repoDir, pattern.slice(0, -2));
       const emptyEntries = [];
-      const entries = yield* fsSvc.listDir(parentDir).pipe(Effect5.orElseSucceed(() => emptyEntries));
+      const entries = yield* fsSvc.listDir(parentDir).pipe(Effect6.orElseSucceed(() => emptyEntries));
       for (const entry of entries) {
-        const pkgPath = path4.join(parentDir, entry, "package.json");
+        const pkgPath = path6.join(parentDir, entry, "package.json");
         if (yield* fsSvc.exists(pkgPath)) {
-          const parsed = yield* readPackageJson(pkgPath).pipe(Effect5.orElseSucceed(() => {
+          const parsed = yield* readPackageJson(pkgPath).pipe(Effect6.orElseSucceed(() => {
             return;
           }));
           if (parsed !== undefined) {
@@ -1899,9 +2085,9 @@ var collectWorkspacePackageJsons = Effect5.fn("collectWorkspacePackageJsons")(fu
         }
       }
     } else if (!pattern.includes("*")) {
-      const pkgPath = path4.join(repoDir, pattern, "package.json");
+      const pkgPath = path6.join(repoDir, pattern, "package.json");
       if (yield* fsSvc.exists(pkgPath)) {
-        const parsed = yield* readPackageJson(pkgPath).pipe(Effect5.orElseSucceed(() => {
+        const parsed = yield* readPackageJson(pkgPath).pipe(Effect6.orElseSucceed(() => {
           return;
         }));
         if (parsed !== undefined) {
@@ -1912,10 +2098,10 @@ var collectWorkspacePackageJsons = Effect5.fn("collectWorkspacePackageJsons")(fu
   }
   return results;
 });
-var resolveTsconfigExtendsPath = Effect5.fn("resolveTsconfigExtendsPath")(function* (fromDir, specifier) {
+var resolveTsconfigExtendsPath = Effect6.fn("resolveTsconfigExtendsPath")(function* (fromDir, specifier) {
   const fsSvc = yield* DoctorFileSystem;
-  const tryCandidates = Effect5.fn("tryCandidates")(function* (basePath) {
-    const candidates = basePath.endsWith(".json") ? [basePath] : [basePath, `${basePath}.json`, path4.join(basePath, "tsconfig.json")];
+  const tryCandidates = Effect6.fn("tryCandidates")(function* (basePath) {
+    const candidates = basePath.endsWith(".json") ? [basePath] : [basePath, `${basePath}.json`, path6.join(basePath, "tsconfig.json")];
     for (const candidate of candidates) {
       if (yield* fsSvc.exists(candidate)) {
         return candidate;
@@ -1923,12 +2109,12 @@ var resolveTsconfigExtendsPath = Effect5.fn("resolveTsconfigExtendsPath")(functi
     }
     return;
   });
-  if (specifier.startsWith(".") || path4.isAbsolute(specifier)) {
-    return yield* tryCandidates(path4.resolve(fromDir, specifier));
+  if (specifier.startsWith(".") || path6.isAbsolute(specifier)) {
+    return yield* tryCandidates(path6.resolve(fromDir, specifier));
   }
   let searchDir = fromDir;
   for (let depth = 0;depth < 8; depth += 1) {
-    const direct = path4.join(searchDir, "node_modules", specifier);
+    const direct = path6.join(searchDir, "node_modules", specifier);
     const resolvedDirect = yield* tryCandidates(direct);
     if (resolvedDirect !== undefined) {
       return resolvedDirect;
@@ -1936,30 +2122,30 @@ var resolveTsconfigExtendsPath = Effect5.fn("resolveTsconfigExtendsPath")(functi
     const parts = specifier.split("/");
     const pkgName = specifier.startsWith("@") && parts.length >= 2 ? `${parts[0] ?? ""}/${parts[1] ?? ""}` : parts[0] ?? "";
     const subpath = specifier.startsWith("@") ? `./${parts.slice(2).join("/")}` : `./${parts.slice(1).join("/")}`;
-    const pkgJsonPath = path4.join(searchDir, "node_modules", pkgName, "package.json");
+    const pkgJsonPath = path6.join(searchDir, "node_modules", pkgName, "package.json");
     if (pkgName.length > 0 && (yield* fsSvc.exists(pkgJsonPath))) {
-      const pkgRaw = yield* readJsoncFile(pkgJsonPath).pipe(Effect5.orElseSucceed(() => {
+      const pkgRaw = yield* readJsoncFile(pkgJsonPath).pipe(Effect6.orElseSucceed(() => {
         return;
       }));
       if (isRecord4(pkgRaw) && isRecord4(pkgRaw.exports)) {
         const mapped = pkgRaw.exports[subpath];
         if (Predicate4.isString(mapped)) {
-          const resolvedExport = yield* tryCandidates(path4.resolve(path4.dirname(pkgJsonPath), mapped));
+          const resolvedExport = yield* tryCandidates(path6.resolve(path6.dirname(pkgJsonPath), mapped));
           if (resolvedExport !== undefined) {
             return resolvedExport;
           }
         }
       }
     }
-    const parent = path4.dirname(searchDir);
+    const parent = path6.dirname(searchDir);
     if (parent === searchDir)
       break;
     searchDir = parent;
   }
   return;
 });
-var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect5.gen(function* () {
-  const normalizedPath = path4.resolve(tsconfigPath);
+var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect6.gen(function* () {
+  const normalizedPath = path6.resolve(tsconfigPath);
   if (visited.has(normalizedPath)) {
     return { compilerOptions: {}, unresolvedExtends: [] };
   }
@@ -1976,12 +2162,12 @@ var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect5.gen(function*
   const unresolvedExtends = [];
   const extList = Predicate4.isString(raw.extends) ? [raw.extends] : getStringArray(raw.extends);
   for (const ext of extList) {
-    const resolvedExt = yield* resolveTsconfigExtendsPath(path4.dirname(normalizedPath), ext);
+    const resolvedExt = yield* resolveTsconfigExtendsPath(path6.dirname(normalizedPath), ext);
     if (resolvedExt === undefined) {
       unresolvedExtends.push(ext);
       continue;
     }
-    const parentConfig = yield* resolveTsconfig(resolvedExt, nextVisited).pipe(Effect5.orElseSucceed(() => ({
+    const parentConfig = yield* resolveTsconfig(resolvedExt, nextVisited).pipe(Effect6.orElseSucceed(() => ({
       compilerOptions: {},
       unresolvedExtends: [ext]
     })));
@@ -2025,25 +2211,25 @@ function gitignoreHasPattern(content, kind) {
   }
   return false;
 }
-var findSupportedTsgolintVersions = Effect5.fn("findSupportedTsgolintVersions")(function* (repoDir, declaredTsgoVersion) {
+var findSupportedTsgolintVersions = Effect6.fn("findSupportedTsgolintVersions")(function* (repoDir, declaredTsgoVersion) {
   const fsSvc = yield* DoctorFileSystem;
   let searchDir = repoDir;
   for (let depth = 0;depth < 6; depth += 1) {
-    const pkgPath = path4.join(searchDir, "node_modules", "@effect", "tsgo", "package.json");
-    const bundlePath = path4.join(searchDir, "node_modules", "@effect", "tsgo", "dist", "effect-tsgo.cjs");
+    const pkgPath = path6.join(searchDir, "node_modules", "@effect", "tsgo", "package.json");
+    const bundlePath = path6.join(searchDir, "node_modules", "@effect", "tsgo", "dist", "effect-tsgo.cjs");
     if ((yield* fsSvc.exists(pkgPath)) && (yield* fsSvc.exists(bundlePath))) {
-      const pkgRaw = yield* readJsoncFile(pkgPath).pipe(Effect5.orElseSucceed(() => {
+      const pkgRaw = yield* readJsoncFile(pkgPath).pipe(Effect6.orElseSucceed(() => {
         return;
       }));
       if (isRecord4(pkgRaw) && pkgRaw.version === declaredTsgoVersion) {
-        const bundleText = yield* fsSvc.readText(bundlePath).pipe(Effect5.orElseSucceed(() => ""));
+        const bundleText = yield* fsSvc.readText(bundlePath).pipe(Effect6.orElseSucceed(() => ""));
         const extracted = extractTsgoSupportedTsgolintVersions(bundleText);
         if (extracted !== undefined) {
           return extracted;
         }
       }
     }
-    const parent = path4.dirname(searchDir);
+    const parent = path6.dirname(searchDir);
     if (parent === searchDir)
       break;
     searchDir = parent;
@@ -2233,19 +2419,19 @@ function extractImportedSpecifiers(source) {
   }
   return specifiers;
 }
-var findSourceFilesForViteBoundary = Effect5.fn("findSourceFilesForViteBoundary")(function* (pkgDir) {
+var findSourceFilesForViteBoundary = Effect6.fn("findSourceFilesForViteBoundary")(function* (pkgDir) {
   const fsSvc = yield* DoctorFileSystem;
   const found = [];
-  const walk = (currentDir, depth) => Effect5.gen(function* () {
+  const walk = (currentDir, depth) => Effect6.gen(function* () {
     if (depth > 6)
       return;
     const emptyEntries = [];
-    const entries = yield* fsSvc.listDir(currentDir).pipe(Effect5.orElseSucceed(() => emptyEntries));
+    const entries = yield* fsSvc.listDir(currentDir).pipe(Effect6.orElseSucceed(() => emptyEntries));
     for (const entry of entries) {
       if (entry === "node_modules" || entry === "dist" || entry.startsWith("dist-") || entry === "out" || entry === "build" || entry === "tests" || entry === "test" || entry === "__tests__" || entry.startsWith(".")) {
         continue;
       }
-      const fullPath = path4.join(currentDir, entry);
+      const fullPath = path6.join(currentDir, entry);
       if (SOURCE_FILE_EXT_RE.test(entry)) {
         if (!TEST_OR_DTS_FILE_RE.test(entry)) {
           found.push(fullPath);
@@ -2256,7 +2442,7 @@ var findSourceFilesForViteBoundary = Effect5.fn("findSourceFilesForViteBoundary"
     }
   });
   for (const sourceRoot of ["src", "server", "ui"]) {
-    yield* walk(path4.join(pkgDir, sourceRoot), 0);
+    yield* walk(path6.join(pkgDir, sourceRoot), 0);
   }
   return found.sort();
 });
@@ -2269,19 +2455,19 @@ function findProductionBunInstallsWithoutIgnoreScripts(text) {
   }
   return false;
 }
-var findDockerfiles = Effect5.fn("findDockerfiles")(function* (rootDir) {
+var findDockerfiles = Effect6.fn("findDockerfiles")(function* (rootDir) {
   const fsSvc = yield* DoctorFileSystem;
   const found = [];
-  const walk = (currentDir, depth) => Effect5.gen(function* () {
+  const walk = (currentDir, depth) => Effect6.gen(function* () {
     if (depth > 3)
       return;
     const emptyEntries = [];
-    const entries = yield* fsSvc.listDir(currentDir).pipe(Effect5.orElseSucceed(() => emptyEntries));
+    const entries = yield* fsSvc.listDir(currentDir).pipe(Effect6.orElseSucceed(() => emptyEntries));
     for (const entry of entries) {
       if (entry === "node_modules" || entry === "dist" || entry === "out" || entry.startsWith(".")) {
         continue;
       }
-      const fullPath = path4.join(currentDir, entry);
+      const fullPath = path6.join(currentDir, entry);
       if (entry === "Dockerfile" || entry.startsWith("Dockerfile.")) {
         found.push(fullPath);
       } else if (!entry.includes(".")) {
@@ -2292,27 +2478,27 @@ var findDockerfiles = Effect5.fn("findDockerfiles")(function* (rootDir) {
   yield* walk(rootDir, 0);
   return found.sort();
 });
-var findUntypedJsTests = Effect5.fn("findUntypedJsTests")(function* (repoDir) {
+var findUntypedJsTests = Effect6.fn("findUntypedJsTests")(function* (repoDir) {
   const fsSvc = yield* DoctorFileSystem;
   const found = [];
-  const walk = (currentDir, depth) => Effect5.gen(function* () {
+  const walk = (currentDir, depth) => Effect6.gen(function* () {
     if (depth > 4)
       return;
     const emptyEntries = [];
-    const entries = yield* fsSvc.listDir(currentDir).pipe(Effect5.orElseSucceed(() => emptyEntries));
+    const entries = yield* fsSvc.listDir(currentDir).pipe(Effect6.orElseSucceed(() => emptyEntries));
     for (const entry of entries) {
       if (entry === "node_modules" || entry.startsWith("."))
         continue;
-      const fullPath = path4.join(currentDir, entry);
+      const fullPath = path6.join(currentDir, entry);
       if (UNTYPED_JS_TEST_RE.test(entry)) {
-        found.push(path4.relative(repoDir, fullPath));
+        found.push(path6.relative(repoDir, fullPath));
       } else if (!entry.includes(".")) {
         yield* walk(fullPath, depth + 1);
       }
     }
   });
   for (const testRoot of ["tests", "test"]) {
-    yield* walk(path4.join(repoDir, testRoot), 0);
+    yield* walk(path6.join(repoDir, testRoot), 0);
   }
   return found.sort();
 });
@@ -2385,15 +2571,15 @@ function extractWorkflowJobNames(yamlText) {
   return names;
 }
 var GIT_ORIGIN_URL_RE = /\[remote\s+"origin"\][\s\S]*?^\s*url\s*=\s*(\S+)\s*$/mu;
-var readGitOriginUrl = Effect5.fn("readGitOriginUrl")(function* (repoDir) {
+var readGitOriginUrl = Effect6.fn("readGitOriginUrl")(function* (repoDir) {
   const fsSvc = yield* DoctorFileSystem;
   const candidates = [
-    path4.join(repoDir, ".git", "config"),
-    path4.join(path4.dirname(repoDir), ".git", "config")
+    path6.join(repoDir, ".git", "config"),
+    path6.join(path6.dirname(repoDir), ".git", "config")
   ];
   for (const candidate of candidates) {
     if (yield* fsSvc.exists(candidate)) {
-      const text = yield* fsSvc.readText(candidate).pipe(Effect5.orElseSucceed(() => ""));
+      const text = yield* fsSvc.readText(candidate).pipe(Effect6.orElseSucceed(() => ""));
       const match = GIT_ORIGIN_URL_RE.exec(text);
       if (match !== null && match[1] !== undefined) {
         return match[1];
@@ -2402,30 +2588,30 @@ var readGitOriginUrl = Effect5.fn("readGitOriginUrl")(function* (repoDir) {
   }
   return;
 });
-var inspectRepository = Effect5.fn("inspectRepository")(function* (rawDir, options) {
+var inspectRepository = Effect6.fn("inspectRepository")(function* (rawDir, options) {
   const fsSvc = yield* DoctorFileSystem;
   const repoDir = fsSvc.resolve(rawDir);
   const findings = [];
   const pushFinding = (code, severity, message, file) => {
     findings.push({ code, severity, message, file });
   };
-  const pkgPath = path4.join(repoDir, "package.json");
+  const pkgPath = path6.join(repoDir, "package.json");
   if (!(yield* fsSvc.exists(pkgPath))) {
     pushFinding("package-json-missing", "error", `No package.json found in ${repoDir}`, "package.json");
     return {
       path: repoDir,
-      name: path4.basename(repoDir),
+      name: path6.basename(repoDir),
       findings,
       errorCount: 1,
       warnCount: 0
     };
   }
-  const rootPkgResult = yield* readPackageJson(pkgPath).pipe(Effect5.map((value) => Result6.succeed(value)), Effect5.catchTag("DoctorFsError", (error) => Effect5.succeed(Result6.fail(error.message))));
-  if (Result6.isFailure(rootPkgResult)) {
+  const rootPkgResult = yield* readPackageJson(pkgPath).pipe(Effect6.map((value) => Result8.succeed(value)), Effect6.catchTag("DoctorFsError", (error) => Effect6.succeed(Result8.fail(error.message))));
+  if (Result8.isFailure(rootPkgResult)) {
     pushFinding("package-json-invalid", "error", rootPkgResult.failure, "package.json");
     return {
       path: repoDir,
-      name: path4.basename(repoDir),
+      name: path6.basename(repoDir),
       findings,
       errorCount: 1,
       warnCount: 0
@@ -2437,7 +2623,7 @@ var inspectRepository = Effect5.fn("inspectRepository")(function* (rawDir, optio
   const effectVersions = new Map;
   const allDepsFlat = {};
   for (const pkg of allPkgs) {
-    const relFile = path4.relative(repoDir, pkg.filePath) || "package.json";
+    const relFile = path6.relative(repoDir, pkg.filePath) || "package.json";
     const combined = [
       ...Object.entries(pkg.dependencies),
       ...Object.entries(pkg.devDependencies)
@@ -2496,32 +2682,32 @@ var inspectRepository = Effect5.fn("inspectRepository")(function* (rawDir, optio
       pushFinding("tsgo-tsgolint-incompatible", "error", `@effect/tsgo@${tsgoVersion} supports oxlint-tsgolint ${supported.join(" / ")}, not ${tsgolintVersion}. Bump @effect/tsgo and oxlint-tsgolint in lockstep.`, "package.json");
     }
   }
-  const isBunProject = rootPkg.packageManager !== undefined && rootPkg.packageManager.startsWith("bun@") || (yield* fsSvc.exists(path4.join(repoDir, "bun.lock")));
+  const isBunProject = rootPkg.packageManager !== undefined && rootPkg.packageManager.startsWith("bun@") || (yield* fsSvc.exists(path6.join(repoDir, "bun.lock")));
   if (isBunProject) {
-    const bunfigPath = path4.join(repoDir, "bunfig.toml");
+    const bunfigPath = path6.join(repoDir, "bunfig.toml");
     if (!(yield* fsSvc.exists(bunfigPath))) {
       pushFinding("bunfig-missing", "error", "Bun project is missing bunfig.toml with [run] bun = true, [install] minimumReleaseAge = 86400, and [fmt] printWidth = 80.", "bunfig.toml");
     } else {
-      const bunfigText = yield* fsSvc.readText(bunfigPath).pipe(Effect5.orElseSucceed(() => ""));
+      const bunfigText = yield* fsSvc.readText(bunfigPath).pipe(Effect6.orElseSucceed(() => ""));
       findings.push(...inspectBunfig(bunfigText));
     }
   }
   const pkgImportScans = new Map;
   for (const pkg of allPkgs) {
-    const pkgDir = path4.dirname(pkg.filePath);
+    const pkgDir = path6.dirname(pkg.filePath);
     let viteConfigPath;
     for (const cfgName of VITE_CONFIG_FILENAMES) {
-      const candidate = path4.join(pkgDir, cfgName);
+      const candidate = path6.join(pkgDir, cfgName);
       if (yield* fsSvc.exists(candidate)) {
         viteConfigPath = candidate;
         break;
       }
     }
-    const viteConfigSpecifiers = viteConfigPath !== undefined ? extractImportedSpecifiers(yield* fsSvc.readText(viteConfigPath).pipe(Effect5.orElseSucceed(() => ""))) : [];
+    const viteConfigSpecifiers = viteConfigPath !== undefined ? extractImportedSpecifiers(yield* fsSvc.readText(viteConfigPath).pipe(Effect6.orElseSucceed(() => ""))) : [];
     const sourceFilePaths = yield* findSourceFilesForViteBoundary(pkgDir);
     const sourceFiles = [];
     for (const fullPath of sourceFilePaths) {
-      const sourceText = yield* fsSvc.readText(fullPath).pipe(Effect5.orElseSucceed(() => ""));
+      const sourceText = yield* fsSvc.readText(fullPath).pipe(Effect6.orElseSucceed(() => ""));
       sourceFiles.push({
         fullPath,
         specifiers: extractImportedSpecifiers(sourceText)
@@ -2544,10 +2730,10 @@ var inspectRepository = Effect5.fn("inspectRepository")(function* (rawDir, optio
       }
     }
   }
-  const tsconfigPath = path4.join(repoDir, "tsconfig.json");
+  const tsconfigPath = path6.join(repoDir, "tsconfig.json");
   if (yield* fsSvc.exists(tsconfigPath)) {
-    const resolvedResult = yield* resolveTsconfig(tsconfigPath).pipe(Effect5.map((value) => Result6.succeed(value)), Effect5.catchTag("DoctorFsError", (error) => Effect5.succeed(Result6.fail(error.message))));
-    if (Result6.isFailure(resolvedResult)) {
+    const resolvedResult = yield* resolveTsconfig(tsconfigPath).pipe(Effect6.map((value) => Result8.succeed(value)), Effect6.catchTag("DoctorFsError", (error) => Effect6.succeed(Result8.fail(error.message))));
+    if (Result8.isFailure(resolvedResult)) {
       pushFinding("tsconfig-invalid", "error", resolvedResult.failure, "tsconfig.json");
     } else {
       const { compilerOptions, unresolvedExtends } = resolvedResult.success;
@@ -2586,10 +2772,10 @@ var inspectRepository = Effect5.fn("inspectRepository")(function* (rawDir, optio
   } else if (hasEffect) {
     pushFinding("tsconfig-missing", "error", "No tsconfig.json found in repository root.", "tsconfig.json");
   }
-  const oxlintPath = path4.join(repoDir, ".oxlintrc.json");
+  const oxlintPath = path6.join(repoDir, ".oxlintrc.json");
   if (yield* fsSvc.exists(oxlintPath)) {
-    const oxlintResult = yield* readJsoncFile(oxlintPath).pipe(Effect5.map((value) => Result6.succeed(value)), Effect5.catchTag("DoctorFsError", (error) => Effect5.succeed(Result6.fail(error.message))));
-    if (Result6.isFailure(oxlintResult)) {
+    const oxlintResult = yield* readJsoncFile(oxlintPath).pipe(Effect6.map((value) => Result8.succeed(value)), Effect6.catchTag("DoctorFsError", (error) => Effect6.succeed(Result8.fail(error.message))));
+    if (Result8.isFailure(oxlintResult)) {
       pushFinding("oxlint-config-invalid", "error", oxlintResult.failure, ".oxlintrc.json");
     } else if (isRecord4(oxlintResult.success)) {
       const cfg = oxlintResult.success;
@@ -2626,7 +2812,7 @@ var inspectRepository = Effect5.fn("inspectRepository")(function* (rawDir, optio
   } else if (tsgoVersion !== undefined || oxlintVersion !== undefined) {
     pushFinding("oxlint-config-missing", "warn", "Oxlint / @effect/tsgo is installed, but .oxlintrc.json is missing.", ".oxlintrc.json");
   }
-  if (rootPkg.name !== "effect-config" && (yield* fsSvc.exists(path4.join(repoDir, "tools", "oxlint", "anti-slop", "index.ts")))) {
+  if (rootPkg.name !== "effect-config" && (yield* fsSvc.exists(path6.join(repoDir, "tools", "oxlint", "anti-slop", "index.ts")))) {
     pushFinding("oxlint-copied-anti-slop", "error", "Local vendored `tools/oxlint/anti-slop/` detected. Delete the local copy and extend `effect-config/oxlint/base.json` instead.", "tools/oxlint/anti-slop/index.ts");
   }
   const scripts = rootPkg.scripts;
@@ -2658,7 +2844,7 @@ var inspectRepository = Effect5.fn("inspectRepository")(function* (rawDir, optio
   if (usesPrettier) {
     pushFinding("formatter-prettier-legacy", "warn", 'Repository still references `prettier`. Migrate to built-in `bun fmt` (`[fmt] printWidth = 80` in `bunfig.toml`, `"format": "bun fmt"`, `"format:check": "bun fmt --check"`).', "package.json");
   }
-  const hasOxfmtConfig = yield* fsSvc.exists(path4.join(repoDir, ".oxfmtrc.json"));
+  const hasOxfmtConfig = yield* fsSvc.exists(path6.join(repoDir, ".oxfmtrc.json"));
   const usesOxfmt = allDepsFlat.oxfmt !== undefined || Object.values(scripts).some((script) => /\boxfmt\b/u.test(script)) || hasOxfmtConfig;
   if (usesOxfmt) {
     pushFinding("formatter-oxfmt-legacy", "warn", 'Repository still references `oxfmt`. Migrate to built-in `bun fmt` (`[fmt] printWidth = 80` in `bunfig.toml`, `"format": "bun fmt"`, `"format:check": "bun fmt --check"`) and remove `oxfmt` and `.oxfmtrc.json`.', hasOxfmtConfig ? ".oxfmtrc.json" : "package.json");
@@ -2668,18 +2854,18 @@ var inspectRepository = Effect5.fn("inspectRepository")(function* (rawDir, optio
     pushFinding("scripts-missing-format-check", "warn", 'package.json is missing a `format:check` script (recommended: `"bun fmt --check"`).', "package.json");
   }
   const hasAlchemy = allDepsFlat.alchemy !== undefined || Object.keys(allDepsFlat).some((dep) => dep.startsWith("@alchemy.run/"));
-  const parentDir = path4.dirname(repoDir);
-  const parentHasGit = parentDir !== repoDir && (yield* fsSvc.exists(path4.join(parentDir, ".git")));
+  const parentDir = path6.dirname(repoDir);
+  const parentHasGit = parentDir !== repoDir && (yield* fsSvc.exists(path6.join(parentDir, ".git")));
   if (tsgoVersion !== undefined) {
-    const repoVscodePath = path4.join(repoDir, ".vscode", "settings.json");
-    const parentVscodePath = path4.join(parentDir, ".vscode", "settings.json");
+    const repoVscodePath = path6.join(repoDir, ".vscode", "settings.json");
+    const parentVscodePath = path6.join(parentDir, ".vscode", "settings.json");
     const vscodeSettingsPath = (yield* fsSvc.exists(repoVscodePath)) ? repoVscodePath : parentHasGit && (yield* fsSvc.exists(parentVscodePath)) ? parentVscodePath : undefined;
     if (vscodeSettingsPath === undefined) {
       pushFinding("vscode-ts7-settings-missing", "warn", 'Missing `.vscode/settings.json` configuring TypeScript 7 (`"js/ts.experimental.useTsgo": true` and `"js/ts.tsdk.path": "./node_modules/typescript/bin"`). Copy from `effect-config/vscode/settings.json`.', ".vscode/settings.json");
     } else {
-      const vscodeResult = yield* readJsoncFile(vscodeSettingsPath).pipe(Effect5.map((value) => Result6.succeed(value)), Effect5.catchTag("DoctorFsError", (error) => Effect5.succeed(Result6.fail(error.message))));
-      if (Result6.isFailure(vscodeResult) || !isRecord4(vscodeResult.success)) {
-        pushFinding("vscode-ts7-settings-invalid", "warn", Result6.isFailure(vscodeResult) ? vscodeResult.failure : ".vscode/settings.json root must be a JSON object.", ".vscode/settings.json");
+      const vscodeResult = yield* readJsoncFile(vscodeSettingsPath).pipe(Effect6.map((value) => Result8.succeed(value)), Effect6.catchTag("DoctorFsError", (error) => Effect6.succeed(Result8.fail(error.message))));
+      if (Result8.isFailure(vscodeResult) || !isRecord4(vscodeResult.success)) {
+        pushFinding("vscode-ts7-settings-invalid", "warn", Result8.isFailure(vscodeResult) ? vscodeResult.failure : ".vscode/settings.json root must be a JSON object.", ".vscode/settings.json");
       } else {
         const settings = vscodeResult.success;
         const missingKeys = [];
@@ -2696,16 +2882,16 @@ var inspectRepository = Effect5.fn("inspectRepository")(function* (rawDir, optio
       }
     }
   }
-  const hasEnvExample = (yield* fsSvc.exists(path4.join(repoDir, ".env.example"))) || parentHasGit && (yield* fsSvc.exists(path4.join(parentDir, ".env.example")));
+  const hasEnvExample = (yield* fsSvc.exists(path6.join(repoDir, ".env.example"))) || parentHasGit && (yield* fsSvc.exists(path6.join(parentDir, ".env.example")));
   if (hasAlchemy || hasEnvExample) {
-    const gitignoreCandidates = [path4.join(repoDir, ".gitignore")];
+    const gitignoreCandidates = [path6.join(repoDir, ".gitignore")];
     if (parentHasGit) {
-      gitignoreCandidates.push(path4.join(parentDir, ".gitignore"));
+      gitignoreCandidates.push(path6.join(parentDir, ".gitignore"));
     }
     let combinedGitignore = "";
     for (const candidate of gitignoreCandidates) {
       if (yield* fsSvc.exists(candidate)) {
-        const text = yield* fsSvc.readText(candidate).pipe(Effect5.orElseSucceed(() => ""));
+        const text = yield* fsSvc.readText(candidate).pipe(Effect6.orElseSucceed(() => ""));
         combinedGitignore += `
 ${text}`;
       }
@@ -2718,16 +2904,16 @@ ${text}`;
     }
   }
   if (allDepsFlat.effect !== undefined) {
-    const agentsPath = path4.join(repoDir, "AGENTS.md");
-    const parentAgentsPath = path4.join(parentDir, "AGENTS.md");
+    const agentsPath = path6.join(repoDir, "AGENTS.md");
+    const parentAgentsPath = path6.join(parentDir, "AGENTS.md");
     let agentsText = "";
     let hasAgents = false;
     if (yield* fsSvc.exists(agentsPath)) {
       hasAgents = true;
-      agentsText = yield* fsSvc.readText(agentsPath).pipe(Effect5.orElseSucceed(() => ""));
+      agentsText = yield* fsSvc.readText(agentsPath).pipe(Effect6.orElseSucceed(() => ""));
     } else if (parentHasGit && (yield* fsSvc.exists(parentAgentsPath))) {
       hasAgents = true;
-      agentsText = yield* fsSvc.readText(parentAgentsPath).pipe(Effect5.orElseSucceed(() => ""));
+      agentsText = yield* fsSvc.readText(parentAgentsPath).pipe(Effect6.orElseSucceed(() => ""));
     }
     if (!hasAgents || !agentsText.includes("node_modules/effect/AGENTS.md")) {
       pushFinding("agents-md-missing-effect-pointer", "warn", "AGENTS.md is missing or does not point agents to `node_modules/effect/AGENTS.md`.", "AGENTS.md");
@@ -2742,14 +2928,14 @@ ${text}`;
     const suffix = untypedJsTests.length > 3 ? ` (+${String(untypedJsTests.length - 3)} more)` : "";
     pushFinding("untyped-js-tests", "error", `Found ${String(untypedJsTests.length)} untyped JS/MJS test file(s) (${preview}${suffix}) that bypass Oxlint's TypeScript rules. Migrate tests to strict TypeScript.`, untypedJsTests[0]);
   }
-  const workflowsRoot = (yield* fsSvc.exists(path4.join(repoDir, ".github", "workflows"))) ? path4.join(repoDir, ".github", "workflows") : parentHasGit ? path4.join(parentDir, ".github", "workflows") : path4.join(repoDir, ".github", "workflows");
+  const workflowsRoot = (yield* fsSvc.exists(path6.join(repoDir, ".github", "workflows"))) ? path6.join(repoDir, ".github", "workflows") : parentHasGit ? path6.join(parentDir, ".github", "workflows") : path6.join(repoDir, ".github", "workflows");
   const emptyWfEntries = [];
-  const workflowFiles = (yield* fsSvc.listDir(workflowsRoot).pipe(Effect5.orElseSucceed(() => emptyWfEntries))).filter((name) => /\.(?:ya?ml)$/u.test(name));
+  const workflowFiles = (yield* fsSvc.listDir(workflowsRoot).pipe(Effect6.orElseSucceed(() => emptyWfEntries))).filter((name) => /\.(?:ya?ml)$/u.test(name));
   const workflowJobNames = [];
   if (workflowFiles.length > 0) {
     let combinedWorkflowText = "";
     for (const wfName of workflowFiles) {
-      const wfText = yield* fsSvc.readText(path4.join(workflowsRoot, wfName)).pipe(Effect5.orElseSucceed(() => ""));
+      const wfText = yield* fsSvc.readText(path6.join(workflowsRoot, wfName)).pipe(Effect6.orElseSucceed(() => ""));
       combinedWorkflowText += `
 ${wfText}`;
       if (/\bpull_request\b|\bmerge_group\b/u.test(wfText)) {
@@ -2789,30 +2975,30 @@ ${allScriptsText}`);
     if (!hasFaultChecks) {
       pushFinding("ci-missing-fault-checks", "warn", "Repository has no planted-error check (`verify:faults` or equivalent) proving its checks fail on broken code.", "package.json");
     }
-  } else if ((yield* fsSvc.exists(path4.join(repoDir, ".git"))) || parentHasGit) {
+  } else if ((yield* fsSvc.exists(path6.join(repoDir, ".git"))) || parentHasGit) {
     pushFinding("ci-workflow-missing", "warn", "Git repository has no `.github/workflows/*.yml` CI workflows.", ".github/workflows");
   }
   if (scripts.prepare !== undefined && scripts.prepare.trim().length > 0) {
     const scanRoot = parentHasGit ? parentDir : repoDir;
     const dockerfiles = yield* findDockerfiles(scanRoot);
     for (const dockerfilePath of dockerfiles) {
-      const dfText = yield* fsSvc.readText(dockerfilePath).pipe(Effect5.orElseSucceed(() => ""));
+      const dfText = yield* fsSvc.readText(dockerfilePath).pipe(Effect6.orElseSucceed(() => ""));
       if (findProductionBunInstallsWithoutIgnoreScripts(dfText)) {
-        const relFile = path4.relative(repoDir, dockerfilePath);
+        const relFile = path6.relative(repoDir, dockerfilePath);
         pushFinding("production-install-missing-ignore-scripts", "error", `Production \`bun install\` in ${relFile} omits \`--ignore-scripts\`, so package.json \`prepare\` will fail when devDependencies are excluded.`, relFile);
       }
     }
     for (const wfName of workflowFiles) {
-      const wfPath = path4.join(workflowsRoot, wfName);
-      const wfText = yield* fsSvc.readText(wfPath).pipe(Effect5.orElseSucceed(() => ""));
+      const wfPath = path6.join(workflowsRoot, wfName);
+      const wfText = yield* fsSvc.readText(wfPath).pipe(Effect6.orElseSucceed(() => ""));
       if (findProductionBunInstallsWithoutIgnoreScripts(wfText)) {
-        const relFile = path4.relative(repoDir, wfPath);
+        const relFile = path6.relative(repoDir, wfPath);
         pushFinding("production-install-missing-ignore-scripts", "error", `Production \`bun install\` in ${relFile} omits \`--ignore-scripts\`, so package.json \`prepare\` will fail when devDependencies are excluded.`, relFile);
       }
     }
   }
-  const hasViteWebAppInDir = Effect5.fn("hasViteWebAppInDir")(function* (pkg) {
-    const pkgDir = path4.dirname(pkg.filePath);
+  const hasViteWebAppInDir = Effect6.fn("hasViteWebAppInDir")(function* (pkg) {
+    const pkgDir = path6.dirname(pkg.filePath);
     const scan = pkgImportScans.get(pkg.filePath);
     if (scan?.viteConfigPath === undefined) {
       return false;
@@ -2825,7 +3011,7 @@ ${allScriptsText}`);
       return true;
     }
     for (const htmlRel of WEB_INDEX_HTML_CANDIDATES) {
-      if (yield* fsSvc.exists(path4.join(pkgDir, htmlRel))) {
+      if (yield* fsSvc.exists(path6.join(pkgDir, htmlRel))) {
         return true;
       }
     }
@@ -2835,7 +3021,7 @@ ${allScriptsText}`);
     return false;
   });
   for (const pkg of allPkgs) {
-    const relPkgFile = path4.relative(repoDir, pkg.filePath) || "package.json";
+    const relPkgFile = path6.relative(repoDir, pkg.filePath) || "package.json";
     const viteDeps = [
       ...Object.keys(pkg.dependencies),
       ...Object.keys(pkg.devDependencies)
@@ -2856,27 +3042,27 @@ ${allScriptsText}`);
     }
     const scan = pkgImportScans.get(pkg.filePath);
     for (const file of scan?.sourceFiles ?? []) {
-      const baseName = path4.basename(file.fullPath);
+      const baseName = path6.basename(file.fullPath);
       if (ALLOWED_VITE_ENTRY_BASENAME_RE.test(baseName)) {
         continue;
       }
       const leaked = file.specifiers.filter(isViteBoundarySpecifier);
       if (leaked.length > 0) {
-        const relFile = path4.relative(repoDir, file.fullPath);
+        const relFile = path6.relative(repoDir, file.fullPath);
         pushFinding("vite-import-outside-entry", "error", `File \`${relFile}\` imports Vite-only module(s) (${leaked.join(", ")}) outside the thin Vite entry wrapper (\`entry.server.*\` or \`vite-entry.*\`). Move Vite wiring into the entry file or \`vite.config.*\` so application code stays bundler-agnostic.`, relFile);
       }
     }
   }
   if (options?.github === true) {
-    const githubSvcOption = yield* Effect5.serviceOption(DoctorGitHub);
-    if (Option.isSome(githubSvcOption)) {
+    const githubSvcOption = yield* Effect6.serviceOption(DoctorGitHub);
+    if (Option2.isSome(githubSvcOption)) {
       const rawRepoUrl = rootPkg.repositoryUrl ?? (yield* readGitOriginUrl(repoDir));
       const repoRef = rawRepoUrl !== undefined ? parseGitHubRepositoryUrl(rawRepoUrl) : undefined;
       if (repoRef === undefined) {
         pushFinding("github-repository-url-missing", "warn", "Cannot audit GitHub rulesets because neither package.json `repository.url` nor `.git/config` origin URL could be parsed.", "package.json");
       } else {
-        const ghResult = yield* githubSvcOption.value.inspectDefaultBranchProtection(repoRef).pipe(Effect5.map((state) => Result6.succeed(state)), Effect5.catchTag("DoctorGitHubError", (err) => Effect5.succeed(Result6.fail(err.message))));
-        if (Result6.isFailure(ghResult)) {
+        const ghResult = yield* githubSvcOption.value.inspectDefaultBranchProtection(repoRef).pipe(Effect6.map((state) => Result8.succeed(state)), Effect6.catchTag("DoctorGitHubError", (err) => Effect6.succeed(Result8.fail(err.message))));
+        if (Result8.isFailure(ghResult)) {
           pushFinding("github-audit-failed", "warn", `GitHub ruleset check failed for ${repoRef.owner}/${repoRef.repo}: ${ghResult.failure}`);
         } else {
           const state = ghResult.success;
@@ -2926,7 +3112,7 @@ ${allScriptsText}`);
     warnCount
   };
 });
-var inspectRepositories = Effect5.fn("inspectRepositories")(function* (dirs, options) {
+var inspectRepositories = Effect6.fn("inspectRepositories")(function* (dirs, options) {
   const targets = dirs.length > 0 ? dirs : ["."];
   const repos = [];
   for (const dir of targets) {
@@ -2983,10 +3169,10 @@ var inspectRepositories = Effect5.fn("inspectRepositories")(function* (dirs, opt
 
 // src/github.ts
 import { spawn as spawn2 } from "node:child_process";
-import { Context as Context3, Effect as Effect6, Layer as Layer3, Predicate as Predicate5, Result as Result7, Schema as Schema6 } from "effect";
-class DoctorGitHubError2 extends Schema6.TaggedError()("DoctorGitHubError", {
-  repo: Schema6.String,
-  message: Schema6.String
+import { Context as Context3, Effect as Effect7, Layer as Layer3, Predicate as Predicate5, Result as Result9, Schema as Schema8 } from "effect";
+class DoctorGitHubError2 extends Schema8.TaggedError()("DoctorGitHubError", {
+  repo: Schema8.String,
+  message: Schema8.String
 }) {
 }
 
@@ -2998,8 +3184,8 @@ class DoctorGitHub2 extends Context3.Service()("effect-config/github/DoctorGitHu
 function isRecord5(value) {
   return Predicate5.isObject(value) && !Array.isArray(value);
 }
-var runGhApi2 = Effect6.fn("runGhApi")(function* (host, endpoint) {
-  return yield* Effect6.tryPromise({
+var runGhApi2 = Effect7.fn("runGhApi")(function* (host, endpoint) {
+  return yield* Effect7.tryPromise({
     try: (signal) => {
       const { promise, resolve, reject } = Promise.withResolvers();
       const args = host === "github.com" ? ["api", endpoint] : ["api", "--hostname", host, endpoint];
@@ -3029,14 +3215,14 @@ var runGhApi2 = Effect6.fn("runGhApi")(function* (host, endpoint) {
 });
 function parseJsonObject2(text) {
   const parsed = parseJsonc(text);
-  if (Result7.isFailure(parsed) || !isRecord5(parsed.success)) {
+  if (Result9.isFailure(parsed) || !isRecord5(parsed.success)) {
     return;
   }
   return parsed.success;
 }
 function parseJsonArray2(text) {
   const parsed = parseJsonc(text);
-  if (Result7.isFailure(parsed) || !Array.isArray(parsed.success)) {
+  if (Result9.isFailure(parsed) || !Array.isArray(parsed.success)) {
     return;
   }
   const items = [];
@@ -3045,7 +3231,7 @@ function parseJsonArray2(text) {
   }
   return items;
 }
-var inspectGitHubViaGh2 = Effect6.fn("inspectGitHubViaGh")(function* (target) {
+var inspectGitHubViaGh2 = Effect7.fn("inspectGitHubViaGh")(function* (target) {
   const repoSlug = `${target.owner}/${target.repo}`;
   const repoRes = yield* runGhApi2(target.host, `repos/${repoSlug}`);
   if (repoRes.exitCode !== 0) {
@@ -3212,11 +3398,13 @@ var USAGE = [
   "Usage:",
   "  effect-config [options] [dir...]",
   "  effect-config docs [options] [dir...]",
+  "  effect-config checks [--base <revision>] [--all] [--list]",
   "",
   "Inspect one or more repositories for TypeScript/Effect 4 config drift or Markdown doc hygiene.",
   "",
   "Subcommands:",
   "  docs                     Audit AGENTS.md budgets, 4-class docs/ taxonomy, links, scripts, orphans, and verify-* feature maps (works on any repo)",
+  "  checks                   Run the commands in .effect-checks.json whose paths a change touches",
   "",
   "Options:",
   "  --docs                   Also run Markdown doc checks alongside TypeScript/Effect checks",
@@ -3228,13 +3416,13 @@ var USAGE = [
   "  -h, --help               Show this help message"
 ].join(`
 `);
-var runCli = Effect7.fn("effect-doctor")(function* (args) {
+var runCli = Effect8.fn("effect-doctor")(function* (args) {
   if (args.help) {
-    yield* Console.log(USAGE);
+    yield* Console2.log(USAGE);
     return 0;
   }
   if (args.error !== undefined) {
-    yield* Console.error(`Error: ${args.error}
+    yield* Console2.error(`Error: ${args.error}
 
 ${USAGE}`);
     return 2;
@@ -3251,13 +3439,36 @@ ${USAGE}`);
     allowPublicGuides: args.allowPublicGuides
   });
   if (args.json) {
-    yield* Console.log(JSON.stringify(report, null, 2));
+    yield* Console2.log(JSON.stringify(report, null, 2));
   } else {
-    yield* Console.log(formatReport(report));
+    yield* Console2.log(formatReport(report));
   }
   return report.exitCode;
 });
-var parsed = parseCliArgs(process.argv.slice(2));
+var usageError = (message) => Effect8.as(Console2.error(`Error: ${message}
+
+${USAGE}`), 2);
+function checksCommand(argv) {
+  const [name, ...args] = argv;
+  if (args.includes("--help") || args.includes("-h"))
+    return;
+  if (name !== "checks")
+    return;
+  const place = { cwd: process.cwd(), env: process.env };
+  const parsed = Result10.try(() => parseArgs({
+    args,
+    options: {
+      base: { type: "string" },
+      all: { type: "boolean", default: false },
+      list: { type: "boolean", default: false }
+    }
+  }));
+  return Result10.isSuccess(parsed) ? runChecks(place, {
+    ...parsed.success.values,
+    base: parsed.success.values.base
+  }) : usageError(String(parsed.failure));
+}
+var argv = process.argv.slice(2);
+var checks = checksCommand(argv)?.pipe(Effect8.catch((error) => Effect8.as(Console2.error(`Error: ${error.message}`), 2)));
 var runtimeLayer = Layer4.merge(DoctorFileSystem.live, DoctorGitHub2.live);
-var exitCode = await Effect7.runPromise(runCli(parsed).pipe(Effect7.provide(runtimeLayer)));
-process.exitCode = exitCode;
+process.exitCode = checks === undefined ? await Effect8.runPromise(runCli(parseCliArgs(argv)).pipe(Effect8.provide(runtimeLayer))) : await Effect8.runPromise(checks);
