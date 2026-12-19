@@ -161,6 +161,8 @@ verify:
     test-command: swift test
 ```
 
+`run-tests.yml` installs only what you name: `python-version`, `node-version`, `bun-version`, and Git LFS with the stored files for `lfs: true`. Install the rest in `setup-command`, such as `npm ci`.
+
 When neither workflow fits, write your own jobs and keep `main` as it is, with every job of the full run in `needs`. Keep the full run in one workflow, because each workflow that calls `main-status.yml` moves `tested` by itself. A job that is skipped on `main` counts as not passed.
 
 ### Choose the tests of a pull request

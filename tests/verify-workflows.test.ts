@@ -222,7 +222,7 @@ describe.each(WORKFLOWS)("%s", (workflow, job) => {
     );
     for (const { name = "", "timeout-minutes": limit } of definition().steps ??
       []) {
-      if (/^Install|^Set up uv|bun audit|actionlint/u.test(name))
+      if (/^Install|^Set up (?:uv|Node|Bun$)|bun audit|actionlint/u.test(name))
         expect(limit).toBe(15);
       if (/test suite|checks whose|planted-fault|^Set up$/u.test(name))
         expect(limit).toBe("${{ inputs.test-timeout-minutes }}");
@@ -266,6 +266,48 @@ describe("the checks whose paths changed", () => {
 
   test("are none without a configuration", () => {
     expect(run(files)).toEqual({ exitCode: 0, output: "" });
+  });
+});
+
+describe("the tools that run-tests.yml installs", () => {
+  const steps = readWorkflow("run-tests.yml").jobs["test"]?.steps ?? [];
+  const before = steps.findIndex(({ name }) => name === "Set up");
+
+  test.each([
+    ["Set up uv and Python", "python-version"],
+    ["Set up Node.js", "node-version"],
+    ["Set up Bun", "bun-version"],
+  ])("%s runs only when asked, before the setup command", (name, input) => {
+    const index = steps.findIndex((step) => step.name === name);
+    const step = steps[index];
+    const runs = (version: string) =>
+      evaluate(step?.if ?? "", { inputs: { [input]: version } });
+    expect(runs("1")).toBe("true");
+    expect(runs("")).toBe("false");
+    expect(step?.with?.[input]).toBe(`\${{ inputs.${input} }}`);
+    expect(index).toBeLessThan(before);
+  });
+
+  test("Git LFS is there before the checkout that needs it", () => {
+    const names = steps.map(({ name }) => name);
+    expect(names.slice(0, 2)).toEqual([
+      "Install Git LFS",
+      "Check out repository",
+    ]);
+    expect(steps[0]?.if).toBe("${{ inputs.lfs }}");
+    expect(steps[1]?.with?.["lfs"]).toBe("${{ inputs.lfs }}");
+    using box = new Sandbox({
+      "bin/git-lfs": "#!/bin/sh\n",
+      "bin/sudo": "#!/bin/sh\necho sudo $*\n",
+    });
+    fs.chmodSync(`${box.root}/bin/git-lfs`, 0o755);
+    fs.chmodSync(`${box.root}/bin/sudo`, 0o755);
+    const bash = Bun.which("bash") ?? "bash";
+    const run = (PATH: string) =>
+      box.run([bash, "-e", "-c", steps[0]?.run ?? ""], { PATH });
+    expect(run(`${box.root}/bin`).output).toBe("");
+    fs.rmSync(`${box.root}/bin/git-lfs`);
+    expect(run(`${box.root}/bin`).output).toContain("install -y -qq git-lfs");
   });
 });
 
