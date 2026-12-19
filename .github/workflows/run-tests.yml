@@ -1,0 +1,96 @@
+name: Run tests
+
+# Runs one test command in any language, such as Python or Swift. It installs
+# nothing else. `effect-verify.yml` is the one for a repository with Effect.
+
+on:
+  workflow_call:
+    inputs:
+      test-command:
+        description: "The full suite, with any cache of earlier results off"
+        type: string
+        required: true
+      pull-request-test-command:
+        description: "The tests that a pull request can affect, compared with $BASE_SHA. Empty runs test-command"
+        type: string
+        default: ""
+      setup-command:
+        description: "Installs what the tests need"
+        type: string
+        default: ""
+      python-version:
+        description: "Installs uv with this Python"
+        type: string
+        default: ""
+      working-directory:
+        type: string
+        default: "."
+      runs-on:
+        description: "Empty takes the repository variable CI_RUNNER, then ubuntu-latest"
+        type: string
+        default: ""
+      timeout-minutes:
+        description: "The whole job, with its wait for a shared runner"
+        type: number
+        default: 240
+      test-timeout-minutes:
+        description: "The step that runs the tests"
+        type: number
+        default: 45
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test
+    # A fork's code never reaches a self-hosted runner through CI_RUNNER.
+    runs-on: ${{ inputs.runs-on || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest') || vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # A pull request's merge commit and both its parents.
+          fetch-depth: 2
+
+      - name: Set up uv and Python
+        if: ${{ inputs.python-version != '' }}
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Set up
+        if: ${{ inputs.setup-command != '' }}
+        env:
+          SETUP_CMD: ${{ inputs.setup-command }}
+        run: bash -euo pipefail -c "$SETUP_CMD"
+
+      # Without both parents, HEAD^1 is not what the pull request changes, so the
+      # base stays empty and the full suite runs.
+      - name: Find what the pull request changes
+        id: base
+        if: ${{ github.event_name == 'pull_request' && inputs.pull-request-test-command != '' }}
+        run: |
+          if git rev-parse --verify --quiet 'HEAD^2' > /dev/null; then
+            echo "sha=$(git rev-parse --verify 'HEAD^1')" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::The checkout is not a pull request's merge, so the full suite runs."
+          fi
+
+      # On main and on a run by hand the base is empty. Then the full suite runs
+      # and Vite+ uses no shared cache, because main may not trust a result that a
+      # pull request wrote.
+      - name: Run test suite
+        timeout-minutes: ${{ inputs.test-timeout-minutes }}
+        env:
+          TEST_CMD: ${{ steps.base.outputs.sha != '' && inputs.pull-request-test-command || inputs.test-command }}
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: |
+          if [ -z "$BASE_SHA" ]; then export VP_REMOTE_CACHE=off; fi
+          bash -euo pipefail -c "$TEST_CMD"

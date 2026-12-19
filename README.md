@@ -1,6 +1,6 @@
 # effect-config
 
-Shared TypeScript 7, Oxlint, VS Code, and Effect 4 configuration presets plus a command that checks a repository against them.
+Shared TypeScript 7, Oxlint, VS Code, and Effect 4 configuration presets, a command that checks a repository against them, and one CI pattern for every repository.
 
 ## Install
 
@@ -99,17 +99,123 @@ Add `ignorePatterns = [...]` under `[fmt]` when a repository needs to skip gener
 }
 ```
 
-## Reusable CI workflow
+## One CI pattern for every repository
 
-Call `.github/workflows/effect-verify.yml` from consumer repositories to run `effect-tsgo tsc --noEmit`, `effect-tsgo oxlint --type-aware`, `bun fmt --check`, `bun audit --audit-level=high`, `effect-doctor --strict`, `actionlint`, tests, and optional planted-fault checks (`verify:faults`) in one required job:
+1. A pull request runs the quick checks and the tests that its change can affect.
+2. `main` runs everything right after each merge.
+3. While the newest run on `main` fails, one open issue says so. It closes when `main` passes.
+4. Nothing installs, releases or deploys a commit of `main` before its full run has passed.
+
+### Add it to a repository
+
+A Bun repository with `effect-config` in `devDependencies` needs this file, `.github/workflows/ci.yml`. Pin both workflows to one commit.
 
 ```yaml
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 jobs:
   verify:
-    uses: MaxFabian25/effect-config/.github/workflows/effect-verify.yml@main
+    uses: MaxFabian25/effect-config/.github/workflows/effect-verify.yml@<sha>
     with:
-      run-faults: true
+      test-command: bun run test
+  main:
+    needs: verify
+    if: always()
+    permissions:
+      actions: read
+      contents: write
+      issues: write
+    uses: MaxFabian25/effect-config/.github/workflows/main-status.yml@<sha>
+    with:
+      results: ${{ toJSON(needs) }}
 ```
+
+`effect-verify.yml` checks types, lint, format, dependencies, the repository's setup and its workflows, and then runs the tests. Set `run-docs: true` to check the Markdown too, and `run-faults: true` to run `verify:faults`.
+
+In a repository with another language, only the `verify` job differs. This is one for Python and one for Swift:
+
+```yaml
+verify:
+  uses: MaxFabian25/effect-config/.github/workflows/run-tests.yml@<sha>
+  with:
+    python-version: "3.14"
+    test-command: uv run --with pytest pytest -q
+```
+
+```yaml
+verify:
+  uses: MaxFabian25/effect-config/.github/workflows/run-tests.yml@<sha>
+  with:
+    runs-on: macos-latest
+    test-command: swift test
+```
+
+When neither workflow fits, write your own jobs and keep `main` as it is, with every job of the full run in `needs`. Keep the full run in one workflow, because each workflow that calls `main-status.yml` moves `tested` by itself. A job that is skipped on `main` counts as not passed.
+
+### Choose the tests of a pull request
+
+Without more settings, a pull request runs the full `test-command`. That is right for a small repository. A larger one names its own command, which compares with `$BASE_SHA`, the commit of `main` that the pull request was merged with:
+
+```yaml
+with:
+  test-command: bun run test
+  pull-request-test-command: bun run verify:affected --base "$BASE_SHA"
+```
+
+The workflow doesn't care how that command chooses. A task cache plugs in the same way, for example `vp run test`.
+
+On `main` and on a run by hand, `test-command` always runs. It finds what a wrong choice missed, so it must trust no earlier result. The workflow sets `VP_REMOTE_CACHE=off` for it, but only `vp run --no-cache test` turns off every cache of Vite+. Write the command that way.
+
+### Run Rust, Swift, Python or browser checks only when their files change
+
+List them in `.effect-checks.json`. `effect-verify.yml` runs them before the tests, and `bunx --no-install --bun effect-config checks` runs the same choice on your computer.
+
+```json
+{
+  "checks": [
+    {
+      "name": "rust",
+      "paths": ["crates/**"],
+      "run": "cargo test --locked --workspace"
+    },
+    { "name": "ios", "paths": ["apps/ios/**"] }
+  ],
+  "ignore": ["src/**", "tests/**", "docs/**", "**/*.md"]
+}
+```
+
+- **`paths`** are the files that the check reads. **`ignore`** lists files that none of the checks reads.
+- **Any doubt runs them all:** a file in neither list, a workflow, a lockfile, a manifest, compiler settings, this file, a base that can't be compared, or a run that is not for a pull request.
+- **A path that matches no file is an error**, so a rename can't quietly switch a check off.
+- **A check without `run`** belongs to a job of its own, for example on another runner. `effect-config checks --list` writes the chosen names to the step output `checks`. Put the condition on that job's steps, not on the job, so that it still passes on `main`.
+
+### Use what has passed
+
+`main-status.yml` moves the branch `tested` to each commit whose full run passed, and only forward. It creates the branch the first time.
+
+- **Outside GitHub Actions**, let the installer or the host read `tested` instead of `main`.
+- **In GitHub Actions**, put the release or deployment in the same workflow, with `needs: main` and `if: needs.main.outputs.tested == 'true'`. A workflow on `push` to `tested` never starts, because GitHub starts none for a push that a workflow makes.
+
+### Unreliable tests
+
+One unreliable test on `main` would hold back every deployment. So `effect-config test`, which `effect-verify.yml` uses, runs each failing test file once more in a new process. A test that passes only then does not fail the run. The log and the job summary name it as unreliable. A test that fails twice fails the run.
+
+This works for `bun test` and `vitest run`, also behind `bun run` and between `&&`. Other commands get one try. So does an error outside a test, such as a file that doesn't load. A pull request gets no second try for a test file that it changes, because that is where an unreliable test comes in.
+
+### Runners, time limits and permissions
+
+- **Runner:** the workflows use the runner that the repository variable `CI_RUNNER` names. Without it they use `ubuntu-latest`, which costs paid minutes in a private repository and nothing in a public one. The input `runs-on` overrides both. A fork's pull request never uses `CI_RUNNER`.
+- **Time limits:** GitHub counts the wait for a shared runner towards a job's limit. So the job gets 240 minutes (`timeout-minutes`), and each step that runs tests gets 45 (`test-timeout-minutes`).
+- **Permissions:** the jobs that run your code can only read. One job may write issues and another may move `tested`. Neither checks out the repository, and neither runs for a pull request.
 
 ## Check a repository
 

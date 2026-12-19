@@ -1,5 +1,8 @@
 #!/usr/bin/env bun
-import { Console, Effect, Layer } from "effect";
+import { parseArgs } from "node:util";
+import { Console, Effect, Layer, Result } from "effect";
+import { runChecks } from "./checks.ts";
+import type { CiError, Place } from "./ci.ts";
 import { inspectDocsRepositories } from "./docs.ts";
 import {
   DoctorFileSystem,
@@ -7,6 +10,7 @@ import {
   inspectRepositories,
 } from "./doctor.ts";
 import { DoctorGitHub } from "./github.ts";
+import { runWithSecondTry } from "./second-try.ts";
 
 interface CliArgs {
   readonly command: "doctor" | "docs";
@@ -99,11 +103,15 @@ const USAGE = [
   "Usage:",
   "  effect-config [options] [dir...]",
   "  effect-config docs [options] [dir...]",
+  "  effect-config test [command]",
+  "  effect-config checks [--base <revision>] [--all] [--list]",
   "",
   "Inspect one or more repositories for TypeScript/Effect 4 config drift or Markdown doc hygiene.",
   "",
   "Subcommands:",
   "  docs                     Audit AGENTS.md budgets, 4-class docs/ taxonomy, links, scripts, orphans, and verify-* feature maps (works on any repo)",
+  "  test                     Run a test command and give failing test files a second try (default: bun run test)",
+  "  checks                   Run the commands in .effect-checks.json whose paths a change touches",
   "",
   "Options:",
   "  --docs                   Also run Markdown doc checks alongside TypeScript/Effect checks",
@@ -149,9 +157,48 @@ const runCli = Effect.fn("effect-doctor")(function* (args: CliArgs) {
   return report.exitCode;
 });
 
-const parsed = parseCliArgs(process.argv.slice(2));
-const runtimeLayer = Layer.merge(DoctorFileSystem.live, DoctorGitHub.live);
-const exitCode = await Effect.runPromise(
-  runCli(parsed).pipe(Effect.provide(runtimeLayer)),
+const usageError = (message: string) =>
+  Effect.as(Console.error(`Error: ${message}\n\n${USAGE}`), 2);
+
+/** The subcommands that run a repository's tests, or undefined for the others. */
+function ciCommand(
+  argv: ReadonlyArray<string>,
+): Effect.Effect<number, CiError> | undefined {
+  const [name, ...args] = argv;
+  if (args.includes("--help") || args.includes("-h")) return undefined;
+  const place: Place = { cwd: process.cwd(), env: process.env };
+  if (name === "test") {
+    return runWithSecondTry(place, args.join(" ").trim() || "bun run test");
+  }
+  if (name !== "checks") return undefined;
+  const parsed = Result.try(() =>
+    parseArgs({
+      args,
+      options: {
+        base: { type: "string" },
+        all: { type: "boolean", default: false },
+        list: { type: "boolean", default: false },
+      },
+    }),
+  );
+  return Result.isSuccess(parsed)
+    ? runChecks(place, {
+        ...parsed.success.values,
+        base: parsed.success.values.base,
+      })
+    : usageError(String(parsed.failure));
+}
+
+const argv = process.argv.slice(2);
+const ci = ciCommand(argv)?.pipe(
+  Effect.catch((error) =>
+    Effect.as(Console.error(`Error: ${error.message}`), 2),
+  ),
 );
-process.exitCode = exitCode;
+const runtimeLayer = Layer.merge(DoctorFileSystem.live, DoctorGitHub.live);
+process.exitCode =
+  ci === undefined
+    ? await Effect.runPromise(
+        runCli(parseCliArgs(argv)).pipe(Effect.provide(runtimeLayer)),
+      )
+    : await Effect.runPromise(ci);

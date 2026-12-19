@@ -1,0 +1,498 @@
+import { describe, expect, test } from "bun:test";
+import { Predicate } from "effect";
+import { readStep, readWorkflow } from "./workflow.ts";
+
+/**
+ * Runs the scripts of main-status.yml against a GitHub in memory. Every API
+ * call waits for its turn, so any order of two jobs' calls can come up.
+ */
+
+type Verdict = "success" | "failure" | "cancelled" | "skipped";
+const isScript = (value: unknown): value is { readonly default: Script } =>
+  Predicate.hasProperty(value, "default") &&
+  Predicate.isFunction(value.default);
+
+type Queueing = "all wait" | "one waits" | "none";
+
+interface Run {
+  readonly number: number;
+  readonly event: string;
+  verdict: Verdict;
+  state: "testing" | "reporting" | "done";
+}
+
+interface Issue {
+  readonly number: number;
+  readonly title: string;
+  readonly user: { readonly login: string };
+  body: string;
+  state: "open" | "closed";
+}
+
+const REPO = { owner: "owner", repo: "app" };
+const BOT = "github-actions[bot]";
+const script = (job: string, step: string) =>
+  String(readStep("main-status.yml", job, step).with?.["script"]);
+const SCRIPTS = {
+  issue: script("issue", "Open, update or close the issue"),
+  tested: script("tested", "Move `tested` to the commit that passed"),
+};
+
+const httpError = (status: number, message: string) =>
+  Object.assign(new Error(message), { status });
+
+const nextTurn = (): Promise<void> => {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  setImmediate(resolve);
+  return promise;
+};
+
+/** The message that this work fails with. */
+const failure = (work: Promise<unknown>): Promise<string> =>
+  work.then(
+    () => "it did not fail",
+    (error: unknown) => String(error),
+  );
+
+type Script = (
+  github: unknown,
+  context: unknown,
+  core: unknown,
+  process: unknown,
+  setTimeout: (done: () => void) => void,
+) => Promise<void>;
+
+/** A repository whose commit N is tested by run N. */
+class GitHub {
+  readonly runs: Array<Run> = [];
+  readonly issues: Array<Issue> = [];
+  tested: number | undefined;
+  /** Why GitHub refuses to move the branch, if it does. */
+  refuses: string | undefined;
+  readonly waiting: Array<() => void> = [];
+  readonly log: Array<string> = [];
+  readonly outputs = new Map<string, string>();
+  readonly #random: () => number;
+  readonly #faults: boolean;
+
+  constructor(random: () => number = () => 0.5, faults = false) {
+    this.#random = random;
+    this.#faults = faults;
+  }
+
+  open(): ReadonlyArray<Issue> {
+    return this.issues.filter(
+      ({ state, user }) => state === "open" && user.login === BOT,
+    );
+  }
+
+  addRun(event = "push"): Run {
+    const run: Run = {
+      number: this.runs.length + 1,
+      event,
+      verdict: "success",
+      state: "testing",
+    };
+    this.runs.push(run);
+    return run;
+  }
+
+  /** Runs one job's script to its end. */
+  async execute(
+    job: keyof typeof SCRIPTS,
+    run: Run,
+    results: Readonly<Record<string, { readonly result: string }>> = {
+      verify: { result: run.verdict },
+    },
+  ): Promise<void> {
+    let faults = this.#faults ? 3 : 0;
+    const call = async <A>(effect: () => A): Promise<{ data: A }> => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      this.waiting.push(resolve);
+      await promise;
+      const roll = this.#random();
+      if (faults > 0 && roll < 0.04) {
+        faults -= 1;
+        // Half of these lose only the answer.
+        if (roll < 0.02) effect();
+        throw httpError(502, "Bad gateway");
+      }
+      return { data: effect() };
+    };
+    const issue = (number: number) => {
+      const found = this.issues.find((item) => item.number === number);
+      if (found === undefined) throw httpError(404, "no such issue");
+      return found;
+    };
+    const commit = (sha: string) => Number(sha.replace("commit", ""));
+    const github = {
+      paginate: async (
+        list: (options: unknown) => Promise<{ data: unknown }>,
+        options: unknown,
+      ) => (await list(options)).data,
+      rest: {
+        actions: {
+          getWorkflowRun: () =>
+            call(() => ({ workflow_id: 7, run_number: run.number })),
+          listWorkflowRuns: () =>
+            call(() => ({
+              workflow_runs: this.runs
+                .map((item) => ({ run_number: item.number, event: item.event }))
+                .reverse(),
+            })),
+        },
+        issues: {
+          listForRepo: () =>
+            call(() =>
+              this.issues
+                .filter(({ state }) => state === "open")
+                .map((item) => ({ ...item })),
+            ),
+          create: ({ body, title }: { body: string; title: string }) =>
+            call(() => {
+              const number = this.issues.length + 1;
+              const user = { login: BOT };
+              this.issues.push({ number, title, user, body, state: "open" });
+            }),
+          createComment: () => call(() => undefined),
+          update: (change: {
+            issue_number: number;
+            body?: string;
+            state?: "closed";
+          }) =>
+            call(() => {
+              const found = issue(change.issue_number);
+              if (change.body !== undefined) found.body = change.body;
+              if (change.state !== undefined) found.state = change.state;
+            }),
+        },
+        git: {
+          updateRef: ({ force, sha }: { force: boolean; sha: string }) =>
+            call(() => {
+              if (this.tested === undefined) {
+                throw httpError(422, "Reference does not exist");
+              }
+              if (this.refuses !== undefined) {
+                throw httpError(403, this.refuses);
+              }
+              if (!force && commit(sha) < this.tested) {
+                throw httpError(422, "Update is not a fast forward");
+              }
+              this.tested = commit(sha);
+            }),
+          getRef: () =>
+            call(() => {
+              if (this.tested === undefined) throw httpError(404, "none");
+              return { object: { sha: `commit${this.tested}` } };
+            }),
+          createRef: ({ sha }: { sha: string }) =>
+            call(() => {
+              if (this.tested !== undefined) throw httpError(422, "exists");
+              this.tested = commit(sha);
+            }),
+        },
+        repos: {
+          compareCommits: (pair: { base: string; head: string }) =>
+            call(() => {
+              const by = commit(pair.head) - commit(pair.base);
+              return {
+                status: by > 0 ? "ahead" : by < 0 ? "behind" : "identical",
+              };
+            }),
+          getCommit: () => call(() => ({ sha: `commit${this.runs.length}` })),
+        },
+      },
+    };
+    const context = {
+      repo: REPO,
+      runId: run.number,
+      sha: `commit${run.number}`,
+      serverUrl: "https://example.com",
+      workflow: "CI",
+    };
+    const core = {
+      info: (line: string) => this.log.push(line),
+      setOutput: (name: string, value: string) => {
+        this.outputs.set(name, value);
+      },
+    };
+    const env = { RESULTS: JSON.stringify(results), BRANCH: "main" };
+    const source = `export default async (github, context, core, process, setTimeout) => {${SCRIPTS[job]}\n}`;
+    const loaded: unknown = await import(
+      `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`
+    );
+    if (!isScript(loaded)) throw new Error("the script did not load");
+    await loaded.default(github, context, core, { env }, (done) => {
+      this.waiting.push(done);
+    });
+  }
+
+  /** Answers every call in the order it came. */
+  async settle(work: Promise<void>): Promise<void> {
+    let finished = false;
+    const end = work.finally(() => {
+      finished = true;
+    });
+    end.catch(() => undefined);
+    while (!finished) {
+      this.waiting.shift()?.();
+      await nextTurn();
+    }
+    await end;
+  }
+}
+
+/** A seeded generator, so a failing round can be repeated. */
+function seeded(seed: number): () => number {
+  let state = seed + 0x6d2b79f5;
+  return () => {
+    state = Math.imul(state ^ (state >>> 15), state | 1);
+    state ^= state + Math.imul(state ^ (state >>> 7), state | 61);
+    return ((state ^ (state >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+/** One random history of `main`. Returns what is wrong at its end. */
+async function simulate(
+  queueing: Queueing,
+  seed: number,
+): Promise<string | undefined> {
+  const random = seeded(seed * 7919);
+  const pick = <A>(items: ReadonlyArray<A>): A | undefined =>
+    items[Math.floor(random() * items.length)];
+  const github = new GitHub(random, true);
+  const total = 2 + Math.floor(random() * 4);
+  let reruns = 2;
+  let active = 0;
+  let queue: Array<Run> = [];
+  const jobs: Array<Promise<void>> = [];
+
+  const startNext = () => {
+    while (queue.length > 0 && (queueing === "none" || active === 0)) {
+      const run = queue.shift();
+      if (run === undefined) return;
+      active += 1;
+      jobs.push(
+        github.execute("issue", run).finally(() => {
+          active -= 1;
+          run.state = "done";
+          startNext();
+        }),
+      );
+    }
+  };
+  for (let step = 0; step < 4000; step += 1) {
+    const testing = github.runs.filter(({ state }) => state === "testing");
+    const done = github.runs.filter(({ state }) => state === "done");
+    const moves: Array<() => void> = [];
+    if (github.runs.length < total) moves.push(() => github.addRun());
+    const ending = pick(testing);
+    if (ending !== undefined) {
+      moves.push(() => {
+        ending.verdict = pick(["success", "failure", "cancelled"]) ?? "success";
+        ending.state = "reporting";
+        // GitHub's default drops the waiting job when another one joins.
+        if (queueing === "one waits" && active > 0) {
+          for (const dropped of queue) dropped.state = "done";
+          queue = [];
+        }
+        queue.push(ending);
+        startNext();
+      });
+    }
+    const again = pick(done);
+    if (again !== undefined && reruns > 0) {
+      moves.push(() => {
+        reruns -= 1;
+        again.state = "testing";
+      });
+    }
+    if (github.waiting.length > 0) {
+      const index = Math.floor(random() * github.waiting.length);
+      const answer = () => github.waiting.splice(index, 1)[0]?.();
+      moves.push(answer, answer, answer);
+    }
+    const move = pick(moves);
+    if (move === undefined) break;
+    move();
+    await nextTurn();
+  }
+  await Promise.all(jobs);
+
+  const newest = github.runs.at(-1);
+  const open = github.open();
+  if (newest === undefined) return "no run";
+  const says = newest.verdict === "success" ? 0 : 1;
+  if (open.length !== says) {
+    return `seed ${seed}: the newest run ended in ${newest.verdict} with ${open.length} open issues`;
+  }
+  if (
+    says === 1 &&
+    open[0]?.body.includes(`commit${newest.number}:`) !== true
+  ) {
+    return `seed ${seed}: the issue names an older run`;
+  }
+  return undefined;
+}
+
+async function rounds(queueing: Queueing): Promise<ReadonlyArray<string>> {
+  const wrong: Array<string> = [];
+  for (let seed = 1; seed <= 1500; seed += 1) {
+    const problem = await simulate(queueing, seed);
+    if (problem !== undefined) wrong.push(problem);
+  }
+  return wrong;
+}
+
+/** What the workflow's concurrency block means for jobs that wait. */
+function configuredQueueing(): Queueing {
+  const concurrency =
+    readWorkflow("main-status.yml").jobs["issue"]?.concurrency;
+  if (concurrency === undefined) return "none";
+  return concurrency["queue"] === "max" ? "all wait" : "one waits";
+}
+
+describe("the issue about a failing main", () => {
+  test("one is open exactly while the newest run fails, in any order of events", async () => {
+    expect(await rounds(configuredQueueing())).toEqual([]);
+  }, 60_000);
+
+  test("the simulation finds what goes wrong with the other two ways to queue", async () => {
+    expect(await rounds("one waits")).not.toEqual([]);
+    expect(await rounds("none")).not.toEqual([]);
+  }, 60_000);
+
+  test("names every job that did not pass, and counts a skipped one", async () => {
+    const github = new GitHub();
+    await github.settle(
+      github.execute("issue", github.addRun(), {
+        verify: { result: "success" },
+        rust: { result: "skipped" },
+        browser: { result: "cancelled" },
+      }),
+    );
+    const [issue] = github.open();
+    expect(issue?.title).toBe("CI fails on main");
+    expect(issue?.body).toContain("- rust: skipped\n- browser: cancelled");
+    expect(issue?.body).toContain(
+      "https://example.com/owner/app/actions/runs/1",
+    );
+    expect(issue?.body).not.toContain("verify");
+  });
+
+  test("leaves issues alone that people opened", async () => {
+    const github = new GitHub();
+    const copied = `${"<!-- main-status: CI -->"}\nlook at this`;
+    const user = { login: "someone" };
+    github.issues.push({
+      number: 1,
+      title: "?",
+      user,
+      body: copied,
+      state: "open",
+    });
+    await github.settle(github.execute("issue", github.addRun()));
+    expect(github.issues[0]?.state).toBe("open");
+  });
+
+  test("a newer run that only a pull request started does not silence main", async () => {
+    const github = new GitHub();
+    const run = github.addRun();
+    run.verdict = "failure";
+    github.addRun("pull_request");
+    await github.settle(github.execute("issue", run));
+    expect(github.open()).toHaveLength(1);
+  });
+
+  test("results without a job are a mistake in the caller, not a pass", async () => {
+    const github = new GitHub();
+    const work = github.settle(github.execute("issue", github.addRun(), {}));
+    expect(await failure(work)).toContain("toJSON(needs)");
+  });
+});
+
+describe("the tested branch", () => {
+  const move = async (github: GitHub, run: Run) => {
+    github.outputs.clear();
+    await github.settle(github.execute("tested", run));
+    return github.outputs.get("tested");
+  };
+
+  test("follows the runs that passed, and only forward", async () => {
+    const github = new GitHub();
+    const [first, second, third] = [
+      github.addRun(),
+      github.addRun(),
+      github.addRun(),
+    ];
+    second.verdict = "failure";
+    expect(await move(github, first)).toBe("true");
+    expect(github.tested).toBe(1);
+    expect(await move(github, second)).toBe("false");
+    expect(github.tested).toBe(1);
+    expect(await move(github, third)).toBe("true");
+    expect(github.tested).toBe(3);
+    // A late rerun of an older commit must not deploy it.
+    expect(await move(github, first)).toBe("false");
+    expect(github.tested).toBe(3);
+  });
+
+  test("stays when a job was skipped or the caller passed none", async () => {
+    const github = new GitHub();
+    const run = github.addRun();
+    await github.settle(
+      github.execute("tested", run, {
+        verify: { result: "success" },
+        rust: { result: "skipped" },
+      }),
+    );
+    await github.settle(github.execute("tested", run, {}));
+    expect(github.tested).toBeUndefined();
+  });
+
+  test("a refused move passes only when a newer commit will move the branch", async () => {
+    const github = new GitHub();
+    const first = github.addRun();
+    await move(github, first);
+    const second = github.addRun();
+    github.refuses = "refusing to allow a workflow change";
+    expect(await failure(move(github, second))).toContain("refusing");
+    github.addRun();
+    expect(await move(github, second)).toBe("false");
+    expect(github.tested).toBe(1);
+  });
+
+  test("ends right when GitHub loses answers", async () => {
+    for (let seed = 1; seed <= 200; seed += 1) {
+      const github = new GitHub(seeded(seed), true);
+      const runs = [github.addRun(), github.addRun()];
+      for (const run of runs) await move(github, run);
+      expect(github.tested).toBe(2);
+    }
+  });
+});
+
+describe("the permissions of main-status.yml", () => {
+  const { jobs, permissions } = readWorkflow("main-status.yml");
+
+  test("each job may write one thing", () => {
+    expect(permissions).toEqual({});
+    expect(jobs["issue"]?.permissions).toEqual({
+      actions: "read",
+      issues: "write",
+    });
+    expect(jobs["tested"]?.permissions).toEqual({ contents: "write" });
+  });
+
+  test("no job runs code from the repository, and none runs for a pull request", () => {
+    for (const job of Object.values(jobs)) {
+      const uses = job.steps?.map((step) => step.uses?.split("@")[0]);
+      expect(uses).toEqual(["actions/github-script"]);
+      expect(job.steps?.some((step) => step.run !== undefined)).toBe(false);
+      expect(job.if).toContain(
+        "github.ref == format('refs/heads/{0}', inputs.branch)",
+      );
+      expect(job.if).toContain("!= 'pull_request_target'");
+    }
+  });
+});

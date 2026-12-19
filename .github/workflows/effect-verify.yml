@@ -10,11 +10,17 @@ on:
         type: string
         default: "."
       runs-on:
+        description: "Empty takes the repository variable CI_RUNNER, then ubuntu-latest"
         type: string
-        default: "ubuntu-latest"
+        default: ""
       timeout-minutes:
+        description: "The whole job, with its wait for a shared runner"
         type: number
-        default: 15
+        default: 240
+      test-timeout-minutes:
+        description: "Each step that runs tests or checks"
+        type: number
+        default: 45
       run-doctor:
         type: boolean
         default: true
@@ -37,8 +43,13 @@ on:
         type: boolean
         default: false
       test-command:
+        description: "The full suite, with any cache of earlier results off"
         type: string
         default: "bun test"
+      pull-request-test-command:
+        description: "The tests that a pull request can affect, compared with $BASE_SHA. Empty runs test-command"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -46,7 +57,8 @@ permissions:
 jobs:
   effect-verify:
     name: Effect verify
-    runs-on: ${{ inputs.runs-on }}
+    # A fork's code never reaches a self-hosted runner through CI_RUNNER.
+    runs-on: ${{ inputs.runs-on || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest') || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     defaults:
       run:
@@ -56,6 +68,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # A pull request's merge commit and both its parents.
+          fetch-depth: 2
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -111,11 +125,43 @@ jobs:
           fi
           actionlint
 
+      # Without both parents, HEAD^1 is not what the pull request changes, so the
+      # base stays empty and the full suite runs.
+      - name: Find what the pull request changes
+        id: base
+        if: ${{ github.event_name == 'pull_request' && inputs.pull-request-test-command != '' }}
+        run: |
+          if git rev-parse --verify --quiet 'HEAD^2' > /dev/null; then
+            echo "sha=$(git rev-parse --verify 'HEAD^1')" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::The checkout is not a pull request's merge, so the full suite runs."
+          fi
+
+      - name: Run the checks whose paths changed
+        timeout-minutes: ${{ inputs.test-timeout-minutes }}
+        run: |
+          if [ -f .effect-checks.json ]; then
+            bunx --no-install --bun effect-config checks
+          fi
+
+      # On main and on a run by hand the base is empty. Then the full suite runs
+      # and Vite+ uses no shared cache, because main may not trust a result that a
+      # pull request wrote.
       - name: Run test suite
+        timeout-minutes: ${{ inputs.test-timeout-minutes }}
         env:
-          TEST_CMD: ${{ inputs.test-command }}
-        run: bash -euo pipefail -c "$TEST_CMD"
+          TEST_CMD: ${{ steps.base.outputs.sha != '' && inputs.pull-request-test-command || inputs.test-command }}
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: |
+          if [ -z "$BASE_SHA" ]; then export VP_REMOTE_CACHE=off; fi
+          if bunx --no-install --bun effect-config --help 2> /dev/null | grep 'effect-config test' > /dev/null; then
+            bunx --no-install --bun effect-config test "$TEST_CMD"
+          else
+            echo "::notice::The installed effect-config gives failing tests no second try. Update it."
+            bash -euo pipefail -c "$TEST_CMD"
+          fi
 
       - name: Run planted-fault verification
         if: ${{ inputs.run-faults }}
+        timeout-minutes: ${{ inputs.test-timeout-minutes }}
         run: bun run verify:faults

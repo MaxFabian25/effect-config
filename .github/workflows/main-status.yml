@@ -1,0 +1,179 @@
+name: Main status
+
+# The last job of a repository's CI. After each run on `main` it keeps one issue
+# open while `main` fails, and moves the `tested` branch to the commit that
+# passed. Neither job checks out or runs code from the repository.
+
+on:
+  workflow_call:
+    inputs:
+      results:
+        description: "`toJSON(needs)` of a job that needs every job of the full run"
+        type: string
+        required: true
+      branch:
+        type: string
+        default: "main"
+      runs-on:
+        description: "Empty takes the repository variable CI_RUNNER, then ubuntu-latest"
+        type: string
+        default: ""
+    outputs:
+      tested:
+        description: "true when the `tested` branch is at this commit"
+        value: ${{ jobs.tested.outputs.tested }}
+
+permissions: {}
+
+jobs:
+  issue:
+    name: Report a failing main
+    # `always()` because a failed job is the one to report. For a pull request
+    # the ref is never the branch, except with pull_request_target.
+    if: always() && github.ref == format('refs/heads/{0}', inputs.branch) && github.event_name != 'pull_request_target'
+    runs-on: ${{ inputs.runs-on || vars.CI_RUNNER || 'ubuntu-latest' }}
+    # Waiting for a shared runner counts here.
+    timeout-minutes: 240
+    permissions:
+      actions: read
+      issues: write
+    # One report at a time. `queue: max` keeps every waiting report, where the
+    # default would drop one, perhaps the newest, when another one joins.
+    concurrency:
+      group: main-status-${{ github.workflow }}
+      queue: max
+    steps:
+      - name: Open, update or close the issue
+        uses: actions/github-script@d746ffe35508b1917358783b479e04febd2b8f71 # v9.0.0
+        env:
+          RESULTS: ${{ inputs.results }}
+          BRANCH: ${{ inputs.branch }}
+        with:
+          script: |
+            const { RESULTS, BRANCH } = process.env;
+            const jobs = Object.entries(JSON.parse(RESULTS));
+            if (jobs.length === 0) throw new Error("results must be toJSON(needs) with at least one job");
+            // A job at its time limit ends as cancelled, and a skipped one tested nothing.
+            const bad = jobs.filter(([, job]) => job.result !== "success");
+            const { repo, runId, sha } = context;
+            const url = `${context.serverUrl}/${repo.owner}/${repo.repo}/actions/runs/${runId}`;
+
+            async function report() {
+              // Only the newest run says what the branch holds now, and it always
+              // reports. Comparing runs instead of commits also works when the
+              // newest commit starts no run, such as one that only changes docs.
+              const run = (await github.rest.actions.getWorkflowRun({ ...repo, run_id: runId })).data;
+              const runs = (await github.rest.actions.listWorkflowRuns({
+                ...repo, workflow_id: run.workflow_id, branch: BRANCH, per_page: 100,
+              })).data.workflow_runs;
+              // A fork's branch can have the same name, but it only starts pull request runs.
+              const newer = runs.find((other) =>
+                other.run_number > run.run_number && !other.event.startsWith("pull_request"));
+              if (newer) return core.info(`Run ${newer.run_number} is newer and reports instead.`);
+
+              const marker = `<!-- main-status: ${context.workflow} -->`;
+              const issues = (await github.paginate(github.rest.issues.listForRepo, {
+                ...repo, state: "open", per_page: 100,
+              })).filter((issue) =>
+                // Anyone can copy the marker into an issue of their own.
+                !issue.pull_request && issue.user?.login === "github-actions[bot]" && issue.body?.includes(marker));
+              const close = async (issue, body) => {
+                await github.rest.issues.createComment({ ...repo, issue_number: issue.number, body });
+                await github.rest.issues.update({ ...repo, issue_number: issue.number, state: "closed" });
+              };
+
+              if (bad.length === 0) {
+                for (const issue of issues) await close(issue, `${sha} passed: ${url}`);
+                return core.info(`${BRANCH} passes.`);
+              }
+              const body = [
+                marker,
+                `The full run on \`${BRANCH}\` did not pass at ${sha}: ${url}`,
+                "",
+                ...bad.map(([name, job]) => `- ${name}: ${job.result}`),
+                "",
+                `Nothing installs or deploys this commit. Repair \`${BRANCH}\` before other work. If the code is not at fault, run the failed jobs again. The next run that passes closes this issue.`,
+              ].join("\n");
+              const [first, ...extra] = issues;
+              if (first) await github.rest.issues.update({ ...repo, issue_number: first.number, body });
+              else await github.rest.issues.create({ ...repo, title: `${context.workflow} fails on ${BRANCH}`, body });
+              for (const issue of extra) await close(issue, `#${first.number} tracks this.`);
+            }
+
+            // Each try lists the issues again, so a write whose answer got lost is not repeated.
+            for (let attempt = 1; ; attempt += 1) {
+              try {
+                return await report();
+              } catch (error) {
+                if (attempt === 4) throw error;
+                core.info(`Try ${attempt} failed: ${error.message}`);
+                await new Promise((resolve) => setTimeout(resolve, attempt * 10_000));
+              }
+            }
+
+  tested:
+    name: Move the tested branch
+    if: always() && github.ref == format('refs/heads/{0}', inputs.branch) && github.event_name != 'pull_request_target'
+    runs-on: ${{ inputs.runs-on || vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 240
+    permissions:
+      contents: write
+    outputs:
+      tested: ${{ steps.move.outputs.tested }}
+    steps:
+      - name: Move `tested` to the commit that passed
+        id: move
+        uses: actions/github-script@d746ffe35508b1917358783b479e04febd2b8f71 # v9.0.0
+        env:
+          RESULTS: ${{ inputs.results }}
+          BRANCH: ${{ inputs.branch }}
+        with:
+          script: |
+            const { RESULTS, BRANCH } = process.env;
+            const jobs = Object.values(JSON.parse(RESULTS));
+            const { repo, sha } = context;
+            core.setOutput("tested", "false");
+            if (jobs.length === 0 || jobs.some((job) => job.result !== "success")) {
+              return core.info("The full run did not pass, so `tested` stays where it is.");
+            }
+
+            async function move() {
+              const ref = "heads/tested";
+              try {
+                // GitHub refuses a move that is not forward, so a run that ends late can't take the branch back.
+                await github.rest.git.updateRef({ ...repo, ref, sha, force: false });
+                return "true";
+              } catch (refused) {
+                const found = await github.rest.git.getRef({ ...repo, ref }).catch((error) => {
+                  if (error.status === 404) return undefined;
+                  throw error;
+                });
+                if (found === undefined) {
+                  await github.rest.git.createRef({ ...repo, ref: `refs/${ref}`, sha });
+                  return "true";
+                }
+                const at = found.data.object.sha;
+                if (at === sha) return "true";
+                const { status } = (await github.rest.repos.compareCommits({ ...repo, base: sha, head: at })).data;
+                if (status === "ahead") {
+                  core.info(`\`tested\` is already at the newer ${at}.`);
+                  return "false";
+                }
+                const newest = (await github.rest.repos.getCommit({ ...repo, ref: BRANCH })).data.sha;
+                if (status === "behind" && newest !== sha) {
+                  core.info(`GitHub refused the move (${refused.message}). The run of the newer ${newest} moves the branch.`);
+                  return "false";
+                }
+                throw refused;
+              }
+            }
+
+            for (let attempt = 1; ; attempt += 1) {
+              try {
+                return core.setOutput("tested", await move());
+              } catch (error) {
+                if (attempt === 4) throw error;
+                core.info(`Try ${attempt} failed: ${error.message}`);
+                await new Promise((resolve) => setTimeout(resolve, attempt * 10_000));
+              }
+            }
