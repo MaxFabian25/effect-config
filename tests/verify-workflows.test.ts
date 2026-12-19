@@ -168,6 +168,7 @@ describe.each(WORKFLOWS)("%s", (workflow, job) => {
       ["AppUITests/Launch.swift", 1],
       ["Sources/QueueTests.swift", 1],
       ["tests/æble.ts", 1],
+      ['tests/a "quoted" name.ts', 1],
       ["src/latest/queue.ts", 2],
       ["src/contest.py", 2],
       ["src/spec.ts", 2],
@@ -350,8 +351,10 @@ describe("this repository's ci.yml", () => {
     expect(ends("workflow_dispatch")).toBe("false");
   });
 
-  test("reports after a failure too", () => {
+  test("reports on every job, after a failure too", () => {
     expect(jobs["main"]?.if).toBe("always()");
+    expect(jobs["main"]?.needs).toBe("verify");
+    expect(Object.keys(jobs)).toEqual(["verify", "main"]);
   });
 
   test("has the lines that the README tells others to copy", async () => {

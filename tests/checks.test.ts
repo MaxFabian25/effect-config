@@ -72,6 +72,10 @@ describe("the checks that a pull request runs", () => {
     "src/uv.lock",
     "src/Package.resolved",
     "src/Cargo.toml",
+    "src/Cargo.lock",
+    "src/pyproject.toml",
+    "src/requirements.txt",
+    "src/.github/actions/setup/action.yml",
     "src/tsconfig.build.json",
   ])("are all of them when %s changes", (file) => {
     expect(selected(() => ({ [file]: "x" }))).toEqual([
@@ -177,8 +181,11 @@ describe("effect-config checks", () => {
     expect(ran.output).not.toContain("unreached\n");
   });
 
-  test("fails when any part of a check's command fails", () => {
-    const check = { name: "a", paths: ["a"], run: "false | cat" };
+  test.each([
+    ["any part of a check's command fails", "false | cat"],
+    ["a check is killed", "kill -9 $$"],
+  ])("fails when %s", (_, run) => {
+    const check = { name: "a", paths: ["a"], run };
     using box = new Sandbox({
       ".effect-checks.json": JSON.stringify({ checks: [check] }),
       a: "",
@@ -190,6 +197,8 @@ describe("effect-config checks", () => {
   test.each([
     [{ checks: [{ name: "a", paths: ["gone/**"] }] }, "gone/**, which matches"],
     [{ checks: [{ name: "a", paths: ["a"], command: "b" }] }, "command"],
+    [{ checks: [{ name: "a", paths: ["!b"] }] }, "can't start with !"],
+    [{ checks: [], ignore: ["!b"] }, "can't start with !"],
     [
       {
         checks: [

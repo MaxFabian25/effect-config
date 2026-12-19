@@ -139,6 +139,8 @@ jobs:
       results: ${{ toJSON(needs) }}
 ```
 
+Two settings matter besides the file. Issues have to be turned on, or a failing `main` can't open one. And a repository whose branch is called `master` names it twice: under `push`, and as `branch: master` for `main-status.yml`. Without the second one, nothing reports and `tested` never moves.
+
 The `concurrency` lines let a new push end a pull request's older run. On `main` a run always finishes, and only the newest one waits behind it. GitHub drops an older waiting run, and the newer run tests its changes too. A run that someone starts again gets a group of its own. In the shared group it would count as the newest, and GitHub would drop the waiting run of a newer commit.
 
 `effect-verify.yml` checks types, lint, format, dependencies, the repository's setup and its workflows, and then runs the tests. Set `run-docs: true` to check the Markdown too, and `run-faults: true` to run `verify:faults`. The setup check fails in a repository without a `verify:faults` script, which plants errors and proves that the tests notice them. `run-doctor: false` leaves that check out.

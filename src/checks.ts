@@ -21,7 +21,14 @@ import { parseJsonc } from "./jsonc.ts";
 
 export const CHECKS_FILE = ".effect-checks.json";
 
-const Globs = Schema.Array(Schema.NonEmptyString);
+// Node.js and Bun read a leading "!" differently, and in "ignore" it could skip every check.
+const Globs = Schema.Array(
+  Schema.NonEmptyString.check(
+    Schema.makeFilter((glob) =>
+      glob.startsWith("!") ? "a pattern can't start with !" : undefined,
+    ),
+  ),
+);
 
 const ChecksConfig = Schema.Struct({
   $schema: Schema.optional(Schema.String),

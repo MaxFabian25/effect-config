@@ -160,6 +160,7 @@ jobs:
           if [ -z "$BASE_SHA" ]; then export VP_REMOTE_CACHE=off; fi
           if bash -euo pipefail -c "$TEST_CMD"; then exit 0; else code=$?; fi
 
+          set -o pipefail
           stop() {
             echo "::notice::No second try, because $1."
             exit "$code"
@@ -167,7 +168,7 @@ jobs:
           left="$(git status --porcelain)" || stop "Git can't read the checkout"
           if [ -n "$left" ]; then stop "the checkout now holds other files: ${left%%$'\n'*}"; fi
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            changed="$(git rev-parse --verify --quiet 'HEAD^2' > /dev/null && git -c core.quotePath=false diff --name-only --no-renames 'HEAD^1' HEAD)" ||
+            changed="$(git rev-parse --verify --quiet 'HEAD^2' > /dev/null && git diff -z --name-only --no-renames 'HEAD^1' HEAD | tr '\0' '\n')" ||
               stop "the pull request's files are unknown"
             if own="$(grep -m 1 -E "$TEST_FILES" <<< "$changed")"; then stop "this pull request changes $own"; fi
           fi
