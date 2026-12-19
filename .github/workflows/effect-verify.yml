@@ -50,6 +50,10 @@ on:
         description: "The tests that a pull request can affect, compared with $BASE_SHA. Empty runs test-command"
         type: string
         default: ""
+      cache-vite-tests:
+        description: "Reuse Vite+ task results between pushes to the same pull request on Linux"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -175,6 +179,15 @@ jobs:
           bash -euo pipefail -c "$TEST_CMD"
           echo "::warning title=Unreliable test::The second try passed. The log of the first try names the failure."
           echo "**Unreliable:** \`$TEST_CMD\` failed, and passed on the second try. The log of the first try names the failure." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Restore Vite+ test results and save them after success
+        if: ${{ inputs.cache-vite-tests && github.event_name == 'pull_request' && steps.base.outputs.sha != '' && runner.os == 'Linux' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 15
+        with:
+          path: ${{ inputs.working-directory }}/node_modules/.vite/task-cache
+          key: vite-tests-${{ github.event.number }}-${{ runner.arch }}-${{ inputs.working-directory }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: vite-tests-${{ github.event.number }}-${{ runner.arch }}-${{ inputs.working-directory }}-
 
       - name: Run test suite
         timeout-minutes: ${{ inputs.test-timeout-minutes }}

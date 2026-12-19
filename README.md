@@ -173,9 +173,18 @@ with:
   pull-request-test-command: bun run verify:affected --base "$BASE_SHA"
 ```
 
-The workflow doesn't care how that command chooses. A task cache plugs in the same way, for example `vp run test`.
+For a slow suite that uses Vite+ tasks, set `cache-vite-tests: true` in `effect-verify.yml`'s caller. For example:
 
-On `main` and on a run by hand, `test-command` always runs. It finds what a wrong choice missed, so it must trust no earlier result. The workflow sets `VP_REMOTE_CACHE=off` for it, but only `vp run --no-cache test` turns off every cache of Vite+. Write the command that way.
+```yaml
+with:
+  test-command: bun run test
+  pull-request-test-command: bun run test:affected
+  cache-vite-tests: true
+```
+
+On Linux, the first push runs the tasks and a successful job saves `node_modules/.vite/task-cache` under the working directory. Later pushes to the same pull request can reuse those results on the same processor architecture. Set `working-directory` to the Vite+ workspace root. The cache step stays off by default and skips runs without a pull request base or command.
+
+On `main` and on a run by hand, the workflow skips the cache and runs `test-command` with `VP_REMOTE_CACHE=off`. Use a full command such as `bun --bun vp test run`. If it runs a Vite+ task instead, use `vp run --no-cache test` to turn off local results too.
 
 ### Run Rust, Swift, Python or browser checks only when their files change
 
