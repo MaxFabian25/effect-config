@@ -518,7 +518,7 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
   }
   const linkCheckedFiles = new Set([
     ...agentsFiles,
-    ...fileSet.has("README.md") ? ["README.md"] : [],
+    ...files.filter((rel) => path2.basename(rel) === "README.md"),
     ...docsFiles,
     ...files.filter((rel) => rel.startsWith(".agents/skills/") && rel.toLowerCase().endsWith(".md"))
   ]);
