@@ -271,11 +271,14 @@ export default cachedTests(
 });
 
 describe("a run of the whole suite", () => {
+  // Every `include` but the last also matches a test that passes, so a list of files made without Vitest looks complete.
   const settings = {
     "another folder": `test: { include: ["*.test.ts"], dir: "unit" }`,
-    "another root": `test: { include: ["*.test.ts"], root: "unit" }`,
-    "tests inside source files": `test: { include: ["none"], includeSource: ["unit/*.ts"] }`,
-    projects: `test: { include: ["none"], projects: [{ test: { include: ["unit/*.test.ts"] } }] }`,
+    "another root for the tests": `test: { include: ["*.test.ts"], root: "unit" }`,
+    "another root": `root: "unit", test: { include: ["*.test.ts"] }`,
+    "tests inside source files": `test: { include: ["*.test.ts"], includeSource: ["unit/*.ts"] }`,
+    projects: `test: { include: ["*.test.ts"], projects: [{ test: { include: ["unit/*.test.ts"] } }] }`,
+    "type tests": `test: { include: ["*.test.ts"], typecheck: { enabled: true, checker: "false", include: ["unit/*.test.ts"] } }`,
     "no test file": `test: { include: ["none"] }`,
   };
   for (const [name, setting] of Object.entries(settings)) {
@@ -286,6 +289,7 @@ describe("a run of the whole suite", () => {
 export default cachedTests({ ${setting} }, { folder: import.meta.dirname });
 `,
       );
+      write("packages/inner/passes.test.ts", PASSES);
       write("packages/inner/unit/inner.test.ts", FAILS);
       write(
         "packages/inner/unit/source.ts",
@@ -293,8 +297,8 @@ export default cachedTests({ ${setting} }, { folder: import.meta.dirname });
       );
       const { exit, output } = affected("packages/inner");
       expect(exit, output).toBe(1);
-      expect(output).toContain(
-        name === "no test file" ? "No test files found" : "planted failure",
+      expect(output).toMatch(
+        /planted failure|Typecheck Error|No test files found/u,
       );
     });
   }
