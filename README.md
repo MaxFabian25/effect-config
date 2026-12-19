@@ -99,6 +99,52 @@ Add `ignorePatterns = [...]` under `[fmt]` when a repository needs to skip gener
 }
 ```
 
+## Tests with Vitest, and a run of only the affected ones
+
+`effect-config/cached-tests` wraps a Vite+ config. `vp test run` still runs every test. `vp run affected-tests` runs only the test files that read something that changed, and replays the saved result of the others. Vite+ records what each test file reads, including what its child processes read, so you maintain no list of paths.
+
+```bash
+bun add -D --exact vite-plus @effect/vitest
+```
+
+```ts
+// vite.config.ts
+import { defineConfig } from "vite-plus";
+import { cachedTests } from "effect-config/cached-tests";
+
+export default defineConfig(
+  cachedTests(
+    { test: { include: ["tests/**/*.test.ts"], testTimeout: 30_000 } },
+    { alwaysRun: ["tests/network.test.ts"] },
+  ),
+);
+```
+
+```json
+{
+  "scripts": {
+    "test": "bun --no-env-file --bun vp test run",
+    "test:affected": "bun --no-env-file --bun vp run --no-bail affected-tests"
+  },
+  "overrides": {
+    "@oxlint/plugins": "1.97.0",
+    "oxlint": "1.97.0",
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.4001",
+    "vitest": "5.1.2"
+  }
+}
+```
+
+The overrides keep the Oxlint version that `@effect/tsgo` accepts, and one copy of Vite and Vitest. Set `flavor = "prettier"` under `[fmt]` in `bunfig.toml` as well, because `bun fmt` switches to another style when it finds `vite-plus`.
+
+A saved result counts only for the same operating system, processor and Bun version. A failure is never saved. These changes also rerun tests:
+
+- A commit, a new branch or a staged file reruns the tests that ask Git about the project.
+- A file that becomes executable, or stops being so, reruns everything.
+- A new file in the root folder can rerun tests that don't need it.
+
+Vite+ can't see files outside the project, answers from the network or the clock. List test files that depend on those in `alwaysRun`, and run the full suite from an empty cache on `main`. A cached test also gets only a small part of your environment, so one that needs a variable such as `DATABASE_URL` belongs in that list too.
+
 ## Reusable CI workflow
 
 Call `.github/workflows/effect-verify.yml` from consumer repositories to run `effect-tsgo tsc --noEmit`, `effect-tsgo oxlint --type-aware`, `bun fmt --check`, `bun audit --audit-level=high`, `effect-doctor --strict`, `actionlint`, tests, and optional planted-fault checks (`verify:faults`) in one required job:

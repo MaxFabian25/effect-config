@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Console, Effect, Schema } from "effect";
 
-const ROOT = path.resolve(import.meta.dir, "..");
+const ROOT = path.resolve(import.meta.dirname, "..");
 const DIST = path.join(ROOT, "dist");
 const doctorExternals = ["effect", "smol-toml"];
 
@@ -114,6 +114,13 @@ const main = Effect.gen(function* () {
     outdir: ".",
     external: ["effect"],
   });
+  for (const name of ["cached-tests", "cached-test-file"]) {
+    yield* buildEntry({
+      entrypoint: `src/${name}.ts`,
+      outdir: ".",
+      external: ["vite-plus"],
+    });
+  }
   yield* Console.log(
     "Built dist/ JS artifacts for Node, Bun, and editor LSPs.",
   );

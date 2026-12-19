@@ -1,9 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
-const ROOT = path.resolve(import.meta.dir, "..");
+const ROOT = path.resolve(import.meta.dirname, "..");
 const ANTI_SLOP_INDEX = path.join(ROOT, "oxlint", "anti-slop", "index.ts");
 const OXLINT_BIN = path.join(ROOT, "node_modules", ".bin", "oxlint");
 
@@ -49,7 +49,8 @@ async function runOxlintFixture(
       targets.push(relPath);
     }
 
-    const proc = Bun.spawn([OXLINT_BIN, ...targets], {
+    // Oxlint's default format depends on where it runs.
+    const proc = Bun.spawn([OXLINT_BIN, "--format=unix", ...targets], {
       cwd: tmpDir,
       stdout: "pipe",
       stderr: "pipe",

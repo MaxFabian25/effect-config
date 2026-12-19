@@ -1,11 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Predicate, Result } from "effect";
 import antiSlopPlugin from "../oxlint/anti-slop/index.ts";
 import { parseJsonc } from "../src/jsonc.ts";
 
-const ROOT = path.resolve(import.meta.dir, "..");
+const ROOT = path.resolve(import.meta.dirname, "..");
 
 function expectRecord(value: unknown): Record<string, unknown> {
   if (!Predicate.isObject(value) || Array.isArray(value)) {
