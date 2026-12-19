@@ -1,7 +1,17 @@
 {
   "name": "effect-config",
-  "version": "0.1.0",
-  "description": "Shared TypeScript 7, Oxlint, and Effect 4 configuration presets plus the effect-doctor repository health CLI.",
+  "version": "0.2.0",
+  "description": "Shared TypeScript 7, Oxlint, and Effect 4 configuration presets plus a repository health check.",
+  "keywords": [
+    "effect",
+    "lint",
+    "oxlint",
+    "oxlint-plugin",
+    "tsconfig",
+    "typescript"
+  ],
+  "homepage": "https://github.com/MaxFabian25/effect-config#readme",
+  "bugs": "https://github.com/MaxFabian25/effect-config/issues",
   "license": "MIT",
   "type": "module",
   "packageManager": "bun@1.4.5",
@@ -13,6 +23,7 @@
     "access": "public"
   },
   "bin": {
+    "effect-config": "./dist/bin.js",
     "effect-doctor": "./dist/bin.js"
   },
   "exports": {
@@ -48,7 +59,8 @@
     "src",
     "AGENTS.md",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "THIRD_PARTY_LICENSES.md"
   ],
   "scripts": {
     "prepare": "effect-tsgo patch --typescript --oxlint",

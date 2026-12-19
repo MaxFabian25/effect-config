@@ -120,6 +120,83 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
     expect(unused.output).toContain("require-try-promise-abort-signal");
   });
 
+  test("require-try-promise-abort-signal accepts work before Effect.uninterruptible in a pipeline", async () => {
+    const piped = await runOxlintFixture({
+      "src/clean.ts": [
+        'import { Effect, flow, pipe } from "effect";',
+        "declare const save: () => Promise<void>;",
+        "declare const other: Effect.Effect<void>;",
+        "export const flatMap = other.pipe(Effect.flatMap(() => Effect.tryPromise(() => save())), Effect.uninterruptible);",
+        "export const tap = other.pipe(Effect.tap(() => Effect.tryPromise(() => save())), Effect.asVoid, Effect.uninterruptible);",
+        "export const laterStep = pipe(other, Effect.andThen(Effect.tryPromise(() => save())), Effect.uninterruptible);",
+        "export const flowed = flow(() => Effect.tryPromise(() => save()), Effect.uninterruptible);",
+        "export const traced = Effect.fn('traced')(function* () {",
+        "  yield* Effect.tryPromise(() => save());",
+        "}, Effect.uninterruptible);",
+        "export const untraced = Effect.fnUntraced(function* () {",
+        "  yield* Effect.tryPromise(() => save());",
+        "}, Effect.uninterruptible);",
+        "export const timedOutside = Effect.tryPromise(() => save()).pipe(Effect.uninterruptible, Effect.timeout(1000));",
+        "export const fallback = other.pipe(",
+        "  Effect.timeoutOrElse({ duration: 1000, orElse: () => Effect.tryPromise(() => save()) }),",
+        "  Effect.uninterruptible,",
+        ");",
+        "export const method = Effect.tryPromise(() => save()).pipe(Effect.uninterruptible);",
+        "export const later = Effect.tryPromise(() => save()).pipe(Effect.asVoid, Effect.uninterruptible);",
+        "export const chained = Effect.tryPromise(() => save()).pipe(Effect.asVoid).pipe(Effect.uninterruptible);",
+        "export const called = pipe(Effect.tryPromise(() => save()), Effect.uninterruptible);",
+        "export const inside = Effect.gen(function* () {",
+        "  yield* Effect.tryPromise(() => save());",
+        "}).pipe(Effect.uninterruptible);",
+        "",
+      ].join("\n"),
+    });
+    expect(piped.output).not.toContain("require-try-promise-abort-signal");
+    expect(piped.exitCode).toBe(0);
+  });
+
+  test("require-try-promise-abort-signal still reports work that can be interrupted", async () => {
+    const reported = [
+      "Effect.tryPromise(() => save()).pipe(Effect.timeout(1000))",
+      "pipe(Effect.tryPromise(() => save()), Effect.interruptible)",
+      "other.pipe(Effect.uninterruptible, Effect.flatMap(() => Effect.tryPromise(() => save())))",
+      "Effect.tryPromise(() => save()).pipe(Effect.timeout(1000), Effect.uninterruptible)",
+      "Effect.tryPromise(() => save()).pipe(Effect.timeoutOption(1000)).pipe(Effect.uninterruptible)",
+      "Effect.tryPromise(() => save()).pipe(Effect.timeoutOrElse({ duration: 1000, orElse: () => other }), Effect.uninterruptible)",
+      "Effect.tryPromise(() => save()).pipe(Effect.race(other), Effect.uninterruptible)",
+      "Effect.tryPromise(() => save()).pipe(Effect.raceFirst(other), Effect.uninterruptible)",
+      "Effect.tryPromise(() => save()).pipe(Effect.forkChild, Effect.uninterruptible)",
+      "Effect.tryPromise(() => save()).pipe(Effect.forkDetach, Effect.uninterruptible)",
+      "Effect.tryPromise(() => save()).pipe(Effect.forkIn(other), Effect.uninterruptible)",
+      "Effect.tryPromise(() => save()).pipe(Effect.forkScoped({ startImmediately: true }), Effect.uninterruptible)",
+      "Effect.uninterruptible(Effect.timeout(Effect.tryPromise(() => save()), 1000))",
+      "Effect.uninterruptible(Effect.raceAll([Effect.tryPromise(() => save()), other]))",
+      "Effect.uninterruptible(Effect.raceAllFirst([Effect.tryPromise(() => save()), other]))",
+      "Effect.uninterruptible(Effect.interruptible(Effect.tryPromise(() => save())))",
+      "Effect.uninterruptible(Effect.interruptibleMask(() => Effect.tryPromise(() => save())))",
+      "Effect.fn('late')(function* () { yield* Effect.tryPromise(() => save()); }, Effect.timeout(1000), Effect.uninterruptible)",
+      "other.map(() => Effect.tryPromise(() => save()), Effect.uninterruptible)",
+    ];
+    const res = await runOxlintFixture({
+      "src/bad.ts": [
+        'import { Effect, pipe } from "effect";',
+        "declare const save: () => Promise<void>;",
+        "declare const other: any;",
+        ...reported.map(
+          (work, index) => `export const work${String(index)} = ${work};`,
+        ),
+        "",
+      ].join("\n"),
+    });
+    expect(res.exitCode).toBe(1);
+    const lines = [...res.output.matchAll(/src\/bad\.ts:(\d+):\d+/g)].map(
+      (match) => Number(match[1]) - 4,
+    );
+    expect(lines.toSorted((a, b) => a - b)).toEqual(
+      reported.map((_, index) => index),
+    );
+  });
+
   test("require-excess-property-error catches Schema.decode* calls omitting onExcessProperty", async () => {
     const res = await runOxlintFixture({
       "src/bad.ts": [

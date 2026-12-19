@@ -1,22 +1,26 @@
 # effect-config
 
-Shared TypeScript 7, Oxlint, VS Code, and Effect 4 configuration presets plus the `effect-doctor` repository health CLI.
+Shared TypeScript 7, Oxlint, VS Code, and Effect 4 configuration presets plus a command that checks a repository against them.
 
 ## Install
 
-Install pinned to a commit SHA:
+```bash
+bun add -D --exact effect-config
+```
+
+To try a commit that isn't on npm yet, pin its SHA:
 
 ```bash
 bun add -D "github:MaxFabian25/effect-config#<sha>"
 ```
 
-Pair with exact-pinned toolchain packages in `devDependencies`:
+Pair with exact-pinned toolchain packages in `devDependencies`. These versions work together, and a newer one can refuse to run with the others:
 
-- `@effect/tsgo`
-- `oxlint`
-- `oxlint-tsgolint`
-- `@oxlint/plugins` (matching `oxlint`)
-- `typescript`
+- `@effect/tsgo` 0.77.1
+- `oxlint` 1.97.0
+- `oxlint-tsgolint` 7.0.2009
+- `@oxlint/plugins` 1.97.0 (the same version as `oxlint`)
+- `typescript` 7.0.2
 
 ## TypeScript presets and TS 7 editor setup
 
@@ -61,7 +65,7 @@ Oxlint resolves `extends` entries relative to each config file (not via Node pac
 
 The four boundary-enforcement `anti-slop` rules prevent recurring agent mistakes mechanically:
 
-- `anti-slop/require-try-promise-abort-signal`: requires `Effect.tryPromise` callbacks to accept and forward the `AbortSignal` (unless inside `Effect.uninterruptible`).
+- `anti-slop/require-try-promise-abort-signal`: requires `Effect.tryPromise` callbacks to accept and forward the `AbortSignal`, unless the work is wrapped in or piped into `Effect.uninterruptible`. A timeout, a race, a fork or `Effect.interruptible` between the two can still interrupt the work, so the rule reports that. Disable the rule on a line, and say why, when the API you call takes no signal or the work is uninterruptible in another way, as in the acquire step of `Effect.acquireRelease`.
 - `anti-slop/require-excess-property-error`: requires `Schema.decode*` calls to pass `{ onExcessProperty: "error" }`.
 - `anti-slop/no-cloud-sdk-in-src`: blocks cloud-vendor and infrastructure SDK imports inside `src/` so application code stays cloud-free.
 - `anti-slop/require-disable-comment-reason`: requires `-- <reason>` on every `oxlint-disable` or `eslint-disable` directive.
@@ -72,6 +76,8 @@ Run typechecking and linting in wrapper mode:
 effect-tsgo tsc --noEmit
 effect-tsgo oxlint --type-aware
 ```
+
+List `node_modules/` in `.gitignore` before you lint. Without it, Oxlint also reads your dependencies, and a run on a small project can take minutes instead of a second.
 
 ## Formatting with `bun fmt`
 
@@ -105,16 +111,18 @@ jobs:
       run-faults: true
 ```
 
-## `effect-doctor` CLI
+## Check a repository
 
 Inspect one or more repositories for Effect 4, TypeScript 7, Bun, Oxlint, VS Code, CI, and GitHub ruleset drift (in a repo with `effect-config` installed):
 
 ```bash
-bunx --no-install --bun effect-doctor .
-bunx --no-install --bun effect-doctor --strict ../app-a ../app-b
-bunx --no-install --bun effect-doctor --github ../app-a
-bunx --no-install --bun effect-doctor --json ../app-a
+bunx --no-install --bun effect-config .
+bunx --no-install --bun effect-config --strict ../app-a ../app-b
+bunx --no-install --bun effect-config --github ../app-a
+bunx --no-install --bun effect-config --json ../app-a
 ```
+
+The package also installs the same command as `effect-doctor`, its earlier name. Use `effect-config` in new scripts. The npm package called [`effect-doctor`](https://www.npmjs.com/package/effect-doctor) is a different project, and `bunx effect-doctor` downloads that one when `effect-config` isn't installed.
 
 ### Checks
 
@@ -133,17 +141,17 @@ bunx --no-install --bun effect-doctor --json ../app-a
 13. Vite boundary enforcement: blocks `vite` / `@tailwindcss/vite` in non-web packages (`vite-in-non-web-package`) and blocks Vite-only imports (`vite`, `virtual:*`, `@tailwindcss/vite`, `effect/ui/html/HtmlServerVite`, `effect/ui/html/MarkdownVite`, `@effect/ui-devtools/node`, `@effect/ui-devtools/node/DevToolsVite`, `@effect/ui-devtools/DevToolsVite`, and legacy `@effect/ui/html/*` specifiers) inside source files outside `entry.server.*` / `vite-entry.*` / `vite.config.*` (`vite-import-outside-entry`).
 14. Optional `--github` audit of default-branch rulesets, pull-request requirements, and required TypeScript/Effect status checks.
 
-## `effect-doctor docs` (4-class Markdown gardening)
+## Check a repository's Markdown (`effect-config docs`)
 
 Audit any repository (TypeScript, Rust, Python, or config repos) against the 4-class Markdown contract without spending LLM tokens. In a repo with `effect-config` installed:
 
 ```bash
-bunx --no-install --bun effect-doctor docs --strict .
-bunx --no-install --bun effect-doctor --docs --strict .
-bunx --no-install --bun effect-doctor docs --json ../app-a ../app-b
+bunx --no-install --bun effect-config docs --strict .
+bunx --no-install --bun effect-config --docs --strict .
+bunx --no-install --bun effect-config docs --json ../app-a ../app-b
 ```
 
-For non-JavaScript repos without `effect-config` in `node_modules`, run the CLI from a pinned clone of `github:MaxFabian25/effect-config#<sha>` (or a local launcher pointing at it) rather than unscoped `bunx effect-doctor`.
+In a repository without `effect-config` in `node_modules`, name an exact version, such as `bunx --bun effect-config@0.2.0 docs --strict .`.
 
 ### Doc checks
 
@@ -168,4 +176,4 @@ Optional `.effect-docs.json` overrides (validated strictly with `{ onExcessPrope
 }
 ```
 
-Pass `run-docs: true` to `.github/workflows/effect-verify.yml` to enforce `effect-doctor docs --strict .` in CI.
+Pass `run-docs: true` to `.github/workflows/effect-verify.yml` to enforce the same Markdown checks in CI.
