@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Predicate } from "effect";
-import { readStep, readWorkflow } from "./workflow.ts";
+import { evaluate, readStep, readWorkflow } from "./workflow.ts";
 
 /**
  * Runs the scripts of main-status.yml against a GitHub in memory. Every API
@@ -18,8 +18,19 @@ interface Run {
   readonly number: number;
   readonly event: string;
   verdict: Verdict;
-  state: "testing" | "reporting" | "done";
+  /** A dropped run was cancelled before any of its jobs started. */
+  state: "testing" | "reporting" | "done" | "dropped";
 }
+
+/** What GitHub says about a run. While it works, it has no conclusion. */
+const CONCLUSION: Readonly<
+  Record<Run["state"], (verdict: Verdict) => Verdict | null>
+> = {
+  testing: () => null,
+  reporting: () => null,
+  done: (verdict) => verdict,
+  dropped: () => "cancelled",
+};
 
 interface Issue {
   readonly number: number;
@@ -137,8 +148,17 @@ class GitHub {
           listWorkflowRuns: () =>
             call(() => ({
               workflow_runs: this.runs
-                .map((item) => ({ run_number: item.number, event: item.event }))
+                .map((item) => ({
+                  id: item.number,
+                  run_number: item.number,
+                  event: item.event,
+                  conclusion: CONCLUSION[item.state](item.verdict),
+                }))
                 .reverse(),
+            })),
+          listJobsForWorkflowRun: ({ run_id }: { run_id: number }) =>
+            call(() => ({
+              total_count: this.runs[run_id - 1]?.state === "dropped" ? 0 : 2,
             })),
         },
         issues: {
@@ -263,6 +283,7 @@ async function simulate(
   const github = new GitHub(random, true);
   const total = 2 + Math.floor(random() * 4);
   let reruns = 2;
+  let drops = 1;
   let active = 0;
   let queue: Array<Run> = [];
   const jobs: Array<Promise<void>> = [];
@@ -286,6 +307,13 @@ async function simulate(
     const done = github.runs.filter(({ state }) => state === "done");
     const moves: Array<() => void> = [];
     if (github.runs.length < total) moves.push(() => github.addRun());
+    if (drops > 0) {
+      moves.push(() => {
+        drops -= 1;
+        // Half of the histories have a run that was dropped.
+        if (random() < 0.5) github.addRun().state = "dropped";
+      });
+    }
     const ending = pick(testing);
     if (ending !== undefined) {
       moves.push(() => {
@@ -319,9 +347,9 @@ async function simulate(
   }
   await Promise.all(jobs);
 
-  const newest = github.runs.at(-1);
+  const newest = github.runs.findLast(({ state }) => state !== "dropped");
   const open = github.open();
-  if (newest === undefined) return "no run";
+  if (newest === undefined) return undefined;
   const says = newest.verdict === "success" ? 0 : 1;
   if (open.length !== says) {
     return `seed ${seed}: the newest run ended in ${newest.verdict} with ${open.length} open issues`;
@@ -404,6 +432,25 @@ describe("the issue about a failing main", () => {
     expect(github.open()).toHaveLength(1);
   });
 
+  test("a newer run that was cancelled while it waited does not silence main", async () => {
+    const github = new GitHub();
+    const run = github.addRun();
+    run.verdict = "failure";
+    github.addRun().state = "dropped";
+    await github.settle(github.execute("issue", run));
+    expect(github.open()).toHaveLength(1);
+  });
+
+  test("a newer run that was cancelled while it tested speaks for main", async () => {
+    const github = new GitHub();
+    const [older, newer] = [github.addRun(), github.addRun()];
+    newer.verdict = "cancelled";
+    await github.settle(github.execute("issue", newer));
+    newer.state = "done";
+    await github.settle(github.execute("issue", older));
+    expect(github.open()[0]?.body).toContain("commit2:");
+  });
+
   test("results without a job are a mistake in the caller, not a pass", async () => {
     const github = new GitHub();
     const work = github.settle(github.execute("issue", github.addRun(), {}));
@@ -446,7 +493,9 @@ describe("the tested branch", () => {
         rust: { result: "skipped" },
       }),
     );
+    expect(github.outputs.get("tested")).toBe("false");
     await github.settle(github.execute("tested", run, {}));
+    expect(github.outputs.get("tested")).toBe("false");
     expect(github.tested).toBeUndefined();
   });
 
@@ -473,7 +522,13 @@ describe("the tested branch", () => {
 });
 
 describe("the permissions of main-status.yml", () => {
-  const { jobs, permissions } = readWorkflow("main-status.yml");
+  const { jobs, on, permissions } = readWorkflow("main-status.yml");
+  const outputs = Object.fromEntries(
+    Object.entries(on.workflow_call?.outputs ?? {}).map(([name, output]) => [
+      name,
+      output.value,
+    ]),
+  );
 
   test("each job may write one thing", () => {
     expect(permissions).toEqual({});
@@ -484,15 +539,39 @@ describe("the permissions of main-status.yml", () => {
     expect(jobs["tested"]?.permissions).toEqual({ contents: "write" });
   });
 
+  test("a caller learns what the move decided", () => {
+    expect(jobs["tested"]?.outputs).toEqual({
+      tested: "${{ steps.move.outputs.tested }}",
+    });
+    expect(outputs).toEqual({ tested: "${{ jobs.tested.outputs.tested }}" });
+  });
+
+  test("the reports of one workflow wait for each other", () => {
+    expect(jobs["issue"]?.concurrency).toEqual({
+      group: "main-status-${{ github.workflow }}",
+      queue: "max",
+    });
+  });
+
   test("no job runs code from the repository, and none runs for a pull request", () => {
     for (const job of Object.values(jobs)) {
       const uses = job.steps?.map((step) => step.uses?.split("@")[0]);
       expect(uses).toEqual(["actions/github-script"]);
       expect(job.steps?.some((step) => step.run !== undefined)).toBe(false);
-      expect(job.if).toContain(
-        "github.ref == format('refs/heads/{0}', inputs.branch)",
-      );
-      expect(job.if).toContain("!= 'pull_request_target'");
+      const runs = (event_name: string, ref: string) =>
+        evaluate(job.if ?? "", {
+          inputs: { branch: "main" },
+          github: { event_name, ref },
+        });
+      for (const event of ["push", "workflow_dispatch", "schedule"]) {
+        expect(runs(event, "refs/heads/main")).toBe("true");
+        expect(runs(event, "refs/heads/other")).toBe("false");
+        expect(runs(event, "refs/tags/main")).toBe("false");
+      }
+      expect(runs("pull_request", "refs/pull/1/merge")).toBe("false");
+      // A merged pull request's `closed` event has the branch as its ref.
+      expect(runs("pull_request", "refs/heads/main")).toBe("false");
+      expect(runs("pull_request_target", "refs/heads/main")).toBe("false");
     }
   });
 });

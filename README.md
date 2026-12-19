@@ -120,7 +120,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.run_attempt > 1 && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   verify:
@@ -139,9 +139,9 @@ jobs:
       results: ${{ toJSON(needs) }}
 ```
 
-The `concurrency` lines let a new push end a pull request's older run. On `main` a run always finishes, and only the newest one waits behind it. GitHub drops an older waiting run, which loses nothing, because the newest commit contains its changes.
+The `concurrency` lines let a new push end a pull request's older run. On `main` a run always finishes, and only the newest one waits behind it. GitHub drops an older waiting run, and the newer run tests its changes too. A run that someone starts again gets a group of its own. In the shared group it would count as the newest, and GitHub would drop the waiting run of a newer commit.
 
-`effect-verify.yml` checks types, lint, format, dependencies, the repository's setup and its workflows, and then runs the tests. Set `run-docs: true` to check the Markdown too, and `run-faults: true` to run `verify:faults`.
+`effect-verify.yml` checks types, lint, format, dependencies, the repository's setup and its workflows, and then runs the tests. Set `run-docs: true` to check the Markdown too, and `run-faults: true` to run `verify:faults`. The setup check fails in a repository without a `verify:faults` script, which plants errors and proves that the tests notice them. `run-doctor: false` leaves that check out.
 
 In a repository with another language, only the `verify` job differs. This is one for Python and one for Swift:
 
@@ -209,14 +209,18 @@ List them in `.effect-checks.json`. `effect-verify.yml` runs them before the tes
 
 ### Unreliable tests
 
-One unreliable test on `main` would hold back every deployment. So `effect-config test`, which `effect-verify.yml` uses, runs each failing test file once more in a new process. A test that passes only then does not fail the run. The log and the job summary name it as unreliable. A test that fails twice fails the run.
+One unreliable test on `main` would hold back every deployment. So `effect-config test`, which `effect-verify.yml` uses, gives failing tests a second try:
 
-This works for `bun test` and `vitest run`, also behind `bun run` and between `&&`. Other commands get one try. So does an error outside a test, such as a file that doesn't load. A pull request gets no second try for a test file that it changes, because that is where an unreliable test comes in.
+1. The files of the failing tests run again in a new process. A test that fails or is skipped there fails the run.
+2. When they all pass, the whole command runs once more and has to pass. The first failure can have hidden another one, for example behind `--bail`, in a `posttest` script or in a coverage limit.
+3. The log and the job summary name each test that needed this as unreliable.
+
+This works for `bun test` and for `vitest run`, also behind `bun run` and between `&&`. Other commands get one try. So does an error that the runner reports outside the tests, such as an unhandled rejection, or a file that Bun can't load. A pull request gets no second try for a test file that it changes, because that is where an unreliable test comes in.
 
 ### Runners, time limits and permissions
 
-- **Runner:** the workflows use the runner that the repository variable `CI_RUNNER` names. Without it they use `ubuntu-latest`, which costs paid minutes in a private repository and nothing in a public one. The input `runs-on` overrides both. A fork's pull request never uses `CI_RUNNER`.
-- **Time limits:** GitHub counts the wait for a shared runner towards a job's limit. So the job gets 240 minutes (`timeout-minutes`), each step that runs tests or your setup gets 45 (`test-timeout-minutes`), and each step that only downloads gets 15. A run that never gets its turn on the runner can't open an issue when the reporting job waits for the same runner. `tested` stays where it is, and the next push to `main` tests everything again.
+- **Runner:** the workflows use the runner that the repository variable `CI_RUNNER` names. Without it they use `ubuntu-latest`, which costs paid minutes in a private repository and nothing in a public one. The input `runs-on` overrides both. A fork's pull request never uses `CI_RUNNER`. GitHub lets a repository with another owner use these workflows, but only on GitHub's runners or on that owner's.
+- **Time limits:** time in GitHub's queue doesn't count towards a job's limit. When several runners share one computer and a runner takes a job before its turn, that wait does count. So the job gets 240 minutes (`timeout-minutes`), each step that runs tests or your setup gets 45 (`test-timeout-minutes`), and each step that only downloads gets 15. A run that never gets its turn on the runner can't open an issue when the reporting job waits for the same runner. `tested` stays where it is, and the next push to `main` tests everything again.
 - **Permissions:** the jobs that run your code can only read. One job may write issues and another may move `tested`. Neither checks out the repository, and neither runs for a pull request.
 
 ## Check a repository

@@ -1,7 +1,9 @@
 /**
- * `effect-config test`: runs a test command and gives each failing test file one
- * more try in a new process. A test that passes only then is named as
- * unreliable and does not fail the run.
+ * `effect-config test`: runs a test command and gives failing tests a second try.
+ * Their files run again in a new process. When they pass, the whole command has
+ * to pass once more, because the first failure can have cut other work short: a
+ * `--bail`, a `posttest` script or a coverage limit. A test that needed this is
+ * named as unreliable and does not fail the run.
  *
  * `bun test --retry` can't do this: it skips beforeAll failures and never says
  * which test needed the retry.
@@ -34,17 +36,20 @@ type Step =
       readonly rerun: string;
     };
 
-export interface FailedTest {
+export interface TestResult {
   readonly file: string;
   readonly name: string;
+  readonly result: "passed" | "failed" | "skipped";
 }
 
 interface Report {
-  readonly files: ReadonlySet<string>;
-  readonly failed: ReadonlyArray<FailedTest>;
-  /** Failures that belong to no test, such as an unhandled rejection. */
+  readonly tests: ReadonlyArray<TestResult>;
+  /** Whether something failed that belongs to no test, such as an unhandled rejection. */
   readonly loose: boolean;
 }
+
+/** Stands for a failed hook, or for a file that Vitest could not load. */
+const SETUP = "(setup)";
 
 const SHELL_SYNTAX =
   /[$`'"()|;<>\\\n]|&(?!&)|(?<!&)&$|(?:^|&&)\s*(?:cd|export|source|\.|\w+=\S*)(?:\s|$)/u;
@@ -87,9 +92,13 @@ function parseStep(
   if (start === undefined || /\s--(?:reporter|outputFile)\b/u.test(text)) {
     return plain;
   }
-  const options = words.slice(start.split(" ").length).filter((word) => {
-    const file = word.replace(/^\.\//u, "");
-    return word.startsWith("-") || !(GLOB.test(word) || exists(file));
+  const rest = words.slice(start.split(" ").length);
+  const options = rest.filter((word, index) => {
+    if (word.startsWith("-")) return true;
+    // A word behind an option can be its value, such as `--root app`. A path
+    // that stays for this reason only makes the second try run more files.
+    if (/^-[^=]*$/u.test(rest[index - 1] ?? "")) return true;
+    return !(GLOB.test(word) || exists(word.replace(/^\.\//u, "")));
   });
   return {
     kind: "tests",
@@ -143,35 +152,63 @@ export function readReport(
   xml: string,
   stderr: string,
 ): Report {
-  const files = new Set<string>();
-  const failed: Array<FailedTest> = [];
+  const tests: Array<TestResult> = [];
   for (const [, tag = "", body = ""] of xml.matchAll(
     /<testcase\b((?:[^>"]|"[^"]*")*?)(?:\/>|>([\s\S]*?)<\/testcase>)/gu,
   )) {
     const group = attribute(tag, "classname");
     const file = runner === "bun" ? attribute(tag, "file") : group;
-    files.add(file);
-    if (!/<(?:failure|error)\b/u.test(body)) continue;
+    const own = attribute(tag, "name");
     // Bun lists the innermost describe first.
     const outer = runner === "bun" ? group.split(" > ").reverse() : [];
-    const name = [...outer.filter(Boolean), attribute(tag, "name")].join(" > ");
-    failed.push({ file, name: name === file ? "(setup)" : name });
+    const setup = runner === "bun" ? own === "(unnamed)" : own === file;
+    tests.push({
+      file,
+      name: [...outer.filter(Boolean), setup ? SETUP : own].join(" > "),
+      result: /<(?:failure|error)\b/u.test(body)
+        ? "failed"
+        : /<skipped\b/u.test(body)
+          ? "skipped"
+          : "passed",
+    });
   }
   const root = /<testsuites\b[^>]*>/u.exec(xml)?.[0] ?? "";
-  // Bun leaves a file that failed to load out of the report, so its own
-  // summary has to agree with the report.
+  const said = stripVTControlCharacters(stderr);
   const count = (word: string) =>
-    Number(
-      new RegExp(`^\\s*(\\d+) ${word}s?$`, "mu").exec(
-        stripVTControlCharacters(stderr),
-      )?.[1] ?? 0,
-    );
+    Number(new RegExp(`^\\s*(\\d+) ${word}s?$`, "mu").exec(said)?.[1] ?? 0);
+  const failed = tests.filter(({ result }) => result === "failed").length;
+  // Bun leaves a file that failed to load out of the report, and Vitest 3 and 4
+  // leave out unhandled errors. What they print has both.
   const loose =
     runner === "bun"
-      ? count("error") > 0 || count("fail") !== failed.length
-      : attribute(root, "errors") !== "0";
-  return { files, failed, loose: loose || files.has("") };
+      ? count("error") > 0 || count("fail") !== failed
+      : attribute(root, "errors") !== "0" || said.includes("Unhandled Errors");
+  return { tests, loose: loose || tests.some(({ file }) => file === "") };
 }
+
+/**
+ * Whether a test that failed has passed in a later run. A test that was skipped
+ * there has not. A hook or a describe that fails is in the report only while it
+ * fails, so a test behind it has to pass.
+ */
+export function passedIn(
+  { tests }: Report,
+  { file, name }: Pick<TestResult, "file" | "name">,
+): boolean {
+  const own = tests.filter((test) => test.file === file);
+  const same = own.filter((test) => test.name === name);
+  if (same.length > 0) return same.every(({ result }) => result === "passed");
+  const group = name.endsWith(SETUP)
+    ? name.slice(0, -SETUP.length)
+    : `${name} > `;
+  return own.some(
+    (test) => test.result === "passed" && test.name.startsWith(group),
+  );
+}
+
+/** Vitest names a file from its own root, which can differ from this folder. */
+const sameFile = (a: string, b: string): boolean =>
+  a === b || a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
 
 // oxlint-disable-next-line anti-slop/require-excess-property-error -- package.json holds more than the scripts
 const decodeScripts = Schema.decodeUnknownResult(
@@ -196,7 +233,8 @@ function readScripts(cwd: string): Readonly<Record<string, string>> {
  * files get none, because that is where an unreliable test would come in.
  */
 function refusal(place: Place, report: Report): string | undefined {
-  if (report.failed.length === 0 || report.loose) {
+  const failed = report.tests.filter(({ result }) => result === "failed");
+  if (failed.length === 0 || report.loose) {
     return "something outside a test failed";
   }
   if (!isPullRequest(place)) return undefined;
@@ -206,7 +244,9 @@ function refusal(place: Place, report: Report): string | undefined {
   if (Result.isFailure(changed)) {
     return `the pull request's files are unknown: ${changed.failure}`;
   }
-  const own = report.failed.find(({ file }) => changed.success.includes(file));
+  const own = failed.find(({ file }) =>
+    changed.success.some((other) => sameFile(other, file)),
+  );
   return own === undefined
     ? undefined
     : `this pull request changes ${own.file}`;
@@ -217,51 +257,70 @@ const runTests = Effect.fn("runTests")(function* (
   step: Extract<Step, { readonly kind: "tests" }>,
   folder: string,
 ) {
-  const report = (name: string, stderr: string) => {
+  const attempt = Effect.fn("attempt")(function* (
+    name: string,
+    command: string,
+    files: ReadonlyArray<string> = [],
+  ) {
     const file = path.join(folder, name);
-    return fs.existsSync(file)
+    fs.rmSync(file, { force: true });
+    const { exitCode, stderr } = yield* runShell(
+      place,
+      `${command} ${REPORTER[step.runner](file)}${files.length > 0 ? ' "$@"' : ""}`,
+      files,
+    );
+    const report = fs.existsSync(file)
       ? readReport(step.runner, fs.readFileSync(file, "utf8"), stderr)
       : undefined;
-  };
-  const withReport = (name: string) =>
-    REPORTER[step.runner](path.join(folder, name));
+    return { exitCode, report };
+  });
 
-  const first = yield* runShell(
-    place,
-    `${step.command} ${withReport("first.xml")}`,
-  );
+  const first = yield* attempt("first.xml", step.command);
   if (first.exitCode === 0) return 0;
-  const found = report("first.xml", first.stderr);
   const refused =
-    found === undefined
+    first.report === undefined
       ? "the test runner stopped without a report"
-      : refusal(place, found);
-  if (found === undefined || refused !== undefined) {
+      : refusal(place, first.report);
+  if (first.report === undefined || refused !== undefined) {
     yield* Console.error(
       `No second try, because ${refused ?? "there is no report"}.`,
     );
     return first.exitCode;
   }
 
-  const files = [...new Set(found.failed.map(({ file }) => file))];
+  const failed = first.report.tests.filter(({ result }) => result === "failed");
+  const stillFailing = Effect.fn("stillFailing")(function* (
+    report: Report | undefined,
+  ) {
+    const still = failed.filter(
+      (test) => report === undefined || !passedIn(report, test),
+    );
+    if (still.length === 0) return false;
+    yield* Console.error("\nNot passed on the second try:");
+    for (const { file, name } of still) {
+      yield* Console.error(`- ${file}: ${name}`);
+    }
+    return true;
+  });
+
+  const files = [...new Set(failed.map(({ file }) => file))];
   yield* Console.log(`\nSecond try for ${files.join(", ")}.`);
-  const second = yield* runShell(
-    place,
-    `${step.rerun} ${withReport("second.xml")} "$@"`,
+  const quick = yield* attempt(
+    "quick.xml",
+    step.rerun,
     step.runner === "bun" ? files.map((file) => `./${file}`) : files,
   );
-  if (second.exitCode !== 0) return second.exitCode;
-  // Bun passes when a file it was given ran no test.
-  const ran = report("second.xml", second.stderr)?.files ?? new Set<string>();
-  const missing = files.filter((file) => !ran.has(file));
-  if (missing.length > 0) {
-    yield* Console.error(`The second try did not run ${missing.join(", ")}.`);
-    return first.exitCode;
-  }
+  if (yield* stillFailing(quick.report)) return first.exitCode;
+
+  yield* Console.log("\nThey passed, so the whole command runs once more.");
+  const whole = yield* attempt("whole.xml", step.command);
+  if (whole.exitCode !== 0) return whole.exitCode;
+  if (yield* stillFailing(whole.report)) return first.exitCode;
+
   yield* Console.log(
     "\nUnreliable tests, which passed only on the second try:",
   );
-  for (const { file, name } of found.failed) {
+  for (const { file, name } of failed) {
     yield* Console.log(`- ${file}: ${name}`);
     if (place.env["GITHUB_ACTIONS"] === "true") {
       yield* Console.log(`::warning title=Unreliable test::${file}: ${name}`);
@@ -275,7 +334,7 @@ const runTests = Effect.fn("runTests")(function* (
       "",
       "These failed once and passed on the second try.",
       "",
-      ...found.failed.map(({ file, name }) => `- \`${file}\`: ${name}`),
+      ...failed.map(({ file, name }) => `- \`${file}\`: ${name}`),
     ].join("\n"),
   );
   return 0;
@@ -301,8 +360,6 @@ export const runWithSecondTry = Effect.fn("runWithSecondTry")(function* (
           ? (yield* runShell(place, step.command)).exitCode
           : yield* runTests(place, step, folder);
       if (exitCode !== 0) return exitCode;
-      fs.rmSync(path.join(folder, "first.xml"), { force: true });
-      fs.rmSync(path.join(folder, "second.xml"), { force: true });
     }
     return 0;
   });

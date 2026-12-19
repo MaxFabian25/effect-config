@@ -1,8 +1,7 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import * as fs from "node:fs";
-import { runInNewContext } from "node:vm";
 import { Sandbox } from "./sandbox.ts";
-import { readStep, readWorkflow } from "./workflow.ts";
+import { evaluate, readStep, readWorkflow } from "./workflow.ts";
 
 // These start processes, which a busy computer slows down.
 setDefaultTimeout(30_000);
@@ -12,17 +11,6 @@ const WORKFLOWS = [
   ["effect-verify.yml", "effect-verify"],
   ["run-tests.yml", "test"],
 ] as const;
-
-/**
- * Evaluates a GitHub expression as JavaScript. The operators that these
- * workflows use mean the same in both.
- */
-function evaluate(expression: string, context: object): string {
-  const source = expression
-    .replace(/^\$\{\{|\}\}$/gu, "")
-    .replaceAll(/\.([a-z]+(?:-[a-z]+)+)/gu, '["$1"]');
-  return String(runInNewContext(source, { ...context }));
-}
 
 const FAKE_BUNX = (help: string) => `#!/usr/bin/env bash
 if [ "\${*: -1}" = --help ]; then echo "${help}"; exit 0; fi
@@ -48,6 +36,13 @@ describe.each(WORKFLOWS)("%s", (workflow, job) => {
   test("can only read", () => {
     expect(readWorkflow(workflow).permissions).toEqual({ contents: "read" });
     expect(definition().permissions).toBeUndefined();
+  });
+
+  test("leaves no token behind for the code that it runs", () => {
+    const checkout = definition().steps?.find(({ uses }) =>
+      uses?.startsWith("actions/checkout@"),
+    );
+    expect(checkout?.with?.["persist-credentials"]).toBe(false);
   });
 
   test("finds a pull request's base only in GitHub's merge commit", () => {

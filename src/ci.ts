@@ -52,10 +52,14 @@ export const runShell = (
     child.once("error", (error) => {
       resume(Effect.fail(new CiError({ message: error.message })));
     });
-    child.once("close", (code) => {
+    const finish = (code: number | null) => {
+      // A program that the command left running can hold stderr open.
+      child.stderr.destroy();
       const stderr = Buffer.concat(chunks).toString("utf8");
       resume(Effect.succeed({ exitCode: code ?? 1, stderr }));
-    });
+    };
+    child.once("exit", (code) => setTimeout(finish, 2_000, code).unref());
+    child.once("close", finish);
   });
 
 export function git(

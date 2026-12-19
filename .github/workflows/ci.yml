@@ -10,9 +10,10 @@ permissions:
   contents: read
 
 # A new push ends a pull request's older run. On main a run always finishes, and
-# only the newest one waits behind it.
+# only the newest one waits behind it. A run that someone starts again has a
+# group of its own, because it would otherwise take the place of the waiting one.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.run_attempt > 1 && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

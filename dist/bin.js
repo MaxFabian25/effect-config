@@ -140,10 +140,13 @@ var runShell = (place, command, args = []) => Effect.callback((resume, signal) =
   child.once("error", (error) => {
     resume(Effect.fail(new CiError({ message: error.message })));
   });
-  child.once("close", (code) => {
+  const finish = (code) => {
+    child.stderr.destroy();
     const stderr = Buffer.concat(chunks).toString("utf8");
     resume(Effect.succeed({ exitCode: code ?? 1, stderr }));
-  });
+  };
+  child.once("exit", (code) => setTimeout(finish, 2000, code).unref());
+  child.once("close", finish);
 });
 function git(place, ...args) {
   const run = spawnSync("git", [...args], {
@@ -3346,6 +3349,7 @@ import * as os from "node:os";
 import * as path7 from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { Console as Console2, Effect as Effect9, Result as Result10, Schema as Schema9 } from "effect";
+var SETUP = "(setup)";
 var SHELL_SYNTAX = /[$`'"()|;<>\\\n]|&(?!&)|(?<!&)&$|(?:^|&&)\s*(?:cd|export|source|\.|\w+=\S*)(?:\s|$)/u;
 var GLOB = /[*?[{]/u;
 var REPORTER = {
@@ -3375,9 +3379,13 @@ function parseStep(command, scripts, exists) {
   if (start === undefined || /\s--(?:reporter|outputFile)\b/u.test(text)) {
     return plain;
   }
-  const options = words.slice(start.split(" ").length).filter((word) => {
-    const file = word.replace(/^\.\//u, "");
-    return word.startsWith("-") || !(GLOB.test(word) || exists(file));
+  const rest = words.slice(start.split(" ").length);
+  const options = rest.filter((word, index) => {
+    if (word.startsWith("-"))
+      return true;
+    if (/^-[^=]*$/u.test(rest[index - 1] ?? ""))
+      return true;
+    return !(GLOB.test(word) || exists(word.replace(/^\.\//u, "")));
   });
   return {
     kind: "tests",
@@ -3405,23 +3413,35 @@ function attribute(tag, name) {
   return unescapeXml(new RegExp(`\\s${name}="([^"]*)"`, "u").exec(tag)?.[1] ?? "");
 }
 function readReport(runner, xml, stderr) {
-  const files = new Set;
-  const failed = [];
+  const tests = [];
   for (const [, tag = "", body = ""] of xml.matchAll(/<testcase\b((?:[^>"]|"[^"]*")*?)(?:\/>|>([\s\S]*?)<\/testcase>)/gu)) {
     const group = attribute(tag, "classname");
     const file = runner === "bun" ? attribute(tag, "file") : group;
-    files.add(file);
-    if (!/<(?:failure|error)\b/u.test(body))
-      continue;
+    const own = attribute(tag, "name");
     const outer = runner === "bun" ? group.split(" > ").reverse() : [];
-    const name = [...outer.filter(Boolean), attribute(tag, "name")].join(" > ");
-    failed.push({ file, name: name === file ? "(setup)" : name });
+    const setup = runner === "bun" ? own === "(unnamed)" : own === file;
+    tests.push({
+      file,
+      name: [...outer.filter(Boolean), setup ? SETUP : own].join(" > "),
+      result: /<(?:failure|error)\b/u.test(body) ? "failed" : /<skipped\b/u.test(body) ? "skipped" : "passed"
+    });
   }
   const root = /<testsuites\b[^>]*>/u.exec(xml)?.[0] ?? "";
-  const count = (word) => Number(new RegExp(`^\\s*(\\d+) ${word}s?$`, "mu").exec(stripVTControlCharacters(stderr))?.[1] ?? 0);
-  const loose = runner === "bun" ? count("error") > 0 || count("fail") !== failed.length : attribute(root, "errors") !== "0";
-  return { files, failed, loose: loose || files.has("") };
+  const said = stripVTControlCharacters(stderr);
+  const count = (word) => Number(new RegExp(`^\\s*(\\d+) ${word}s?$`, "mu").exec(said)?.[1] ?? 0);
+  const failed = tests.filter(({ result }) => result === "failed").length;
+  const loose = runner === "bun" ? count("error") > 0 || count("fail") !== failed : attribute(root, "errors") !== "0" || said.includes("Unhandled Errors");
+  return { tests, loose: loose || tests.some(({ file }) => file === "") };
 }
+function passedIn({ tests }, { file, name }) {
+  const own = tests.filter((test) => test.file === file);
+  const same = own.filter((test) => test.name === name);
+  if (same.length > 0)
+    return same.every(({ result }) => result === "passed");
+  const group = name.endsWith(SETUP) ? name.slice(0, -SETUP.length) : `${name} > `;
+  return own.some((test) => test.result === "passed" && test.name.startsWith(group));
+}
+var sameFile = (a, b) => a === b || a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
 var decodeScripts = Schema9.decodeUnknownResult(Schema9.Struct({
   scripts: Schema9.optional(Schema9.Record(Schema9.String, Schema9.String))
 }), { onExcessProperty: "ignore" });
@@ -3433,7 +3453,8 @@ function readScripts(cwd) {
   return Result10.isSuccess(parsed) ? parsed.success.scripts ?? {} : {};
 }
 function refusal(place, report) {
-  if (report.failed.length === 0 || report.loose) {
+  const failed = report.tests.filter(({ result }) => result === "failed");
+  if (failed.length === 0 || report.loose) {
     return "something outside a test failed";
   }
   if (!isPullRequest(place))
@@ -3442,39 +3463,53 @@ function refusal(place, report) {
   if (Result10.isFailure(changed)) {
     return `the pull request's files are unknown: ${changed.failure}`;
   }
-  const own = report.failed.find(({ file }) => changed.success.includes(file));
+  const own = failed.find(({ file }) => changed.success.some((other) => sameFile(other, file)));
   return own === undefined ? undefined : `this pull request changes ${own.file}`;
 }
 var runTests = Effect9.fn("runTests")(function* (place, step, folder) {
-  const report = (name, stderr) => {
+  const attempt = Effect9.fn("attempt")(function* (name, command, files = []) {
     const file = path7.join(folder, name);
-    return fs4.existsSync(file) ? readReport(step.runner, fs4.readFileSync(file, "utf8"), stderr) : undefined;
-  };
-  const withReport = (name) => REPORTER[step.runner](path7.join(folder, name));
-  const first = yield* runShell(place, `${step.command} ${withReport("first.xml")}`);
+    fs4.rmSync(file, { force: true });
+    const { exitCode, stderr } = yield* runShell(place, `${command} ${REPORTER[step.runner](file)}${files.length > 0 ? ' "$@"' : ""}`, files);
+    const report = fs4.existsSync(file) ? readReport(step.runner, fs4.readFileSync(file, "utf8"), stderr) : undefined;
+    return { exitCode, report };
+  });
+  const first = yield* attempt("first.xml", step.command);
   if (first.exitCode === 0)
     return 0;
-  const found = report("first.xml", first.stderr);
-  const refused = found === undefined ? "the test runner stopped without a report" : refusal(place, found);
-  if (found === undefined || refused !== undefined) {
+  const refused = first.report === undefined ? "the test runner stopped without a report" : refusal(place, first.report);
+  if (first.report === undefined || refused !== undefined) {
     yield* Console2.error(`No second try, because ${refused ?? "there is no report"}.`);
     return first.exitCode;
   }
-  const files = [...new Set(found.failed.map(({ file }) => file))];
+  const failed = first.report.tests.filter(({ result }) => result === "failed");
+  const stillFailing = Effect9.fn("stillFailing")(function* (report) {
+    const still = failed.filter((test) => report === undefined || !passedIn(report, test));
+    if (still.length === 0)
+      return false;
+    yield* Console2.error(`
+Not passed on the second try:`);
+    for (const { file, name } of still) {
+      yield* Console2.error(`- ${file}: ${name}`);
+    }
+    return true;
+  });
+  const files = [...new Set(failed.map(({ file }) => file))];
   yield* Console2.log(`
 Second try for ${files.join(", ")}.`);
-  const second = yield* runShell(place, `${step.rerun} ${withReport("second.xml")} "$@"`, step.runner === "bun" ? files.map((file) => `./${file}`) : files);
-  if (second.exitCode !== 0)
-    return second.exitCode;
-  const ran = report("second.xml", second.stderr)?.files ?? new Set;
-  const missing = files.filter((file) => !ran.has(file));
-  if (missing.length > 0) {
-    yield* Console2.error(`The second try did not run ${missing.join(", ")}.`);
+  const quick = yield* attempt("quick.xml", step.rerun, step.runner === "bun" ? files.map((file) => `./${file}`) : files);
+  if (yield* stillFailing(quick.report))
     return first.exitCode;
-  }
+  yield* Console2.log(`
+They passed, so the whole command runs once more.`);
+  const whole = yield* attempt("whole.xml", step.command);
+  if (whole.exitCode !== 0)
+    return whole.exitCode;
+  if (yield* stillFailing(whole.report))
+    return first.exitCode;
   yield* Console2.log(`
 Unreliable tests, which passed only on the second try:`);
-  for (const { file, name } of found.failed) {
+  for (const { file, name } of failed) {
     yield* Console2.log(`- ${file}: ${name}`);
     if (place.env["GITHUB_ACTIONS"] === "true") {
       yield* Console2.log(`::warning title=Unreliable test::${file}: ${name}`);
@@ -3485,7 +3520,7 @@ Unreliable tests, which passed only on the second try:`);
     "",
     "These failed once and passed on the second try.",
     "",
-    ...found.failed.map(({ file, name }) => `- \`${file}\`: ${name}`)
+    ...failed.map(({ file, name }) => `- \`${file}\`: ${name}`)
   ].join(`
 `));
   return 0;
@@ -3501,8 +3536,6 @@ var runWithSecondTry = Effect9.fn("runWithSecondTry")(function* (place, command)
       const exitCode = step.kind === "plain" ? (yield* runShell(place, step.command)).exitCode : yield* runTests(place, step, folder);
       if (exitCode !== 0)
         return exitCode;
-      fs4.rmSync(path7.join(folder, "first.xml"), { force: true });
-      fs4.rmSync(path7.join(folder, "second.xml"), { force: true });
     }
     return 0;
   });
