@@ -52,6 +52,8 @@ jobs:
         with:
           script: |
             const { RESULTS, BRANCH } = process.env;
+            // Actions expressions compare branch names without regard to case.
+            if (context.ref !== `refs/heads/${BRANCH}`) return;
             const jobs = Object.entries(JSON.parse(RESULTS));
             if (jobs.length === 0) throw new Error("results must be toJSON(needs) with at least one job");
             // A job at its time limit ends as cancelled, and a skipped one tested nothing.
@@ -140,6 +142,7 @@ jobs:
             const jobs = Object.values(JSON.parse(RESULTS));
             const { repo, sha } = context;
             core.setOutput("tested", "false");
+            if (context.ref !== `refs/heads/${BRANCH}`) return;
             if (jobs.length === 0 || jobs.some((job) => job.result !== "success")) {
               return core.info("The full run did not pass, so `tested` stays where it is.");
             }

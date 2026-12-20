@@ -1,0 +1,15 @@
+name: Require a tested release
+description: Check the release ref, checkout and tested branch immediately before publication.
+runs:
+  using: composite
+  steps:
+    - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      with:
+        script: |
+          const { repo, ref, sha } = context;
+          const { stdout } = await exec.getExecOutput("git", ["rev-parse", "--verify", "HEAD"]);
+          const release = await github.rest.repos.getCommit({ ...repo, ref });
+          const tested = await github.rest.git.getRef({ ...repo, ref: "heads/tested" });
+          if (!ref || !sha || stdout.trim() !== sha || release.data.sha !== sha || tested.data.object.sha !== sha) {
+            throw new Error(`The checkout, ${ref} and tested must all point to ${sha} before release.`);
+          }

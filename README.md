@@ -216,6 +216,13 @@ List them in `.effect-checks.json`. `effect-verify.yml` runs them before the tes
 - **Outside GitHub Actions**, let the installer or the host read `tested` instead of `main`.
 - **In GitHub Actions**, put the release or deployment in the same workflow, with `needs: main` and `if: needs.main.outputs.tested == 'true'`. A workflow on `push` to `tested` never starts, because GitHub starts none for a push that a workflow makes.
 
+For a separate release workflow triggered by a tag or by hand, check out the
+release and use [require-tested](.github/actions/require-tested/action.yml)
+immediately before publishing. Pin it to the same commit as the shared workflows.
+It reads the live tag or branch and `tested`. Both must point to the commit that
+started the run, and the checkout must still be at that commit. If the full run
+is still in progress, wait for it to pass and rerun the release.
+
 ### Unreliable tests
 
 One unreliable test on `main` would hold back every deployment. So when a test command or a check fails, both workflows run the same command once more, unchanged. If it passes, the step passes with a warning called "Unreliable test". If it fails again, the step fails. This works for a command in any language.
