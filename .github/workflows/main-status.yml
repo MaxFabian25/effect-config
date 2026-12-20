@@ -18,6 +18,10 @@ on:
         description: "Exact run name of manual diagnostics that skip this workflow. Empty counts all manual runs."
         type: string
         default: ""
+      unavailable-job:
+        description: "Exact ID of one job skipped because it has no runner. Empty counts every skip as a failure."
+        type: string
+        default: ""
       runs-on:
         description: "Empty takes the repository variable CI_RUNNER, then ubuntu-latest"
         type: string
@@ -54,9 +58,10 @@ jobs:
           RESULTS: ${{ inputs.results }}
           BRANCH: ${{ inputs.branch }}
           DIAGNOSTIC_TITLE: ${{ inputs.diagnostic-title }}
+          UNAVAILABLE_JOB: ${{ inputs.unavailable-job }}
         with:
           script: |
-            const { RESULTS, BRANCH, DIAGNOSTIC_TITLE } = process.env;
+            const { RESULTS, BRANCH, DIAGNOSTIC_TITLE, UNAVAILABLE_JOB } = process.env;
             // Actions expressions compare branch names without regard to case.
             if (context.ref !== `refs/heads/${BRANCH}`) return;
             const jobs = Object.entries(JSON.parse(RESULTS));
@@ -67,6 +72,16 @@ jobs:
             const url = `${context.serverUrl}/${repo.owner}/${repo.repo}/actions/runs/${runId}`;
 
             async function report() {
+              if (jobs.length > 1 && bad.length === 1) {
+                const [id, job] = bad[0];
+                if (job.result === "skipped" && id === UNAVAILABLE_JOB && /^[a-zA-Z_][\w-]*$/.test(id)) {
+                  await core.summary
+                    .addRaw(`Incomplete coverage. \`${id}\` was skipped because no runner was available. \`tested\` stays where it is.`)
+                    .write();
+                  return;
+                }
+              }
+
               // Only the newest run says what the branch holds now. Comparing runs
               // instead of commits also works when the newest commit starts no run,
               // such as one that only changes docs.
