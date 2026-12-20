@@ -71,7 +71,10 @@ export function evaluate(expression: string, context: object): string {
   return String(runInNewContext(source, { ...functions, ...context }));
 }
 
-export const WORKFLOWS = path.resolve(import.meta.dir, "../.github/workflows");
+export const WORKFLOWS = path.resolve(
+  import.meta.dirname,
+  "../.github/workflows",
+);
 
 export function readWorkflow(name: string) {
   const text = fs.readFileSync(path.join(WORKFLOWS, name), "utf8");

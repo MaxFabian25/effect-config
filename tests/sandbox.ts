@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-export const BIN = path.resolve(import.meta.dir, "../src/bin.ts");
+export const BIN = path.resolve(import.meta.dirname, "../src/bin.ts");
 
 export interface Ran {
   readonly exitCode: number;

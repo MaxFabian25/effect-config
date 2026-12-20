@@ -17,7 +17,7 @@ class FaultHarnessError extends Schema.TaggedError<
   message: Schema.String,
 }) {}
 
-const ROOT = path.resolve(import.meta.dir, "..");
+const ROOT = path.resolve(import.meta.dirname, "..");
 const EFFECT_TSGO_BIN = path.join(ROOT, "node_modules", ".bin", "effect-tsgo");
 const DOCTOR_BIN = path.join(ROOT, "src", "bin.ts");
 

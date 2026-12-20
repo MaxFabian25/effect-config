@@ -1,11 +1,11 @@
-import { describe, expect, setDefaultTimeout, test } from "bun:test";
+import { describe, expect, test, vi } from "vite-plus/test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { BIN, Sandbox } from "./sandbox.ts";
 import { evaluate, readStep, readWorkflow } from "./workflow.ts";
 
 // These start processes, which a busy computer slows down.
-setDefaultTimeout(30_000);
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
 
 /** Both workflows that run tests, with the name of their job. */
 const WORKFLOWS = [
@@ -358,7 +358,7 @@ describe("this repository's ci.yml", () => {
 
   test("has the lines that the README tells others to copy", async () => {
     const readme = await Bun.file(
-      path.resolve(import.meta.dir, "../README.md"),
+      path.resolve(import.meta.dirname, "../README.md"),
     ).text();
     for (const line of [
       `  group: ${group}`,
