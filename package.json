@@ -32,6 +32,11 @@
       "bun": "./src/doctor.ts",
       "default": "./dist/doctor.js"
     },
+    "./cached-tests": {
+      "types": "./src/cached-tests.ts",
+      "bun": "./src/cached-tests.ts",
+      "default": "./dist/cached-tests.js"
+    },
     "./docs": {
       "types": "./src/docs.ts",
       "bun": "./src/docs.ts",
@@ -71,11 +76,12 @@
     "format": "bun fmt",
     "format:check": "bun fmt --check",
     "check": "bun run typecheck && bun run lint",
-    "test": "bun test",
+    "test": "bun --no-env-file --bun vp test run",
+    "test:affected": "bun --no-env-file --bun vp run --no-bail affected-tests",
     "doctor": "bun src/bin.ts",
     "doctor:docs": "bun src/bin.ts docs",
     "verify:faults": "bun scripts/verify-faults.ts",
-    "verify": "bun run build && bun run check && bun test"
+    "verify": "bun run build && bun run check && bun run test"
   },
   "dependencies": {
     "smol-toml": "1.9.1"
@@ -85,7 +91,8 @@
     "@effect/tsgo": "^0.77.1",
     "@oxlint/plugins": "^1.0.0",
     "oxlint": "^1.0.0",
-    "oxlint-tsgolint": "^7.0.0"
+    "oxlint-tsgolint": "^7.0.0",
+    "vite-plus": "^1.11.1"
   },
   "peerDependenciesMeta": {
     "@effect/tsgo": {
@@ -99,6 +106,9 @@
     },
     "oxlint-tsgolint": {
       "optional": true
+    },
+    "vite-plus": {
+      "optional": true
     }
   },
   "devDependencies": {
@@ -108,6 +118,13 @@
     "effect": "4.2.1",
     "oxlint": "1.97.0",
     "oxlint-tsgolint": "7.0.2009",
-    "typescript": "7.0.2"
+    "typescript": "7.0.2",
+    "vite-plus": "1.11.1"
+  },
+  "overrides": {
+    "@oxlint/plugins": "$@oxlint/plugins",
+    "oxlint": "$oxlint",
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.4001",
+    "vitest": "5.1.2"
   }
 }

@@ -12,6 +12,7 @@ const Step = Schema.Struct({
   if: Schema.optional(Schema.String),
   env: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   with: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+  "continue-on-error": Schema.optional(Schema.Unknown),
   "timeout-minutes": Schema.optional(Schema.Unknown),
 });
 const Job = Schema.Struct({
@@ -56,8 +57,8 @@ const decode = Schema.decodeUnknownSync(
 );
 
 /**
- * Evaluates a GitHub expression as JavaScript. The operators that these
- * workflows use mean the same in both.
+ * Evaluates a GitHub expression as JavaScript. GitHub ignores case when
+ * comparing strings, so test ref spelling in the job scripts themselves.
  */
 export function evaluate(expression: string, context: object): string {
   const source = expression
@@ -72,7 +73,10 @@ export function evaluate(expression: string, context: object): string {
   return String(runInNewContext(source, { ...functions, ...context }));
 }
 
-export const WORKFLOWS = path.resolve(import.meta.dir, "../.github/workflows");
+export const WORKFLOWS = path.resolve(
+  import.meta.dirname,
+  "../.github/workflows",
+);
 
 export function readWorkflow(name: string) {
   const text = fs.readFileSync(path.join(WORKFLOWS, name), "utf8");

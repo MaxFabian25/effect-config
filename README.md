@@ -26,8 +26,8 @@ Pair with exact-pinned toolchain packages in `devDependencies`. These versions w
 
 Extend one of the bundled presets from `tsconfig.json`:
 
-- `effect-config/tsconfig/base.json`: Strict TypeScript 7 (`strict`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, `verbatimModuleSyntax`, `isolatedModules`, `erasableSyntaxOnly`, `moduleDetection: "force"`, `noFallthroughCasesInSwitch`, `noImplicitOverride`, `noErrorTruncation`) plus the `@effect/language-service` plugin (`diagnostics: false`, `allowedUnstableApis: ["effect/http", "effect/sql", "@effect/sql-pg"]`).
-- `effect-config/tsconfig/ui.json`: Extends `base.json`, adds DOM libs (`ESNext`, `DOM`, `DOM.Iterable`), and declares `allowedExperimentalApis` (`@effect/ui-devtools`) and `allowedUnstableApis` (`effect/http`, `effect/sql`, `effect/ui`, `@effect/sql-pg`).
+- `effect-config/tsconfig/base.json`: Strict TypeScript 7 (`strict`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, `verbatimModuleSyntax`, `isolatedModules`, `erasableSyntaxOnly`, `moduleDetection: "force"`, `noFallthroughCasesInSwitch`, `noImplicitOverride`, `noErrorTruncation`) plus the `@effect/language-service` plugin (`diagnostics: false`, `allowedUnstableApis: ["effect/http", "effect/sql", "@effect/sql-pg", "@effect/vitest"]`).
+- `effect-config/tsconfig/ui.json`: Extends `base.json`, adds DOM libs (`ESNext`, `DOM`, `DOM.Iterable`), and declares `allowedExperimentalApis` (`@effect/ui-devtools`) and `allowedUnstableApis` (`effect/http`, `effect/sql`, `effect/ui`, `@effect/sql-pg`, `@effect/vitest`).
 - `effect-config/tsconfig/lib.json`: Extends `base.json` and enables `declaration`, `declarationMap`, and `sourceMap`.
 
 `diagnostics: false` avoids duplicate Effect diagnostics in VS Code/Cursor while keeping TS 7 quickinfo, refactors, and completions active; `effect-tsgo oxlint --type-aware` remains the single owner of Effect diagnostics (including `floating-effect` and stability allowlists).
@@ -98,6 +98,70 @@ Add `ignorePatterns = [...]` under `[fmt]` when a repository needs to skip gener
   }
 }
 ```
+
+## Tests with Vitest, and a run of only the affected ones
+
+`effect-config/cached-tests` wraps a Vite+ config. `vp test run` still runs every test. In a clean checkout on Linux, such as one on CI, `vp run affected-tests` runs only the test files that read something that changed, and replays the saved result of the others. Vite+ records what each test file reads, including what its child processes read, so you maintain no list of paths.
+
+Use it for pull requests in repositories with slow suites. Each test file gets a process of its own, so a small suite can finish sooner with `vp test run`. Have CI run the full suite on `main` and on manual runs. The helper itself checks the platform and working tree, so select the command in the workflow.
+
+```bash
+bun add -D --exact vite-plus @effect/vitest
+```
+
+```ts
+// vite.config.ts
+import { defineConfig } from "vite-plus";
+import { cachedTests } from "effect-config/cached-tests";
+
+export default defineConfig(
+  cachedTests(
+    { test: { include: ["tests/**/*.test.ts"], testTimeout: 30_000 } },
+    { folder: import.meta.dirname, alwaysRun: ["tests/network.test.ts"] },
+  ),
+);
+```
+
+```json
+{
+  "scripts": {
+    "test": "bun --bun vp test run",
+    "test:affected": "bun --bun vp run --no-bail affected-tests"
+  },
+  "overrides": {
+    "@oxlint/plugins": "$@oxlint/plugins",
+    "oxlint": "$oxlint",
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.4001",
+    "vitest": "5.1.2"
+  }
+}
+```
+
+The overrides keep one copy of Oxlint, Vite and Vitest. `$oxlint` takes the version in your own `devDependencies`, which has to be one that `@effect/tsgo` accepts. Copy the versions of `vite` and `vitest` from the `package.json` of the `vite-plus` that you install. Set `flavor = "prettier"` under `[fmt]` in `bunfig.toml` as well, because `bun fmt` switches to another style when it finds `vite-plus`. It then skips TOML files.
+
+If tests must ignore local `.env` files, disable both loaders. Set `env = false` at the top of `bunfig.toml` for Bun and its workers. In the first argument to `cachedTests`, set `envDir: false` next to `test` for Vite. These settings apply to other commands that share those configs. Pass test inputs through the shell.
+
+A saved result counts only for the same processor architecture, Bun version and Vitest settings for focused tests (`.only`) and snapshot updates. Run `vp` under Bun as above. A failure is never saved. These changes also rerun tests:
+
+- A commit or another branch reruns the tests that run `git` on the checkout.
+- Changing the target of a symbolic link or an execute bit on a regular file reruns every test file. The helper checks tracked and untracked paths that Git lists in this checkout, including ignored build output. It skips installed dependencies and the contents of separate nested Git checkouts.
+- A new file in the root folder can rerun tests that don't need it.
+
+`affected-tests` runs the whole suite, and saves nothing, in three cases:
+
+- On macOS and Windows. On macOS, Vite+ can't record what Apple's own programs read, such as `/usr/bin/git`.
+- Outside Git, or while `git status` shows a change that isn't committed.
+- When the suite has several Vitest projects or type tests, because the name of such a file doesn't say how to run it.
+
+A saved pass can be out of date when a test depends on something that Vite+ doesn't record. List these test files in `alwaysRun`:
+
+- Tests that read files outside the project, which is the workspace root in a monorepo, or that use the network or the clock.
+- Tests that check directory permissions or file permissions other than execute bits. Also list tests that inspect permissions or links inside `node_modules` or nested Git checkouts.
+- Tests that need an environment variable such as `DATABASE_URL`. A cached test gets only a small part of your environment.
+- Tests that reach Git in another way than by running `git` with the `PATH` that they inherited. Examples are `git` with another `PATH` or with no `PATH`, a file inside `.git`, and Git's own settings.
+- Tests that write files in the project. Vite+ then misses that one was deleted, or that a file was added beside them.
+
+With `isolate: false`, a test that fails only after another test file passes here, because each file runs alone.
 
 ## One CI pattern for every repository
 
@@ -177,9 +241,18 @@ with:
   pull-request-test-command: bun run verify:affected --base "$BASE_SHA"
 ```
 
-The workflow doesn't care how that command chooses. A task cache plugs in the same way, for example `vp run test`.
+For a slow suite that uses Vite+ tasks, set `cache-vite-tests: true` in `effect-verify.yml`'s caller. For example:
 
-On `main` and on a run by hand, `test-command` always runs. It finds what a wrong choice missed, so it must trust no earlier result. The workflow sets `VP_REMOTE_CACHE=off` for it, but only `vp run --no-cache test` turns off every cache of Vite+. Write the command that way.
+```yaml
+with:
+  test-command: bun run test
+  pull-request-test-command: bun run test:affected
+  cache-vite-tests: true
+```
+
+On Linux, the first push runs the tasks and a successful job saves `node_modules/.vite/task-cache` under the working directory. Later pushes to the same pull request can reuse those results on the same processor architecture. Set `working-directory` to the Vite+ workspace root. The cache step stays off by default and skips runs without a pull request base or command.
+
+On `main` and on a run by hand, the workflow skips the cache and runs `test-command` with `VP_REMOTE_CACHE=off`. Use a full command such as `bun --bun vp test run`. If it runs a Vite+ task instead, use `vp run --no-cache test` to turn off local results too.
 
 ### Run Rust, Swift, Python or browser checks only when their files change
 
@@ -210,6 +283,13 @@ List them in `.effect-checks.json`. `effect-verify.yml` runs them before the tes
 
 - **Outside GitHub Actions**, let the installer or the host read `tested` instead of `main`.
 - **In GitHub Actions**, put the release or deployment in the same workflow, with `needs: main` and `if: needs.main.outputs.tested == 'true'`. A workflow on `push` to `tested` never starts, because GitHub starts none for a push that a workflow makes.
+
+For a separate release workflow triggered by a tag or by hand, check out the
+release and use [require-tested](.github/actions/require-tested/action.yml)
+immediately before publishing. Pin it to the same commit as the shared workflows.
+It reads the live tag or branch and `tested`. Both must point to the commit that
+started the run, and the checkout must still be at that commit. If the full run
+is still in progress, wait for it to pass and rerun the release.
 
 ### Unreliable tests
 

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -673,7 +673,7 @@ describe("effect-doctor docs", () => {
         await fs.writeFile(fullPath, content, "utf8");
       }
 
-      const binPath = path.resolve(import.meta.dir, "../src/bin.ts");
+      const binPath = path.resolve(import.meta.dirname, "../src/bin.ts");
       const runBin = async (args: ReadonlyArray<string>) => {
         const proc = Bun.spawn(["bun", binPath, ...args], {
           stdout: "pipe",

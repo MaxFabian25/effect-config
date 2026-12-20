@@ -1,9 +1,9 @@
-import { describe, expect, setDefaultTimeout, test } from "bun:test";
+import { describe, expect, test, vi } from "vite-plus/test";
 import { Schema } from "effect";
 import { Sandbox } from "./sandbox.ts";
 
 // These start processes, which a busy computer slows down.
-setDefaultTimeout(30_000);
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
 
 const CONFIG = {
   checks: [
