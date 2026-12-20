@@ -57,7 +57,8 @@ test("worker and child see the chosen profile", () => {
       "package.json",
       "bunfig.toml",
       "vite.config.ts",
-      "scripts",
+      "src/run-tests.ts",
+      "src/vitest.ts",
       "src/cached-tests.ts",
       "src/cached-test-file.ts",
     ]) {

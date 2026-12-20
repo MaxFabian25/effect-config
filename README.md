@@ -99,11 +99,9 @@ Add `ignorePatterns = [...]` under `[fmt]` when a repository needs to skip gener
 }
 ```
 
-## Tests with Vitest, and a run of only the affected ones
+## Tests with Vitest, shared Bun preset, and pull-request selection
 
-`effect-config/cached-tests` wraps a Vite+ config. `vp test run` still runs every test. In a clean checkout on Linux, such as one on CI, `vp run affected-tests` runs only the test files that read something that changed, and replays the saved result of the others. Vite+ records what each test file reads, including what its child processes read, so you maintain no list of paths.
-
-Use it for pull requests in repositories with slow suites. Each test file gets a process of its own, so a small suite can finish sooner with `vp test run`. Have CI run the full suite on `main` and on manual runs. The helper itself checks the platform and working tree, so select the command in the workflow.
+Use `effect-config/vitest` (`bunVitest` and `BUN_TEST_PATTERN`) together with `effect-test` (`node_modules/.bin/effect-test`) instead of copying custom Vitest pool workers and `scripts/run-tests.ts` across repositories. Write Effect tests with `it.effect` (and `it.live` for real time) from `@effect/vitest`, pinned to the same exact version as `effect`.
 
 ```bash
 bun add -D --exact vite-plus @effect/vitest
@@ -112,21 +110,15 @@ bun add -D --exact vite-plus @effect/vitest
 ```ts
 // vite.config.ts
 import { defineConfig } from "vite-plus";
-import { cachedTests } from "effect-config/cached-tests";
+import { bunVitest } from "effect-config/vitest";
 
-export default defineConfig(
-  cachedTests(
-    { test: { include: ["tests/**/*.test.ts"], testTimeout: 30_000 } },
-    { folder: import.meta.dirname, alwaysRun: ["tests/network.test.ts"] },
-  ),
-);
+export default defineConfig(bunVitest());
 ```
 
 ```json
 {
   "scripts": {
-    "test": "bun --bun vp test run",
-    "test:affected": "bun --bun vp run --no-bail affected-tests"
+    "test": "export BUN_TEST_OPTIONS=\"$BUN_OPTIONS\"; [ -z \"$BUN_OPTIONS\" ] || export BUN_OPTIONS=; env bun --no-env-file ./node_modules/.bin/effect-test"
   },
   "overrides": {
     "@oxlint/plugins": "$@oxlint/plugins",
@@ -135,6 +127,26 @@ export default defineConfig(
     "vitest": "5.1.2"
   }
 }
+```
+
+Pass `{ envMode: "isolated" }` when a repository excludes local `.env` files during tests, and `{ bunMetaAliases: true }` when imported sources rely on `import.meta.dir` or `import.meta.path`. When `config.plugins` is set for a Vite web app, `bunVitest` keeps normal Vite `.env` and Oxc build settings outside Vitest.
+
+To speed up pull-request checks, prefer declared path selection (`pull-request-test-command` / `pull-request-test-groups` or `effect-config checks`) first, falling back to full runs on shared, unknown, or new files and on `main` and manual runs.
+
+`effect-config/cached-tests` wraps a Vite+ config so `vp run affected-tests` caches per-file task results on Linux. Enable it only for slow suites where matched CI runs prove end-to-end wall-clock savings, because per-file task startup and cache transfer add overhead on first pushes and shared edits. Have CI run the full suite on `main` and on manual runs. The helper itself checks the platform and working tree, so select the command in the workflow.
+
+```ts
+// vite.config.ts (only when matched CI runs prove per-file caching wins)
+import { defineConfig } from "vite-plus";
+import { cachedTests } from "effect-config/cached-tests";
+import { bunVitest } from "effect-config/vitest";
+
+export default defineConfig(
+  cachedTests(bunVitest({ test: { include: ["tests/**/*.test.ts"] } }), {
+    folder: import.meta.dirname,
+    alwaysRun: ["tests/network.test.ts"],
+  }),
+);
 ```
 
 The overrides keep one copy of Oxlint, Vite and Vitest. `$oxlint` takes the version in your own `devDependencies`, which has to be one that `@effect/tsgo` accepts. Copy the versions of `vite` and `vitest` from the `package.json` of the `vite-plus` that you install. Set `flavor = "prettier"` under `[fmt]` in `bunfig.toml` as well, because `bun fmt` switches to another style when it finds `vite-plus`. It then skips TOML files.
