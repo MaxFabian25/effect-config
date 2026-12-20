@@ -1,8 +1,6 @@
 import { defineConfig, loadEnv } from "vite-plus";
-import {
-  ForksPoolWorker,
-  type PoolRunnerInitializer,
-} from "vite-plus/test/node";
+import { ForksPoolWorker } from "vite-plus/test/node";
+import type { PoolRunnerInitializer } from "vite-plus/test/node";
 import { cachedTests } from "./src/cached-tests.ts";
 
 const bunTests = "**/*[._]{test,spec}.{ts,tsx,mts,cts,js,jsx,mjs,cjs}".replace(
