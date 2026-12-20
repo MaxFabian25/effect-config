@@ -342,7 +342,7 @@ test("points to a", () => expect(readlinkSync("generated/link")).toBe("a"));
     expect(target.output).toContain("points to a");
   });
 
-  test("rejects a focused test on CI after a pass with CI set to an empty string", () => {
+  test("rejects a focused test when Vitest detects CI from the provider or the CI flag", () => {
     const folder = "packages/focused";
     write(`${folder}/package.json`, '{"name":"focused","type":"module"}');
     write(
@@ -353,7 +353,7 @@ export default cachedTests({ test: { include: ["*.test.ts"] } }, { folder: impor
     );
     write(`${folder}/focused.test.ts`, PASSES.replace("test(", "test.only("));
     commit();
-    const run = (CI: string) =>
+    const run = (env: Record<string, string>) =>
       spawnSync(
         "bun",
         [
@@ -368,16 +368,20 @@ export default cachedTests({ test: { include: ["*.test.ts"] } }, { folder: impor
             PATH: process.env.PATH,
             HOME: process.env.HOME,
             NO_COLOR: "1",
-            CI,
+            ...env,
           },
           encoding: "utf8",
         },
       );
-    const local = run("");
+    const local = run({ CI: "" });
     expect(local.status, local.stdout + local.stderr).toBe(0);
-    const ci = run("1");
-    expect(ci.status, ci.stdout + ci.stderr).toBe(1);
-    expect(ci.stdout + ci.stderr).toContain("Unexpected .only");
+    for (const ci of [
+      run({ CI: "", GITHUB_ACTIONS: "true" }),
+      run({ CI: "1" }),
+    ]) {
+      expect(ci.status, ci.stdout + ci.stderr).toBe(1);
+      expect(ci.stdout + ci.stderr).toContain("Unexpected .only");
+    }
   });
 });
 

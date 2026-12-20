@@ -1,5 +1,5 @@
 /**
- * Runs the one test file that a cached task names: `bun cached-test-file.ts <file>`.
+ * Runs the one test file that a cached task names: `bun cached-test-file.ts <file> <allowOnly>`.
  * Without a file it prints Vitest's focused-test policy and the files that can each have a task.
  */
 import {
@@ -23,8 +23,13 @@ process.env.VITEST = "true";
 process.env.NODE_ENV ??= "test";
 
 // Vitest's own caches would change while other tests run, and each change would count as a change for this test.
-const openVitest = () =>
-  createVitest({ watch: false, cache: false, fsModuleCache: false });
+const openVitest = (options?: { readonly allowOnly: boolean }) =>
+  createVitest({
+    watch: false,
+    cache: false,
+    fsModuleCache: false,
+    ...options,
+  });
 
 const list = async () => {
   const vitest = await openVitest();
@@ -42,7 +47,7 @@ const list = async () => {
   );
 };
 
-const run = async (file: string) => {
+const run = async (file: string, allowOnly: boolean) => {
   const checkout = git(".", "rev-parse", "--show-toplevel").trimEnd();
   const scratch = mkdtempSync(join(realpathSync(tmpdir()), "cached-test-"));
   const trace = join(scratch, "trace");
@@ -67,7 +72,8 @@ const run = async (file: string) => {
     process.env.PATH = [bin, ...searchPath].join(delimiter);
   }
 
-  const vitest = await openVitest();
+  // Cached tasks can lose the provider flags that Vitest used to detect CI during discovery.
+  const vitest = await openVitest({ allowOnly });
   await vitest.standalone();
   const { testModules } = await vitest.runTestSpecifications([
     vitest.getRootProject().createSpecification(resolve(file)),
@@ -89,4 +95,4 @@ const run = async (file: string) => {
 };
 
 const file = process.argv[2];
-await (file === undefined ? list() : run(file));
+await (file === undefined ? list() : run(file, process.argv[3] === "true"));

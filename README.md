@@ -144,7 +144,7 @@ If tests must ignore local `.env` files, disable both loaders. Set `env = false`
 A saved result counts only for the same processor architecture, Bun version and Vitest policy on focused tests (`.only`). Run `vp` under Bun as above. A failure is never saved. These changes also rerun tests:
 
 - A commit or another branch reruns the tests that run `git` on the checkout.
-- Changing a link target or an executable bit in the checkout reruns every file. This includes generated files that Git ignores, except installed dependencies under `node_modules`.
+- Changing the target of a symbolic link or an execute bit on a regular file reruns every test file. The helper checks tracked and untracked paths that Git lists in this checkout, including ignored build output. It skips installed dependencies and the contents of separate nested Git checkouts.
 - A new file in the root folder can rerun tests that don't need it.
 
 `affected-tests` runs the whole suite, and saves nothing, in three cases:
@@ -156,7 +156,7 @@ A saved result counts only for the same processor architecture, Bun version and 
 A saved pass can be out of date when a test depends on something that Vite+ doesn't record. List these test files in `alwaysRun`:
 
 - Tests that read files outside the project, which is the workspace root in a monorepo, or that use the network or the clock.
-- Tests that inspect link targets or permissions in `node_modules`.
+- Tests that check directory permissions or file permissions other than execute bits. Also list tests that inspect permissions or links inside `node_modules` or nested Git checkouts.
 - Tests that need an environment variable such as `DATABASE_URL`. A cached test gets only a small part of your environment.
 - Tests that reach Git in another way than by running `git` with the `PATH` that they inherited. Examples are `git` with another `PATH` or with no `PATH`, a file inside `.git`, and Git's own settings.
 - Tests that write files in the project. Vite+ then misses that one was deleted, or that a file was added beside them.

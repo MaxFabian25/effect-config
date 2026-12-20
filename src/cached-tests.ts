@@ -123,7 +123,7 @@ const testTasks = (
       files.map((file) => [
         `test:${file}`,
         {
-          command: `TEST_HOST=${host} bun --no-env-file ${runner} ${shellQuote(file)}`,
+          command: `TEST_HOST=${host} bun --no-env-file ${runner} ${shellQuote(file)} ${allowOnly}`,
           cache: alwaysRun.includes(file)
             ? (false as const)
             : { input: [{ auto: true as const }], output: [] },

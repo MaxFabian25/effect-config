@@ -30,7 +30,12 @@ var git = (folder, ...args) => execFileSync("git", ["-C", folder, ...args], {
 process.env.TEST = "true";
 process.env.VITEST = "true";
 process.env.NODE_ENV ??= "test";
-var openVitest = () => createVitest({ watch: false, cache: false, fsModuleCache: false });
+var openVitest = (options) => createVitest({
+  watch: false,
+  cache: false,
+  fsModuleCache: false,
+  ...options
+});
 var list = async () => {
   const vitest = await openVitest();
   const root = vitest.getRootProject();
@@ -42,7 +47,7 @@ var list = async () => {
   process.stdout.write(`${JSON.stringify({ allowOnly: vitest.config.allowOnly, files: names })}
 `);
 };
-var run = async (file) => {
+var run = async (file, allowOnly) => {
   const checkout = git(".", "rev-parse", "--show-toplevel").trimEnd();
   const scratch = mkdtempSync(join2(realpathSync(tmpdir()), "cached-test-"));
   const trace = join2(scratch, "trace");
@@ -60,7 +65,7 @@ GIT_TRACE2_EVENT="\${GIT_TRACE2_EVENT:-${trace}}" exec '${program}' "$@"
 `, { mode: 493 });
     process.env.PATH = [bin, ...searchPath].join(delimiter);
   }
-  const vitest = await openVitest();
+  const vitest = await openVitest({ allowOnly });
   await vitest.standalone();
   const { testModules } = await vitest.runTestSpecifications([
     vitest.getRootProject().createSpecification(resolve(file))
@@ -73,4 +78,4 @@ GIT_TRACE2_EVENT="\${GIT_TRACE2_EVENT:-${trace}}" exec '${program}' "$@"
   process.exit(testModules.length === 0 ? 1 : undefined);
 };
 var file = process.argv[2];
-await (file === undefined ? list() : run(file));
+await (file === undefined ? list() : run(file, process.argv[3] === "true"));

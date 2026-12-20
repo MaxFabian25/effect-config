@@ -76,7 +76,7 @@ var testTasks = (folder, { files, allowOnly }, alwaysRun) => {
     ...Object.fromEntries(files.map((file) => [
       `test:${file}`,
       {
-        command: `TEST_HOST=${host} bun --no-env-file ${runner} ${shellQuote(file)}`,
+        command: `TEST_HOST=${host} bun --no-env-file ${runner} ${shellQuote(file)} ${allowOnly}`,
         cache: alwaysRun.includes(file) ? false : { input: [{ auto: true }], output: [] }
       }
     ])),
