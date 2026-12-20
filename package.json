@@ -14,7 +14,7 @@
   "bugs": "https://github.com/MaxFabian25/effect-config/issues",
   "license": "MIT",
   "type": "module",
-  "packageManager": "bun@1.4.5",
+  "packageManager": "bun@1.5.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/MaxFabian25/effect-config.git"
@@ -95,46 +95,26 @@
     "verify": "bun run build && bun run check && bun run test"
   },
   "dependencies": {
-    "smol-toml": "1.9.1"
+    "@effect/tsgo": "0.77.1",
+    "@oxlint/plugins": "1.97.0",
+    "oxlint": "1.97.0",
+    "oxlint-tsgolint": "7.0.2009",
+    "smol-toml": "1.9.1",
+    "typescript": "7.0.2"
   },
   "peerDependencies": {
     "effect": "^4.2.0",
-    "@effect/tsgo": "^0.77.1",
-    "@effect/vitest": "^4.2.0",
-    "@oxlint/plugins": "^1.0.0",
-    "oxlint": "^1.0.0",
-    "oxlint-tsgolint": "^7.0.0",
-    "vite-plus": "^1.11.1"
+    "@effect/vitest": "^4.2.0"
   },
   "peerDependenciesMeta": {
-    "@effect/tsgo": {
-      "optional": true
-    },
     "@effect/vitest": {
-      "optional": true
-    },
-    "@oxlint/plugins": {
-      "optional": true
-    },
-    "oxlint": {
-      "optional": true
-    },
-    "oxlint-tsgolint": {
-      "optional": true
-    },
-    "vite-plus": {
       "optional": true
     }
   },
   "devDependencies": {
-    "@effect/tsgo": "0.77.1",
     "@effect/vitest": "4.2.1",
-    "@oxlint/plugins": "1.97.0",
-    "@types/bun": "1.4.5",
+    "@types/bun": "1.5.0",
     "effect": "4.2.1",
-    "oxlint": "1.97.0",
-    "oxlint-tsgolint": "7.0.2009",
-    "typescript": "7.0.2",
     "vite-plus": "1.11.1"
   },
   "overrides": {

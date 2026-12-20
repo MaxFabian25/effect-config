@@ -870,7 +870,7 @@ var requireTryPromiseAbortSignalRule = defineRule({
 });
 
 // oxlint/anti-slop/index.ts
-var anti_slop_default = eslintCompatPlugin({
+var index_default = eslintCompatPlugin({
   meta: {
     name: "anti-slop"
   },
@@ -887,5 +887,5 @@ var anti_slop_default = eslintCompatPlugin({
   }
 });
 export {
-  anti_slop_default as default
+  index_default as default
 };

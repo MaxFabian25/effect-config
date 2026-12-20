@@ -14,13 +14,15 @@ To try a commit that isn't on npm yet, pin its SHA:
 bun add -D "github:MaxFabian25/effect-config#<sha>"
 ```
 
-Pair with exact-pinned toolchain packages in `devDependencies`. These versions work together, and a newer one can refuse to run with the others:
+`effect-config` bundles the exact lockstep static toolchain as direct dependencies, so downstream repositories do not need to duplicate these five pins in `devDependencies`:
 
 - `@effect/tsgo` 0.77.1
 - `oxlint` 1.97.0
 - `oxlint-tsgolint` 7.0.2009
 - `@oxlint/plugins` 1.97.0 (the same version as `oxlint`)
 - `typescript` 7.0.2
+
+For repositories that also install `vite-plus` (hosted web apps), keep `overrides` for `oxlint` and `@oxlint/plugins` matching `effect-config` when `vite-plus` pins a newer `oxlint` than `@effect/tsgo` supports.
 
 ## TypeScript presets and TS 7 editor setup
 
@@ -70,11 +72,13 @@ The four boundary-enforcement `anti-slop` rules prevent recurring agent mistakes
 - `anti-slop/no-cloud-sdk-in-src`: blocks cloud-vendor and infrastructure SDK imports inside `src/` so application code stays cloud-free.
 - `anti-slop/require-disable-comment-reason`: requires `-- <reason>` on every `oxlint-disable` or `eslint-disable` directive.
 
-Run typechecking and linting in wrapper mode:
+Run typechecking and linting in wrapper mode (or run the single-pass command when Oxlint covers every file included by `tsconfig.json`):
 
 ```bash
 effect-tsgo tsc --noEmit
 effect-tsgo oxlint --type-aware
+# Single pass (only when Oxlint covers every tsconfig file):
+effect-tsgo oxlint --type-aware --type-check
 ```
 
 List `node_modules/` in `.gitignore` before you lint. Without it, Oxlint also reads your dependencies, and a run on a small project can take minutes instead of a second.
@@ -99,9 +103,14 @@ Add `ignorePatterns = [...]` under `[fmt]` when a repository needs to skip gener
 }
 ```
 
-## Tests with Vitest, shared Bun preset, and pull-request selection
+## Tests: native Bun 1.5 `bun test` (Bun-only repos) and shared Vitest preset (web apps)
 
-Use `effect-config/vitest` (`bunVitest` and `BUN_TEST_PATTERN`) together with `effect-test` (`node_modules/.bin/effect-test`) instead of copying custom Vitest pool workers and `scripts/run-tests.ts` across repositories. Write Effect tests with `it.effect` (and `it.live` for real time) from `@effect/vitest`, pinned to the same exact version as `effect`.
+On Bun 1.5+, Bun-only repositories (CLIs, services, libraries, scripts) run tests natively with `bun test` and zero `vite-plus` overhead:
+
+- Write plain tests with `"bun:test"` and Effect tests (`it.effect`, `it.layer`, `it.live`, `TestClock`) with `"@effect/vitest"` pinned to the exact `effect` version.
+- Set `[test]` `timeout = 30000` in `bunfig.toml` when integration tests need more than Bun's 5-second default.
+
+For Vite web apps (or repositories that keep Vitest), use `effect-config/vitest` (`bunVitest` and `BUN_TEST_PATTERN`) together with `effect-test` (`node_modules/.bin/effect-test`) instead of copying custom Vitest pool workers and `scripts/run-tests.ts` across repositories. Write Effect tests with `it.effect` (and `it.live` for real time) from `@effect/vitest`, pinned to the same exact version as `effect`.
 
 ```bash
 bun add -D --exact vite-plus @effect/vitest
@@ -219,7 +228,7 @@ Two settings matter besides the file. Issues have to be turned on, or a failing 
 
 Only first attempts on the same pull request share a `concurrency` group, so a new push can cancel an older check. Each push to `main`, manual run and rerun gets its own group. Otherwise GitHub could drop a waiting run when another joins the queue.
 
-`effect-verify.yml` checks types, lint, format, dependencies, the repository's setup and its workflows, and then runs the tests. Set `run-docs: true` to check the Markdown too, and `run-faults: true` to run `verify:faults`. The setup check fails in a repository without a `verify:faults` script, which plants errors and proves that the tests notice them. `run-doctor: false` leaves that check out.
+`effect-verify.yml` reads Bun's version from `packageManager` in `<working-directory>/package.json` by default (failing closed if missing or mismatched; pass `bun-version` only to override), checks types, lint, format, dependencies, the repository's setup and its workflows, and then runs the tests. Set `combined-type-check: true` only after verifying that Oxlint covers every file included by `tsconfig.json`. Set `run-docs: true` to check the Markdown too, and `run-faults: true` to run `verify:faults`. The setup check fails in a repository without a `verify:faults` script, which plants errors and proves that the tests notice them. `run-doctor: false` leaves that check out.
 
 In a repository with another language, only the `verify` job differs. This is one for Python and one for Swift:
 
@@ -371,7 +380,7 @@ The package also installs the same command as `effect-doctor`, its earlier name.
 1. Exact pins and version parity across `effect` and co-released `@effect/*` packages.
 2. Exact pins (`@effect/tsgo`, `oxlint`, `oxlint-tsgolint`, `@oxlint/plugins`), `oxlint` / `@oxlint/plugins` parity, and `@effect/tsgo` / `oxlint-tsgolint` lockstep compatibility.
 3. Retired standalone `@effect/ui`, `@effect/ui-kit`, and `pkg.pr.new/Effect-TS/ui` tarball detection, plus `@effect/ui-devtools` exact-pin parity with `effect` (and cross-repo `effect` version drift when multiple directories are passed).
-4. Bun projects need a valid `bunfig.toml` with `bun = true` under `[run]` and `printWidth = 80` under `[fmt]`. Under `[install]`, `minimumReleaseAge` must be a finite number of at least 86,400 seconds (one day). The checker ignores examples inside strings and reports malformed TOML as `bunfig-invalid`.
+4. Bun projects need a valid `bunfig.toml` with `bun = true` under `[run]` and `printWidth = 80` under `[fmt]`. Under `[install]`, `minimumReleaseAge` must be a finite number of at least 86,400 seconds (one day). The checker ignores examples inside strings and reports malformed TOML as `bunfig-invalid`. Bun projects also require an exact `"packageManager": "bun@X.Y.Z"` pin matching any declared `@types/bun` version and every `FROM oven/bun:` tag in Dockerfiles (`bun-package-manager-missing`, `bun-package-manager-range`, `bun-types-mismatch`, `bun-dockerfile-unpinned`, `bun-dockerfile-mismatch`).
 5. Resolved `tsconfig.json` (`extends` followed) for `strict`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, and the `@effect/language-service` plugin.
 6. `.oxlintrc.json` absence of per-file grandfathering `overrides`, vendored `tools/oxlint/anti-slop/` copies, and global disables of `effecttsgo/experimental-api-usage` or `effecttsgo/unstable-api-usage`.
 7. `package.json` `prepare` (`effect-tsgo patch`), `typecheck`, `lint`, `check`, and `format:check` scripts, plus legacy `prettier` and `oxfmt` detection.
