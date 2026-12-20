@@ -87,9 +87,11 @@ class GitHub {
   diverged = false;
   readonly waiting: Array<() => void> = [];
   readonly log: Array<string> = [];
+  readonly summaries: Array<string> = [];
   readonly outputs = new Map<string, string>();
   branch = "main";
   diagnosticTitle = "";
+  unavailableJob = "";
   ref = "refs/heads/main";
   readonly #random: () => number;
   readonly #faults: boolean;
@@ -264,6 +266,13 @@ class GitHub {
     };
     const core = {
       info: (line: string) => this.log.push(line),
+      summary: {
+        addRaw: (text: string) => ({
+          write: async () => {
+            this.summaries.push(text);
+          },
+        }),
+      },
       setOutput: (name: string, value: string) => {
         this.outputs.set(name, value);
       },
@@ -272,6 +281,7 @@ class GitHub {
       RESULTS: JSON.stringify(results),
       BRANCH: this.branch,
       DIAGNOSTIC_TITLE: this.diagnosticTitle,
+      UNAVAILABLE_JOB: this.unavailableJob,
     };
     const source = `export default async (github, context, core, process, setTimeout) => {${SCRIPTS[job]}\n}`;
     const loaded: unknown = await import(
@@ -562,6 +572,79 @@ describe("the issue about a failing main", () => {
   });
 });
 
+describe("a job with no runner", () => {
+  const success = { result: "success" };
+  const skipped = { result: "skipped" };
+  const partial = { linux: success, "ios-build": skipped };
+
+  test("names the missing coverage without opening an issue or moving tested", async () => {
+    const github = new GitHub();
+    github.unavailableJob = "ios-build";
+    await github.settle(github.execute("tested", github.addRun()));
+    const run = github.addRun();
+    await github.settle(github.execute("issue", run, partial));
+    await github.settle(github.execute("tested", run, partial));
+    expect(github.issues).toEqual([]);
+    expect(github.summaries).toHaveLength(1);
+    expect(github.summaries[0]).toMatch(/incomplete coverage/i);
+    expect(github.summaries[0]).toContain("`ios-build`");
+    expect(github.summaries[0]).toContain("runner");
+    expect(github.log).not.toContain("main passes.");
+    expect(github.outputs.get("tested")).toBe("false");
+    expect(github.tested).toBe(1);
+  });
+
+  test("keeps a real failure unchanged until a full run passes", async () => {
+    const github = new GitHub();
+    github.unavailableJob = "ios-build";
+    await github.settle(
+      github.execute("issue", github.addRun(), {
+        ...partial,
+        linux: { result: "failure" },
+      }),
+    );
+    const body = github.open()[0]?.body;
+    expect(body).toContain("- linux: failure");
+    expect(body).toContain("- ios-build: skipped");
+    await github.settle(
+      github.execute("issue", github.addRun(), { ...partial, lint: success }),
+    );
+    expect(github.open()).toHaveLength(1);
+    expect(github.open()[0]?.body).toBe(body);
+
+    const run = github.addRun("workflow_dispatch");
+    const full = { linux: success, "ios-build": success };
+    await github.settle(github.execute("issue", run, full));
+    await github.settle(github.execute("tested", run, full));
+    expect(github.open()).toEqual([]);
+    expect(github.outputs.get("tested")).toBe("true");
+    expect(github.tested).toBe(3);
+  });
+
+  test.each([
+    ["", partial],
+    ["", { linux: success, "": skipped }],
+    ["ios build", { linux: success, "ios build": skipped }],
+    ["iOS-build", partial],
+    ["linux", partial],
+    ["ios-build", { "ios-build": skipped }],
+    ["ios-build", { ...partial, lint: skipped }],
+    ["ios-build", { ...partial, lint: { result: "failure" } }],
+    ["ios-build", { ...partial, lint: { result: "cancelled" } }],
+    ["ios-build", { linux: success, "ios-build": { result: "failure" } }],
+    ["ios-build", { linux: success, "ios-build": { result: "cancelled" } }],
+  ] as const)(
+    "reports a failure with unavailable-job %j and %j",
+    async (name, results) => {
+      const github = new GitHub();
+      github.unavailableJob = name;
+      await github.settle(github.execute("issue", github.addRun(), results));
+      expect(github.open()).toHaveLength(1);
+      expect(github.summaries).toEqual([]);
+    },
+  );
+});
+
 describe("the tested branch", () => {
   const move = async (github: GitHub, run: Run) => {
     github.outputs.clear();
@@ -728,14 +811,15 @@ describe("the permissions of main-status.yml", () => {
     expect(outputs).toEqual({ tested: "${{ jobs.tested.outputs.tested }}" });
   });
 
-  test("only the issue job receives the optional diagnostic title", () => {
-    expect(on.workflow_call?.inputs?.["diagnostic-title"]?.default).toBe("");
-    expect(jobs["issue"]?.steps?.[0]?.env?.["DIAGNOSTIC_TITLE"]).toBe(
-      "${{ inputs.diagnostic-title }}",
+  test.each([
+    ["diagnostic-title", "DIAGNOSTIC_TITLE"],
+    ["unavailable-job", "UNAVAILABLE_JOB"],
+  ])("only the issue job receives the optional %s", (input, variable) => {
+    expect(on.workflow_call?.inputs?.[input]?.default).toBe("");
+    expect(jobs["issue"]?.steps?.[0]?.env?.[variable]).toBe(
+      `\${{ inputs.${input} }}`,
     );
-    expect(
-      jobs["tested"]?.steps?.[0]?.env?.["DIAGNOSTIC_TITLE"],
-    ).toBeUndefined();
+    expect(jobs["tested"]?.steps?.[0]?.env?.[variable]).toBeUndefined();
   });
 
   test("the reports of one workflow wait for each other", () => {

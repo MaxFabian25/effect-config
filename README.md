@@ -231,6 +231,14 @@ verify:
 
 When neither workflow fits, write your own jobs and keep `main` as it is, with every job of the full run in `needs`. Keep the full run in one workflow, because each workflow that calls `main-status.yml` moves `tested` by itself. A job that is skipped on `main` counts as not passed.
 
+If you skip a job because it has no runner, keep it in `needs`. Pass its exact job ID as `unavailable-job` only when the runner is missing. For example, if `ios-build` uses `if: vars.MACOS_RUNNER != ''`, add this input beside `results`:
+
+```yaml
+unavailable-job: ${{ vars.MACOS_RUNNER == '' && 'ios-build' || '' }}
+```
+
+If GitHub skips that job and every other job passes, the summary names the skipped job and reports incomplete coverage. At least one job must have passed. The workflow leaves `tested` and any open issue unchanged. A failure, cancellation, or unexpected skip still opens or updates the issue.
+
 If you offer manual diagnostics, reserve a distinct `run-name` for them and skip the `main` job on those runs. On full runs, pass that name as `diagnostic-title` to `main-status.yml`. A newer `workflow_dispatch` run with that exact title then leaves the full run in charge of the issue. Pushes still count even with the same title. By default, all manual runs count.
 
 ### Choose the tests of a pull request
