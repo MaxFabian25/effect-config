@@ -577,6 +577,20 @@ describe("a job with no runner", () => {
   const skipped = { result: "skipped" };
   const partial = { linux: success, "ios-build": skipped };
 
+  test.each(["push", "workflow_dispatch"])(
+    "shows missing coverage even after a newer %s starts",
+    async (event) => {
+      const github = new GitHub();
+      github.unavailableJob = "ios-build";
+      const run = github.addRun();
+      github.addRun(event);
+      await github.settle(github.execute("issue", run, partial));
+      expect(github.summaries).toHaveLength(1);
+      expect(github.summaries[0]).toContain("`ios-build`");
+      expect(github.issues).toEqual([]);
+    },
+  );
+
   test("names the missing coverage without opening an issue or moving tested", async () => {
     const github = new GitHub();
     github.unavailableJob = "ios-build";

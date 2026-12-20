@@ -72,6 +72,16 @@ jobs:
             const url = `${context.serverUrl}/${repo.owner}/${repo.repo}/actions/runs/${runId}`;
 
             async function report() {
+              if (jobs.length > 1 && bad.length === 1) {
+                const [id, job] = bad[0];
+                if (job.result === "skipped" && id === UNAVAILABLE_JOB && /^[a-zA-Z_][\w-]*$/.test(id)) {
+                  await core.summary
+                    .addRaw(`Incomplete coverage. \`${id}\` was skipped because no runner was available. \`tested\` stays where it is.`)
+                    .write();
+                  return;
+                }
+              }
+
               // Only the newest run says what the branch holds now. Comparing runs
               // instead of commits also works when the newest commit starts no run,
               // such as one that only changes docs.
@@ -93,16 +103,6 @@ jobs:
                   if (total_count > 0) return core.info(`Run ${other.run_number} is newer and reports instead.`);
                 }
                 if (runs.length < pageSize || runs.some((other) => other.id === runId)) break;
-              }
-
-              if (jobs.length > 1 && bad.length === 1) {
-                const [id, job] = bad[0];
-                if (job.result === "skipped" && id === UNAVAILABLE_JOB && /^[a-zA-Z_][\w-]*$/.test(id)) {
-                  await core.summary
-                    .addRaw(`Incomplete coverage. \`${id}\` was skipped because no runner was available. \`tested\` stays where it is.`)
-                    .write();
-                  return;
-                }
               }
 
               const marker = `<!-- main-status: ${context.workflow} -->`;
