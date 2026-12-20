@@ -83,6 +83,38 @@ describe("effect-config/vitest preset", () => {
     expect(cfg.test?.maxWorkers).toBe(2);
     expect(cfg.test?.execArgv).toEqual(["--no-env-file", "--smol"]);
     expect(cfg.test?.env).toEqual({ BUN_OPTIONS: "--preload=./x.ts" });
+
+    // Under effect-test launcher, BUN_TEST_OPTIONS wins over the launcher's --no-env-file BUN_OPTIONS.
+    const launchedWithPreload = bunVitest(
+      {},
+      {
+        envMode: "isolated",
+        env: {
+          BUN_TEST_CALLER_MODE: "test",
+          BUN_TEST_OPTIONS: "--preload=./caller.ts",
+          BUN_OPTIONS: "--no-env-file",
+        },
+        execArgv: [],
+      },
+    );
+    expect(launchedWithPreload.test?.env).toEqual({
+      BUN_OPTIONS: "--preload=./caller.ts",
+    });
+
+    // Under effect-test with no caller BUN_OPTIONS, do not leak the launcher's --no-env-file.
+    const launchedEmpty = bunVitest(
+      {},
+      {
+        envMode: "isolated",
+        env: {
+          BUN_TEST_CALLER_MODE: "test",
+          BUN_OPTIONS: "--no-env-file",
+        },
+        execArgv: [],
+      },
+    );
+    expect(launchedEmpty.test?.env).toEqual({ BUN_OPTIONS: "" });
+
     const oxc = cfg.oxc;
     expect(typeof oxc).toBe("object");
     if (typeof oxc === "object" && oxc !== null) {
@@ -177,6 +209,100 @@ test("expands .env.test with caller NODE_ENV", () => {
     }
     const res = project.run([process.execPath, "run", "test"], {
       NODE_ENV: "staging",
+      NO_COLOR: "1",
+    });
+    expect(res.exitCode, res.output).toBe(0);
+    expect(res.output).toMatch(/Tests\s+1 passed/);
+  });
+
+  it("isolated mode with documented effect-test launcher restores caller BUN_OPTIONS preload for worker and child", () => {
+    const distRunner = path.join(root, "dist", "run-tests.js");
+    const distPreset = path.join(root, "dist", "vitest.js");
+
+    using project = new Sandbox({
+      ".env": "SECRET_LEAK=from-env\n",
+      ".env.test": "TEST_LEAK=from-env-test\n",
+      ".env.custom": "CUSTOM_VAL=loaded-explicit\n",
+      "preload.ts": 'process.env["PRELOAD_MARK"] = "loaded";\n',
+      "package.json": JSON.stringify({
+        name: "consumer-isolated-preload",
+        type: "module",
+        scripts: {
+          test: `export BUN_TEST_OPTIONS="$BUN_OPTIONS"; [ -z "$BUN_OPTIONS" ] || export BUN_OPTIONS=; env bun --no-env-file ${JSON.stringify(distRunner)}`,
+        },
+      }),
+      "vite.config.ts": `import { defineConfig } from "vite-plus";
+import { bunVitest } from ${JSON.stringify(distPreset)};
+export default defineConfig(bunVitest({ test: { execArgv: ["--env-file=.env.custom"] } }, { envMode: "isolated" }));
+`,
+      "isolated-preload.test.ts": `import { expect, test } from "vite-plus/test";
+test("worker and child keep caller preload and custom env file while blocking default .env files", () => {
+  expect(process.env["SECRET_LEAK"]).toBeUndefined();
+  expect(process.env["TEST_LEAK"]).toBeUndefined();
+  expect(process.env["CUSTOM_VAL"]).toBe("loaded-explicit");
+  expect(process.env["PRELOAD_MARK"]).toBe("loaded");
+  expect(process.env["BUN_OPTIONS"]).toBe("--preload=./preload.ts");
+  const child = Bun.spawnSync([process.execPath, "-e", "console.log(JSON.stringify([process.env.PRELOAD_MARK ?? null, process.env.BUN_OPTIONS ?? null]))"]);
+  expect(child.exitCode).toBe(0);
+  expect(JSON.parse(child.stdout.toString())).toEqual(["loaded", "--preload=./preload.ts"]);
+});
+`,
+    });
+    const modules = path.join(project.root, "node_modules");
+    fs.mkdirSync(modules);
+    for (const name of [".bin", "vite-plus", "vite", "vitest"]) {
+      fs.symlinkSync(
+        path.join(root, "node_modules", name),
+        path.join(modules, name),
+        "junction",
+      );
+    }
+    const res = project.run(
+      [
+        "bash",
+        "-c",
+        `export BUN_TEST_OPTIONS="$BUN_OPTIONS"; [ -z "$BUN_OPTIONS" ] || export BUN_OPTIONS=; env ${JSON.stringify(process.execPath)} --no-env-file ${JSON.stringify(distRunner)}`,
+      ],
+      {
+        BUN_OPTIONS: "--preload=./preload.ts",
+        NO_COLOR: "1",
+      },
+    );
+    expect(res.exitCode, res.output).toBe(0);
+    expect(res.output).toMatch(/Tests\s+1 passed/);
+  });
+
+  it("built dist/run-tests.js runs cleanly when invoked via node", () => {
+    const nodeBin = Bun.which("node");
+    if (nodeBin === null) return;
+    const distRunner = path.join(root, "dist", "run-tests.js");
+    const distPreset = path.join(root, "dist", "vitest.js");
+
+    using project = new Sandbox({
+      "package.json": JSON.stringify({
+        name: "consumer-node-bin",
+        type: "module",
+      }),
+      "vite.config.ts": `import { defineConfig } from "vite-plus";
+import { bunVitest } from ${JSON.stringify(distPreset)};
+export default defineConfig(bunVitest());
+`,
+      "node-bin.test.ts": `import { expect, test } from "vite-plus/test";
+test("runs under node-invoked effect-test bin", () => {
+  expect(typeof Bun.version).toBe("string");
+});
+`,
+    });
+    const modules = path.join(project.root, "node_modules");
+    fs.mkdirSync(modules);
+    for (const name of [".bin", "vite-plus", "vite", "vitest"]) {
+      fs.symlinkSync(
+        path.join(root, "node_modules", name),
+        path.join(modules, name),
+        "junction",
+      );
+    }
+    const res = project.run([nodeBin, distRunner, "node-bin.test.ts"], {
       NO_COLOR: "1",
     });
     expect(res.exitCode, res.output).toBe(0);

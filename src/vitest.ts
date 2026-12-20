@@ -16,7 +16,7 @@ export interface BunVitestOptions {
   /**
    * How Vitest workers load `.env` files:
    * - `"bun"` (default): preserve Bun's `.env` / `.env.test` / `.env.test.local`, `BUN_OPTIONS`, `--preload`, and `--mode`.
-   * - `"isolated"`: disable local `.env` files (`envDir: false`, `--no-env-file`) while restoring caller `TEST_BUN_OPTIONS` for child processes.
+   * - `"isolated"`: disable local `.env` files (`envDir: false`, `--no-env-file`) while restoring caller `BUN_TEST_OPTIONS` / `TEST_BUN_OPTIONS` for workers and child processes.
    */
   readonly envMode?: BunEnvMode;
   /** Delete `VP_VERSION` under Vitest so child `oxlint` invocations keep reading `.oxlintrc.json`. Defaults to `true`. */
@@ -144,6 +144,11 @@ export function bunVitest(
     const isolatedExecArgv = existingExecArgv.includes("--no-env-file")
       ? [...existingExecArgv]
       : ["--no-env-file", ...existingExecArgv];
+    const isolatedCallerOptions =
+      runtimeEnv["BUN_TEST_OPTIONS"] ??
+      runtimeEnv["TEST_BUN_OPTIONS"] ??
+      (callerMode === undefined ? runtimeEnv["BUN_OPTIONS"] : undefined) ??
+      "";
     testPatch = {
       include: [BUN_TEST_PATTERN],
       exclude: [...DEFAULT_EXCLUDE],
@@ -151,8 +156,7 @@ export function bunVitest(
       hookTimeout: 30_000,
       ...config.test,
       env: {
-        BUN_OPTIONS:
-          runtimeEnv["TEST_BUN_OPTIONS"] ?? runtimeEnv["BUN_OPTIONS"] ?? "",
+        BUN_OPTIONS: isolatedCallerOptions,
         ...config.test?.env,
       },
       execArgv: isolatedExecArgv,

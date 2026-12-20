@@ -16,8 +16,11 @@ const nextEnv: NodeJS.ProcessEnv = {
 if (inheritedOptions === undefined) delete nextEnv["BUN_TEST_OPTIONS"];
 else nextEnv["BUN_TEST_OPTIONS"] = inheritedOptions;
 
+const bunBin =
+  typeof process.versions["bun"] === "string" ? process.execPath : "bun";
+
 const result = spawnSync(
-  process.execPath,
+  bunBin,
   ["--bun", "vp", "test", "run", ...process.argv.slice(2)],
   {
     env: nextEnv,

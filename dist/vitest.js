@@ -77,6 +77,7 @@ function bunVitest(config = {}, options = {}) {
   let testPatch;
   if (envMode === "isolated") {
     const isolatedExecArgv = existingExecArgv.includes("--no-env-file") ? [...existingExecArgv] : ["--no-env-file", ...existingExecArgv];
+    const isolatedCallerOptions = runtimeEnv["BUN_TEST_OPTIONS"] ?? runtimeEnv["TEST_BUN_OPTIONS"] ?? (callerMode === undefined ? runtimeEnv["BUN_OPTIONS"] : undefined) ?? "";
     testPatch = {
       include: [BUN_TEST_PATTERN],
       exclude: [...DEFAULT_EXCLUDE],
@@ -84,7 +85,7 @@ function bunVitest(config = {}, options = {}) {
       hookTimeout: 30000,
       ...config.test,
       env: {
-        BUN_OPTIONS: runtimeEnv["TEST_BUN_OPTIONS"] ?? runtimeEnv["BUN_OPTIONS"] ?? "",
+        BUN_OPTIONS: isolatedCallerOptions,
         ...config.test?.env
       },
       execArgv: isolatedExecArgv

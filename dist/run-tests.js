@@ -16,7 +16,8 @@ if (inheritedOptions === undefined)
   delete nextEnv["BUN_TEST_OPTIONS"];
 else
   nextEnv["BUN_TEST_OPTIONS"] = inheritedOptions;
-var result = spawnSync(process.execPath, ["--bun", "vp", "test", "run", ...process.argv.slice(2)], {
+var bunBin = typeof process.versions["bun"] === "string" ? process.execPath : "bun";
+var result = spawnSync(bunBin, ["--bun", "vp", "test", "run", ...process.argv.slice(2)], {
   env: nextEnv,
   stdio: "inherit"
 });
