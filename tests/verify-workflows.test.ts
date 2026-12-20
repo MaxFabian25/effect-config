@@ -183,6 +183,25 @@ describe.each(WORKFLOWS)("%s", (workflow, job) => {
       }
     });
 
+    test.each([
+      ["test_new\ncase.py", 1],
+      ["test_new\r\ncase.py", 1],
+      ["src/mod\ntests/run.txt", 2],
+    ])("keeps a line break inside the changed path %j", (file, tries) => {
+      using box = new Sandbox({ a: "" });
+      box.commit();
+      const ran = runTests(box, failing(1), box.pullRequest({ [file]: "x" }));
+      expect(ran).toMatchObject({ exitCode: tries === 1 ? 3 : 0, tries });
+    });
+
+    test("keeps the first failure if the test path matcher fails", () => {
+      using box = new Sandbox({ a: "" });
+      box.commit();
+      const env = box.pullRequest({ "test_queue.py": "x" });
+      const ran = runTests(box, failing(1), { ...env, TEST_FILES: "[" });
+      expect(ran).toMatchObject({ exitCode: 3, tries: 1, summary: "" });
+    });
+
     test("gets no second try when one of several changed files is a test, or a test moved away", () => {
       const tries = (files: Record<string, string>, ...removed: string[]) => {
         using box = new Sandbox({ a: "", "tests/old.ts": "some test\n" });

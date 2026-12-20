@@ -168,9 +168,14 @@ jobs:
           left="$(git status --porcelain)" || stop "Git can't read the checkout"
           if [ -n "$left" ]; then stop "the checkout now holds other files: ${left%%$'\n'*}"; fi
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            changed="$(git rev-parse --verify --quiet 'HEAD^2' > /dev/null && git diff -z --name-only --no-renames 'HEAD^1' HEAD | tr '\0' '\n')" ||
+            changed="$(git rev-parse --verify --quiet 'HEAD^2' > /dev/null &&
+              git diff -z --name-only --no-renames 'HEAD^1' HEAD | env LC_ALL=C tr '\r\n\0' '??\n')" ||
               stop "the pull request's files are unknown"
-            if own="$(grep -m 1 -E "$TEST_FILES" <<< "$changed")"; then stop "this pull request changes $own"; fi
+            if own="$(env LC_ALL=C grep -m 1 -E "$TEST_FILES" <<< "$changed")"; then
+              stop "this pull request changes $own"
+            elif [ "$?" -ne 1 ]; then
+              stop "the test file check failed"
+            fi
           fi
 
           echo "::notice::The first try failed with exit code $code. The same command runs once more."
