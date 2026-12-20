@@ -5,7 +5,7 @@ export default defineConfig(
   cachedTests(
     {
       test: {
-        include: ["tests/**/*.test.ts"],
+        include: ["**/*{.,_}{test,spec}.{ts,tsx,mts,cts,js,jsx,mjs,cjs}"],
         testTimeout: 30_000,
         hookTimeout: 30_000,
       },
