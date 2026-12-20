@@ -25,6 +25,11 @@ var git = (folder, ...args) => execFileSync("git", ["-C", folder, ...args], {
   maxBuffer: 1 << 28,
   stdio: ["ignore", "pipe", "ignore"]
 });
+var snapshotUpdate = (mode) => {
+  if (mode === "all" || mode === "new" || mode === "none")
+    return mode;
+  throw new Error("Invalid Vitest snapshot update mode.");
+};
 
 // src/cached-test-file.ts
 process.env.TEST = "true";
@@ -44,10 +49,12 @@ var list = async () => {
   const named = found.every(({ pool, project }) => project === root && pool !== "typescript");
   const files = named ? found.map(({ moduleId }) => moduleId) : [];
   const names = files.map((file) => relative2(process.cwd(), file)).sort();
-  process.stdout.write(`${JSON.stringify({ allowOnly: vitest.config.allowOnly, files: names })}
+  const { allowOnly, snapshotOptions } = vitest.config;
+  const update = snapshotOptions.updateSnapshot;
+  process.stdout.write(`${JSON.stringify({ allowOnly, update, files: names })}
 `);
 };
-var run = async (file, allowOnly) => {
+var run = async (file, policy) => {
   const checkout = git(".", "rev-parse", "--show-toplevel").trimEnd();
   const scratch = mkdtempSync(join2(realpathSync(tmpdir()), "cached-test-"));
   const trace = join2(scratch, "trace");
@@ -65,7 +72,7 @@ GIT_TRACE2_EVENT="\${GIT_TRACE2_EVENT:-${trace}}" exec '${program}' "$@"
 `, { mode: 493 });
     process.env.PATH = [bin, ...searchPath].join(delimiter);
   }
-  const vitest = await openVitest({ allowOnly });
+  const vitest = await openVitest(policy);
   await vitest.standalone();
   const { testModules } = await vitest.runTestSpecifications([
     vitest.getRootProject().createSpecification(resolve(file))
@@ -77,5 +84,14 @@ GIT_TRACE2_EVENT="\${GIT_TRACE2_EVENT:-${trace}}" exec '${program}' "$@"
     readFileSync(GIT_STATE);
   process.exit(testModules.length === 0 ? 1 : undefined);
 };
-var file = process.argv[2];
-await (file === undefined ? list() : run(file, process.argv[3] === "true"));
+var [file, allowOnly, update] = process.argv.slice(2);
+if (file === undefined)
+  await list();
+else {
+  if (allowOnly !== "true" && allowOnly !== "false")
+    throw new Error("Invalid Vitest allowOnly setting.");
+  await run(file, {
+    allowOnly: allowOnly === "true",
+    update: snapshotUpdate(update)
+  });
+}

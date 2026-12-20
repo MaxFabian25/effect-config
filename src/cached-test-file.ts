@@ -1,6 +1,6 @@
 /**
- * Runs the one test file that a cached task names: `bun cached-test-file.ts <file> <allowOnly>`.
- * Without a file it prints Vitest's focused-test policy and the files that can each have a task.
+ * Runs one file with `bun cached-test-file.ts <file> <allowOnly> <update>`.
+ * Without a file it prints Vitest's settings and the files that can each have a task.
  */
 import {
   existsSync,
@@ -15,15 +15,20 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, join, relative, resolve } from "node:path";
 import { createVitest } from "vite-plus/test/node";
-import { CACHED_TEST, GIT_STATE, git } from "./cached-tests.ts";
+import { CACHED_TEST, GIT_STATE, git, snapshotUpdate } from "./cached-tests.ts";
 
 // Vitest's own command sets these three before it reads the config.
 process.env.TEST = "true";
 process.env.VITEST = "true";
 process.env.NODE_ENV ??= "test";
 
+interface TestPolicy {
+  readonly allowOnly: boolean;
+  readonly update: ReturnType<typeof snapshotUpdate>;
+}
+
 // Vitest's own caches would change while other tests run, and each change would count as a change for this test.
-const openVitest = (options?: { readonly allowOnly: boolean }) =>
+const openVitest = (options?: TestPolicy) =>
   createVitest({
     watch: false,
     cache: false,
@@ -42,12 +47,14 @@ const list = async () => {
   );
   const files = named ? found.map(({ moduleId }) => moduleId) : [];
   const names = files.map((file) => relative(process.cwd(), file)).sort();
+  const { allowOnly, snapshotOptions } = vitest.config;
+  const update = snapshotOptions.updateSnapshot;
   process.stdout.write(
-    `${JSON.stringify({ allowOnly: vitest.config.allowOnly, files: names })}\n`,
+    `${JSON.stringify({ allowOnly, update, files: names })}\n`,
   );
 };
 
-const run = async (file: string, allowOnly: boolean) => {
+const run = async (file: string, policy: TestPolicy) => {
   const checkout = git(".", "rev-parse", "--show-toplevel").trimEnd();
   const scratch = mkdtempSync(join(realpathSync(tmpdir()), "cached-test-"));
   const trace = join(scratch, "trace");
@@ -73,7 +80,7 @@ const run = async (file: string, allowOnly: boolean) => {
   }
 
   // Cached tasks can lose the provider flags that Vitest used to detect CI during discovery.
-  const vitest = await openVitest({ allowOnly });
+  const vitest = await openVitest(policy);
   await vitest.standalone();
   const { testModules } = await vitest.runTestSpecifications([
     vitest.getRootProject().createSpecification(resolve(file)),
@@ -94,5 +101,13 @@ const run = async (file: string, allowOnly: boolean) => {
   process.exit(testModules.length === 0 ? 1 : undefined);
 };
 
-const file = process.argv[2];
-await (file === undefined ? list() : run(file, process.argv[3] === "true"));
+const [file, allowOnly, update] = process.argv.slice(2);
+if (file === undefined) await list();
+else {
+  if (allowOnly !== "true" && allowOnly !== "false")
+    throw new Error("Invalid Vitest allowOnly setting.");
+  await run(file, {
+    allowOnly: allowOnly === "true",
+    update: snapshotUpdate(update),
+  });
+}

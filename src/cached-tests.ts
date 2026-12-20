@@ -34,6 +34,11 @@ const digest = (text: string) =>
 
 const shellQuote = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`;
 
+export const snapshotUpdate = (mode: unknown) => {
+  if (mode === "all" || mode === "new" || mode === "none") return mode;
+  throw new Error("Invalid Vitest snapshot update mode.");
+};
+
 const isCleanCheckout = (folder: string) => {
   try {
     git(folder, "rev-parse", "--verify", "HEAD");
@@ -60,11 +65,16 @@ const separateFiles = (folder: string) => {
     result === null ||
     !("allowOnly" in result) ||
     typeof result.allowOnly !== "boolean" ||
+    !("update" in result) ||
     !("files" in result) ||
     !Array.isArray(result.files)
   )
     throw new Error("Invalid test list from Vitest.");
-  return { files: result.files.map(String), allowOnly: result.allowOnly };
+  return {
+    files: result.files.map(String),
+    allowOnly: result.allowOnly,
+    update: snapshotUpdate(result.update),
+  };
 };
 
 // Vite+ tracks file contents. Git's index omits ignored build products and their permissions.
@@ -91,7 +101,7 @@ const executableAndLinkState = (checkout: string) => {
 
 const testTasks = (
   folder: string,
-  { files, allowOnly }: ReturnType<typeof separateFiles>,
+  { files, allowOnly, update }: ReturnType<typeof separateFiles>,
   alwaysRun: ReadonlyArray<string>,
 ) => {
   const unknown = alwaysRun.find((file) => !files.includes(file));
@@ -114,7 +124,6 @@ const testTasks = (
   const host = [
     process.arch,
     process.versions.bun ?? process.version,
-    allowOnly ? "allow-only" : "reject-only",
     executableAndLinkState(checkout),
   ].join("-");
   const runner = shellQuote(relative(folder, SCRIPT));
@@ -123,7 +132,7 @@ const testTasks = (
       files.map((file) => [
         `test:${file}`,
         {
-          command: `TEST_HOST=${host} bun --no-env-file ${runner} ${shellQuote(file)} ${allowOnly}`,
+          command: `TEST_HOST=${host} bun --no-env-file ${runner} ${shellQuote(file)} ${allowOnly} ${update}`,
           cache: alwaysRun.includes(file)
             ? (false as const)
             : { input: [{ auto: true as const }], output: [] },

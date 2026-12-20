@@ -141,7 +141,7 @@ The overrides keep one copy of Oxlint, Vite and Vitest. `$oxlint` takes the vers
 
 If tests must ignore local `.env` files, disable both loaders. Set `env = false` at the top of `bunfig.toml` for Bun and its workers. In the first argument to `cachedTests`, set `envDir: false` next to `test` for Vite. These settings apply to other commands that share those configs. Pass test inputs through the shell.
 
-A saved result counts only for the same processor architecture, Bun version and Vitest policy on focused tests (`.only`). Run `vp` under Bun as above. A failure is never saved. These changes also rerun tests:
+A saved result counts only for the same processor architecture, Bun version and Vitest settings for focused tests (`.only`) and snapshot updates. Run `vp` under Bun as above. A failure is never saved. These changes also rerun tests:
 
 - A commit or another branch reruns the tests that run `git` on the checkout.
 - Changing the target of a symbolic link or an execute bit on a regular file reruns every test file. The helper checks tracked and untracked paths that Git lists in this checkout, including ignored build output. It skips installed dependencies and the contents of separate nested Git checkouts.

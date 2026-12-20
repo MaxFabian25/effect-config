@@ -92,37 +92,41 @@ const commit = () => {
   git("commit", "-qm", "change", "--allow-empty");
 };
 
-const vp = (folder: string, ...args: ReadonlyArray<string>) => {
-  // Without what the Vitest around this test has set, because the sample has to set it itself.
-  const env = Object.fromEntries(
-    Object.entries(process.env).filter(
-      ([name]) => !/^(?:CACHED_TEST|NODE_ENV|TEST|VITEST.*)$/u.test(name),
-    ),
-  );
-  const command = path.join(ROOT, "node_modules/.bin/vp");
-  const result = spawnSync("bun", ["--bun", command, ...args], {
-    cwd: path.join(project, folder),
-    encoding: "utf8",
-    env: { ...env, NO_COLOR: "1" },
-  });
-  return { exit: result.status, output: result.stdout + result.stderr };
-};
-
 /** Runs the tests that the last change can affect, and names those that ran. */
-const affected = (folder = ".", ...args: ReadonlyArray<string>) => {
-  const { exit, output } = vp(
-    folder,
-    "run",
-    "--no-bail",
-    ...args,
-    "affected-tests",
+const affected = (
+  folder = ".",
+  options: {
+    readonly args?: ReadonlyArray<string>;
+    readonly env?: Record<string, string>;
+  } = {},
+) => {
+  // Without what the Vitest around this test has set, because the sample has to set it itself.
+  const env =
+    options.env === undefined
+      ? Object.fromEntries(
+          Object.entries(process.env).filter(
+            ([name]) => !/^(?:CACHED_TEST|NODE_ENV|TEST|VITEST.*)$/u.test(name),
+          ),
+        )
+      : { PATH: process.env.PATH, HOME: process.env.HOME, ...options.env };
+  const command = path.join(ROOT, "node_modules/.bin/vp");
+  const args = options.args ?? [];
+  const result = spawnSync(
+    "bun",
+    ["--bun", command, "run", "--no-bail", ...args, "affected-tests"],
+    {
+      cwd: path.join(project, folder),
+      encoding: "utf8",
+      env: { ...env, NO_COLOR: "1" },
+    },
   );
+  const output = result.stdout + result.stderr;
   const ran = [
     ...output.matchAll(/cached-test-file\.[jt]s' '((?:[^']|'\\'')+)'(.*)/gu),
   ]
     .filter((match) => !(match[2] ?? "").includes("cache hit"))
     .map((match) => (match[1] ?? "").replaceAll(`'\\''`, "'"));
-  return { exit, ran: [...new Set(ran)].sort(), output };
+  return { exit: result.status, ran: [...new Set(ran)].sort(), output };
 };
 
 beforeAll(() => {
@@ -271,7 +275,7 @@ export default cachedTests({ test: { include: ["*.test.ts"] } }, { folder: impor
     );
     write("packages/inner/inner.test.ts", FAILS);
     commit();
-    const { exit, ran, output } = affected(".", "-r");
+    const { exit, ran, output } = affected(".", { args: ["-r"] });
     expect({ exit, ran }, output).toEqual({
       exit: 1,
       ran: ["inner.test.ts", ...each].sort(),
@@ -353,35 +357,64 @@ export default cachedTests({ test: { include: ["*.test.ts"] } }, { folder: impor
     );
     write(`${folder}/focused.test.ts`, PASSES.replace("test(", "test.only("));
     commit();
-    const run = (env: Record<string, string>) =>
-      spawnSync(
-        "bun",
-        [
-          "--bun",
-          path.join(ROOT, "node_modules/.bin/vp"),
-          "run",
-          "affected-tests",
-        ],
-        {
-          cwd: path.join(project, folder),
-          env: {
-            PATH: process.env.PATH,
-            HOME: process.env.HOME,
-            NO_COLOR: "1",
-            ...env,
-          },
-          encoding: "utf8",
-        },
-      );
-    const local = run({ CI: "" });
-    expect(local.status, local.stdout + local.stderr).toBe(0);
+    const local = affected(folder, { env: { CI: "" } });
+    expect(local.exit, local.output).toBe(0);
     for (const ci of [
-      run({ CI: "", GITHUB_ACTIONS: "true" }),
-      run({ CI: "1" }),
+      affected(folder, { env: { CI: "", GITHUB_ACTIONS: "true" } }),
+      affected(folder, { env: { CI: "1" } }),
     ]) {
-      expect(ci.status, ci.stdout + ci.stderr).toBe(1);
-      expect(ci.stdout + ci.stderr).toContain("Unexpected .only");
+      expect(ci.exit, ci.output).toBe(1);
+      expect(ci.output).toContain("Unexpected .only");
     }
+  });
+
+  const obsoleteSnapshot = (name: string, update?: "new") => {
+    const folder = `packages/${name}`;
+    const settings = { include: ["*.test.ts"], allowOnly: false, update };
+    write(`${folder}/package.json`, JSON.stringify({ name, type: "module" }));
+    write(
+      `${folder}/vite.config.ts`,
+      `import { cachedTests } from "effect-config/cached-tests";
+export default cachedTests({ test: ${JSON.stringify(settings)} }, { folder: import.meta.dirname });
+`,
+    );
+    write(`${folder}/ordinary.test.ts`, PASSES);
+    write(
+      `${folder}/__snapshots__/ordinary.test.ts.snap`,
+      '// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html\n\nexports[`removed 1`] = `"old"`;\n',
+    );
+    commit();
+    return folder;
+  };
+
+  test("rejects obsolete snapshots when only the provider indicates CI", () => {
+    const folder = obsoleteSnapshot("provider");
+    const ci = affected(folder, { env: { GITHUB_ACTIONS: "true" } });
+    expect(ci.exit, ci.output).toBe(1);
+    expect(ci.output).toContain("Obsolete snapshots found");
+    expect(ci.output).toContain("removed 1");
+  });
+
+  test("rejects obsolete snapshots on CI after a cached local pass with allowOnly fixed", () => {
+    const folder = obsoleteSnapshot("reuse");
+    const local = affected(folder, { env: {} });
+    expect(local.exit, local.output).toBe(0);
+    expect(local.ran).toEqual(["ordinary.test.ts"]);
+    expect(local.output).toContain("removed 1");
+    const cached = affected(folder, { env: {} });
+    expect(cached.exit, cached.output).toBe(0);
+    expect(cached.ran).toEqual([]);
+    const ci = affected(folder, { env: { CI: "1" } });
+    expect(ci.exit, ci.output).toBe(1);
+    expect(ci.output).toContain("Obsolete snapshots found");
+    expect(ci.output).toContain("removed 1");
+  });
+
+  test("allows obsolete snapshots with an explicit update policy on CI", () => {
+    const folder = obsoleteSnapshot("override", "new");
+    const ci = affected(folder, { env: { CI: "1" } });
+    expect(ci.exit, ci.output).toBe(0);
+    expect(ci.output).toContain("removed 1");
   });
 });
 
