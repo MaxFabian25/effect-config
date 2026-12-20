@@ -1,7 +1,8 @@
 name: Run tests
 
-# Runs one test command in any language, such as Python or Swift. It installs
-# nothing else. `effect-verify.yml` is the one for a repository with Effect.
+# Runs one test command in any language, such as Python, Swift or plain
+# Node.js. It installs only the tools that the inputs name.
+# `effect-verify.yml` is the one for a repository with Effect.
 
 on:
   workflow_call:
@@ -22,6 +23,18 @@ on:
         description: "Installs uv with this Python"
         type: string
         default: ""
+      node-version:
+        description: "Installs this Node.js with npm"
+        type: string
+        default: ""
+      bun-version:
+        description: "Installs this Bun"
+        type: string
+        default: ""
+      lfs:
+        description: "Also checks out the files that Git LFS stores"
+        type: boolean
+        default: false
       working-directory:
         type: string
         default: "."
@@ -57,12 +70,31 @@ jobs:
         shell: bash
         working-directory: ${{ inputs.working-directory }}
     steps:
+      # A self-hosted runner may lack it, and the checkout needs it.
+      - name: Install Git LFS
+        if: ${{ inputs.lfs }}
+        timeout-minutes: 15
+        working-directory: .
+        run: |
+          if ! command -v git-lfs > /dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq git-lfs
+          fi
+
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # A pull request's merge commit and both its parents.
           fetch-depth: 2
+          lfs: ${{ inputs.lfs }}
+
+      # A self-hosted runner keeps its checkout. If an earlier job left a pointer
+      # there, Git calls the file unchanged and the checkout doesn't replace it.
+      - name: Replace leftover Git LFS pointers
+        if: ${{ inputs.lfs }}
+        working-directory: .
+        run: git lfs checkout
 
       - name: Set up uv and Python
         if: ${{ inputs.python-version != '' }}
@@ -70,6 +102,21 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ inputs.python-version }}
+
+      - name: Set up Node.js
+        if: ${{ inputs.node-version != '' }}
+        timeout-minutes: 15
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          package-manager-cache: false
+
+      - name: Set up Bun
+        if: ${{ inputs.bun-version != '' }}
+        timeout-minutes: 15
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ inputs.bun-version }}
 
       - name: Set up
         if: ${{ inputs.setup-command != '' }}
@@ -103,6 +150,7 @@ jobs:
           if [ -z "$BASE_SHA" ]; then export VP_REMOTE_CACHE=off; fi
           if bash -euo pipefail -c "$TEST_CMD"; then exit 0; else code=$?; fi
 
+          set -o pipefail
           stop() {
             echo "::notice::No second try, because $1."
             exit "$code"
@@ -110,9 +158,14 @@ jobs:
           left="$(git status --porcelain)" || stop "Git can't read the checkout"
           if [ -n "$left" ]; then stop "the checkout now holds other files: ${left%%$'\n'*}"; fi
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            changed="$(git rev-parse --verify --quiet 'HEAD^2' > /dev/null && git -c core.quotePath=false diff --name-only --no-renames 'HEAD^1' HEAD)" ||
+            changed="$(git rev-parse --verify --quiet 'HEAD^2' > /dev/null &&
+              git diff -z --name-only --no-renames 'HEAD^1' HEAD | env LC_ALL=C tr '\r\n\0' '??\n')" ||
               stop "the pull request's files are unknown"
-            if own="$(grep -m 1 -E "$TEST_FILES" <<< "$changed")"; then stop "this pull request changes $own"; fi
+            if own="$(env LC_ALL=C grep -m 1 -E "$TEST_FILES" <<< "$changed")"; then
+              stop "this pull request changes $own"
+            elif [ "$?" -ne 1 ]; then
+              stop "the test file check failed"
+            fi
           fi
 
           echo "::notice::The first try failed with exit code $code. The same command runs once more."

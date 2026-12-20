@@ -168,6 +168,7 @@ describe.each(WORKFLOWS)("%s", (workflow, job) => {
       ["AppUITests/Launch.swift", 1],
       ["Sources/QueueTests.swift", 1],
       ["tests/æble.ts", 1],
+      ['tests/a "quoted" name.ts', 1],
       ["src/latest/queue.ts", 2],
       ["src/contest.py", 2],
       ["src/spec.ts", 2],
@@ -182,12 +183,58 @@ describe.each(WORKFLOWS)("%s", (workflow, job) => {
       }
     });
 
-    test("gets no second try when the pull request's files are unknown", () => {
+    test.each([
+      ["test_new\ncase.py", 1],
+      ["test_new\r\ncase.py", 1],
+      ["src/mod\ntests/run.txt", 2],
+    ])("keeps a line break inside the changed path %j", (file, tries) => {
       using box = new Sandbox({ a: "" });
       box.commit();
-      box.write({ a: "x" });
-      // Its only parent is the branch's previous commit.
+      const ran = runTests(box, failing(1), box.pullRequest({ [file]: "x" }));
+      expect(ran).toMatchObject({ exitCode: tries === 1 ? 3 : 0, tries });
+    });
+
+    test("keeps the first failure if the test path matcher fails", () => {
+      using box = new Sandbox({ a: "" });
       box.commit();
+      const env = box.pullRequest({ "test_queue.py": "x" });
+      const ran = runTests(box, failing(1), { ...env, TEST_FILES: "[" });
+      expect(ran).toMatchObject({ exitCode: 3, tries: 1, summary: "" });
+    });
+
+    test("gets no second try when one of several changed files is a test, or a test moved away", () => {
+      const tries = (files: Record<string, string>, ...removed: string[]) => {
+        using box = new Sandbox({ a: "", "tests/old.ts": "some test\n" });
+        box.commit();
+        return runTests(box, failing(1), box.pullRequest(files, removed)).tries;
+      };
+      expect(tries({ "src/a.ts": "x", "src/b.ts": "x" })).toBe(2);
+      expect(tries({ "src/a.ts": "x", "tests/b.ts": "x" })).toBe(1);
+      expect(tries({ "src/z.ts": "some test\n" }, "tests/old.ts")).toBe(1);
+    });
+
+    test.each([
+      [
+        "the commit has one parent, the branch's previous commit",
+        (box: Sandbox) => {
+          box.write({ a: "x" });
+          box.commit();
+        },
+      ],
+      [
+        "the checkout lacks the target branch's files",
+        (box: Sandbox) => {
+          box.pullRequest({ a: "x" });
+          const tree = box.git("rev-parse", "HEAD^1^{tree}");
+          fs.rmSync(
+            `${box.root}/.git/objects/${tree.slice(0, 2)}/${tree.slice(2)}`,
+          );
+        },
+      ],
+    ])("gets no second try when %s", (_, change) => {
+      using box = new Sandbox({ a: "" });
+      box.commit();
+      change(box);
       const env = { GITHUB_EVENT_NAME: "pull_request" };
       const ran = runTests(box, failing(1), env);
       expect(ran).toMatchObject({ exitCode: 3, tries: 1 });
@@ -222,7 +269,7 @@ describe.each(WORKFLOWS)("%s", (workflow, job) => {
     );
     for (const { name = "", "timeout-minutes": limit } of definition().steps ??
       []) {
-      if (/^Install|^Set up uv|bun audit|actionlint/u.test(name))
+      if (/^Install|^Set up (?:uv|Node|Bun$)|bun audit|actionlint/u.test(name))
         expect(limit).toBe(15);
       if (/test suite|checks whose|planted-fault|^Set up$/u.test(name))
         expect(limit).toBe("${{ inputs.test-timeout-minutes }}");
@@ -313,6 +360,90 @@ describe("the checks whose paths changed", () => {
   });
 });
 
+describe("the tools that run-tests.yml installs", () => {
+  const steps = readWorkflow("run-tests.yml").jobs["test"]?.steps ?? [];
+  const before = steps.findIndex(({ name }) => name === "Set up");
+
+  test.each([
+    ["Set up uv and Python", "python-version"],
+    ["Set up Node.js", "node-version"],
+    ["Set up Bun", "bun-version"],
+  ])("%s runs only when asked, before the setup command", (name, input) => {
+    const index = steps.findIndex((step) => step.name === name);
+    const step = steps[index];
+    const runs = (version: string) =>
+      evaluate(step?.if ?? "", { inputs: { [input]: version } });
+    expect(runs("1")).toBe("true");
+    expect(runs("")).toBe("false");
+    expect(step?.with?.[input]).toBe(`\${{ inputs.${input} }}`);
+    expect(index).toBeLessThan(before);
+  });
+
+  test("no tool is on unless a caller names it, and Node.js caches nothing", () => {
+    const { workflow_call } = readWorkflow("run-tests.yml").on;
+    const off = ["python-version", "node-version", "bun-version", "lfs"].map(
+      (input) => workflow_call?.inputs?.[input]?.default,
+    );
+    expect(off).toEqual(["", "", "", false]);
+    const node = steps.find(({ name }) => name === "Set up Node.js");
+    expect(node?.with?.["package-manager-cache"]).toBe(false);
+  });
+
+  test("Git LFS is there before the checkout that needs it", () => {
+    const names = steps.map(({ name }) => name);
+    expect(names.slice(0, 3)).toEqual([
+      "Install Git LFS",
+      "Check out repository",
+      "Replace leftover Git LFS pointers",
+    ]);
+    // The job's folder doesn't exist before the checkout, and holds only a part of the repository after it.
+    for (const step of [steps[0], steps[2]]) {
+      expect(step?.if).toBe("${{ inputs.lfs }}");
+      expect(step?.["working-directory"]).toBe(".");
+    }
+    expect(steps[1]?.with?.["lfs"]).toBe("${{ inputs.lfs }}");
+    using box = new Sandbox({
+      "bin/git-lfs": "#!/bin/sh\n",
+      "bin/sudo": "#!/bin/sh\necho sudo $*\n",
+    });
+    fs.chmodSync(`${box.root}/bin/git-lfs`, 0o755);
+    fs.chmodSync(`${box.root}/bin/sudo`, 0o755);
+    const bash = Bun.which("bash") ?? "bash";
+    const run = (PATH: string) =>
+      box.run([bash, "-e", "-c", steps[0]?.run ?? ""], { PATH });
+    expect(run(`${box.root}/bin`).output).toBe("");
+    fs.rmSync(`${box.root}/bin/git-lfs`);
+    // A self-hosted runner's image holds no package lists.
+    expect(run(`${box.root}/bin`).output).toBe(
+      "sudo apt-get update -qq\nsudo apt-get install -y -qq git-lfs\n",
+    );
+  });
+
+  test.skipIf(Bun.which("git-lfs") === null)(
+    "a pointer that an earlier job left becomes the stored file",
+    () => {
+      using box = new Sandbox({
+        ".gitattributes": "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+        a: "",
+      });
+      box.commit();
+      box.git("lfs", "install", "--local");
+      box.write({ "data.bin": "stored content" });
+      box.commit();
+      fs.rmSync(path.join(box.root, "data.bin"));
+      box.run(["git", "checkout", "-q", "--", "data.bin"], {
+        GIT_LFS_SKIP_SMUDGE: "1",
+      });
+      expect(box.read("data.bin")).toContain("git-lfs.github.com");
+      expect(box.git("status", "--porcelain")).toBe("");
+      const ran = box.run(["bash", "-e", "-c", steps[2]?.run ?? ""]);
+      expect(ran.exitCode).toBe(0);
+      expect(box.read("data.bin")).toBe("stored content");
+      expect(box.git("status", "--porcelain")).toBe("");
+    },
+  );
+});
+
 test("every step with a second try runs the same script", () => {
   const steps = [
     readStep("effect-verify.yml", "effect-verify", "Run test suite"),
@@ -352,8 +483,10 @@ describe("this repository's ci.yml", () => {
     expect(ends("workflow_dispatch")).toBe("false");
   });
 
-  test("reports after a failure too", () => {
+  test("reports on every job, after a failure too", () => {
     expect(jobs["main"]?.if).toBe("always()");
+    expect(jobs["main"]?.needs).toBe("verify");
+    expect(Object.keys(jobs)).toEqual(["verify", "main"]);
   });
 
   test("has the lines that the README tells others to copy", async () => {

@@ -81,6 +81,7 @@ jobs:
           fetch-depth: 2
 
       - name: Set up Bun
+        timeout-minutes: 15
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: ${{ inputs.bun-version }}
@@ -163,6 +164,7 @@ jobs:
           if [ -z "$BASE_SHA" ]; then export VP_REMOTE_CACHE=off; fi
           if bash -euo pipefail -c "$TEST_CMD"; then exit 0; else code=$?; fi
 
+          set -o pipefail
           stop() {
             echo "::notice::No second try, because $1."
             exit "$code"
@@ -170,9 +172,14 @@ jobs:
           left="$(git status --porcelain)" || stop "Git can't read the checkout"
           if [ -n "$left" ]; then stop "the checkout now holds other files: ${left%%$'\n'*}"; fi
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            changed="$(git rev-parse --verify --quiet 'HEAD^2' > /dev/null && git -c core.quotePath=false diff --name-only --no-renames 'HEAD^1' HEAD)" ||
+            changed="$(git rev-parse --verify --quiet 'HEAD^2' > /dev/null &&
+              git diff -z --name-only --no-renames 'HEAD^1' HEAD | env LC_ALL=C tr '\r\n\0' '??\n')" ||
               stop "the pull request's files are unknown"
-            if own="$(grep -m 1 -E "$TEST_FILES" <<< "$changed")"; then stop "this pull request changes $own"; fi
+            if own="$(env LC_ALL=C grep -m 1 -E "$TEST_FILES" <<< "$changed")"; then
+              stop "this pull request changes $own"
+            elif [ "$?" -ne 1 ]; then
+              stop "the test file check failed"
+            fi
           fi
 
           echo "::notice::The first try failed with exit code $code. The same command runs once more."

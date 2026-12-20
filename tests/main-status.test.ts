@@ -79,8 +79,10 @@ class GitHub {
   readonly runs: Array<Run> = [];
   readonly issues: Array<Issue> = [];
   tested: number | undefined;
-  /** Why GitHub refuses to move the branch, if it does. */
+  /** Why GitHub refuses to make or move the branch, if it does. */
   refuses: string | undefined;
+  /** Someone rewrote `main`, so no move of the branch is forward. */
+  diverged = false;
   readonly waiting: Array<() => void> = [];
   readonly log: Array<string> = [];
   readonly outputs = new Map<string, string>();
@@ -213,12 +215,16 @@ class GitHub {
           createRef: ({ sha }: { sha: string }) =>
             call(() => {
               if (this.tested !== undefined) throw httpError(422, "exists");
+              if (this.refuses !== undefined) {
+                throw httpError(403, this.refuses);
+              }
               this.tested = commit(sha);
             }),
         },
         repos: {
           compareCommits: (pair: { base: string; head: string }) =>
             call(() => {
+              if (this.diverged) return { status: "diverged" };
               const by = commit(pair.head) - commit(pair.base);
               return {
                 status: by > 0 ? "ahead" : by < 0 ? "behind" : "identical",
@@ -415,15 +421,16 @@ describe("the issue about a failing main", () => {
     expect(issue?.body).not.toContain("verify");
   });
 
-  test("leaves issues alone that people opened", async () => {
+  test.each([
+    ["people opened", "someone", "<!-- main-status: CI -->\nlook at this"],
+    ["another workflow of the bot opened", BOT, "Update the dependencies"],
+  ])("leaves issues alone that %s", async (_, login, body) => {
     const github = new GitHub();
-    const copied = `${"<!-- main-status: CI -->"}\nlook at this`;
-    const user = { login: "someone" };
     github.issues.push({
       number: 1,
       title: "?",
-      user,
-      body: copied,
+      user: { login },
+      body,
       state: "open",
     });
     await github.settle(github.execute("issue", github.addRun()));
@@ -530,6 +537,43 @@ describe("the tested branch", () => {
     expect(github.tested).toBe(1);
   });
 
+  test("a refused first creation goes the same way", async () => {
+    const github = new GitHub();
+    const first = github.addRun();
+    github.refuses = "refusing to allow a workflow change";
+    expect(await failure(move(github, first))).toContain("refusing");
+    expect(github.outputs.get("tested")).toBe("false");
+    github.addRun();
+    expect(await move(github, first)).toBe("false");
+    expect(github.tested).toBeUndefined();
+  });
+
+  test("a branch that went another way than main is an error, also with a newer commit", async () => {
+    const github = new GitHub();
+    const [first, second] = [github.addRun(), github.addRun()];
+    await move(github, first);
+    github.addRun();
+    github.refuses = "Update is not a fast forward";
+    github.diverged = true;
+    expect(await failure(move(github, second))).toContain("not a fast forward");
+  });
+
+  test("moves forward after GitHub was busy, also when a newer commit exists", async () => {
+    const github = new GitHub();
+    const [first, second] = [github.addRun(), github.addRun()];
+    await move(github, first);
+    github.addRun();
+    github.refuses = "Bad gateway";
+    const work = move(github, second);
+    // The first refusal has been answered by the time of the first pause.
+    while (!github.log.some((line) => line.startsWith("Try 1"))) {
+      await nextTurn();
+    }
+    github.refuses = undefined;
+    expect(await work).toBe("true");
+    expect(github.tested).toBe(2);
+  });
+
   test("ends right when GitHub loses answers", async () => {
     for (let seed = 1; seed <= 200; seed += 1) {
       const github = new GitHub(seeded(seed), true);
@@ -615,6 +659,8 @@ describe("the permissions of main-status.yml", () => {
 
   test("no job runs code from the repository, and none runs for a pull request", () => {
     for (const job of Object.values(jobs)) {
+      // Without it, a failed job would skip the report about itself.
+      expect(job.if?.startsWith("always() && ")).toBe(true);
       const uses = job.steps?.map((step) => step.uses?.split("@")[0]);
       expect(uses).toEqual(["actions/github-script"]);
       expect(job.steps?.some((step) => step.run !== undefined)).toBe(false);
