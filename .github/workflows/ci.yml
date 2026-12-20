@@ -9,12 +9,9 @@ on:
 permissions:
   contents: read
 
-# A new push ends a pull request's older run. On main a run always finishes, and
-# only the newest one waits behind it. A run that someone starts again has a
-# group of its own, because it would otherwise take the place of the waiting one.
 concurrency:
-  group: ci-${{ github.run_attempt > 1 && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 
 jobs:
   verify:
@@ -39,8 +36,19 @@ jobs:
       - name: Build, check types and lint
         run: bun run build && bun run check
 
+      - name: Restore Vite+ test results and save them after success
+        id: cache
+        if: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.event.pull_request.base.sha != '' && runner.os == 'Linux' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: node_modules/.vite/task-cache
+          key: vite-tests-${{ github.event.number }}-${{ runner.arch }}-${{ github.run_id }}
+          restore-keys: vite-tests-${{ github.event.number }}-${{ runner.arch }}-
+
       - name: Run test suite
-        run: bun run test
+        env:
+          VP_REMOTE_CACHE: "off"
+        run: ${{ steps.cache.outcome == 'success' && 'bun run test:affected' || 'bun run test' }}
 
       - name: Verify committed dist artifacts are up to date
         run: git diff --exit-code dist/

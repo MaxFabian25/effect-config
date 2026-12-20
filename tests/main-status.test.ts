@@ -17,6 +17,8 @@ type Queueing = "all wait" | "one waits" | "none";
 interface Run {
   readonly number: number;
   readonly event: string;
+  branch: string;
+  displayTitle: string;
   verdict: Verdict;
   /** A waiting or dropped run has no jobs. A dropped one never gets any. */
   state: "waiting" | "testing" | "reporting" | "done" | "dropped";
@@ -87,6 +89,7 @@ class GitHub {
   readonly log: Array<string> = [];
   readonly outputs = new Map<string, string>();
   branch = "main";
+  diagnosticTitle = "";
   ref = "refs/heads/main";
   readonly #random: () => number;
   readonly #faults: boolean;
@@ -106,6 +109,8 @@ class GitHub {
     const run: Run = {
       number: this.runs.length + 1,
       event,
+      branch: this.branch,
+      displayTitle: "CI",
       verdict: "success",
       state,
     };
@@ -150,16 +155,31 @@ class GitHub {
         actions: {
           getWorkflowRun: () =>
             call(() => ({ workflow_id: 7, run_number: run.number })),
-          listWorkflowRuns: () =>
+          listWorkflowRuns: ({
+            branch,
+            page = 1,
+            per_page = 30,
+          }: {
+            branch?: string;
+            page?: number;
+            per_page?: number;
+          }) =>
             call(() => ({
               workflow_runs: this.runs
+                .filter((item) => !branch || item.branch === branch)
+                .reverse()
+                .slice(
+                  (page - 1) * per_page,
+                  Math.min(page * per_page, branch ? 1000 : Infinity),
+                )
                 .map((item) => ({
                   id: item.number,
                   run_number: item.number,
+                  head_branch: item.branch,
+                  display_title: item.displayTitle,
                   event: item.event,
                   conclusion: CONCLUSION[item.state](item.verdict),
-                }))
-                .reverse(),
+                })),
             })),
           listJobsForWorkflowRun: ({ run_id }: { run_id: number }) =>
             call(() => {
@@ -248,7 +268,11 @@ class GitHub {
         this.outputs.set(name, value);
       },
     };
-    const env = { RESULTS: JSON.stringify(results), BRANCH: this.branch };
+    const env = {
+      RESULTS: JSON.stringify(results),
+      BRANCH: this.branch,
+      DIAGNOSTIC_TITLE: this.diagnosticTitle,
+    };
     const source = `export default async (github, context, core, process, setTimeout) => {${SCRIPTS[job]}\n}`;
     const loaded: unknown = await import(
       `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`
@@ -443,6 +467,60 @@ describe("the issue about a failing main", () => {
     run.verdict = "failure";
     github.addRun("pull_request");
     await github.settle(github.execute("issue", run));
+    expect(github.open()).toHaveLength(1);
+  });
+
+  test("a diagnostic dispatch cannot hide a failure or its recovery", async () => {
+    const github = new GitHub();
+    github.diagnosticTitle = "Arch diagnostic";
+    const failed = github.addRun();
+    failed.verdict = "failure";
+    github.addRun("workflow_dispatch").displayTitle = "Arch diagnostic";
+    await github.settle(github.execute("issue", failed));
+    expect(github.open()).toHaveLength(1);
+
+    const passed = github.addRun("workflow_dispatch");
+    github.addRun("workflow_dispatch").displayTitle = "Arch diagnostic";
+    await github.settle(github.execute("issue", passed));
+    expect(github.open()).toEqual([]);
+  });
+
+  test.each([
+    ["push", "Arch diagnostic", "Arch diagnostic"],
+    ["schedule", "Arch diagnostic", "Arch diagnostic"],
+    ["workflow_dispatch", "arch diagnostic", "Arch diagnostic"],
+    ["workflow_dispatch", "Arch diagnostic extra", "Arch diagnostic"],
+    ["workflow_dispatch", "Arch diagnostic", ""],
+    ["workflow_dispatch", "", ""],
+  ])(
+    "a newer %s titled %j reports with diagnostic-title %j",
+    async (event, displayTitle, diagnosticTitle) => {
+      const github = new GitHub();
+      github.diagnosticTitle = diagnosticTitle;
+      const failed = github.addRun();
+      failed.verdict = "failure";
+      github.addRun(event).displayTitle = displayTitle;
+      await github.settle(github.execute("issue", failed));
+      expect(github.open()).toEqual([]);
+    },
+  );
+
+  test("a newer full run still reports beyond GitHub's branch search limit", async () => {
+    const github = new GitHub();
+    const failed = github.addRun();
+    failed.verdict = "failure";
+    github.addRun("workflow_dispatch");
+    for (let i = 0; i < 1000; i++) github.addRun("pull_request");
+    await github.settle(github.execute("issue", failed));
+    expect(github.open()).toEqual([]);
+  });
+
+  test("a newer dispatch on another branch cannot silence main", async () => {
+    const github = new GitHub();
+    const failed = github.addRun();
+    failed.verdict = "failure";
+    github.addRun("workflow_dispatch").branch = "Main";
+    await github.settle(github.execute("issue", failed));
     expect(github.open()).toHaveLength(1);
   });
 
@@ -648,6 +726,16 @@ describe("the permissions of main-status.yml", () => {
       tested: "${{ steps.move.outputs.tested }}",
     });
     expect(outputs).toEqual({ tested: "${{ jobs.tested.outputs.tested }}" });
+  });
+
+  test("only the issue job receives the optional diagnostic title", () => {
+    expect(on.workflow_call?.inputs?.["diagnostic-title"]?.default).toBe("");
+    expect(jobs["issue"]?.steps?.[0]?.env?.["DIAGNOSTIC_TITLE"]).toBe(
+      "${{ inputs.diagnostic-title }}",
+    );
+    expect(
+      jobs["tested"]?.steps?.[0]?.env?.["DIAGNOSTIC_TITLE"],
+    ).toBeUndefined();
   });
 
   test("the reports of one workflow wait for each other", () => {

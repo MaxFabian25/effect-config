@@ -463,24 +463,56 @@ test("every step with a second try runs the same script", () => {
 describe("this repository's ci.yml", () => {
   const { concurrency, jobs } = readWorkflow("ci.yml");
   const group = String(concurrency?.["group"]);
-  const groupOf = (run_attempt: number, run_id: number) =>
-    evaluate(group.slice(group.indexOf("$")), {
-      github: { run_attempt, run_id, ref: "refs/heads/main" },
-    });
+  const steps = jobs["verify"]?.steps ?? [];
+  const cache = steps.find(({ uses }) => uses?.startsWith("actions/cache@"));
+  const suite = readStep("ci.yml", "verify", "Run test suite");
 
-  test("keeps a run that someone starts again from dropping the one that waits", () => {
-    expect(groupOf(1, 7)).toBe("refs/heads/main");
-    expect(groupOf(2, 7)).toBe("7");
-  });
+  test.each([
+    ["pull_request", 1, true],
+    ["pull_request", 2, false],
+    ["push", 1, false],
+    ["push", 2, false],
+    ["workflow_dispatch", 1, false],
+    ["workflow_dispatch", 2, false],
+  ] as const)(
+    "%s attempt %i can replace a pending run and reuse results: %s",
+    (event_name, run_attempt, firstPR) => {
+      const ref =
+        event_name === "pull_request" ? "refs/pull/3/merge" : "refs/heads/main";
+      const github = { event_name, run_attempt, run_id: 7, ref };
+      expect(evaluate(group.slice(group.indexOf("$")), { github })).toBe(
+        firstPR ? ref : "7",
+      );
+      expect(
+        evaluate(String(concurrency?.["cancel-in-progress"]), { github }),
+      ).toBe(String(firstPR));
+      for (const sha of ["base", ""]) {
+        const event = { pull_request: { base: { sha } } };
+        const restore = evaluate(cache?.if ?? "false", {
+          github: { ...github, event },
+          runner: { os: "Linux" },
+        });
+        const affected = firstPR && sha !== "";
+        expect(restore).toBe(String(affected));
+        const outcome = restore === "true" ? "success" : "skipped";
+        const command = suite.run?.startsWith("${{")
+          ? evaluate(suite.run, { steps: { [cache?.id ?? ""]: { outcome } } })
+          : suite.run;
+        expect(command).toBe(
+          affected ? "bun run test:affected" : "bun run test",
+        );
+      }
+    },
+  );
 
-  test("ends an older run of a pull request, and never one on main", () => {
-    const ends = (event_name: string) =>
-      evaluate(String(concurrency?.["cancel-in-progress"]), {
-        github: { event_name },
-      });
-    expect(ends("pull_request")).toBe("true");
-    expect(ends("push")).toBe("false");
-    expect(ends("workflow_dispatch")).toBe("false");
+  test("saves Vite+ results only for this pull request and architecture", () => {
+    const index = steps.findIndex(({ name }) => name === suite.name);
+    expect(steps[index - 1]).toBe(cache);
+    expect(cache?.with?.["path"]).toBe("node_modules/.vite/task-cache");
+    const prefix = "vite-tests-${{ github.event.number }}-${{ runner.arch }}-";
+    expect(cache?.with?.["restore-keys"]).toBe(prefix);
+    expect(cache?.with?.["key"]).toBe(prefix + "${{ github.run_id }}");
+    expect(suite.env?.["VP_REMOTE_CACHE"]).toBe("off");
   });
 
   test("reports on every job, after a failure too", () => {

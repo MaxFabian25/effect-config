@@ -166,8 +166,8 @@ With `isolate: false`, a test that fails only after another test file passes her
 ## One CI pattern for every repository
 
 1. A pull request runs the quick checks and the tests that its change can affect.
-2. `main` runs everything right after each merge.
-3. While the newest run on `main` fails, one open issue says so. It closes when `main` passes.
+2. CI checks everything on each push to `main`. Manual runs do the same unless you request a diagnostic.
+3. While the newest full run on `main` fails, one open issue says so. It closes when `main` passes.
 4. Nothing installs, releases or deploys a commit of `main` before its full run has passed.
 
 ### Add it to a repository
@@ -184,8 +184,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.run_attempt > 1 && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 jobs:
   verify:
     uses: MaxFabian25/effect-config/.github/workflows/effect-verify.yml@<sha>
@@ -205,7 +205,7 @@ jobs:
 
 Two settings matter besides the file. Issues have to be turned on, or a failing `main` can't open one. And a repository whose branch is called `master` names it twice: under `push`, and as `branch: master` for `main-status.yml`. Without the second one, nothing reports and `tested` never moves.
 
-The `concurrency` lines let a new push end a pull request's older run. On `main` a run always finishes, and only the newest one waits behind it. GitHub drops an older waiting run, and the newer run tests its changes too. A run that someone starts again gets a group of its own. In the shared group it would count as the newest, and GitHub would drop the waiting run of a newer commit.
+Only first attempts on the same pull request share a `concurrency` group, so a new push can cancel an older check. Each push to `main`, manual run and rerun gets its own group. Otherwise GitHub could drop a waiting run when another joins the queue.
 
 `effect-verify.yml` checks types, lint, format, dependencies, the repository's setup and its workflows, and then runs the tests. Set `run-docs: true` to check the Markdown too, and `run-faults: true` to run `verify:faults`. The setup check fails in a repository without a `verify:faults` script, which plants errors and proves that the tests notice them. `run-doctor: false` leaves that check out.
 
@@ -230,6 +230,8 @@ verify:
 `run-tests.yml` installs only what you name: `python-version`, `node-version`, `bun-version`, and Git LFS with the stored files for `lfs: true`. Install the rest in `setup-command`, such as `npm ci`.
 
 When neither workflow fits, write your own jobs and keep `main` as it is, with every job of the full run in `needs`. Keep the full run in one workflow, because each workflow that calls `main-status.yml` moves `tested` by itself. A job that is skipped on `main` counts as not passed.
+
+If you offer manual diagnostics, reserve a distinct `run-name` for them and skip the `main` job on those runs. On full runs, pass that name as `diagnostic-title` to `main-status.yml`. A newer `workflow_dispatch` run with that exact title then leaves the full run in charge of the issue. Pushes still count even with the same title. By default, all manual runs count.
 
 ### Choose the tests of a pull request
 
