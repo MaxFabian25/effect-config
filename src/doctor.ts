@@ -1477,26 +1477,24 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
   const directTsgo =
     rootPkg.dependencies["@effect/tsgo"] !== undefined ||
     rootPkg.devDependencies["@effect/tsgo"] !== undefined;
-
-  if (
+  const missingDirectToolchain =
     isIsolatedWorkspace &&
     allDepsFlat["effect-config"] !== undefined &&
     directTsgo
-  ) {
-    const missingDirectToolchain = [
-      "typescript",
-      "oxlint",
-      "oxlint-tsgolint",
-      "@oxlint/plugins",
-    ].filter(
-      (pkg) =>
-        rootPkg.dependencies[pkg] === undefined &&
-        rootPkg.devDependencies[pkg] === undefined,
-    );
+      ? ["typescript", "oxlint", "oxlint-tsgolint", "@oxlint/plugins"].filter(
+          (pkg) =>
+            rootPkg.dependencies[pkg] === undefined &&
+            rootPkg.devDependencies[pkg] === undefined,
+        )
+      : [];
+
+  let flaggedPartialToolchain = false;
+  if (missingDirectToolchain.length > 0) {
     const usesBareEffectTsgo = Object.values(rootPkg.scripts).some((script) =>
       /\beffect-tsgo\b/u.test(script),
     );
-    if (missingDirectToolchain.length > 0 && usesBareEffectTsgo) {
+    if (usesBareEffectTsgo) {
+      flaggedPartialToolchain = true;
       pushFinding(
         "workspace-partial-bundled-toolchain",
         "error",
@@ -1957,6 +1955,18 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
       usesReusableVerify && /run-faults:\s*true\b/u.test(combinedWorkflowText);
 
     const hasCombinedInCi = hasCombinedTypeCheck(expandedCiText);
+    if (
+      missingDirectToolchain.length > 0 &&
+      !flaggedPartialToolchain &&
+      /\beffect-tsgo\b/u.test(combinedWorkflowText)
+    ) {
+      pushFinding(
+        "workspace-partial-bundled-toolchain",
+        "error",
+        `Workspace declares direct \`@effect/tsgo\` alongside \`effect-config\` without direct ${missingDirectToolchain.join(", ")} while a CI workflow runs bare \`effect-tsgo\`. Under Bun's isolated linker, direct \`@effect/tsgo\` shadows \`effect-config\`'s \`effect-tsgo\` bin wrapper in \`node_modules/.bin/\`. Remove direct \`@effect/tsgo\`, pin all five directly, or invoke \`effect-config tsgo\` in workflows.`,
+        ".github/workflows",
+      );
+    }
     if (
       hasTsgo &&
       !usesReusableVerify &&

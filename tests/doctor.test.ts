@@ -1319,6 +1319,22 @@ ${extra}
         extends: ["./node_modules/effect-config/oxlint/base.json"],
       });
 
+    const wsPartialCiBare = makeCleanRepoFiles("/ws-partial-ci-bare");
+    wsPartialCiBare["/ws-partial-ci-bare/package.json"] =
+      wsPartialSubcommand["/ws-partial-subcommand/package.json"];
+    wsPartialCiBare["/ws-partial-ci-bare/.oxlintrc.json"] =
+      wsPartialSubcommand["/ws-partial-subcommand/.oxlintrc.json"];
+    wsPartialCiBare["/ws-partial-ci-bare/.github/workflows/ci.yml"] = [
+      "name: CI",
+      "on: [pull_request]",
+      "jobs:",
+      "  verify:",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - run: bunx --bun effect-tsgo oxlint --type-aware --type-check && bun run format:check && bun audit && actionlint && bun run verify:faults",
+      "",
+    ].join("\n");
+
     return Effect.runPromise(
       Effect.gen(function* () {
         const broken = yield* inspectRepository("/ws-broken");
@@ -1344,6 +1360,11 @@ ${extra}
         );
         expect(partialSubcommand.errorCount).toBe(0);
         expect(partialSubcommand.warnCount).toBe(0);
+
+        const partialCiBare = yield* inspectRepository("/ws-partial-ci-bare");
+        expect(partialCiBare.findings.map((f) => f.code)).toContain(
+          "workspace-partial-bundled-toolchain",
+        );
       }).pipe(
         Effect.provideService(
           DoctorFileSystem,
@@ -1353,6 +1374,7 @@ ${extra}
             ...wsHoisted,
             ...wsPartialBare,
             ...wsPartialSubcommand,
+            ...wsPartialCiBare,
           }),
         ),
       ),
