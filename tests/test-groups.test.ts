@@ -15,17 +15,19 @@ interface Change {
   readonly removed?: ReadonlyArray<string>;
   readonly event?: string;
   readonly config?: string;
+  readonly quick?: string;
   readonly stale?: boolean;
   readonly missingBase?: boolean;
   readonly executable?: boolean;
   readonly failDiff?: boolean;
 }
 
-async function commands({
+async function run({
   files = { one: "new" },
   removed = [],
   event = "pull_request",
   config = groups,
+  quick = "echo quick",
   stale = false,
   missingBase = false,
   executable = false,
@@ -46,7 +48,7 @@ async function commands({
   const github = { event_name: event };
   const inputs = {
     "test-command": "echo full",
-    "pull-request-test-command": "echo quick",
+    "pull-request-test-command": quick,
     "pull-request-test-groups": config,
   };
   const step = (name: string) => readStep("run-tests.yml", "test", name);
@@ -69,7 +71,8 @@ async function commands({
         evaluate(expr, { inputs, steps, github }),
       ]),
     );
-  const selector = readWorkflow("run-tests.yml").jobs["test"]?.steps?.find(
+  const workflow = readWorkflow("run-tests.yml");
+  const selector = workflow.jobs["test"]?.steps?.find(
     (part) => part.id === "groups",
   );
   if (
@@ -108,13 +111,47 @@ async function commands({
   expect(command["BASE_SHA"]).toBe(
     command["TEST_CMD"] === inputs["test-command"] ? "" : sha,
   );
-  const ran = box.run(["bash", "-e", "-c", suite.run ?? ""], {
+  return box.run(["bash", "-e", "-c", suite.run ?? ""], {
+    ...workflow.env,
     ...command,
     GITHUB_EVENT_NAME: event,
   });
+}
+
+async function commands(change: Change) {
+  const ran = await run(change);
   expect(ran.exitCode).toBe(0);
   return ran.output.trim().split("\n");
 }
+
+test.each([
+  ["quick check", "grep -q '^ok$' tests/one && echo quick", "echo first"],
+  ["first group", "echo quick", "grep -q '^ok$' tests/one && echo first"],
+  ["group after exec", "exec echo quick", "false"],
+  ["group after exit", "exit 0", "false"],
+])("preserves a failing %s before a passing group", async (_, quick, first) => {
+  const paths = ["tests/one"];
+  const ran = await run({
+    files: { "tests/one": "bad" },
+    quick,
+    config: JSON.stringify([
+      { paths, run: first },
+      { paths, run: "echo last" },
+    ]),
+  });
+  expect(ran.exitCode).toBe(1);
+  expect(ran.output).not.toContain("last");
+  expect(ran.output).toContain("this pull request changes tests/one");
+});
+
+test("keeps quoting, newlines and shell settings local to each command", async () => {
+  expect(
+    await commands({
+      quick: "cd tests\nprintf '%s\\n' \"it's quick\"",
+      config: JSON.stringify([{ paths: ["one"], run: "cat one" }]),
+    }),
+  ).toEqual(["it's quick", "new"]);
+});
 
 test("runs the quick check and every affected group once in declaration order", async () => {
   expect(await commands({ files: { "README.md": "x" } })).toEqual(["quick"]);
@@ -158,6 +195,10 @@ test.each<[string, Change]>([
   ],
   ["a changed file mode", { executable: true }],
   ["broken JSON", { config: "[" }],
+  [
+    "a null byte in a command",
+    { config: JSON.stringify([{ paths: ["one"], run: "echo\0oops" }]) },
+  ],
   ["a misspelled command", { config: '[{"paths":["one"],"runs":"echo one"}]' }],
 ])("uses full discovery for %s", async (_, change) => {
   expect(await commands(change)).toEqual(["full"]);

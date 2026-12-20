@@ -268,7 +268,9 @@ with:
     ]
 ```
 
-List exact paths from the repository root in the JSON array. Include each test file and every file it reads. An edit to the README runs the CLI check alone. An edit to `export.py` also runs the export tests. Each matching group runs once, in the order listed, after `pull-request-test-command`.
+List exact paths from the repository root in the JSON array. Include each test file and every file it reads. An edit to the README runs the CLI check alone. An edit to `export.py` also runs the export tests.
+
+On each attempt, the workflow runs `pull-request-test-command` first and then each matching group once, in the order listed. Each command runs in its own Bash process. A failure stops that attempt.
 
 Leave shared inputs out of the list. An unlisted file, an addition, a removal, a rename, a file mode change, or an uncertain comparison runs the full `test-command`. Include the quick checks in that command too.
 

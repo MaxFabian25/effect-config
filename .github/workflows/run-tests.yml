@@ -151,7 +151,7 @@ jobs:
         with:
           result-encoding: string
           script: |
-            const text = value => typeof value === "string" && value.trim().length > 0;
+            const text = value => typeof value === "string" && value.trim().length > 0 && !value.includes("\0");
             const valid = group => Array.isArray(group?.paths) && group.paths.length > 0 &&
               group.paths.every(text) && (group.run === undefined || text(group.run)) &&
               Object.keys(group).every(key => key === "paths" || key === "run");
@@ -182,7 +182,8 @@ jobs:
               changed.add(path);
             }
             const selected = groups.filter(group => group.run && group.paths.some(path => changed.has(path)));
-            return [process.env.QUICK, ...selected.map(group => group.run)].join("\n");
+            const shell = command => "bash -euo pipefail -c '" + command.replaceAll("'", "'\\''") + "'";
+            return [process.env.QUICK, ...selected.map(group => group.run)].map(shell).join("\n");
 
       - name: Run test suite
         timeout-minutes: ${{ inputs.test-timeout-minutes }}
