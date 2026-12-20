@@ -10,6 +10,8 @@ test.each([
   ["production", { NODE_ENV: "production" }, [], "test/production", "yes"],
   ["disabled", { BUN_OPTIONS: "--no-env-file" }, [], "", ""],
   ["chosen", { BUN_OPTIONS: "--env-file=.env.review" }, [], "chosen", ""],
+  ["worker opt-out", {}, ["--execArgv=--no-env-file"], "", ""],
+  ["worker file", {}, ["--execArgv=--env-file=.env.review"], "chosen", ""],
   ["mode", {}, ["--mode", "review"], "chosen", ""],
   [
     "disabled mode",
