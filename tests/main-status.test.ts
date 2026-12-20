@@ -660,7 +660,7 @@ describe("the permissions of main-status.yml", () => {
   test("no job runs code from the repository, and none runs for a pull request", () => {
     for (const job of Object.values(jobs)) {
       // Without it, a failed job would skip the report about itself.
-      expect(job.if).toStartWith("always() && ");
+      expect(job.if?.startsWith("always() && ")).toBe(true);
       const uses = job.steps?.map((step) => step.uses?.split("@")[0]);
       expect(uses).toEqual(["actions/github-script"]);
       expect(job.steps?.some((step) => step.run !== undefined)).toBe(false);
