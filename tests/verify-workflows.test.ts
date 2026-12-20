@@ -533,4 +533,104 @@ describe("this repository's ci.yml", () => {
       expect(readme).toContain(`${line}\n`);
     }
   });
+
+  test("ci.yml and publish.yml read Bun from package.json instead of hardcoding a version", () => {
+    for (const [wfName, jobName] of [
+      ["ci.yml", "verify"],
+      ["publish.yml", "publish"],
+    ] as const) {
+      const setupBun = readStep(wfName, jobName, "Set up Bun");
+      expect(setupBun.with?.["bun-version"]).toBeUndefined();
+      expect(setupBun.with?.["bun-version-file"]).toBe("package.json");
+    }
+  });
+});
+
+describe("effect-verify.yml Bun version resolution and combined-type-check", () => {
+  const workflow = readWorkflow("effect-verify.yml");
+  const inputs = workflow.on.workflow_call?.inputs ?? {};
+  const setupBun = readStep("effect-verify.yml", "effect-verify", "Set up Bun");
+  const verifyBun = readStep(
+    "effect-verify.yml",
+    "effect-verify",
+    "Verify pinned Bun version",
+  );
+  const singlePass = readStep(
+    "effect-verify.yml",
+    "effect-verify",
+    "Check Effect types and lint (single pass)",
+  );
+  const tscStep = readStep(
+    "effect-verify.yml",
+    "effect-verify",
+    "Check Effect types",
+  );
+  const lintStep = readStep(
+    "effect-verify.yml",
+    "effect-verify",
+    "Lint with Oxlint and @effect/tsgo",
+  );
+
+  test("defaults bun-version to empty and points setup-bun at working-directory/package.json", () => {
+    expect(inputs["bun-version"]?.default).toBe("");
+    expect(setupBun.with?.["bun-version"]).toBe("${{ inputs.bun-version }}");
+    expect(setupBun.with?.["bun-version-file"]).toBe(
+      "${{ inputs.bun-version == '' && format('{0}/package.json', inputs.working-directory) || '' }}",
+    );
+    expect(verifyBun.if).toBe("${{ inputs.bun-version == '' }}");
+  });
+
+  test("Verify pinned Bun version passes on matching packageManager and fails closed on missing, range, non-Bun, or mismatched pins", () => {
+    const runCheck = (packageJson: Record<string, unknown>) => {
+      using box = new Sandbox({
+        "package.json": JSON.stringify(packageJson),
+      });
+      return box.run(["bash", "-e", "-c", verifyBun.run ?? ""]);
+    };
+
+    const currentBun = Bun.version;
+    expect(runCheck({ packageManager: `bun@${currentBun}` }).exitCode).toBe(0);
+
+    const missing = runCheck({ name: "no-pm" });
+    expect(missing.exitCode).toBe(1);
+    expect(missing.output).toContain(
+      'Expected exact packageManager "bun@X.Y.Z"',
+    );
+
+    const nonBun = runCheck({ packageManager: "pnpm@12.30.1" });
+    expect(nonBun.exitCode).toBe(1);
+    expect(nonBun.output).toContain(
+      'Expected exact packageManager "bun@X.Y.Z"',
+    );
+
+    const range = runCheck({ packageManager: `bun@^${currentBun}` });
+    expect(range.exitCode).toBe(1);
+    expect(range.output).toContain('Expected exact packageManager "bun@X.Y.Z"');
+
+    const wrong = runCheck({ packageManager: "bun@0.0.1" });
+    expect(wrong.exitCode).toBe(1);
+    expect(wrong.output).toContain("Bun version mismatch");
+  });
+
+  test("combined-type-check defaults to false and cleanly switches between two-step and single-pass checks", () => {
+    expect(inputs["combined-type-check"]?.default).toBe(false);
+    expect(singlePass.run).toContain(
+      "effect-tsgo oxlint --type-aware --type-check",
+    );
+    const evalIf = (
+      step: { readonly if?: string | undefined },
+      combined: boolean,
+    ) =>
+      evaluate(step.if ?? "true", {
+        inputs: { "combined-type-check": combined },
+      });
+
+    expect(evalIf(singlePass, false)).toBe("false");
+    expect(evalIf(tscStep, false)).toBe("true");
+    expect(evalIf(lintStep, false)).toBe("true");
+
+    expect(evalIf(singlePass, true)).toBe("true");
+    expect(evalIf(tscStep, true)).toBe("false");
+    expect(evalIf(lintStep, true)).toBe("false");
+  });
 });

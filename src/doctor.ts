@@ -46,6 +46,12 @@ const KNOWN_TSGO_TSGOLINT_COMPAT: Readonly<
 
 const EXACT_SEMVER_RE =
   /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u;
+const EXACT_BUN_PM_RE = /^bun@(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/u;
+const DOCKERFILE_ARG_RE = /^\s*ARG\s+([A-Za-z_][A-Za-z0-9_]*)=(.+?)\s*$/u;
+const DOCKERFILE_FROM_BUN_RE =
+  /^\s*FROM\s+(?:--\S+\s+)*(?:docker\.io\/)?oven\/bun:([^\s@]+)/iu;
+const BUN_IMAGE_TAG_SEMVER_RE =
+  /^(\d+\.\d+\.\d+)(?:-(?:slim|debian|alpine|distroless))?$/u;
 const RETIRED_EFFECT_UI_TARBALL_RE = /pkg\.pr\.new\/Effect-TS\/ui\b/u;
 const RETIRED_EFFECT_UI_AGENTS_MD_RE =
   /node_modules\/@effect\/ui(?:-kit)?\/AGENTS\.md\b/u;
@@ -80,6 +86,63 @@ function getStringArray(value: unknown): ReadonlyArray<string> {
 
 function isExactSemver(spec: string): boolean {
   return EXACT_SEMVER_RE.test(spec.trim());
+}
+
+export function parseExactBunPackageManager(
+  spec: string | undefined,
+): string | undefined {
+  if (spec === undefined) return undefined;
+  const match = EXACT_BUN_PM_RE.exec(spec.trim());
+  return match?.[1];
+}
+
+export interface DockerfileBunReference {
+  readonly raw: string;
+  readonly version: string | undefined;
+}
+
+export function extractDockerfileBunVersions(
+  dockerfileText: string,
+): ReadonlyArray<DockerfileBunReference> {
+  const args = new Map<string, string>();
+  const refs: Array<DockerfileBunReference> = [];
+  for (const rawLine of dockerfileText.split(/\r?\n/u)) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0 || trimmed.startsWith("#")) continue;
+    const argMatch = DOCKERFILE_ARG_RE.exec(trimmed);
+    if (argMatch?.[1] !== undefined && argMatch[2] !== undefined) {
+      args.set(argMatch[1], argMatch[2].replace(/^["']|["']$/gu, ""));
+      continue;
+    }
+    const fromMatch = DOCKERFILE_FROM_BUN_RE.exec(trimmed);
+    if (fromMatch?.[1] === undefined) continue;
+    const resolved = fromMatch[1].replace(
+      /\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/gu,
+      (full, name: string) => args.get(name) ?? full,
+    );
+    // Leave unresolved dynamic build args (e.g. ARG BUN_VERSION with no default) alone.
+    if (resolved.includes("$")) continue;
+    const semverMatch = BUN_IMAGE_TAG_SEMVER_RE.exec(resolved);
+    refs.push({
+      raw: resolved,
+      version: semverMatch?.[1],
+    });
+  }
+  return refs;
+}
+
+export function hasCombinedTypeCheck(text: string): boolean {
+  const unfolded = text.replace(/\\\r?\n/gu, " ");
+  for (const segment of unfolded.split(/\r?\n|&&|\|\||;/u)) {
+    if (
+      /\beffect-tsgo\s+oxlint\b/u.test(segment) &&
+      /(?:^|\s)--type-aware(?:\s|$)/u.test(segment) &&
+      /(?:^|\s)--type-check(?:\s|$)/u.test(segment)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isCoReleasedEffectPackage(pkgName: string): boolean {
@@ -1145,7 +1208,17 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
     }
   }
 
-  // 4. bunfig.toml checks (when packageManager is Bun or bun.lock exists)
+  // 4. bunfig.toml and Bun pin parity checks (when packageManager is Bun or bun.lock exists)
+  const parentDir = path.dirname(repoDir);
+  const parentHasGit =
+    parentDir !== repoDir &&
+    (yield* fsSvc.exists(path.join(parentDir, ".git")));
+  const hasEffectConfig = allDepsFlat["effect-config"] !== undefined;
+  const hasTsgo = tsgoVersion !== undefined || hasEffectConfig;
+  const hasOxlint = oxlintVersion !== undefined || hasEffectConfig;
+  const scanRoot = parentHasGit ? parentDir : repoDir;
+  const repoDockerfiles = yield* findDockerfiles(scanRoot);
+
   const isBunProject =
     (rootPkg.packageManager !== undefined &&
       rootPkg.packageManager.startsWith("bun@")) ||
@@ -1164,6 +1237,65 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
         .readText(bunfigPath)
         .pipe(Effect.orElseSucceed(() => ""));
       findings.push(...inspectBunfig(bunfigText));
+    }
+
+    const bunVersion = parseExactBunPackageManager(rootPkg.packageManager);
+    if (
+      rootPkg.packageManager !== undefined &&
+      rootPkg.packageManager.startsWith("bun@") &&
+      bunVersion === undefined
+    ) {
+      pushFinding(
+        "bun-package-manager-range",
+        "error",
+        `packageManager "${rootPkg.packageManager}" must pin an exact Bun version such as "bun@1.5.0".`,
+        "package.json",
+      );
+    } else if (bunVersion === undefined) {
+      pushFinding(
+        "bun-package-manager-missing",
+        "warn",
+        'Bun project is missing an exact `"packageManager": "bun@X.Y.Z"` pin in package.json so local shells (mise) and CI stay aligned.',
+        "package.json",
+      );
+    } else {
+      for (const pkg of allPkgs) {
+        const relFile = path.relative(repoDir, pkg.filePath) || "package.json";
+        const typesBun =
+          pkg.devDependencies["@types/bun"] ?? pkg.dependencies["@types/bun"];
+        if (typesBun !== undefined && typesBun.trim() !== bunVersion) {
+          pushFinding(
+            "bun-types-mismatch",
+            "error",
+            `@types/bun (${typesBun}) does not match packageManager bun@${bunVersion}. Pin both to ${bunVersion}.`,
+            relFile,
+          );
+        }
+      }
+
+      for (const dockerfilePath of repoDockerfiles) {
+        const dfText = yield* fsSvc
+          .readText(dockerfilePath)
+          .pipe(Effect.orElseSucceed(() => ""));
+        const relFile = path.relative(repoDir, dockerfilePath);
+        for (const ref of extractDockerfileBunVersions(dfText)) {
+          if (ref.version === undefined) {
+            pushFinding(
+              "bun-dockerfile-unpinned",
+              "error",
+              `Dockerfile ${relFile} uses unpinned \`oven/bun:${ref.raw}\`; pin it to \`${bunVersion}\` to match packageManager.`,
+              relFile,
+            );
+          } else if (ref.version !== bunVersion) {
+            pushFinding(
+              "bun-dockerfile-mismatch",
+              "error",
+              `Dockerfile ${relFile} uses \`oven/bun:${ref.raw}\` (${ref.version}), which does not match packageManager bun@${bunVersion}.`,
+              relFile,
+            );
+          }
+        }
+      }
     }
   }
 
@@ -1408,7 +1540,7 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
         }
       }
     }
-  } else if (tsgoVersion !== undefined || oxlintVersion !== undefined) {
+  } else if (hasTsgo || hasOxlint) {
     pushFinding(
       "oxlint-config-missing",
       "warn",
@@ -1433,31 +1565,34 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
 
   // 7. package.json scripts (`typecheck`, `lint`, `check`)
   const scripts = rootPkg.scripts;
+  const scriptValues = Object.values(scripts);
+  const hasCombinedScript = scriptValues.some(hasCombinedTypeCheck);
   const typecheckScript =
     scripts.typecheck ?? scripts["check:tsgo"] ?? scripts.check;
   const lintScript = scripts.lint ?? scripts["lint:ts"];
   const checkScript = scripts.check ?? scripts.verify;
 
-  if (typecheckScript === undefined) {
+  if (typecheckScript === undefined && !hasCombinedScript) {
     pushFinding(
       "scripts-missing-typecheck",
       "warn",
-      'package.json is missing a `typecheck` script (recommended: `"effect-tsgo tsc --noEmit"`).',
+      'package.json is missing a `typecheck` script (recommended: `"effect-tsgo tsc --noEmit"` or single-pass `"effect-tsgo oxlint --type-aware --type-check"`).',
       "package.json",
     );
   } else if (
-    tsgoVersion !== undefined &&
-    !Object.values(scripts).some((script) => script.includes("effect-tsgo tsc"))
+    hasTsgo &&
+    !hasCombinedScript &&
+    !scriptValues.some((script) => script.includes("effect-tsgo tsc"))
   ) {
     pushFinding(
       "scripts-no-effect-tsgo-tsc",
       "warn",
-      "@effect/tsgo is installed, but no package.json script runs `effect-tsgo tsc`.",
+      "@effect/tsgo is installed, but no package.json script runs `effect-tsgo tsc` or `effect-tsgo oxlint --type-aware --type-check`.",
       "package.json",
     );
   }
 
-  if (lintScript === undefined) {
+  if (lintScript === undefined && !hasCombinedScript) {
     pushFinding(
       "scripts-missing-lint",
       "warn",
@@ -1465,9 +1600,10 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
       "package.json",
     );
   } else if (
-    tsgoVersion !== undefined &&
-    oxlintVersion !== undefined &&
-    !lintScript.includes("effect-tsgo oxlint")
+    hasTsgo &&
+    hasOxlint &&
+    !hasCombinedScript &&
+    (lintScript === undefined || !lintScript.includes("effect-tsgo oxlint"))
   ) {
     pushFinding(
       "scripts-no-effect-tsgo-oxlint",
@@ -1486,7 +1622,7 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
     );
   }
 
-  if (tsgoVersion !== undefined) {
+  if (hasTsgo) {
     const prepareScript = scripts.prepare;
     if (prepareScript === undefined) {
       pushFinding(
@@ -1547,13 +1683,9 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
   const hasAlchemy =
     allDepsFlat.alchemy !== undefined ||
     Object.keys(allDepsFlat).some((dep) => dep.startsWith("@alchemy.run/"));
-  const parentDir = path.dirname(repoDir);
-  const parentHasGit =
-    parentDir !== repoDir &&
-    (yield* fsSvc.exists(path.join(parentDir, ".git")));
 
   // 7b. .vscode/settings.json TS 7 editor configuration
-  if (tsgoVersion !== undefined) {
+  if (hasTsgo) {
     const repoVscodePath = path.join(repoDir, ".vscode", "settings.json");
     const parentVscodePath = path.join(parentDir, ".vscode", "settings.json");
     const vscodeSettingsPath = (yield* fsSvc.exists(repoVscodePath))
@@ -1747,23 +1879,26 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
     const reusableEnablesFaults =
       usesReusableVerify && /run-faults:\s*true\b/u.test(combinedWorkflowText);
 
+    const hasCombinedInCi = hasCombinedTypeCheck(expandedCiText);
     if (
-      tsgoVersion !== undefined &&
+      hasTsgo &&
       !usesReusableVerify &&
-      !expandedCiText.includes("effect-tsgo tsc")
+      !expandedCiText.includes("effect-tsgo tsc") &&
+      !hasCombinedInCi
     ) {
       pushFinding(
         "ci-missing-effect-tsgo-tsc",
         "error",
-        "@effect/tsgo is installed, but no CI workflow runs `effect-tsgo tsc`.",
+        "@effect/tsgo is installed, but no CI workflow runs `effect-tsgo tsc` or `effect-tsgo oxlint --type-aware --type-check`.",
         ".github/workflows",
       );
     }
 
     if (
-      oxlintVersion !== undefined &&
+      hasOxlint &&
       !usesReusableVerify &&
-      !expandedCiText.includes("effect-tsgo oxlint")
+      !expandedCiText.includes("effect-tsgo oxlint") &&
+      !hasCombinedInCi
     ) {
       pushFinding(
         "ci-missing-oxlint",
@@ -1841,9 +1976,7 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
 
   // 11b. Production `bun install --production` without `--ignore-scripts` when `prepare` exists
   if (scripts.prepare !== undefined && scripts.prepare.trim().length > 0) {
-    const scanRoot = parentHasGit ? parentDir : repoDir;
-    const dockerfiles = yield* findDockerfiles(scanRoot);
-    for (const dockerfilePath of dockerfiles) {
+    for (const dockerfilePath of repoDockerfiles) {
       const dfText = yield* fsSvc
         .readText(dockerfilePath)
         .pipe(Effect.orElseSucceed(() => ""));

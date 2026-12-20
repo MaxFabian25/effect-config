@@ -8,7 +8,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Console, Effect, Match, Schema } from "effect";
-import { devDependencies } from "../package.json" with { type: "json" };
+import { dependencies } from "../package.json" with { type: "json" };
 
 class FaultHarnessError extends Schema.TaggedError<
   FaultHarnessError,
@@ -72,7 +72,7 @@ function baseFixtureFiles(): Readonly<Record<string, string>> {
       {
         name: "planted-consumer",
         type: "module",
-        packageManager: "bun@1.4.5",
+        packageManager: "bun@1.5.0",
         scripts: {
           prepare: "effect-tsgo patch --typescript --oxlint",
           typecheck: "effect-tsgo tsc --noEmit",
@@ -86,12 +86,13 @@ function baseFixtureFiles(): Readonly<Record<string, string>> {
           effect: "4.2.0",
         },
         devDependencies: {
-          "@effect/tsgo": devDependencies["@effect/tsgo"],
-          "@oxlint/plugins": devDependencies["@oxlint/plugins"],
+          "@effect/tsgo": dependencies["@effect/tsgo"],
+          "@oxlint/plugins": dependencies["@oxlint/plugins"],
+          "@types/bun": "1.5.0",
           "effect-config": "0.1.0",
-          oxlint: devDependencies.oxlint,
-          "oxlint-tsgolint": devDependencies["oxlint-tsgolint"],
-          typescript: "7.0.2",
+          oxlint: dependencies.oxlint,
+          "oxlint-tsgolint": dependencies["oxlint-tsgolint"],
+          typescript: dependencies.typescript,
         },
       },
       null,
@@ -122,7 +123,7 @@ function baseFixtureFiles(): Readonly<Record<string, string>> {
       "",
     ].join("\n"),
     Dockerfile: [
-      "FROM oven/bun:1.4.5",
+      "FROM oven/bun:1.5.0",
       "RUN bun install --frozen-lockfile --production --ignore-scripts",
       "",
     ].join("\n"),
@@ -309,6 +310,30 @@ const PLANTS: ReadonlyArray<PlantCase> = [
     find: "RUN bun install --frozen-lockfile --production --ignore-scripts",
     replace: "RUN bun install --frozen-lockfile --production",
     expectedSubstring: "production-install-missing-ignore-scripts",
+  },
+  {
+    id: "doctor-bun-types-mismatch",
+    kind: "doctor",
+    targetFile: "package.json",
+    find: '"@types/bun": "1.5.0"',
+    replace: '"@types/bun": "1.4.5"',
+    expectedSubstring: "bun-types-mismatch",
+  },
+  {
+    id: "doctor-bun-dockerfile-mismatch",
+    kind: "doctor",
+    targetFile: "Dockerfile",
+    find: "FROM oven/bun:1.5.0",
+    replace: "FROM oven/bun:1.4.5-slim",
+    expectedSubstring: "bun-dockerfile-mismatch",
+  },
+  {
+    id: "doctor-bun-dockerfile-unpinned",
+    kind: "doctor",
+    targetFile: "Dockerfile",
+    find: "FROM oven/bun:1.5.0",
+    replace: "FROM oven/bun:slim",
+    expectedSubstring: "bun-dockerfile-unpinned",
   },
   {
     id: "doctor-bunfig-fmt-print-width",

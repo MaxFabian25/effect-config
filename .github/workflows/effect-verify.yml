@@ -4,8 +4,13 @@ on:
   workflow_call:
     inputs:
       bun-version:
+        description: "Exact Bun version override; empty reads packageManager from working-directory/package.json"
         type: string
-        default: "1.4.5"
+        default: ""
+      combined-type-check:
+        description: "Run single-pass effect-tsgo oxlint --type-aware --type-check instead of separate tsc and oxlint steps (only when Oxlint covers every tsconfig file)"
+        type: boolean
+        default: false
       working-directory:
         type: string
         default: "."
@@ -85,16 +90,40 @@ jobs:
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: ${{ inputs.bun-version }}
+          bun-version-file: ${{ inputs.bun-version == '' && format('{0}/package.json', inputs.working-directory) || '' }}
+
+      - name: Verify pinned Bun version
+        if: ${{ inputs.bun-version == '' }}
+        run: |
+          bun --no-env-file --config=/dev/null -e '
+            const pkg = await Bun.file("./package.json").json();
+            const pm = typeof pkg.packageManager === "string" ? pkg.packageManager.trim() : "";
+            const match = /^bun@(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/u.exec(pm);
+            if (!match) {
+              console.error("Expected exact packageManager \"bun@X.Y.Z\" in package.json (got " + JSON.stringify(pm) + "), or pass bun-version explicitly.");
+              process.exit(1);
+            }
+            if (Bun.version !== match[1]) {
+              console.error("Bun version mismatch: package.json pins " + match[1] + " but setup-bun installed " + Bun.version + ".");
+              process.exit(1);
+            }
+          '
 
       # A download that stalls would keep a shared runner busy, so it gets a short limit.
       - name: Install locked dependencies
         timeout-minutes: 15
         run: bun install --frozen-lockfile
 
+      - name: Check Effect types and lint (single pass)
+        if: ${{ inputs.combined-type-check }}
+        run: bunx --bun effect-tsgo oxlint --type-aware --type-check
+
       - name: Check Effect types
+        if: ${{ !inputs.combined-type-check }}
         run: bunx --bun effect-tsgo tsc --noEmit
 
       - name: Lint with Oxlint and @effect/tsgo
+        if: ${{ !inputs.combined-type-check }}
         run: bunx --bun effect-tsgo oxlint --type-aware
 
       - name: Check formatting with bun fmt

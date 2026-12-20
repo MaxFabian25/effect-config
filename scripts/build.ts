@@ -114,13 +114,19 @@ const main = Effect.gen(function* () {
     outdir: ".",
     external: ["effect"],
   });
-  for (const name of ["cached-tests", "cached-test-file"]) {
+  for (const name of ["cached-tests", "cached-test-file", "vitest"]) {
     yield* buildEntry({
       entrypoint: `src/${name}.ts`,
       outdir: ".",
-      external: ["vite-plus"],
+      external: ["vite-plus", "vite-plus/test/node"],
     });
   }
+  yield* buildEntry({
+    entrypoint: "src/run-tests.ts",
+    outdir: ".",
+    external: [],
+    executable: true,
+  });
   yield* Console.log(
     "Built dist/ JS artifacts for Node, Bun, and editor LSPs.",
   );

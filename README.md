@@ -14,13 +14,15 @@ To try a commit that isn't on npm yet, pin its SHA:
 bun add -D "github:MaxFabian25/effect-config#<sha>"
 ```
 
-Pair with exact-pinned toolchain packages in `devDependencies`. These versions work together, and a newer one can refuse to run with the others:
+`effect-config` bundles the exact lockstep static toolchain as direct dependencies, so downstream repositories do not need to duplicate these five pins in `devDependencies`:
 
 - `@effect/tsgo` 0.77.1
 - `oxlint` 1.97.0
 - `oxlint-tsgolint` 7.0.2009
 - `@oxlint/plugins` 1.97.0 (the same version as `oxlint`)
 - `typescript` 7.0.2
+
+For repositories that also install `vite-plus` (hosted web apps), keep `overrides` for `oxlint` and `@oxlint/plugins` matching `effect-config` when `vite-plus` pins a newer `oxlint` than `@effect/tsgo` supports.
 
 ## TypeScript presets and TS 7 editor setup
 
@@ -70,11 +72,13 @@ The four boundary-enforcement `anti-slop` rules prevent recurring agent mistakes
 - `anti-slop/no-cloud-sdk-in-src`: blocks cloud-vendor and infrastructure SDK imports inside `src/` so application code stays cloud-free.
 - `anti-slop/require-disable-comment-reason`: requires `-- <reason>` on every `oxlint-disable` or `eslint-disable` directive.
 
-Run typechecking and linting in wrapper mode:
+Run typechecking and linting in wrapper mode (or run the single-pass command when Oxlint covers every file included by `tsconfig.json`):
 
 ```bash
 effect-tsgo tsc --noEmit
 effect-tsgo oxlint --type-aware
+# Single pass (only when Oxlint covers every tsconfig file):
+effect-tsgo oxlint --type-aware --type-check
 ```
 
 List `node_modules/` in `.gitignore` before you lint. Without it, Oxlint also reads your dependencies, and a run on a small project can take minutes instead of a second.
@@ -99,11 +103,14 @@ Add `ignorePatterns = [...]` under `[fmt]` when a repository needs to skip gener
 }
 ```
 
-## Tests with Vitest, and a run of only the affected ones
+## Tests: native Bun 1.5 `bun test` (Bun-only repos) and shared Vitest preset (web apps)
 
-`effect-config/cached-tests` wraps a Vite+ config. `vp test run` still runs every test. In a clean checkout on Linux, such as one on CI, `vp run affected-tests` runs only the test files that read something that changed, and replays the saved result of the others. Vite+ records what each test file reads, including what its child processes read, so you maintain no list of paths.
+On Bun 1.5+, Bun-only repositories (CLIs, services, libraries, scripts) run tests natively with `bun test` and zero `vite-plus` overhead:
 
-Use it for pull requests in repositories with slow suites. Each test file gets a process of its own, so a small suite can finish sooner with `vp test run`. Have CI run the full suite on `main` and on manual runs. The helper itself checks the platform and working tree, so select the command in the workflow.
+- Write plain tests with `"bun:test"` and Effect tests (`it.effect`, `it.layer`, `it.live`, `TestClock`) with `"@effect/vitest"` pinned to the exact `effect` version.
+- Set `[test]` `timeout = 30000` in `bunfig.toml` when integration tests need more than Bun's 5-second default.
+
+For Vite web apps (or repositories that keep Vitest), use `effect-config/vitest` (`bunVitest` and `BUN_TEST_PATTERN`) together with `effect-test` (`node_modules/.bin/effect-test`) instead of copying custom Vitest pool workers and `scripts/run-tests.ts` across repositories. Write Effect tests with `it.effect` (and `it.live` for real time) from `@effect/vitest`, pinned to the same exact version as `effect`.
 
 ```bash
 bun add -D --exact vite-plus @effect/vitest
@@ -112,21 +119,15 @@ bun add -D --exact vite-plus @effect/vitest
 ```ts
 // vite.config.ts
 import { defineConfig } from "vite-plus";
-import { cachedTests } from "effect-config/cached-tests";
+import { bunVitest } from "effect-config/vitest";
 
-export default defineConfig(
-  cachedTests(
-    { test: { include: ["tests/**/*.test.ts"], testTimeout: 30_000 } },
-    { folder: import.meta.dirname, alwaysRun: ["tests/network.test.ts"] },
-  ),
-);
+export default defineConfig(bunVitest());
 ```
 
 ```json
 {
   "scripts": {
-    "test": "bun --bun vp test run",
-    "test:affected": "bun --bun vp run --no-bail affected-tests"
+    "test": "export BUN_TEST_OPTIONS=\"$BUN_OPTIONS\"; [ -z \"$BUN_OPTIONS\" ] || export BUN_OPTIONS=; env bun --no-env-file ./node_modules/.bin/effect-test"
   },
   "overrides": {
     "@oxlint/plugins": "$@oxlint/plugins",
@@ -135,6 +136,26 @@ export default defineConfig(
     "vitest": "5.1.2"
   }
 }
+```
+
+Pass `{ envMode: "isolated" }` when a repository excludes local `.env` files during tests, and `{ bunMetaAliases: true }` when imported sources rely on `import.meta.dir` or `import.meta.path`. When `config.plugins` is set for a Vite web app, `bunVitest` keeps normal Vite `.env` and Oxc build settings outside Vitest.
+
+To speed up pull-request checks, prefer declared path selection (`pull-request-test-command` / `pull-request-test-groups` or `effect-config checks`) first, falling back to full runs on shared, unknown, or new files and on `main` and manual runs.
+
+`effect-config/cached-tests` wraps a Vite+ config so `vp run affected-tests` caches per-file task results on Linux. Enable it only for slow suites where matched CI runs prove end-to-end wall-clock savings, because per-file task startup and cache transfer add overhead on first pushes and shared edits. Have CI run the full suite on `main` and on manual runs. The helper itself checks the platform and working tree, so select the command in the workflow.
+
+```ts
+// vite.config.ts (only when matched CI runs prove per-file caching wins)
+import { defineConfig } from "vite-plus";
+import { cachedTests } from "effect-config/cached-tests";
+import { bunVitest } from "effect-config/vitest";
+
+export default defineConfig(
+  cachedTests(bunVitest({ test: { include: ["tests/**/*.test.ts"] } }), {
+    folder: import.meta.dirname,
+    alwaysRun: ["tests/network.test.ts"],
+  }),
+);
 ```
 
 The overrides keep one copy of Oxlint, Vite and Vitest. `$oxlint` takes the version in your own `devDependencies`, which has to be one that `@effect/tsgo` accepts. Copy the versions of `vite` and `vitest` from the `package.json` of the `vite-plus` that you install. Set `flavor = "prettier"` under `[fmt]` in `bunfig.toml` as well, because `bun fmt` switches to another style when it finds `vite-plus`. It then skips TOML files.
@@ -207,7 +228,7 @@ Two settings matter besides the file. Issues have to be turned on, or a failing 
 
 Only first attempts on the same pull request share a `concurrency` group, so a new push can cancel an older check. Each push to `main`, manual run and rerun gets its own group. Otherwise GitHub could drop a waiting run when another joins the queue.
 
-`effect-verify.yml` checks types, lint, format, dependencies, the repository's setup and its workflows, and then runs the tests. Set `run-docs: true` to check the Markdown too, and `run-faults: true` to run `verify:faults`. The setup check fails in a repository without a `verify:faults` script, which plants errors and proves that the tests notice them. `run-doctor: false` leaves that check out.
+`effect-verify.yml` reads Bun's version from `packageManager` in `<working-directory>/package.json` by default (failing closed if missing or mismatched; pass `bun-version` only to override), checks types, lint, format, dependencies, the repository's setup and its workflows, and then runs the tests. Set `combined-type-check: true` only after verifying that Oxlint covers every file included by `tsconfig.json`. Set `run-docs: true` to check the Markdown too, and `run-faults: true` to run `verify:faults`. The setup check fails in a repository without a `verify:faults` script, which plants errors and proves that the tests notice them. `run-doctor: false` leaves that check out.
 
 In a repository with another language, only the `verify` job differs. This is one for Python and one for Swift:
 
@@ -359,7 +380,7 @@ The package also installs the same command as `effect-doctor`, its earlier name.
 1. Exact pins and version parity across `effect` and co-released `@effect/*` packages.
 2. Exact pins (`@effect/tsgo`, `oxlint`, `oxlint-tsgolint`, `@oxlint/plugins`), `oxlint` / `@oxlint/plugins` parity, and `@effect/tsgo` / `oxlint-tsgolint` lockstep compatibility.
 3. Retired standalone `@effect/ui`, `@effect/ui-kit`, and `pkg.pr.new/Effect-TS/ui` tarball detection, plus `@effect/ui-devtools` exact-pin parity with `effect` (and cross-repo `effect` version drift when multiple directories are passed).
-4. Bun projects need a valid `bunfig.toml` with `bun = true` under `[run]` and `printWidth = 80` under `[fmt]`. Under `[install]`, `minimumReleaseAge` must be a finite number of at least 86,400 seconds (one day). The checker ignores examples inside strings and reports malformed TOML as `bunfig-invalid`.
+4. Bun projects need a valid `bunfig.toml` with `bun = true` under `[run]` and `printWidth = 80` under `[fmt]`. Under `[install]`, `minimumReleaseAge` must be a finite number of at least 86,400 seconds (one day). The checker ignores examples inside strings and reports malformed TOML as `bunfig-invalid`. Bun projects also require an exact `"packageManager": "bun@X.Y.Z"` pin matching any declared `@types/bun` version and every `FROM oven/bun:` tag in Dockerfiles (`bun-package-manager-missing`, `bun-package-manager-range`, `bun-types-mismatch`, `bun-dockerfile-unpinned`, `bun-dockerfile-mismatch`).
 5. Resolved `tsconfig.json` (`extends` followed) for `strict`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, and the `@effect/language-service` plugin.
 6. `.oxlintrc.json` absence of per-file grandfathering `overrides`, vendored `tools/oxlint/anti-slop/` copies, and global disables of `effecttsgo/experimental-api-usage` or `effecttsgo/unstable-api-usage`.
 7. `package.json` `prepare` (`effect-tsgo patch`), `typecheck`, `lint`, `check`, and `format:check` scripts, plus legacy `prettier` and `oxfmt` detection.

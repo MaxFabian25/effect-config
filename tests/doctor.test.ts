@@ -6,11 +6,14 @@ import { Effect } from "effect";
 import {
   DoctorFileSystem,
   DoctorFsError,
+  extractDockerfileBunVersions,
   extractImportedSpecifiers,
   formatReport,
+  hasCombinedTypeCheck,
   inspectRepositories,
   inspectRepository,
   isViteBoundarySpecifier,
+  parseExactBunPackageManager,
 } from "../src/doctor.ts";
 import { DoctorGitHub, parseGitHubRepositoryUrl } from "../src/github.ts";
 import type { GitHubProtectionState } from "../src/github.ts";
@@ -974,6 +977,233 @@ ${extra}
             ...leakedFiles,
             ...nonWebViteFiles,
           }),
+        ),
+      ),
+    );
+  });
+
+  test("enforces Bun pin parity across packageManager, @types/bun, and Dockerfiles", () => {
+    expect(parseExactBunPackageManager("bun@1.5.0")).toBe("1.5.0");
+    expect(parseExactBunPackageManager("bun@^1.5.0")).toBeUndefined();
+    expect(parseExactBunPackageManager("pnpm@12.30.1")).toBeUndefined();
+
+    expect(
+      extractDockerfileBunVersions(
+        [
+          "# comment FROM oven/bun:latest",
+          "ARG BUN_VER=1.5.0",
+          "FROM --platform=linux/amd64 oven/bun:${BUN_VER}-slim@sha256:abc123 AS base",
+          "FROM docker.io/oven/bun:1.4.5-distroless@sha256:def456",
+          "FROM oven/bun:latest",
+          "FROM oven/bun:${UNRESOLVED_ARG}",
+        ].join("\n"),
+      ),
+    ).toEqual([
+      { raw: "1.5.0-slim", version: "1.5.0" },
+      { raw: "1.4.5-distroless", version: "1.4.5" },
+      { raw: "latest", version: undefined },
+    ]);
+
+    const cleanFiles = makeCleanRepoFiles("/bun-clean");
+    cleanFiles["/bun-clean/package.json"] = JSON.stringify({
+      name: "bun-clean",
+      packageManager: "bun@1.5.0",
+      scripts: {
+        prepare: "effect-tsgo patch --typescript --oxlint",
+        typecheck: "effect-tsgo tsc --noEmit",
+        lint: "effect-tsgo oxlint --type-aware",
+        format: "bun fmt",
+        "format:check": "bun fmt --check",
+        "verify:faults": "bun scripts/verify-faults.ts",
+        check: "bun run typecheck && bun run lint",
+      },
+      dependencies: { effect: "4.2.1" },
+      devDependencies: {
+        "@types/bun": "1.5.0",
+        "effect-config": "0.2.0",
+      },
+    });
+    cleanFiles["/bun-clean/Dockerfile"] =
+      "FROM oven/bun:1.5.0-slim@sha256:abc123\nRUN bun install --frozen-lockfile --production --ignore-scripts\n";
+
+    const badFiles = makeCleanRepoFiles("/bun-bad");
+    badFiles["/bun-bad/package.json"] = JSON.stringify({
+      name: "bun-bad",
+      packageManager: "bun@1.5.0",
+      scripts: {
+        prepare: "effect-tsgo patch --typescript --oxlint",
+        typecheck: "effect-tsgo tsc --noEmit",
+        lint: "effect-tsgo oxlint --type-aware",
+        "format:check": "bun fmt --check",
+        "verify:faults": "bun scripts/verify-faults.ts",
+        check: "bun run typecheck && bun run lint",
+      },
+      dependencies: { effect: "4.2.1" },
+      devDependencies: {
+        "@types/bun": "1.4.5",
+        "effect-config": "0.2.0",
+      },
+    });
+    badFiles["/bun-bad/Dockerfile"] =
+      "FROM oven/bun:1.4.5-debian@sha256:abc123\nFROM oven/bun:slim\nRUN bun install --frozen-lockfile --production --ignore-scripts\n";
+
+    const missingPmFiles = makeCleanRepoFiles("/bun-missing-pm");
+    missingPmFiles["/bun-missing-pm/package.json"] = JSON.stringify({
+      name: "bun-missing-pm",
+      scripts: {
+        prepare: "effect-tsgo patch --typescript --oxlint",
+        typecheck: "effect-tsgo tsc --noEmit",
+        lint: "effect-tsgo oxlint --type-aware",
+        "format:check": "bun fmt --check",
+        "verify:faults": "bun scripts/verify-faults.ts",
+        check: "bun run typecheck && bun run lint",
+      },
+      dependencies: { effect: "4.2.1" },
+      devDependencies: {
+        "effect-config": "0.2.0",
+      },
+    });
+    missingPmFiles["/bun-missing-pm/bun.lock"] = "{}\n";
+
+    const rangePmFiles = makeCleanRepoFiles("/bun-range-pm");
+    rangePmFiles["/bun-range-pm/package.json"] = JSON.stringify({
+      name: "bun-range-pm",
+      packageManager: "bun@^1.5.0",
+      scripts: {
+        prepare: "effect-tsgo patch --typescript --oxlint",
+        typecheck: "effect-tsgo tsc --noEmit",
+        lint: "effect-tsgo oxlint --type-aware",
+        "format:check": "bun fmt --check",
+        "verify:faults": "bun scripts/verify-faults.ts",
+        check: "bun run typecheck && bun run lint",
+      },
+      dependencies: { effect: "4.2.1" },
+      devDependencies: {
+        "effect-config": "0.2.0",
+      },
+    });
+
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const cleanSummary = yield* inspectRepository("/bun-clean");
+        expect(cleanSummary.errorCount).toBe(0);
+        expect(cleanSummary.warnCount).toBe(0);
+
+        const badSummary = yield* inspectRepository("/bun-bad");
+        const badCodes = badSummary.findings.map((f) => f.code);
+        expect(badCodes).toContain("bun-types-mismatch");
+        expect(badCodes).toContain("bun-dockerfile-mismatch");
+        expect(badCodes).toContain("bun-dockerfile-unpinned");
+
+        const missingSummary = yield* inspectRepository("/bun-missing-pm");
+        expect(missingSummary.findings.map((f) => f.code)).toContain(
+          "bun-package-manager-missing",
+        );
+
+        const rangeSummary = yield* inspectRepository("/bun-range-pm");
+        expect(rangeSummary.findings.map((f) => f.code)).toContain(
+          "bun-package-manager-range",
+        );
+      }).pipe(
+        Effect.provideService(
+          DoctorFileSystem,
+          makeMemoryFs({
+            ...cleanFiles,
+            ...badFiles,
+            ...missingPmFiles,
+            ...rangePmFiles,
+          }),
+        ),
+      ),
+    );
+  });
+
+  test("recognizes bundled static toolchain from effect-config and single-pass oxlint --type-aware --type-check", () => {
+    expect(
+      hasCombinedTypeCheck("effect-tsgo oxlint --type-aware --type-check"),
+    ).toBe(true);
+    expect(
+      hasCombinedTypeCheck("effect-tsgo oxlint --type-check --type-aware"),
+    ).toBe(true);
+    expect(
+      hasCombinedTypeCheck(
+        "effect-tsgo oxlint --type-aware && echo --type-check",
+      ),
+    ).toBe(false);
+
+    const bundledClean = makeCleanRepoFiles("/bundled-clean");
+    bundledClean["/bundled-clean/package.json"] = JSON.stringify({
+      name: "bundled-clean",
+      packageManager: "bun@1.5.0",
+      scripts: {
+        prepare: "effect-tsgo patch --typescript --oxlint",
+        check: "effect-tsgo oxlint --type-aware --type-check",
+        format: "bun fmt",
+        "format:check": "bun fmt --check",
+        "verify:faults": "bun scripts/verify-faults.ts",
+      },
+      dependencies: { effect: "4.2.1" },
+      devDependencies: {
+        "@types/bun": "1.5.0",
+        "effect-config": "0.2.0",
+      },
+    });
+    bundledClean["/bundled-clean/.github/workflows/ci.yml"] = [
+      "name: CI",
+      "on: [pull_request]",
+      "jobs:",
+      "  verify:",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - run: bun run check && bun run format:check && bun audit && actionlint && bun run verify:faults",
+      "",
+    ].join("\n");
+
+    const bundledMissing = makeCleanRepoFiles("/bundled-missing");
+    delete bundledMissing["/bundled-missing/.oxlintrc.json"];
+    delete bundledMissing["/bundled-missing/.vscode/settings.json"];
+    bundledMissing["/bundled-missing/package.json"] = JSON.stringify({
+      name: "bundled-missing",
+      packageManager: "bun@1.5.0",
+      scripts: {
+        check: "bun test",
+        "format:check": "bun fmt --check",
+        "verify:faults": "bun scripts/verify-faults.ts",
+      },
+      dependencies: { effect: "4.2.1" },
+      devDependencies: {
+        "@types/bun": "1.5.0",
+        "effect-config": "0.2.0",
+      },
+    });
+    bundledMissing["/bundled-missing/.github/workflows/ci.yml"] = [
+      "name: CI",
+      "on: [pull_request]",
+      "jobs:",
+      "  verify:",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - run: bun test",
+      "",
+    ].join("\n");
+
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const cleanSummary = yield* inspectRepository("/bundled-clean");
+        expect(cleanSummary.errorCount).toBe(0);
+        expect(cleanSummary.warnCount).toBe(0);
+
+        const missingSummary = yield* inspectRepository("/bundled-missing");
+        const codes = missingSummary.findings.map((f) => f.code);
+        expect(codes).toContain("oxlint-config-missing");
+        expect(codes).toContain("scripts-missing-prepare-tsgo-patch");
+        expect(codes).toContain("vscode-ts7-settings-missing");
+        expect(codes).toContain("ci-missing-effect-tsgo-tsc");
+        expect(codes).toContain("ci-missing-oxlint");
+      }).pipe(
+        Effect.provideService(
+          DoctorFileSystem,
+          makeMemoryFs({ ...bundledClean, ...bundledMissing }),
         ),
       ),
     );
