@@ -116,15 +116,45 @@ jobs:
 
       - name: Check Effect types and lint (single pass)
         if: ${{ inputs.combined-type-check }}
-        run: bunx --bun effect-tsgo oxlint --type-aware --type-check
+        run: |
+          d="$PWD"
+          while [ ! -f "$d/node_modules/effect-config/dist/effect-tsgo.js" ] && [ "$d" != "/" ]; do
+            d="${d%/*}"
+            [ -n "$d" ] || d="/"
+          done
+          if [ -f "$d/node_modules/effect-config/dist/effect-tsgo.js" ]; then
+            bunx --no-install --bun effect-config tsgo oxlint --type-aware --type-check
+          else
+            bunx --bun effect-tsgo oxlint --type-aware --type-check
+          fi
 
       - name: Check Effect types
         if: ${{ !inputs.combined-type-check }}
-        run: bunx --bun effect-tsgo tsc --noEmit
+        run: |
+          d="$PWD"
+          while [ ! -f "$d/node_modules/effect-config/dist/effect-tsgo.js" ] && [ "$d" != "/" ]; do
+            d="${d%/*}"
+            [ -n "$d" ] || d="/"
+          done
+          if [ -f "$d/node_modules/effect-config/dist/effect-tsgo.js" ]; then
+            bunx --no-install --bun effect-config tsgo tsc --noEmit
+          else
+            bunx --bun effect-tsgo tsc --noEmit
+          fi
 
       - name: Lint with Oxlint and @effect/tsgo
         if: ${{ !inputs.combined-type-check }}
-        run: bunx --bun effect-tsgo oxlint --type-aware
+        run: |
+          d="$PWD"
+          while [ ! -f "$d/node_modules/effect-config/dist/effect-tsgo.js" ] && [ "$d" != "/" ]; do
+            d="${d%/*}"
+            [ -n "$d" ] || d="/"
+          done
+          if [ -f "$d/node_modules/effect-config/dist/effect-tsgo.js" ]; then
+            bunx --no-install --bun effect-config tsgo oxlint --type-aware
+          else
+            bunx --bun effect-tsgo oxlint --type-aware
+          fi
 
       - name: Check formatting with bun fmt
         if: ${{ inputs.run-format }}

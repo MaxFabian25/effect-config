@@ -1,8 +1,5 @@
 {
-  "$schema": "./node_modules/@effect/tsgo/oxlint-schema.json",
-  "extends": [
-    "./node_modules/@effect/tsgo/oxlint-presets/recommended.json",
-    "./oxlint/base.json"
-  ],
+  "$schema": "./dist/effect-tsgo/oxlint-schema.json",
+  "extends": ["./oxlint/base.json"],
   "ignorePatterns": ["dist/**", "oxlint/anti-slop/**"]
 }

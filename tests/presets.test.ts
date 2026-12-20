@@ -95,6 +95,7 @@ describe("effect-config presets", () => {
 
   test("oxlint/base.json enables Tier 1 @effect/tsgo rules, src-scoped overrides, and the 9-rule curated anti-slop plugin", async () => {
     const base = await readJson("oxlint/base.json");
+    expect(base.extends).toEqual(["../dist/effect-tsgo/recommended.json"]);
     const rules = expectRecord(base.rules);
 
     const requiredRules = [

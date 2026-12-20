@@ -1885,6 +1885,14 @@ var hasMinimumReleaseAge = Schema7.is(Schema7.Struct({
   minimumReleaseAge: Schema7.Finite.check(Schema7.isGreaterThanOrEqualTo(86400))
 }));
 var hasPrintWidth = Schema7.is(Schema7.Struct({ printWidth: Schema7.Literal(80) }));
+var hasInstallLinker = Schema7.is(Schema7.Struct({ linker: Schema7.String }));
+function extractBunfigLinker(input) {
+  const parsed = Result7.try(() => parse(input));
+  if (Result7.isFailure(parsed))
+    return;
+  const install = parsed.success["install"];
+  return hasInstallLinker(install) ? install.linker : undefined;
+}
 function inspectBunfig(input) {
   const findings = [];
   const report = (code, message) => {
@@ -2001,11 +2009,14 @@ function extractDockerfileBunVersions(dockerfileText) {
 function hasCombinedTypeCheck(text) {
   const unfolded = text.replace(/\\\r?\n/gu, " ");
   for (const segment of unfolded.split(/\r?\n|&&|\|\||;/u)) {
-    if (/\beffect-tsgo\s+oxlint\b/u.test(segment) && /(?:^|\s)--type-aware(?:\s|$)/u.test(segment) && /(?:^|\s)--type-check(?:\s|$)/u.test(segment)) {
+    if (/\b(?:effect-tsgo|effect-config\s+tsgo)\s+oxlint\b/u.test(segment) && /(?:^|\s)--type-aware(?:\s|$)/u.test(segment) && /(?:^|\s)--type-check(?:\s|$)/u.test(segment)) {
       return true;
     }
   }
   return false;
+}
+function hasEffectTsgoCommand(text, subcommand) {
+  return new RegExp(`\\b(?:effect-tsgo|effect-config\\s+tsgo)\\s+${subcommand}\\b`, "u").test(text);
 }
 function isCoReleasedEffectPackage(pkgName) {
   if (pkgName === "effect")
@@ -2735,12 +2746,14 @@ var inspectRepository = Effect6.fn("inspectRepository")(function* (rawDir, optio
   const scanRoot = parentHasGit ? parentDir : repoDir;
   const repoDockerfiles = yield* findDockerfiles(scanRoot);
   const isBunProject = rootPkg.packageManager !== undefined && rootPkg.packageManager.startsWith("bun@") || (yield* fsSvc.exists(path6.join(repoDir, "bun.lock")));
+  let bunfigLinker;
   if (isBunProject) {
     const bunfigPath = path6.join(repoDir, "bunfig.toml");
     if (!(yield* fsSvc.exists(bunfigPath))) {
       pushFinding("bunfig-missing", "error", "Bun project is missing bunfig.toml with [run] bun = true, [install] minimumReleaseAge = 86400, and [fmt] printWidth = 80.", "bunfig.toml");
     } else {
       const bunfigText = yield* fsSvc.readText(bunfigPath).pipe(Effect6.orElseSucceed(() => ""));
+      bunfigLinker = extractBunfigLinker(bunfigText);
       findings.push(...inspectBunfig(bunfigText));
     }
     const bunVersion = parseExactBunPackageManager(rootPkg.packageManager);
@@ -2849,6 +2862,17 @@ var inspectRepository = Effect6.fn("inspectRepository")(function* (rawDir, optio
   } else if (hasEffect) {
     pushFinding("tsconfig-missing", "error", "No tsconfig.json found in repository root.", "tsconfig.json");
   }
+  const isIsolatedWorkspace = rootPkg.workspaces.length > 0 && bunfigLinker !== "hoisted";
+  const directTsgo = rootPkg.dependencies["@effect/tsgo"] !== undefined || rootPkg.devDependencies["@effect/tsgo"] !== undefined;
+  const missingDirectToolchain = isIsolatedWorkspace && allDepsFlat["effect-config"] !== undefined && directTsgo ? ["typescript", "oxlint", "oxlint-tsgolint", "@oxlint/plugins"].filter((pkg) => rootPkg.dependencies[pkg] === undefined && rootPkg.devDependencies[pkg] === undefined) : [];
+  let flaggedPartialToolchain = false;
+  if (missingDirectToolchain.length > 0) {
+    const usesBareEffectTsgo = Object.values(rootPkg.scripts).some((script) => /\beffect-tsgo\b/u.test(script));
+    if (usesBareEffectTsgo) {
+      flaggedPartialToolchain = true;
+      pushFinding("workspace-partial-bundled-toolchain", "error", `Workspace declares direct \`@effect/tsgo\` alongside \`effect-config\` without direct ${missingDirectToolchain.join(", ")} while running bare \`effect-tsgo\`. Under Bun's isolated linker, direct \`@effect/tsgo\` shadows \`effect-config\`'s \`effect-tsgo\` bin wrapper in \`node_modules/.bin/\`. Remove direct \`@effect/tsgo\` so \`effect-config\` supplies all five bundled toolchain packages, pin all five directly, or invoke \`effect-config tsgo\` instead of bare \`effect-tsgo\`.`, "package.json");
+    }
+  }
   const oxlintPath = path6.join(repoDir, ".oxlintrc.json");
   if (yield* fsSvc.exists(oxlintPath)) {
     const oxlintResult = yield* readJsoncFile(oxlintPath).pipe(Effect6.map((value) => Result8.succeed(value)), Effect6.catchTag("DoctorFsError", (error) => Effect6.succeed(Result8.fail(error.message))));
@@ -2884,6 +2908,16 @@ var inspectRepository = Effect6.fn("inspectRepository")(function* (rawDir, optio
         if (!extendsList.some((entry) => entry.includes("effect-config/oxlint/"))) {
           pushFinding("oxlint-extends-effect-config", "warn", 'effect-config is installed, but .oxlintrc.json does not extend `"./node_modules/effect-config/oxlint/base.json"`.', ".oxlintrc.json");
         }
+        if (isIsolatedWorkspace && !directTsgo && extendsList.some((entry) => entry.includes("node_modules/@effect/tsgo/"))) {
+          pushFinding("oxlint-isolated-tsgo-extends", "error", 'Workspace bundles @effect/tsgo through effect-config under Bun\'s isolated linker, so `"./node_modules/@effect/tsgo/..."` is not hoisted. Remove that entry; `"./node_modules/effect-config/oxlint/base.json"` already extends `@effect/tsgo`\'s recommended preset.', ".oxlintrc.json");
+        }
+        if (yield* fsSvc.exists(path6.join(repoDir, "node_modules", "effect-config", "package.json"))) {
+          for (const entry of extendsList) {
+            if ((entry.startsWith("./node_modules/") || entry.startsWith("node_modules/")) && !(yield* fsSvc.exists(path6.join(repoDir, entry)))) {
+              pushFinding("oxlint-extends-missing-target", "error", `Oxlint extends entry "${entry}" does not exist on disk under node_modules. Extend "./node_modules/effect-config/oxlint/base.json" instead (it bundles @effect/tsgo's recommended preset).`, ".oxlintrc.json");
+            }
+          }
+        }
       }
     }
   } else if (hasTsgo || hasOxlint) {
@@ -2900,12 +2934,12 @@ var inspectRepository = Effect6.fn("inspectRepository")(function* (rawDir, optio
   const checkScript = scripts.check ?? scripts.verify;
   if (typecheckScript === undefined && !hasCombinedScript) {
     pushFinding("scripts-missing-typecheck", "warn", 'package.json is missing a `typecheck` script (recommended: `"effect-tsgo tsc --noEmit"` or single-pass `"effect-tsgo oxlint --type-aware --type-check"`).', "package.json");
-  } else if (hasTsgo && !hasCombinedScript && !scriptValues.some((script) => script.includes("effect-tsgo tsc"))) {
+  } else if (hasTsgo && !hasCombinedScript && !scriptValues.some((script) => hasEffectTsgoCommand(script, "tsc"))) {
     pushFinding("scripts-no-effect-tsgo-tsc", "warn", "@effect/tsgo is installed, but no package.json script runs `effect-tsgo tsc` or `effect-tsgo oxlint --type-aware --type-check`.", "package.json");
   }
   if (lintScript === undefined && !hasCombinedScript) {
     pushFinding("scripts-missing-lint", "warn", 'package.json is missing a `lint` script (recommended: `"effect-tsgo oxlint --type-aware"`).', "package.json");
-  } else if (hasTsgo && hasOxlint && !hasCombinedScript && (lintScript === undefined || !lintScript.includes("effect-tsgo oxlint"))) {
+  } else if (hasTsgo && hasOxlint && !hasCombinedScript && (lintScript === undefined || !hasEffectTsgoCommand(lintScript, "oxlint"))) {
     pushFinding("scripts-no-effect-tsgo-oxlint", "warn", "Both @effect/tsgo and oxlint are installed, but the lint script does not run `effect-tsgo oxlint`.", "package.json");
   }
   if (checkScript === undefined) {
@@ -2915,7 +2949,7 @@ var inspectRepository = Effect6.fn("inspectRepository")(function* (rawDir, optio
     const prepareScript = scripts.prepare;
     if (prepareScript === undefined) {
       pushFinding("scripts-missing-prepare-tsgo-patch", "warn", "package.json is missing a `prepare` script running `effect-tsgo patch --typescript --oxlint` for TypeScript 7 editor support.", "package.json");
-    } else if (!prepareScript.includes("effect-tsgo patch")) {
+    } else if (!hasEffectTsgoCommand(prepareScript, "patch")) {
       pushFinding("scripts-prepare-no-tsgo-patch", "warn", 'package.json `prepare` script does not run `effect-tsgo patch` (recommended: `"effect-tsgo patch --typescript --oxlint"`).', "package.json");
     }
   }
@@ -3028,10 +3062,13 @@ ${wfText}`;
     const reusableDisablesActionlint = usesReusableVerify && /run-actionlint:\s*false\b/u.test(combinedWorkflowText);
     const reusableEnablesFaults = usesReusableVerify && /run-faults:\s*true\b/u.test(combinedWorkflowText);
     const hasCombinedInCi = hasCombinedTypeCheck(expandedCiText);
-    if (hasTsgo && !usesReusableVerify && !expandedCiText.includes("effect-tsgo tsc") && !hasCombinedInCi) {
+    if (missingDirectToolchain.length > 0 && !flaggedPartialToolchain && /\beffect-tsgo\b/u.test(combinedWorkflowText)) {
+      pushFinding("workspace-partial-bundled-toolchain", "error", `Workspace declares direct \`@effect/tsgo\` alongside \`effect-config\` without direct ${missingDirectToolchain.join(", ")} while a CI workflow runs bare \`effect-tsgo\`. Under Bun's isolated linker, direct \`@effect/tsgo\` shadows \`effect-config\`'s \`effect-tsgo\` bin wrapper in \`node_modules/.bin/\`. Remove direct \`@effect/tsgo\`, pin all five directly, or invoke \`effect-config tsgo\` in workflows.`, ".github/workflows");
+    }
+    if (hasTsgo && !usesReusableVerify && !hasEffectTsgoCommand(expandedCiText, "tsc") && !hasCombinedInCi) {
       pushFinding("ci-missing-effect-tsgo-tsc", "error", "@effect/tsgo is installed, but no CI workflow runs `effect-tsgo tsc` or `effect-tsgo oxlint --type-aware --type-check`.", ".github/workflows");
     }
-    if (hasOxlint && !usesReusableVerify && !expandedCiText.includes("effect-tsgo oxlint") && !hasCombinedInCi) {
+    if (hasOxlint && !usesReusableVerify && !hasEffectTsgoCommand(expandedCiText, "oxlint") && !hasCombinedInCi) {
       pushFinding("ci-missing-oxlint", "error", "oxlint is installed, but no CI workflow runs `effect-tsgo oxlint`.", ".github/workflows");
     }
     const hasFormatInCi = usesReusableVerify && !reusableDisablesFormat || /\bbun\s+fmt\b/u.test(expandedCiText) || /\bformat:check\b/u.test(combinedWorkflowText);
@@ -3243,6 +3280,82 @@ var inspectRepositories = Effect6.fn("inspectRepositories")(function* (dirs, opt
   };
 });
 
+// src/effect-tsgo-env.ts
+import { spawnSync as spawnSync2 } from "node:child_process";
+import * as fs4 from "node:fs";
+import { createRequire } from "node:module";
+import * as path7 from "node:path";
+import { fileURLToPath } from "node:url";
+function isRecord5(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function resolveBundledNodeModules(pkgRoot) {
+  const realPkgRoot = fs4.realpathSync(pkgRoot);
+  const candidates = [
+    path7.join(realPkgRoot, "node_modules"),
+    path7.dirname(realPkgRoot)
+  ];
+  const dirs = [];
+  for (const dir of candidates) {
+    if (dirs.includes(dir))
+      continue;
+    if (fs4.existsSync(path7.join(dir, "oxlint")) || fs4.existsSync(path7.join(dir, "typescript"))) {
+      dirs.push(dir);
+    }
+  }
+  return dirs;
+}
+function appendNodePath(existing, bundledDirs, delimiter2 = path7.delimiter) {
+  const parts = existing === undefined || existing.length === 0 ? [] : existing.split(delimiter2).filter((entry) => entry.length > 0);
+  for (const dir of bundledDirs) {
+    if (dir.length > 0 && !parts.includes(dir)) {
+      parts.push(dir);
+    }
+  }
+  return parts.length === 0 ? undefined : parts.join(delimiter2);
+}
+function extractEffectTsgoBin(pkgJson) {
+  if (!isRecord5(pkgJson)) {
+    throw new Error("@effect/tsgo/package.json root must be a JSON object.");
+  }
+  const bin = pkgJson["bin"];
+  if (typeof bin === "string" && bin.length > 0) {
+    return bin;
+  }
+  if (isRecord5(bin)) {
+    const entry = bin["effect-tsgo"];
+    if (typeof entry === "string" && entry.length > 0) {
+      return entry;
+    }
+  }
+  throw new Error("@effect/tsgo/package.json does not declare an effect-tsgo bin entry.");
+}
+function runBundledEffectTsgo(options) {
+  const here = path7.dirname(fileURLToPath(options.entryUrl));
+  const pkgRoot = path7.resolve(here, "..");
+  const bundledDirs = resolveBundledNodeModules(pkgRoot);
+  const requireFromHere = createRequire(options.entryUrl);
+  const tsgoPkgJsonPath = requireFromHere.resolve("@effect/tsgo/package.json");
+  const tsgoPkgJson = JSON.parse(fs4.readFileSync(tsgoPkgJsonPath, "utf8"));
+  const tsgoBin = path7.resolve(path7.dirname(tsgoPkgJsonPath), extractEffectTsgoBin(tsgoPkgJson));
+  const nextEnv = { ...options.env };
+  const nextNodePath = appendNodePath(options.env["NODE_PATH"], bundledDirs);
+  if (nextNodePath !== undefined) {
+    nextEnv["NODE_PATH"] = nextNodePath;
+  }
+  const result = spawnSync2(process.execPath, [tsgoBin, ...options.args], {
+    env: nextEnv,
+    stdio: "inherit"
+  });
+  if (result.error !== undefined) {
+    throw result.error;
+  }
+  if (result.signal !== null) {
+    process.kill(process.pid, result.signal);
+  }
+  return result.status ?? 1;
+}
+
 // src/github.ts
 import { spawn as spawn2 } from "node:child_process";
 import { Context as Context3, Effect as Effect7, Layer as Layer3, Predicate as Predicate5, Result as Result9, Schema as Schema8 } from "effect";
@@ -3257,7 +3370,7 @@ class DoctorGitHub2 extends Context3.Service()("effect-config/github/DoctorGitHu
     inspectDefaultBranchProtection: (target) => inspectGitHubViaGh2(target)
   }));
 }
-function isRecord5(value) {
+function isRecord6(value) {
   return Predicate5.isObject(value) && !Array.isArray(value);
 }
 var runGhApi2 = Effect7.fn("runGhApi")(function* (host, endpoint) {
@@ -3291,7 +3404,7 @@ var runGhApi2 = Effect7.fn("runGhApi")(function* (host, endpoint) {
 });
 function parseJsonObject2(text) {
   const parsed = parseJsonc(text);
-  if (Result9.isFailure(parsed) || !isRecord5(parsed.success)) {
+  if (Result9.isFailure(parsed) || !isRecord6(parsed.success)) {
     return;
   }
   return parsed.success;
@@ -3327,10 +3440,10 @@ var inspectGitHubViaGh2 = Effect7.fn("inspectGitHubViaGh")(function* (target) {
     const protObj = parseJsonObject2(protRes.stdout);
     if (protObj !== undefined) {
       hasProtectionOrRuleset = true;
-      if (isRecord5(protObj.required_pull_request_reviews)) {
+      if (isRecord6(protObj.required_pull_request_reviews)) {
         requiresPullRequest = true;
       }
-      if (isRecord5(protObj.required_status_checks)) {
+      if (isRecord6(protObj.required_status_checks)) {
         const contexts = protObj.required_status_checks.contexts;
         if (Array.isArray(contexts)) {
           for (const ctx of contexts) {
@@ -3341,7 +3454,7 @@ var inspectGitHubViaGh2 = Effect7.fn("inspectGitHubViaGh")(function* (target) {
         const checks = protObj.required_status_checks.checks;
         if (Array.isArray(checks)) {
           for (const entry of checks) {
-            if (isRecord5(entry) && Predicate5.isString(entry.context)) {
+            if (isRecord6(entry) && Predicate5.isString(entry.context)) {
               requiredChecks.add(entry.context);
             }
           }
@@ -3353,7 +3466,7 @@ var inspectGitHubViaGh2 = Effect7.fn("inspectGitHubViaGh")(function* (target) {
   if (rulesetsRes.exitCode === 0) {
     const summaries = parseJsonArray2(rulesetsRes.stdout) ?? [];
     for (const summary of summaries) {
-      if (!isRecord5(summary))
+      if (!isRecord6(summary))
         continue;
       if (summary.enforcement !== "active")
         continue;
@@ -3371,16 +3484,16 @@ var inspectGitHubViaGh2 = Effect7.fn("inspectGitHubViaGh")(function* (target) {
       hasProtectionOrRuleset = true;
       const rules = Array.isArray(detail.rules) ? detail.rules : [];
       for (const rule of rules) {
-        if (!isRecord5(rule))
+        if (!isRecord6(rule))
           continue;
         if (rule.type === "pull_request") {
           requiresPullRequest = true;
         }
-        if (rule.type === "required_status_checks" && isRecord5(rule.parameters)) {
+        if (rule.type === "required_status_checks" && isRecord6(rule.parameters)) {
           const rsc = rule.parameters.required_status_checks;
           if (Array.isArray(rsc)) {
             for (const entry of rsc) {
-              if (isRecord5(entry) && Predicate5.isString(entry.context)) {
+              if (isRecord6(entry) && Predicate5.isString(entry.context)) {
                 requiredChecks.add(entry.context);
               }
             }
@@ -3475,12 +3588,14 @@ var USAGE = [
   "  effect-config [options] [dir...]",
   "  effect-config docs [options] [dir...]",
   "  effect-config checks [--base <revision>] [--all] [--list]",
+  "  effect-config tsgo <args...>",
   "",
   "Inspect one or more repositories for TypeScript/Effect 4 config drift or Markdown doc hygiene.",
   "",
   "Subcommands:",
   "  docs                     Audit AGENTS.md budgets, 4-class docs/ taxonomy, links, scripts, orphans, and verify-* feature maps (works on any repo)",
   "  checks                   Run the commands in .effect-checks.json whose paths a change touches",
+  "  tsgo                     Run the bundled @effect/tsgo CLI with effect-config's bundled toolchain on NODE_PATH",
   "",
   "Options:",
   "  --docs                   Also run Markdown doc checks alongside TypeScript/Effect checks",
@@ -3545,6 +3660,15 @@ function checksCommand(argv) {
   }) : usageError(String(parsed.failure));
 }
 var argv = process.argv.slice(2);
-var checks = checksCommand(argv)?.pipe(Effect8.catch((error) => Effect8.as(Console2.error(`Error: ${error.message}`), 2)));
-var runtimeLayer = Layer4.merge(DoctorFileSystem.live, DoctorGitHub2.live);
-process.exitCode = checks === undefined ? await Effect8.runPromise(runCli(parseCliArgs(argv)).pipe(Effect8.provide(runtimeLayer))) : await Effect8.runPromise(checks);
+if (argv[0] === "tsgo") {
+  const currentEnv = process.env;
+  process.exitCode = runBundledEffectTsgo({
+    entryUrl: import.meta.url,
+    args: argv.slice(1),
+    env: currentEnv
+  });
+} else {
+  const checks = checksCommand(argv)?.pipe(Effect8.catch((error) => Effect8.as(Console2.error(`Error: ${error.message}`), 2)));
+  const runtimeLayer = Layer4.merge(DoctorFileSystem.live, DoctorGitHub2.live);
+  process.exitCode = checks === undefined ? await Effect8.runPromise(runCli(parseCliArgs(argv)).pipe(Effect8.provide(runtimeLayer))) : await Effect8.runPromise(checks);
+}

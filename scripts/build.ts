@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import * as fs from "node:fs/promises";
+import { createRequire } from "node:module";
 import * as path from "node:path";
 import { Console, Effect, Schema } from "effect";
 
@@ -127,6 +128,43 @@ const main = Effect.gen(function* () {
     external: [],
     executable: true,
   });
+  yield* buildEntry({
+    entrypoint: "src/effect-tsgo.ts",
+    outdir: ".",
+    external: [],
+    executable: true,
+  });
+  const requireFromHere = createRequire(import.meta.url);
+  const tsgoDir = path.dirname(
+    requireFromHere.resolve("@effect/tsgo/package.json"),
+  );
+  const tsgoOutDir = path.join(DIST, "effect-tsgo");
+  yield* Effect.tryPromise({
+    // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- fs.mkdir accepts no AbortSignal
+    try: () => fs.mkdir(tsgoOutDir, { recursive: true }),
+    catch: (error) =>
+      new BuildError({
+        message: error instanceof Error ? error.message : String(error),
+      }),
+  });
+  for (const [srcRel, destName] of [
+    ["oxlint-presets/recommended.json", "recommended.json"],
+    ["oxlint-schema.json", "oxlint-schema.json"],
+    ["schema.json", "schema.json"],
+  ] as const) {
+    yield* Effect.tryPromise({
+      // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- fs.copyFile accepts no AbortSignal
+      try: () =>
+        fs.copyFile(
+          path.join(tsgoDir, srcRel),
+          path.join(tsgoOutDir, destName),
+        ),
+      catch: (error) =>
+        new BuildError({
+          message: error instanceof Error ? error.message : String(error),
+        }),
+    });
+  }
   yield* Console.log(
     "Built dist/ JS artifacts for Node, Bun, and editor LSPs.",
   );

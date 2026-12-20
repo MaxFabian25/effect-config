@@ -1209,6 +1209,178 @@ ${extra}
     );
   });
 
+  test("flags unhoisted @effect/tsgo extends in isolated workspaces and missing node_modules extends targets", () => {
+    const wsBroken = makeCleanRepoFiles("/ws-broken");
+    wsBroken["/ws-broken/package.json"] = JSON.stringify({
+      name: "ws-broken",
+      workspaces: ["packages/*"],
+      packageManager: "bun@1.5.0",
+      scripts: {
+        prepare: "effect-tsgo patch --typescript --oxlint",
+        check: "effect-tsgo oxlint --type-aware --type-check",
+        format: "bun fmt",
+        "format:check": "bun fmt --check",
+        "verify:faults": "bun scripts/verify-faults.ts",
+      },
+      dependencies: { effect: "4.2.1" },
+      devDependencies: {
+        "@types/bun": "1.5.0",
+        "effect-config": "0.2.0",
+      },
+    });
+    wsBroken["/ws-broken/.oxlintrc.json"] = JSON.stringify({
+      extends: [
+        "./node_modules/@effect/tsgo/oxlint-presets/recommended.json",
+        "./node_modules/effect-config/oxlint/base.json",
+      ],
+    });
+    wsBroken["/ws-broken/node_modules/effect-config/package.json"] =
+      JSON.stringify({ name: "effect-config", version: "0.2.0" });
+    wsBroken["/ws-broken/node_modules/effect-config/oxlint/base.json"] = "{}";
+
+    const wsClean = makeCleanRepoFiles("/ws-clean");
+    wsClean["/ws-clean/package.json"] = wsBroken["/ws-broken/package.json"];
+    wsClean["/ws-clean/.oxlintrc.json"] = JSON.stringify({
+      extends: ["./node_modules/effect-config/oxlint/base.json"],
+    });
+    wsClean["/ws-clean/node_modules/effect-config/package.json"] =
+      JSON.stringify({ name: "effect-config", version: "0.2.0" });
+    wsClean["/ws-clean/node_modules/effect-config/oxlint/base.json"] = "{}";
+
+    const wsHoisted = makeCleanRepoFiles("/ws-hoisted");
+    wsHoisted["/ws-hoisted/package.json"] = wsBroken["/ws-broken/package.json"];
+    wsHoisted["/ws-hoisted/bunfig.toml"] = [
+      "[run]",
+      "bun = true",
+      "",
+      "[install]",
+      'linker = "hoisted"',
+      "minimumReleaseAge = 86400",
+      "",
+      "[fmt]",
+      "printWidth = 80",
+      "",
+    ].join("\n");
+    wsHoisted["/ws-hoisted/.oxlintrc.json"] =
+      wsBroken["/ws-broken/.oxlintrc.json"];
+    wsHoisted["/ws-hoisted/node_modules/effect-config/package.json"] =
+      JSON.stringify({ name: "effect-config", version: "0.2.0" });
+    wsHoisted["/ws-hoisted/node_modules/effect-config/oxlint/base.json"] = "{}";
+    wsHoisted[
+      "/ws-hoisted/node_modules/@effect/tsgo/oxlint-presets/recommended.json"
+    ] = "{}";
+
+    const wsPartialBare = makeCleanRepoFiles("/ws-partial-bare");
+    wsPartialBare["/ws-partial-bare/package.json"] = JSON.stringify({
+      name: "ws-partial-bare",
+      workspaces: ["packages/*"],
+      packageManager: "bun@1.5.0",
+      scripts: {
+        prepare: "effect-tsgo patch --typescript --oxlint",
+        check: "effect-tsgo oxlint --type-aware --type-check",
+        format: "bun fmt",
+        "format:check": "bun fmt --check",
+        "verify:faults": "bun scripts/verify-faults.ts",
+      },
+      dependencies: { effect: "4.2.1" },
+      devDependencies: {
+        "@effect/tsgo": "0.77.1",
+        "@types/bun": "1.5.0",
+        "effect-config": "0.2.0",
+      },
+    });
+    wsPartialBare["/ws-partial-bare/.oxlintrc.json"] = JSON.stringify({
+      extends: ["./node_modules/effect-config/oxlint/base.json"],
+    });
+
+    const wsPartialSubcommand = makeCleanRepoFiles("/ws-partial-subcommand");
+    wsPartialSubcommand["/ws-partial-subcommand/package.json"] = JSON.stringify(
+      {
+        name: "ws-partial-subcommand",
+        workspaces: ["packages/*"],
+        packageManager: "bun@1.5.0",
+        scripts: {
+          prepare: "effect-config tsgo patch --typescript --oxlint",
+          check: "effect-config tsgo oxlint --type-aware --type-check",
+          format: "bun fmt",
+          "format:check": "bun fmt --check",
+          "verify:faults": "bun scripts/verify-faults.ts",
+        },
+        dependencies: { effect: "4.2.1" },
+        devDependencies: {
+          "@effect/tsgo": "0.77.1",
+          "@types/bun": "1.5.0",
+          "effect-config": "0.2.0",
+        },
+      },
+    );
+    wsPartialSubcommand["/ws-partial-subcommand/.oxlintrc.json"] =
+      JSON.stringify({
+        extends: ["./node_modules/effect-config/oxlint/base.json"],
+      });
+
+    const wsPartialCiBare = makeCleanRepoFiles("/ws-partial-ci-bare");
+    wsPartialCiBare["/ws-partial-ci-bare/package.json"] =
+      wsPartialSubcommand["/ws-partial-subcommand/package.json"];
+    wsPartialCiBare["/ws-partial-ci-bare/.oxlintrc.json"] =
+      wsPartialSubcommand["/ws-partial-subcommand/.oxlintrc.json"];
+    wsPartialCiBare["/ws-partial-ci-bare/.github/workflows/ci.yml"] = [
+      "name: CI",
+      "on: [pull_request]",
+      "jobs:",
+      "  verify:",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - run: bunx --bun effect-tsgo oxlint --type-aware --type-check && bun run format:check && bun audit && actionlint && bun run verify:faults",
+      "",
+    ].join("\n");
+
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const broken = yield* inspectRepository("/ws-broken");
+        const brokenCodes = broken.findings.map((f) => f.code);
+        expect(brokenCodes).toContain("oxlint-isolated-tsgo-extends");
+        expect(brokenCodes).toContain("oxlint-extends-missing-target");
+
+        const clean = yield* inspectRepository("/ws-clean");
+        expect(clean.errorCount).toBe(0);
+        expect(clean.warnCount).toBe(0);
+
+        const hoisted = yield* inspectRepository("/ws-hoisted");
+        expect(hoisted.errorCount).toBe(0);
+        expect(hoisted.warnCount).toBe(0);
+
+        const partialBare = yield* inspectRepository("/ws-partial-bare");
+        expect(partialBare.findings.map((f) => f.code)).toContain(
+          "workspace-partial-bundled-toolchain",
+        );
+
+        const partialSubcommand = yield* inspectRepository(
+          "/ws-partial-subcommand",
+        );
+        expect(partialSubcommand.errorCount).toBe(0);
+        expect(partialSubcommand.warnCount).toBe(0);
+
+        const partialCiBare = yield* inspectRepository("/ws-partial-ci-bare");
+        expect(partialCiBare.findings.map((f) => f.code)).toContain(
+          "workspace-partial-bundled-toolchain",
+        );
+      }).pipe(
+        Effect.provideService(
+          DoctorFileSystem,
+          makeMemoryFs({
+            ...wsBroken,
+            ...wsClean,
+            ...wsHoisted,
+            ...wsPartialBare,
+            ...wsPartialSubcommand,
+            ...wsPartialCiBare,
+          }),
+        ),
+      ),
+    );
+  });
+
   test("CLI binary runs end-to-end with --json on a real temp fixture", async () => {
     const tmpDir = await fs.mkdtemp(
       path.join(os.tmpdir(), "effect-doctor-cli-"),
