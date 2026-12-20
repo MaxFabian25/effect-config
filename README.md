@@ -22,6 +22,8 @@ bun add -D "github:MaxFabian25/effect-config#<sha>"
 - `@oxlint/plugins` 1.97.0 (the same version as `oxlint`)
 - `typescript` 7.0.2
 
+In an isolated Bun workspace (`"workspaces"` in `package.json`), treat these five pins as one lockstep bundle: remove all five from `devDependencies` (including `@effect/tsgo`) so `node_modules/.bin/effect-tsgo` resolves to `effect-config`'s wrapper. Keeping direct `@effect/tsgo` shadows `node_modules/.bin/effect-tsgo` with the raw binary, which cannot see transitive `typescript` or `oxlint` unless all five are pinned directly or scripts invoke `effect-config tsgo ...` (`effect-config`'s collision-free wrapper subcommand).
+
 For repositories that also install `vite-plus` (hosted web apps), keep `overrides` for `oxlint` and `@oxlint/plugins` matching `effect-config` when `vite-plus` pins a newer `oxlint` than `@effect/tsgo` supports.
 
 ## TypeScript presets and TS 7 editor setup

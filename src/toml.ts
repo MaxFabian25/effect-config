@@ -14,6 +14,15 @@ const hasPrintWidth = Schema.is(
   Schema.Struct({ printWidth: Schema.Literal(80) }),
 );
 
+const hasInstallLinker = Schema.is(Schema.Struct({ linker: Schema.String }));
+
+export function extractBunfigLinker(input: string): string | undefined {
+  const parsed = Result.try(() => parse(input));
+  if (Result.isFailure(parsed)) return undefined;
+  const install = parsed.success["install"];
+  return hasInstallLinker(install) ? install.linker : undefined;
+}
+
 export function inspectBunfig(input: string): ReadonlyArray<Finding> {
   const findings: Array<Finding> = [];
   const report = (code: string, message: string) => {

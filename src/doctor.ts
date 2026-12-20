@@ -15,7 +15,7 @@ import {
   parseGitHubRepositoryUrl,
 } from "./github.ts";
 import { parseJsonc } from "./jsonc.ts";
-import { inspectBunfig } from "./toml.ts";
+import { extractBunfigLinker, inspectBunfig } from "./toml.ts";
 
 export { DoctorFileSystem, DoctorFsError, formatReport };
 export type { DirEntry, DoctorReport, Finding, RepoSummary, Severity };
@@ -135,7 +135,7 @@ export function hasCombinedTypeCheck(text: string): boolean {
   const unfolded = text.replace(/\\\r?\n/gu, " ");
   for (const segment of unfolded.split(/\r?\n|&&|\|\||;/u)) {
     if (
-      /\beffect-tsgo\s+oxlint\b/u.test(segment) &&
+      /\b(?:effect-tsgo|effect-config\s+tsgo)\s+oxlint\b/u.test(segment) &&
       /(?:^|\s)--type-aware(?:\s|$)/u.test(segment) &&
       /(?:^|\s)--type-check(?:\s|$)/u.test(segment)
     ) {
@@ -143,6 +143,13 @@ export function hasCombinedTypeCheck(text: string): boolean {
     }
   }
   return false;
+}
+
+function hasEffectTsgoCommand(text: string, subcommand: string): boolean {
+  return new RegExp(
+    `\\b(?:effect-tsgo|effect-config\\s+tsgo)\\s+${subcommand}\\b`,
+    "u",
+  ).test(text);
 }
 
 function isCoReleasedEffectPackage(pkgName: string): boolean {
@@ -1223,6 +1230,7 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
     (rootPkg.packageManager !== undefined &&
       rootPkg.packageManager.startsWith("bun@")) ||
     (yield* fsSvc.exists(path.join(repoDir, "bun.lock")));
+  let bunfigLinker: string | undefined;
   if (isBunProject) {
     const bunfigPath = path.join(repoDir, "bunfig.toml");
     if (!(yield* fsSvc.exists(bunfigPath))) {
@@ -1236,6 +1244,7 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
       const bunfigText = yield* fsSvc
         .readText(bunfigPath)
         .pipe(Effect.orElseSucceed(() => ""));
+      bunfigLinker = extractBunfigLinker(bunfigText);
       findings.push(...inspectBunfig(bunfigText));
     }
 
@@ -1463,6 +1472,40 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
     );
   }
 
+  const isIsolatedWorkspace =
+    rootPkg.workspaces.length > 0 && bunfigLinker !== "hoisted";
+  const directTsgo =
+    rootPkg.dependencies["@effect/tsgo"] !== undefined ||
+    rootPkg.devDependencies["@effect/tsgo"] !== undefined;
+
+  if (
+    isIsolatedWorkspace &&
+    allDepsFlat["effect-config"] !== undefined &&
+    directTsgo
+  ) {
+    const missingDirectToolchain = [
+      "typescript",
+      "oxlint",
+      "oxlint-tsgolint",
+      "@oxlint/plugins",
+    ].filter(
+      (pkg) =>
+        rootPkg.dependencies[pkg] === undefined &&
+        rootPkg.devDependencies[pkg] === undefined,
+    );
+    const usesBareEffectTsgo = Object.values(rootPkg.scripts).some((script) =>
+      /\beffect-tsgo\b/u.test(script),
+    );
+    if (missingDirectToolchain.length > 0 && usesBareEffectTsgo) {
+      pushFinding(
+        "workspace-partial-bundled-toolchain",
+        "error",
+        `Workspace declares direct \`@effect/tsgo\` alongside \`effect-config\` without direct ${missingDirectToolchain.join(", ")} while running bare \`effect-tsgo\`. Under Bun's isolated linker, direct \`@effect/tsgo\` shadows \`effect-config\`'s \`effect-tsgo\` bin wrapper in \`node_modules/.bin/\`. Remove direct \`@effect/tsgo\` so \`effect-config\` supplies all five bundled toolchain packages, pin all five directly, or invoke \`effect-config tsgo\` instead of bare \`effect-tsgo\`.`,
+        "package.json",
+      );
+    }
+  }
+
   // 6. .oxlintrc.json checks
   const oxlintPath = path.join(repoDir, ".oxlintrc.json");
   if (yield* fsSvc.exists(oxlintPath)) {
@@ -1538,11 +1581,8 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
             ".oxlintrc.json",
           );
         }
-        const directTsgo =
-          rootPkg.dependencies["@effect/tsgo"] !== undefined ||
-          rootPkg.devDependencies["@effect/tsgo"] !== undefined;
         if (
-          rootPkg.workspaces.length > 0 &&
+          isIsolatedWorkspace &&
           !directTsgo &&
           extendsList.some((entry) =>
             entry.includes("node_modules/@effect/tsgo/"),
@@ -1619,7 +1659,7 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
   } else if (
     hasTsgo &&
     !hasCombinedScript &&
-    !scriptValues.some((script) => script.includes("effect-tsgo tsc"))
+    !scriptValues.some((script) => hasEffectTsgoCommand(script, "tsc"))
   ) {
     pushFinding(
       "scripts-no-effect-tsgo-tsc",
@@ -1640,7 +1680,7 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
     hasTsgo &&
     hasOxlint &&
     !hasCombinedScript &&
-    (lintScript === undefined || !lintScript.includes("effect-tsgo oxlint"))
+    (lintScript === undefined || !hasEffectTsgoCommand(lintScript, "oxlint"))
   ) {
     pushFinding(
       "scripts-no-effect-tsgo-oxlint",
@@ -1668,7 +1708,7 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
         "package.json is missing a `prepare` script running `effect-tsgo patch --typescript --oxlint` for TypeScript 7 editor support.",
         "package.json",
       );
-    } else if (!prepareScript.includes("effect-tsgo patch")) {
+    } else if (!hasEffectTsgoCommand(prepareScript, "patch")) {
       pushFinding(
         "scripts-prepare-no-tsgo-patch",
         "warn",
@@ -1920,7 +1960,7 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
     if (
       hasTsgo &&
       !usesReusableVerify &&
-      !expandedCiText.includes("effect-tsgo tsc") &&
+      !hasEffectTsgoCommand(expandedCiText, "tsc") &&
       !hasCombinedInCi
     ) {
       pushFinding(
@@ -1934,7 +1974,7 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
     if (
       hasOxlint &&
       !usesReusableVerify &&
-      !expandedCiText.includes("effect-tsgo oxlint") &&
+      !hasEffectTsgoCommand(expandedCiText, "oxlint") &&
       !hasCombinedInCi
     ) {
       pushFinding(

@@ -9,6 +9,7 @@ import {
   formatReport,
   inspectRepositories,
 } from "./doctor.ts";
+import { runBundledEffectTsgo } from "./effect-tsgo-env.ts";
 import { DoctorGitHub } from "./github.ts";
 
 interface CliArgs {
@@ -103,12 +104,14 @@ const USAGE = [
   "  effect-config [options] [dir...]",
   "  effect-config docs [options] [dir...]",
   "  effect-config checks [--base <revision>] [--all] [--list]",
+  "  effect-config tsgo <args...>",
   "",
   "Inspect one or more repositories for TypeScript/Effect 4 config drift or Markdown doc hygiene.",
   "",
   "Subcommands:",
   "  docs                     Audit AGENTS.md budgets, 4-class docs/ taxonomy, links, scripts, orphans, and verify-* feature maps (works on any repo)",
   "  checks                   Run the commands in .effect-checks.json whose paths a change touches",
+  "  tsgo                     Run the bundled @effect/tsgo CLI with effect-config's bundled toolchain on NODE_PATH",
   "",
   "Options:",
   "  --docs                   Also run Markdown doc checks alongside TypeScript/Effect checks",
@@ -184,15 +187,24 @@ function checksCommand(
 }
 
 const argv = process.argv.slice(2);
-const checks = checksCommand(argv)?.pipe(
-  Effect.catch((error) =>
-    Effect.as(Console.error(`Error: ${error.message}`), 2),
-  ),
-);
-const runtimeLayer = Layer.merge(DoctorFileSystem.live, DoctorGitHub.live);
-process.exitCode =
-  checks === undefined
-    ? await Effect.runPromise(
-        runCli(parseCliArgs(argv)).pipe(Effect.provide(runtimeLayer)),
-      )
-    : await Effect.runPromise(checks);
+if (argv[0] === "tsgo") {
+  const currentEnv = process.env;
+  process.exitCode = runBundledEffectTsgo({
+    entryUrl: import.meta.url,
+    args: argv.slice(1),
+    env: currentEnv,
+  });
+} else {
+  const checks = checksCommand(argv)?.pipe(
+    Effect.catch((error) =>
+      Effect.as(Console.error(`Error: ${error.message}`), 2),
+    ),
+  );
+  const runtimeLayer = Layer.merge(DoctorFileSystem.live, DoctorGitHub.live);
+  process.exitCode =
+    checks === undefined
+      ? await Effect.runPromise(
+          runCli(parseCliArgs(argv)).pipe(Effect.provide(runtimeLayer)),
+        )
+      : await Effect.runPromise(checks);
+}

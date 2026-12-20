@@ -198,13 +198,38 @@ describe("effect-tsgo bundled launcher", () => {
           timeout: 30_000,
         });
 
-      // 1. Clean combined oxlint --type-aware --type-check passes under Bun and Node.
+      // 1. Clean combined oxlint --type-aware --type-check passes under Bun, Node, and collision-free `effect-config tsgo`.
       const cleanBun = runLauncher(process.execPath, [
         "oxlint",
         "--type-aware",
         "--type-check",
       ]);
       expect(cleanBun.status, cleanBun.stdout + cleanBun.stderr).toBe(0);
+
+      const binLauncher = path.join(
+        tmp,
+        "node_modules",
+        "effect-config",
+        "dist",
+        "bin.js",
+      );
+      const cleanSubcommand = spawnSync(
+        process.execPath,
+        [binLauncher, "tsgo", "oxlint", "--type-aware", "--type-check"],
+        {
+          cwd: tmp,
+          env: {
+            ...process.env,
+            NODE_PATH: undefined,
+          },
+          encoding: "utf8",
+          timeout: 30_000,
+        },
+      );
+      expect(
+        cleanSubcommand.status,
+        cleanSubcommand.stdout + cleanSubcommand.stderr,
+      ).toBe(0);
 
       const cleanTsc = runLauncher(process.execPath, ["tsc", "--noEmit"]);
       expect(cleanTsc.status, cleanTsc.stdout + cleanTsc.stderr).toBe(0);

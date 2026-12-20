@@ -1,16 +1,12 @@
 #!/usr/bin/env node
 // @bun
 
-// src/effect-tsgo.ts
-import { spawnSync } from "child_process";
-import * as fs2 from "fs";
-import { createRequire } from "module";
-import * as path2 from "path";
-import { fileURLToPath } from "url";
-
 // src/effect-tsgo-env.ts
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
+import { createRequire } from "node:module";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -55,29 +51,36 @@ function extractEffectTsgoBin(pkgJson) {
   }
   throw new Error("@effect/tsgo/package.json does not declare an effect-tsgo bin entry.");
 }
+function runBundledEffectTsgo(options) {
+  const here = path.dirname(fileURLToPath(options.entryUrl));
+  const pkgRoot = path.resolve(here, "..");
+  const bundledDirs = resolveBundledNodeModules(pkgRoot);
+  const requireFromHere = createRequire(options.entryUrl);
+  const tsgoPkgJsonPath = requireFromHere.resolve("@effect/tsgo/package.json");
+  const tsgoPkgJson = JSON.parse(fs.readFileSync(tsgoPkgJsonPath, "utf8"));
+  const tsgoBin = path.resolve(path.dirname(tsgoPkgJsonPath), extractEffectTsgoBin(tsgoPkgJson));
+  const nextEnv = { ...options.env };
+  const nextNodePath = appendNodePath(options.env["NODE_PATH"], bundledDirs);
+  if (nextNodePath !== undefined) {
+    nextEnv["NODE_PATH"] = nextNodePath;
+  }
+  const result = spawnSync(process.execPath, [tsgoBin, ...options.args], {
+    env: nextEnv,
+    stdio: "inherit"
+  });
+  if (result.error !== undefined) {
+    throw result.error;
+  }
+  if (result.signal !== null) {
+    process.kill(process.pid, result.signal);
+  }
+  return result.status ?? 1;
+}
 
 // src/effect-tsgo.ts
-var here = path2.dirname(fileURLToPath(import.meta.url));
-var pkgRoot = path2.resolve(here, "..");
-var bundledDirs = resolveBundledNodeModules(pkgRoot);
-var requireFromHere = createRequire(import.meta.url);
-var tsgoPkgJsonPath = requireFromHere.resolve("@effect/tsgo/package.json");
-var tsgoPkgJson = JSON.parse(fs2.readFileSync(tsgoPkgJsonPath, "utf8"));
-var tsgoBin = path2.resolve(path2.dirname(tsgoPkgJsonPath), extractEffectTsgoBin(tsgoPkgJson));
 var currentEnv = process.env;
-var nextEnv = { ...currentEnv };
-var nextNodePath = appendNodePath(currentEnv["NODE_PATH"], bundledDirs);
-if (nextNodePath !== undefined) {
-  nextEnv["NODE_PATH"] = nextNodePath;
-}
-var result = spawnSync(process.execPath, [tsgoBin, ...process.argv.slice(2)], {
-  env: nextEnv,
-  stdio: "inherit"
+process.exitCode = runBundledEffectTsgo({
+  entryUrl: import.meta.url,
+  args: process.argv.slice(2),
+  env: currentEnv
 });
-if (result.error !== undefined) {
-  throw result.error;
-}
-if (result.signal !== null) {
-  process.kill(process.pid, result.signal);
-}
-process.exitCode = result.status ?? 1;
