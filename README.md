@@ -237,9 +237,18 @@ with:
   pull-request-test-command: bun run verify:affected --base "$BASE_SHA"
 ```
 
-The workflow doesn't care how that command chooses. A task cache plugs in the same way, for example `vp run test`.
+For a slow suite that uses Vite+ tasks, set `cache-vite-tests: true` in `effect-verify.yml`'s caller. For example:
 
-On `main` and on a run by hand, `test-command` always runs. It finds what a wrong choice missed, so it must trust no earlier result. The workflow sets `VP_REMOTE_CACHE=off` for it, but only `vp run --no-cache test` turns off every cache of Vite+. Write the command that way.
+```yaml
+with:
+  test-command: bun run test
+  pull-request-test-command: bun run test:affected
+  cache-vite-tests: true
+```
+
+On Linux, the first push runs the tasks and a successful job saves `node_modules/.vite/task-cache` under the working directory. Later pushes to the same pull request can reuse those results on the same processor architecture. Set `working-directory` to the Vite+ workspace root. The cache step stays off by default and skips runs without a pull request base or command.
+
+On `main` and on a run by hand, the workflow skips the cache and runs `test-command` with `VP_REMOTE_CACHE=off`. Use a full command such as `bun --bun vp test run`. If it runs a Vite+ task instead, use `vp run --no-cache test` to turn off local results too.
 
 ### Run Rust, Swift, Python or browser checks only when their files change
 
@@ -270,6 +279,13 @@ List them in `.effect-checks.json`. `effect-verify.yml` runs them before the tes
 
 - **Outside GitHub Actions**, let the installer or the host read `tested` instead of `main`.
 - **In GitHub Actions**, put the release or deployment in the same workflow, with `needs: main` and `if: needs.main.outputs.tested == 'true'`. A workflow on `push` to `tested` never starts, because GitHub starts none for a push that a workflow makes.
+
+For a separate release workflow triggered by a tag or by hand, check out the
+release and use [require-tested](.github/actions/require-tested/action.yml)
+immediately before publishing. Pin it to the same commit as the shared workflows.
+It reads the live tag or branch and `tested`. Both must point to the commit that
+started the run, and the checkout must still be at that commit. If the full run
+is still in progress, wait for it to pass and rerun the release.
 
 ### Unreliable tests
 

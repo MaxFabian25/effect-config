@@ -43,6 +43,9 @@ jobs:
           bun run verify:faults
           node dist/bin.js --strict .
 
+      - name: Require a tested release
+        uses: ./.github/actions/require-tested
+
       - name: Publish to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
