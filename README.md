@@ -246,13 +246,31 @@ If you offer manual diagnostics, reserve a distinct `run-name` for them and skip
 
 ### Choose the tests of a pull request
 
-Without more settings, a pull request runs the full `test-command`. That is right for a small repository. A larger one names its own command, which compares with `$BASE_SHA`, the commit of `main` that the pull request was merged with:
+By default a pull request runs the full `test-command`. To select tests yourself, compare with `$BASE_SHA`, the commit that GitHub merged the pull request into:
 
 ```yaml
 with:
   test-command: bun run test
   pull-request-test-command: bun run verify:affected --base "$BASE_SHA"
 ```
+
+For a few independent groups of tests you can list their inputs directly in the caller of `run-tests.yml`:
+
+```yaml
+with:
+  python-version: "3.14"
+  test-command: uv run --with pytest pytest -q
+  pull-request-test-command: uv run --with pytest pytest -q tests/test_cli.py
+  pull-request-test-groups: |
+    [
+      {"paths": ["README.md", "tests/test_cli.py"]},
+      {"paths": ["export.py", "tests/test_export.py"], "run": "uv run --with pytest pytest -q tests/test_export.py"}
+    ]
+```
+
+List exact paths from the repository root in the JSON array. Include each test file and every file it reads. An edit to the README runs the CLI check alone. An edit to `export.py` also runs the export tests. Each matching group runs once, in the order listed, after `pull-request-test-command`.
+
+Leave shared inputs out of the list. An unlisted file, an addition, a removal, a rename, a file mode change, or an uncertain comparison runs the full `test-command`. Include the quick checks in that command too.
 
 For a slow suite that uses Vite+ tasks, set `cache-vite-tests: true` in `effect-verify.yml`'s caller. For example:
 

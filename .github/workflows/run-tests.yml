@@ -15,6 +15,10 @@ on:
         description: "The tests that a pull request can affect, compared with $BASE_SHA. Empty runs test-command"
         type: string
         default: ""
+      pull-request-test-groups:
+        description: "JSON groups of exact paths and optional commands to add to pull-request-test-command. Unknown changes run test-command"
+        type: string
+        default: ""
       setup-command:
         description: "Installs what the tests need"
         type: string
@@ -137,11 +141,54 @@ jobs:
             echo "::warning::The checkout is not a pull request's merge, so the full suite runs."
           fi
 
+      - name: Select test groups for known changes
+        id: groups
+        if: ${{ steps.base.outputs.sha != '' && inputs.pull-request-test-groups != '' }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          TEST_GROUPS: ${{ inputs.pull-request-test-groups }}
+          QUICK: ${{ inputs.pull-request-test-command }}
+        with:
+          result-encoding: string
+          script: |
+            const text = value => typeof value === "string" && value.trim().length > 0;
+            const valid = group => Array.isArray(group?.paths) && group.paths.length > 0 &&
+              group.paths.every(text) && (group.run === undefined || text(group.run)) &&
+              Object.keys(group).every(key => key === "paths" || key === "run");
+            let groups;
+            try {
+              groups = JSON.parse(process.env.TEST_GROUPS);
+            } catch {
+              return "";
+            }
+            if (!Array.isArray(groups) || !groups.every(valid) || !text(process.env.QUICK)) return "";
+
+            const git = async (...args) => {
+              const { exitCode, stdout } = await exec.getExecOutput("git", ["--no-replace-objects", ...args], { silent: true, ignoreReturnCode: true });
+              return exitCode === 0 ? stdout : "";
+            };
+            const { base, head } = context.payload.pull_request ?? {};
+            const merge = await git("show", "-s", "--format=%H %P", "HEAD");
+            if (merge.trim() !== `${context.sha} ${base?.sha} ${head?.sha}`) return "";
+
+            const diff = await git("diff", "--raw", "--no-renames", "--no-ext-diff", "--ignore-submodules=none", "-z", base.sha, context.sha, "--");
+            const fields = diff.split("\0");
+            if (fields.pop() !== "" || !fields.length || fields.length % 2) return "";
+            const changed = new Set();
+            for (let i = 0; i < fields.length; i += 2) {
+              const path = fields[i + 1];
+              if (!/^:(100644|100755) \1 [0-9a-f]+ [0-9a-f]+ M$/.test(fields[i]) ||
+                  path.includes("\uFFFD") || !groups.some(group => group.paths.includes(path))) return "";
+              changed.add(path);
+            }
+            const selected = groups.filter(group => group.run && group.paths.some(path => changed.has(path)));
+            return [process.env.QUICK, ...selected.map(group => group.run)].join("\n");
+
       - name: Run test suite
         timeout-minutes: ${{ inputs.test-timeout-minutes }}
         env:
-          TEST_CMD: ${{ steps.base.outputs.sha != '' && inputs.pull-request-test-command || inputs.test-command }}
-          BASE_SHA: ${{ steps.base.outputs.sha }}
+          TEST_CMD: ${{ steps.base.outputs.sha != '' && (!inputs.pull-request-test-groups && inputs.pull-request-test-command || steps.groups.outputs.result) || inputs.test-command }}
+          BASE_SHA: ${{ (!inputs.pull-request-test-groups || steps.groups.outputs.result) && steps.base.outputs.sha || '' }}
         # The same as in effect-verify.yml.
         run: |
           # A pull request without a base, main and a run by hand run the full
