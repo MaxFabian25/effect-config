@@ -231,13 +231,16 @@ verify:
 
 When neither workflow fits, write your own jobs and keep `main` as it is, with every job of the full run in `needs`. Keep the full run in one workflow, because each workflow that calls `main-status.yml` moves `tested` by itself. A job that is skipped on `main` counts as not passed.
 
-If you skip a job because it has no runner, keep it in `needs`. Pass its exact job ID as `unavailable-job` only when the runner is missing. For example, if `ios-build` uses `if: vars.MACOS_RUNNER != ''`, add this input beside `results`:
+If a job can lack a runner, keep it in `needs` and pass its exact ID on every run. Use the same condition for `runner-available` as for the job. For example, if `ios-build` uses `if: vars.MACOS_RUNNER != ''`, add these inputs beside `results`:
 
 ```yaml
-unavailable-job: ${{ vars.MACOS_RUNNER == '' && 'ios-build' || '' }}
+unavailable-job: ios-build
+runner-available: ${{ vars.MACOS_RUNNER != '' }}
 ```
 
-If GitHub skips that job and every other job passes, the summary names the skipped job and reports incomplete coverage. At least one job must have passed. The workflow leaves `tested` and any open issue unchanged. A failure, cancellation, or unexpected skip still opens or updates the issue.
+When the runner is missing, GitHub can skip that job and report incomplete coverage in the summary. Every other job must pass, with at least one passing job. The summary names the skipped job. The workflow leaves `tested` and the issue unchanged.
+
+If runs overlap, the latest failure or full pass decides whether the issue stays open. For example, a failed Linux test still opens an issue if a newer run passes Linux and skips the Mac. A cancellation or an unexpected skip counts as a failure.
 
 If you offer manual diagnostics, reserve a distinct `run-name` for them and skip the `main` job on those runs. On full runs, pass that name as `diagnostic-title` to `main-status.yml`. A newer `workflow_dispatch` run with that exact title then leaves the full run in charge of the issue. Pushes still count even with the same title. By default, all manual runs count.
 

@@ -20,6 +20,7 @@ interface Run {
   branch: string;
   displayTitle: string;
   verdict: Verdict;
+  readonly reports: Array<boolean>;
   /** A waiting or dropped run has no jobs. A dropped one never gets any. */
   state: "waiting" | "testing" | "reporting" | "done" | "dropped";
 }
@@ -45,10 +46,21 @@ interface Issue {
 
 const REPO = { owner: "owner", repo: "app" };
 const BOT = "github-actions[bot]";
+const reporting = readWorkflow("main-status.yml").jobs["issue"];
+const coverage = readStep(
+  "main-status.yml",
+  "issue",
+  "Report missing coverage",
+);
+const incident = readStep(
+  "main-status.yml",
+  "issue",
+  "Open, update or close the issue",
+);
 const script = (job: string, step: string) =>
   String(readStep("main-status.yml", job, step).with?.["script"]);
 const SCRIPTS = {
-  issue: script("issue", "Open, update or close the issue"),
+  issue: String(incident.with?.["script"]),
   tested: script("tested", "Move `tested` to the commit that passed"),
 };
 
@@ -92,6 +104,7 @@ class GitHub {
   branch = "main";
   diagnosticTitle = "";
   unavailableJob = "";
+  runnerAvailable = false;
   ref = "refs/heads/main";
   readonly #random: () => number;
   readonly #faults: boolean;
@@ -114,6 +127,7 @@ class GitHub {
       branch: this.branch,
       displayTitle: "CI",
       verdict: "success",
+      reports: [],
       state,
     };
     this.runs.push(run);
@@ -152,7 +166,10 @@ class GitHub {
       paginate: async (
         list: (options: unknown) => Promise<{ data: unknown }>,
         options: unknown,
-      ) => (await list(options)).data,
+      ) => {
+        const { data } = await list(options);
+        return Predicate.hasProperty(data, "jobs") ? data.jobs : data;
+      },
       rest: {
         actions: {
           getWorkflowRun: () =>
@@ -183,11 +200,37 @@ class GitHub {
                   conclusion: CONCLUSION[item.state](item.verdict),
                 })),
             })),
-          listJobsForWorkflowRun: ({ run_id }: { run_id: number }) =>
+          listJobsForWorkflowRun: ({
+            run_id,
+            filter,
+          }: {
+            run_id: number;
+            filter?: string;
+          }) =>
             call(() => {
-              const state = this.runs[run_id - 1]?.state;
-              const jobless = state === "waiting" || state === "dropped";
-              return { total_count: jobless ? 0 : 2 };
+              const other = this.runs[run_id - 1];
+              if (
+                !other ||
+                other.state === "waiting" ||
+                other.state === "dropped"
+              ) {
+                return { total_count: 0, jobs: [] };
+              }
+              const reports =
+                filter === "all" ? other.reports : other.reports.slice(-1);
+              const jobs = [
+                { name: "Linux" },
+                ...reports.map((reported) => ({
+                  name: `status / ${reporting?.name}`,
+                  steps: [
+                    {
+                      name: incident.name,
+                      conclusion: reported ? "success" : "skipped",
+                    },
+                  ],
+                })),
+              ];
+              return { total_count: jobs.length, jobs };
             }),
         },
         issues: {
@@ -264,6 +307,7 @@ class GitHub {
       serverUrl: "https://example.com",
       workflow: "CI",
     };
+    const outputs: Record<string, string> = {};
     const core = {
       info: (line: string) => this.log.push(line),
       summary: {
@@ -274,6 +318,7 @@ class GitHub {
         }),
       },
       setOutput: (name: string, value: string) => {
+        outputs[name] = value;
         this.outputs.set(name, value);
       },
     };
@@ -283,14 +328,32 @@ class GitHub {
       DIAGNOSTIC_TITLE: this.diagnosticTitle,
       UNAVAILABLE_JOB: this.unavailableJob,
     };
-    const source = `export default async (github, context, core, process, setTimeout) => {${SCRIPTS[job]}\n}`;
-    const loaded: unknown = await import(
-      `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`
-    );
-    if (!isScript(loaded)) throw new Error("the script did not load");
-    await loaded.default(github, context, core, { env }, (done) => {
-      this.waiting.push(done);
-    });
+    const execute = async (code: string) => {
+      const source = `export default async (github, context, core, process, setTimeout) => {${code}\n}`;
+      const loaded: unknown = await import(
+        `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`
+      );
+      if (!isScript(loaded)) throw new Error("the script did not load");
+      await loaded.default(github, context, core, { env }, (done) => {
+        this.waiting.push(done);
+      });
+    };
+    if (job === "issue" && this.unavailableJob) {
+      const inputs = {
+        "unavailable-job": this.unavailableJob,
+        "runner-available": this.runnerAvailable,
+      };
+      if (evaluate(coverage.if ?? "true", { inputs }) === "true") {
+        await execute(String(coverage.with?.["script"]));
+      }
+      const steps = { [coverage.id ?? ""]: { outputs } };
+      if (evaluate(incident.if ?? "true", { steps }) !== "true") {
+        run.reports.push(false);
+        return;
+      }
+    }
+    await execute(SCRIPTS[job]);
+    if (job === "issue") run.reports.push(true);
   }
 
   /** Answers every call in the order it came. */
@@ -577,6 +640,87 @@ describe("a job with no runner", () => {
   const skipped = { result: "skipped" };
   const partial = { linux: success, "ios-build": skipped };
 
+  test.each(["first", "last"])(
+    "keeps the previous verdict when a newer partial run reports %s",
+    async (order) => {
+      const github = new GitHub();
+      github.unavailableJob = "ios-build";
+      for (const result of ["failure", "success"] as const) {
+        const decisive = github.addRun();
+        const newer = github.addRun("workflow_dispatch");
+        const report = () =>
+          github.settle(github.execute("issue", newer, partial));
+        if (order === "first") await report();
+        github.runnerAvailable = result === "success";
+        await github.settle(
+          github.execute("issue", decisive, {
+            linux: { result },
+            "ios-build": result === "success" ? success : skipped,
+          }),
+        );
+        github.runnerAvailable = false;
+        if (order === "last") await report();
+        if (result === "failure") {
+          expect(github.open()[0]?.body).toContain("commit1:");
+        } else {
+          expect(github.open()).toHaveLength(0);
+        }
+      }
+      expect(github.summaries).toHaveLength(2);
+    },
+  );
+
+  test.each(["failure", "success"] as const)(
+    "a late report respects a newer %s across a partial run",
+    async (result) => {
+      const github = new GitHub();
+      github.unavailableJob = "ios-build";
+      const oldest = github.addRun();
+      const decisive = github.addRun();
+      const newest = github.addRun("workflow_dispatch");
+      await github.settle(github.execute("issue", newest, partial));
+      await github.settle(
+        github.execute("issue", decisive, {
+          linux: { result },
+          "ios-build": result === "success" ? success : skipped,
+        }),
+      );
+      oldest.verdict = result === "success" ? "failure" : "success";
+      await github.settle(github.execute("issue", oldest));
+      if (result === "failure") {
+        expect(github.open()[0]?.body).toContain("commit2:");
+      } else {
+        expect(github.open()).toHaveLength(0);
+      }
+    },
+  );
+
+  test("a configured runner makes the same skipped job a failure", async () => {
+    const github = new GitHub();
+    github.unavailableJob = "ios-build";
+    github.runnerAvailable = true;
+    await github.settle(github.execute("issue", github.addRun(), partial));
+    expect(github.open()[0]?.body).toContain("- ios-build: skipped");
+    expect(github.summaries).toEqual([]);
+  });
+
+  test("a partial rerun preserves the last full result of that run", async () => {
+    const github = new GitHub();
+    github.unavailableJob = "ios-build";
+    const older = github.addRun();
+    const newer = github.addRun();
+    older.verdict = "failure";
+    github.runnerAvailable = true;
+    await github.settle(
+      github.execute("issue", newer, { linux: success, "ios-build": success }),
+    );
+    github.runnerAvailable = false;
+    await github.settle(github.execute("issue", newer, partial));
+    await github.settle(github.execute("issue", older));
+    expect(github.issues).toEqual([]);
+    expect(github.summaries).toHaveLength(1);
+  });
+
   test.each(["push", "workflow_dispatch"])(
     "shows missing coverage even after a newer %s starts",
     async (event) => {
@@ -830,9 +974,7 @@ describe("the permissions of main-status.yml", () => {
     ["unavailable-job", "UNAVAILABLE_JOB"],
   ])("only the issue job receives the optional %s", (input, variable) => {
     expect(on.workflow_call?.inputs?.[input]?.default).toBe("");
-    expect(jobs["issue"]?.steps?.[0]?.env?.[variable]).toBe(
-      `\${{ inputs.${input} }}`,
-    );
+    expect(incident.env?.[variable]).toBe(`\${{ inputs.${input} }}`);
     expect(jobs["tested"]?.steps?.[0]?.env?.[variable]).toBeUndefined();
   });
 
@@ -843,12 +985,25 @@ describe("the permissions of main-status.yml", () => {
     });
   });
 
+  test("the coverage step receives the same job results as the issue step", () => {
+    expect(on.workflow_call?.inputs?.["runner-available"]?.default).toBe(false);
+    for (const [name, input] of Object.entries({
+      RESULTS: "results",
+      BRANCH: "branch",
+      UNAVAILABLE_JOB: "unavailable-job",
+    })) {
+      expect(coverage.env?.[name]).toBe(`\${{ inputs.${input} }}`);
+      expect(incident.env?.[name]).toBe(coverage.env?.[name]);
+    }
+  });
+
   test("no job runs code from the repository, and none runs for a pull request", () => {
     for (const job of Object.values(jobs)) {
       // Without it, a failed job would skip the report about itself.
       expect(job.if?.startsWith("always() && ")).toBe(true);
       const uses = job.steps?.map((step) => step.uses?.split("@")[0]);
-      expect(uses).toEqual(["actions/github-script"]);
+      expect(uses?.length).toBeGreaterThan(0);
+      expect(new Set(uses)).toEqual(new Set(["actions/github-script"]));
       expect(job.steps?.some((step) => step.run !== undefined)).toBe(false);
       const runs = (event_name: string, ref: string) =>
         evaluate(job.if ?? "", {
