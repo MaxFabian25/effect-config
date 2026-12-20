@@ -25,7 +25,8 @@
   "bin": {
     "effect-config": "./dist/bin.js",
     "effect-doctor": "./dist/bin.js",
-    "effect-test": "./dist/run-tests.js"
+    "effect-test": "./dist/run-tests.js",
+    "effect-tsgo": "./dist/effect-tsgo.js"
   },
   "exports": {
     ".": {
@@ -61,8 +62,11 @@
     "./tsconfig/base.json": "./tsconfig/base.json",
     "./tsconfig/ui.json": "./tsconfig/ui.json",
     "./tsconfig/lib.json": "./tsconfig/lib.json",
+    "./tsconfig/schema.json": "./dist/effect-tsgo/schema.json",
     "./oxlint/base.json": "./oxlint/base.json",
     "./oxlint/react.json": "./oxlint/react.json",
+    "./oxlint/recommended.json": "./dist/effect-tsgo/recommended.json",
+    "./oxlint/schema.json": "./dist/effect-tsgo/oxlint-schema.json",
     "./oxlint/anti-slop": "./dist/anti-slop/index.js",
     "./oxlint/anti-slop/index.ts": "./oxlint/anti-slop/index.ts",
     "./vscode/settings.json": "./vscode/settings.json"

@@ -2884,6 +2884,17 @@ var inspectRepository = Effect6.fn("inspectRepository")(function* (rawDir, optio
         if (!extendsList.some((entry) => entry.includes("effect-config/oxlint/"))) {
           pushFinding("oxlint-extends-effect-config", "warn", 'effect-config is installed, but .oxlintrc.json does not extend `"./node_modules/effect-config/oxlint/base.json"`.', ".oxlintrc.json");
         }
+        const directTsgo = rootPkg.dependencies["@effect/tsgo"] !== undefined || rootPkg.devDependencies["@effect/tsgo"] !== undefined;
+        if (rootPkg.workspaces.length > 0 && !directTsgo && extendsList.some((entry) => entry.includes("node_modules/@effect/tsgo/"))) {
+          pushFinding("oxlint-isolated-tsgo-extends", "error", 'Workspace bundles @effect/tsgo through effect-config under Bun\'s isolated linker, so `"./node_modules/@effect/tsgo/..."` is not hoisted. Remove that entry; `"./node_modules/effect-config/oxlint/base.json"` already extends `@effect/tsgo`\'s recommended preset.', ".oxlintrc.json");
+        }
+        if (yield* fsSvc.exists(path6.join(repoDir, "node_modules", "effect-config", "package.json"))) {
+          for (const entry of extendsList) {
+            if ((entry.startsWith("./node_modules/") || entry.startsWith("node_modules/")) && !(yield* fsSvc.exists(path6.join(repoDir, entry)))) {
+              pushFinding("oxlint-extends-missing-target", "error", `Oxlint extends entry "${entry}" does not exist on disk under node_modules. Extend "./node_modules/effect-config/oxlint/base.json" instead (it bundles @effect/tsgo's recommended preset).`, ".oxlintrc.json");
+            }
+          }
+        }
       }
     }
   } else if (hasTsgo || hasOxlint) {
