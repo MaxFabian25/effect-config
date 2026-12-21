@@ -263,7 +263,7 @@ describe("effect-doctor docs", () => {
   );
 
   it.effect(
-    "does not ignore build/tasks subdirs inside docs/ or nested tasks/AGENTS.md, but always skips node_modules and .venv",
+    "does not ignore build/tasks subdirs inside docs/ or nested tasks/AGENTS.md, but always skips node_modules, .venv and nested checkouts",
     () =>
       Effect.gen(function* () {
         const root = "/virtual/depth-ignore";
@@ -301,10 +301,21 @@ describe("effect-doctor docs", () => {
         expect(findings.some((f) => f.file?.includes(".venv") === true)).toBe(
           false,
         );
+        expect(
+          findings.some((f) => f.file?.includes(".worktrees") === true),
+        ).toBe(false);
+        expect(findings.some((f) => f.file?.includes("shared") === true)).toBe(
+          false,
+        );
       }).pipe(
         Effect.provideService(
           DoctorFileSystem,
           makeMemoryFs({
+            "/virtual/depth-ignore/.git": "gitdir: /elsewhere\n",
+            "/virtual/depth-ignore/.agents/skills/shared/.git":
+              "gitdir: /virtual/depth-ignore/.git/modules/shared\n",
+            "/virtual/depth-ignore/.agents/skills/shared/SKILL.md":
+              "See [broken](missing.md).\n",
             "/virtual/depth-ignore/AGENTS.md":
               "See [ref](docs/reference/build/spec.md).\n",
             "/virtual/depth-ignore/docs/build/howto.md": "# Build\n",
@@ -317,6 +328,11 @@ describe("effect-doctor docs", () => {
               "See [broken](missing.md).\n",
             "/virtual/depth-ignore/.agents/skills/py/.venv/lib/README.md":
               "See [broken](missing.md).\n",
+            "/virtual/depth-ignore/.worktrees/issue-1/.git":
+              "gitdir: /virtual/depth-ignore/.git/worktrees/issue-1\n",
+            "/virtual/depth-ignore/.worktrees/issue-1/AGENTS.md": "x".repeat(
+              150,
+            ),
           }),
         ),
       ),

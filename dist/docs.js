@@ -229,6 +229,9 @@ var walkRepo = Effect2.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
     const entriesResult = yield* Effect2.result(fsSvc.readDirEntries(absDir));
     if (Result.isFailure(entriesResult))
       continue;
+    if (relDir.length > 0 && entriesResult.success.some((entry) => entry.name === ".git")) {
+      continue;
+    }
     const insideDocsOrAgents = relDir === "docs" || relDir.startsWith("docs/") || relDir === ".agents" || relDir.startsWith(".agents/");
     for (const entry of entriesResult.success) {
       if (entry.isSymbolicLink)
@@ -429,7 +432,7 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
   }
   for (const dirRel of [...dirs].sort()) {
     if (/^\.agents\/skills\/[^/]+$/u.test(dirRel)) {
-      if (!fileSet.has(`${dirRel}/SKILL.md`)) {
+      if (!(yield* fsSvc.exists(path2.join(repoDir, dirRel, "SKILL.md")))) {
         pushFinding("docs-skill-missing-entrypoint", "warn", `${dirRel} is missing SKILL.md. Remove retired skill folders or restore ${dirRel}/SKILL.md.`, dirRel);
       }
     } else if (/^\.codex\/skills\/[^/]+$/u.test(dirRel)) {

@@ -292,4 +292,41 @@ describe("effect-config boundaries audit", () => {
         ),
       ),
   );
+
+  it.effect(
+    "leaves out nested checkouts but still scans a checkout whose own root holds .git",
+    () =>
+      Effect.gen(function* () {
+        const report = yield* inspectBoundaryRepositories(["/main"], {
+          strict: false,
+        });
+        const repo = report.repos[0];
+        expect(repo?.filesScanned).toBe(1);
+        expect(repo?.sites.map((s) => `${s.category}@${s.location}`)).toEqual([
+          "raw-json-parse@src/app.ts:1",
+        ]);
+      }).pipe(
+        Effect.provideService(
+          DoctorFileSystem,
+          makeMemoryFs({
+            "/main/.git": "gitdir: /elsewhere/.git/worktrees/main\n",
+            "/main/package.json": JSON.stringify({ name: "main-repo" }),
+            "/main/.oxlintrc.json": JSON.stringify({
+              extends: [
+                "./node_modules/effect-config/oxlint/strict-boundaries.json",
+              ],
+            }),
+            "/main/src/app.ts":
+              "export const p = (s: string) => JSON.parse(s);\n",
+            "/main/.worktrees/issue-1/.git":
+              "gitdir: /main/.git/worktrees/issue-1\n",
+            "/main/.worktrees/issue-1/src/app.ts":
+              "export const p = (s: string) => JSON.parse(s);\n",
+            "/main/tasks/review/.git/HEAD": "ref: refs/heads/main\n",
+            "/main/tasks/review/src/app.ts":
+              "export const p = (s: string) => JSON.parse(s);\n",
+          }),
+        ),
+      ),
+  );
 });

@@ -872,6 +872,8 @@ const findDockerfiles = Effect.fn("findDockerfiles")(function* (
       const entries = yield* fsSvc
         .listDir(currentDir)
         .pipe(Effect.orElseSucceed(() => emptyEntries));
+      // A nested `.git` marks another checkout, such as a worktree or a submodule.
+      if (depth > 0 && entries.includes(".git")) return;
       for (const entry of entries) {
         if (
           entry === "node_modules" ||
@@ -1236,7 +1238,8 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
   const hasEffectConfig = allDepsFlat["effect-config"] !== undefined;
   const hasTsgo = tsgoVersion !== undefined || hasEffectConfig;
   const hasOxlint = oxlintVersion !== undefined || hasEffectConfig;
-  const scanRoot = parentHasGit ? parentDir : repoDir;
+  const hasOwnGit = yield* fsSvc.exists(path.join(repoDir, ".git"));
+  const scanRoot = parentHasGit && !hasOwnGit ? parentDir : repoDir;
   const repoDockerfiles = yield* findDockerfiles(scanRoot);
 
   const isBunProject =
@@ -2062,10 +2065,7 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
         "package.json",
       );
     }
-  } else if (
-    (yield* fsSvc.exists(path.join(repoDir, ".git"))) ||
-    parentHasGit
-  ) {
+  } else if (hasOwnGit || parentHasGit) {
     pushFinding(
       "ci-workflow-missing",
       "warn",

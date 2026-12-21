@@ -996,6 +996,9 @@ var walkSourceFiles = Effect2.fn("walkBoundarySourceFiles")(function* (repoDir, 
   const entries = yield* fsSvc.readDirEntries(currentDir).pipe(Effect2.orElseSucceed(() => emptyEntries));
   const sorted = [...entries].sort((a, b) => a.name.localeCompare(b.name));
   const files = [];
+  if (currentDir !== repoDir && entries.some((e) => e.name === ".git")) {
+    return files;
+  }
   for (const entry of sorted) {
     if (entry.isSymbolicLink)
       continue;
@@ -1502,6 +1505,9 @@ var walkRepo = Effect4.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
     const entriesResult = yield* Effect4.result(fsSvc.readDirEntries(absDir));
     if (Result5.isFailure(entriesResult))
       continue;
+    if (relDir.length > 0 && entriesResult.success.some((entry) => entry.name === ".git")) {
+      continue;
+    }
     const insideDocsOrAgents = relDir === "docs" || relDir.startsWith("docs/") || relDir === ".agents" || relDir.startsWith(".agents/");
     for (const entry of entriesResult.success) {
       if (entry.isSymbolicLink)
@@ -1702,7 +1708,7 @@ var inspectRepoDocs = Effect4.fn("inspectRepoDocs")(function* (rawDir, options) 
   }
   for (const dirRel of [...dirs].sort()) {
     if (/^\.agents\/skills\/[^/]+$/u.test(dirRel)) {
-      if (!fileSet.has(`${dirRel}/SKILL.md`)) {
+      if (!(yield* fsSvc.exists(path5.join(repoDir, dirRel, "SKILL.md")))) {
         pushFinding("docs-skill-missing-entrypoint", "warn", `${dirRel} is missing SKILL.md. Remove retired skill folders or restore ${dirRel}/SKILL.md.`, dirRel);
       }
     } else if (/^\.codex\/skills\/[^/]+$/u.test(dirRel)) {
@@ -2149,6 +2155,9 @@ var walkRepo2 = Effect5.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
     const entriesResult = yield* Effect5.result(fsSvc.readDirEntries(absDir));
     if (Result6.isFailure(entriesResult))
       continue;
+    if (relDir.length > 0 && entriesResult.success.some((entry) => entry.name === ".git")) {
+      continue;
+    }
     const insideDocsOrAgents = relDir === "docs" || relDir.startsWith("docs/") || relDir === ".agents" || relDir.startsWith(".agents/");
     for (const entry of entriesResult.success) {
       if (entry.isSymbolicLink)
@@ -2349,7 +2358,7 @@ var inspectRepoDocs2 = Effect5.fn("inspectRepoDocs")(function* (rawDir, options)
   }
   for (const dirRel of [...dirs].sort()) {
     if (/^\.agents\/skills\/[^/]+$/u.test(dirRel)) {
-      if (!fileSet.has(`${dirRel}/SKILL.md`)) {
+      if (!(yield* fsSvc.exists(path6.join(repoDir, dirRel, "SKILL.md")))) {
         pushFinding("docs-skill-missing-entrypoint", "warn", `${dirRel} is missing SKILL.md. Remove retired skill folders or restore ${dirRel}/SKILL.md.`, dirRel);
       }
     } else if (/^\.codex\/skills\/[^/]+$/u.test(dirRel)) {
@@ -3460,6 +3469,8 @@ var findDockerfiles = Effect7.fn("findDockerfiles")(function* (rootDir) {
       return;
     const emptyEntries = [];
     const entries = yield* fsSvc.listDir(currentDir).pipe(Effect7.orElseSucceed(() => emptyEntries));
+    if (depth > 0 && entries.includes(".git"))
+      return;
     for (const entry of entries) {
       if (entry === "node_modules" || entry === "dist" || entry === "out" || entry.startsWith(".")) {
         continue;
@@ -3684,7 +3695,8 @@ var inspectRepository = Effect7.fn("inspectRepository")(function* (rawDir, optio
   const hasEffectConfig = allDepsFlat["effect-config"] !== undefined;
   const hasTsgo = tsgoVersion !== undefined || hasEffectConfig;
   const hasOxlint = oxlintVersion !== undefined || hasEffectConfig;
-  const scanRoot = parentHasGit ? parentDir : repoDir;
+  const hasOwnGit = yield* fsSvc.exists(path7.join(repoDir, ".git"));
+  const scanRoot = parentHasGit && !hasOwnGit ? parentDir : repoDir;
   const repoDockerfiles = yield* findDockerfiles(scanRoot);
   const isBunProject = rootPkg.packageManager !== undefined && rootPkg.packageManager.startsWith("bun@") || (yield* fsSvc.exists(path7.join(repoDir, "bun.lock")));
   let bunfigLinker;
@@ -4031,7 +4043,7 @@ ${allScriptsText}`);
     if (!hasFaultChecks) {
       pushFinding("ci-missing-fault-checks", "warn", "Repository has no planted-error check (`verify:faults` or equivalent) proving its checks fail on broken code.", "package.json");
     }
-  } else if ((yield* fsSvc.exists(path7.join(repoDir, ".git"))) || parentHasGit) {
+  } else if (hasOwnGit || parentHasGit) {
     pushFinding("ci-workflow-missing", "warn", "Git repository has no `.github/workflows/*.yml` CI workflows.", ".github/workflows");
   }
   if (scripts.prepare !== undefined && scripts.prepare.trim().length > 0) {
@@ -4613,6 +4625,12 @@ function isFileSync(absPath) {
   } catch {
     return false;
   }
+}
+function isNestedCheckout(absDir) {
+  return fs5.existsSync(path9.join(absDir, ".git"));
+}
+function isInNestedCheckout(root, dirRel) {
+  return dirRel !== "." && (isNestedCheckout(path9.join(root, dirRel)) || isInNestedCheckout(root, path9.posix.dirname(dirRel)));
 }
 function readJsoncSync(filePath) {
   try {
@@ -5304,7 +5322,7 @@ function walkSources(dir, excludeDirs, includeTests) {
       continue;
     const full = path9.join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (excludeDirs.has(entry.name))
+      if (excludeDirs.has(entry.name) || isNestedCheckout(full))
         continue;
       if (!includeTests && (entry.name === "tests" || entry.name === "test" || entry.name === "__tests__")) {
         continue;
@@ -5493,7 +5511,7 @@ var checkModuleBoundaries = Effect9.fn("checkModuleBoundaries")(function* (rootI
     }
   }
   const tsconfigPaths = loadTsconfigPaths(root);
-  const scanRoots = config.scanRoots ?? (workspaces.length > 0 ? workspaces.map((w) => w.dirRel) : ["src", "packages", "apps", "lib"]);
+  const scanRoots = config.scanRoots ?? (workspaces.length > 0 ? workspaces.map((w) => w.dirRel).filter((dirRel) => !isInNestedCheckout(root, dirRel)) : ["src", "packages", "apps", "lib"]);
   const excludeDirs = new Set([
     ...DEFAULT_EXCLUDED_DIRS,
     ...config.excludeDirs ?? []

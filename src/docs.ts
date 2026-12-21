@@ -226,6 +226,13 @@ const walkRepo = Effect.fn("walkRepo")(function* (
     const absDir = relDir.length === 0 ? repoDir : path.join(repoDir, relDir);
     const entriesResult = yield* Effect.result(fsSvc.readDirEntries(absDir));
     if (Result.isFailure(entriesResult)) continue;
+    // A nested `.git` marks another checkout, such as a worktree or a submodule.
+    if (
+      relDir.length > 0 &&
+      entriesResult.success.some((entry) => entry.name === ".git")
+    ) {
+      continue;
+    }
 
     const insideDocsOrAgents =
       relDir === "docs" ||
@@ -536,7 +543,8 @@ export const inspectRepoDocs = Effect.fn("inspectRepoDocs")(function* (
 
   for (const dirRel of [...dirs].sort()) {
     if (/^\.agents\/skills\/[^/]+$/u.test(dirRel)) {
-      if (!fileSet.has(`${dirRel}/SKILL.md`)) {
+      // On disk, because the walk leaves out the files of a skill that is a submodule.
+      if (!(yield* fsSvc.exists(path.join(repoDir, dirRel, "SKILL.md")))) {
         pushFinding(
           "docs-skill-missing-entrypoint",
           "warn",

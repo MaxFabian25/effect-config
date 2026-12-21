@@ -267,6 +267,9 @@ var walkRepo = Effect2.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
     const entriesResult = yield* Effect2.result(fsSvc.readDirEntries(absDir));
     if (Result.isFailure(entriesResult))
       continue;
+    if (relDir.length > 0 && entriesResult.success.some((entry) => entry.name === ".git")) {
+      continue;
+    }
     const insideDocsOrAgents = relDir === "docs" || relDir.startsWith("docs/") || relDir === ".agents" || relDir.startsWith(".agents/");
     for (const entry of entriesResult.success) {
       if (entry.isSymbolicLink)
@@ -467,7 +470,7 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
   }
   for (const dirRel of [...dirs].sort()) {
     if (/^\.agents\/skills\/[^/]+$/u.test(dirRel)) {
-      if (!fileSet.has(`${dirRel}/SKILL.md`)) {
+      if (!(yield* fsSvc.exists(path2.join(repoDir, dirRel, "SKILL.md")))) {
         pushFinding("docs-skill-missing-entrypoint", "warn", `${dirRel} is missing SKILL.md. Remove retired skill folders or restore ${dirRel}/SKILL.md.`, dirRel);
       }
     } else if (/^\.codex\/skills\/[^/]+$/u.test(dirRel)) {
@@ -1682,6 +1685,8 @@ var findDockerfiles = Effect4.fn("findDockerfiles")(function* (rootDir) {
       return;
     const emptyEntries = [];
     const entries = yield* fsSvc.listDir(currentDir).pipe(Effect4.orElseSucceed(() => emptyEntries));
+    if (depth > 0 && entries.includes(".git"))
+      return;
     for (const entry of entries) {
       if (entry === "node_modules" || entry === "dist" || entry === "out" || entry.startsWith(".")) {
         continue;
@@ -1906,7 +1911,8 @@ var inspectRepository = Effect4.fn("inspectRepository")(function* (rawDir, optio
   const hasEffectConfig = allDepsFlat["effect-config"] !== undefined;
   const hasTsgo = tsgoVersion !== undefined || hasEffectConfig;
   const hasOxlint = oxlintVersion !== undefined || hasEffectConfig;
-  const scanRoot = parentHasGit ? parentDir : repoDir;
+  const hasOwnGit = yield* fsSvc.exists(path3.join(repoDir, ".git"));
+  const scanRoot = parentHasGit && !hasOwnGit ? parentDir : repoDir;
   const repoDockerfiles = yield* findDockerfiles(scanRoot);
   const isBunProject = rootPkg.packageManager !== undefined && rootPkg.packageManager.startsWith("bun@") || (yield* fsSvc.exists(path3.join(repoDir, "bun.lock")));
   let bunfigLinker;
@@ -2253,7 +2259,7 @@ ${allScriptsText}`);
     if (!hasFaultChecks) {
       pushFinding("ci-missing-fault-checks", "warn", "Repository has no planted-error check (`verify:faults` or equivalent) proving its checks fail on broken code.", "package.json");
     }
-  } else if ((yield* fsSvc.exists(path3.join(repoDir, ".git"))) || parentHasGit) {
+  } else if (hasOwnGit || parentHasGit) {
     pushFinding("ci-workflow-missing", "warn", "Git repository has no `.github/workflows/*.yml` CI workflows.", ".github/workflows");
   }
   if (scripts.prepare !== undefined && scripts.prepare.trim().length > 0) {

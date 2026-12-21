@@ -214,6 +214,20 @@ function isFileSync(absPath: string): boolean {
   }
 }
 
+/** A nested `.git` marks another checkout, such as a worktree or a submodule. */
+function isNestedCheckout(absDir: string): boolean {
+  return fs.existsSync(path.join(absDir, ".git"));
+}
+
+/** Whether `dirRel` is, or lies inside, another checkout below `root`. */
+function isInNestedCheckout(root: string, dirRel: string): boolean {
+  return (
+    dirRel !== "." &&
+    (isNestedCheckout(path.join(root, dirRel)) ||
+      isInNestedCheckout(root, path.posix.dirname(dirRel)))
+  );
+}
+
 function readJsoncSync(filePath: string): Result.Result<unknown, string> {
   try {
     const text = fs.readFileSync(filePath, "utf8");
@@ -990,7 +1004,7 @@ function walkSources(
     if (entry.isSymbolicLink()) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (excludeDirs.has(entry.name)) continue;
+      if (excludeDirs.has(entry.name) || isNestedCheckout(full)) continue;
       if (
         !includeTests &&
         (entry.name === "tests" ||
@@ -1236,7 +1250,10 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
     const scanRoots =
       config.scanRoots ??
       (workspaces.length > 0
-        ? workspaces.map((w) => w.dirRel)
+        ? workspaces
+            .map((w) => w.dirRel)
+            // A submodule's packages bind their importers here; their own files are the submodule's to check.
+            .filter((dirRel) => !isInNestedCheckout(root, dirRel))
         : ["src", "packages", "apps", "lib"]);
     const excludeDirs = new Set<string>([
       ...DEFAULT_EXCLUDED_DIRS,

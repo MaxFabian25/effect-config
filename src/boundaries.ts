@@ -1000,6 +1000,10 @@ const walkSourceFiles = Effect.fn("walkBoundarySourceFiles")(function* (
     .pipe(Effect.orElseSucceed(() => emptyEntries));
   const sorted = [...entries].sort((a, b) => a.name.localeCompare(b.name));
   const files: Array<string> = [];
+  // A nested `.git` marks another checkout, such as a worktree or a submodule.
+  if (currentDir !== repoDir && entries.some((e) => e.name === ".git")) {
+    return files;
+  }
 
   for (const entry of sorted) {
     if (entry.isSymbolicLink) continue;

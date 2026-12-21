@@ -198,6 +198,12 @@ function isFileSync(absPath) {
     return false;
   }
 }
+function isNestedCheckout(absDir) {
+  return fs.existsSync(path.join(absDir, ".git"));
+}
+function isInNestedCheckout(root, dirRel) {
+  return dirRel !== "." && (isNestedCheckout(path.join(root, dirRel)) || isInNestedCheckout(root, path.posix.dirname(dirRel)));
+}
 function readJsoncSync(filePath) {
   try {
     const text = fs.readFileSync(filePath, "utf8");
@@ -888,7 +894,7 @@ function walkSources(dir, excludeDirs, includeTests) {
       continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (excludeDirs.has(entry.name))
+      if (excludeDirs.has(entry.name) || isNestedCheckout(full))
         continue;
       if (!includeTests && (entry.name === "tests" || entry.name === "test" || entry.name === "__tests__")) {
         continue;
@@ -1077,7 +1083,7 @@ var checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(function* (rootIn
     }
   }
   const tsconfigPaths = loadTsconfigPaths(root);
-  const scanRoots = config.scanRoots ?? (workspaces.length > 0 ? workspaces.map((w) => w.dirRel) : ["src", "packages", "apps", "lib"]);
+  const scanRoots = config.scanRoots ?? (workspaces.length > 0 ? workspaces.map((w) => w.dirRel).filter((dirRel) => !isInNestedCheckout(root, dirRel)) : ["src", "packages", "apps", "lib"]);
   const excludeDirs = new Set([
     ...DEFAULT_EXCLUDED_DIRS,
     ...config.excludeDirs ?? []
