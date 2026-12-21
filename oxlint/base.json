@@ -29,6 +29,7 @@
     "import/consistent-type-specifier-style": ["error", "prefer-top-level"],
     "no-eval": "error",
     "no-promise-executor-return": "error",
+    "no-unused-private-class-members": "off",
     "oxc/no-accumulating-spread": "error",
     "typescript/consistent-type-imports": "error",
     "typescript/no-confusing-non-null-assertion": "error",
