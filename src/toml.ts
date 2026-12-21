@@ -1,5 +1,5 @@
 import { Result, Schema } from "effect";
-import { parse, TomlError } from "smol-toml";
+import * as Toml from "effect/encoding/Toml";
 import type { Finding } from "./fs.ts";
 
 const runsWithBun = Schema.is(Schema.Struct({ bun: Schema.Literal(true) }));
@@ -16,8 +16,10 @@ const hasPrintWidth = Schema.is(
 
 const hasInstallLinker = Schema.is(Schema.Struct({ linker: Schema.String }));
 
+const TOML_LOCATION_RE = /\bat line (\d+), column (\d+)\b/u;
+
 export function extractBunfigLinker(input: string): string | undefined {
-  const parsed = Result.try(() => parse(input));
+  const parsed = Toml.parse(input);
   if (Result.isFailure(parsed)) return undefined;
   const install = parsed.success["install"];
   return hasInstallLinker(install) ? install.linker : undefined;
@@ -29,12 +31,12 @@ export function inspectBunfig(input: string): ReadonlyArray<Finding> {
     findings.push({ code, severity: "error", message, file: "bunfig.toml" });
   };
 
-  const parsed = Result.try(() => parse(input));
+  const parsed = Toml.parse(input);
   if (Result.isFailure(parsed)) {
-    const error = parsed.failure;
+    const match = TOML_LOCATION_RE.exec(parsed.failure.message);
     const location =
-      error instanceof TomlError
-        ? ` at line ${error.line}, column ${error.column}`
+      match?.[1] !== undefined && match[2] !== undefined
+        ? ` at line ${match[1]}, column ${match[2]}`
         : "";
     report("bunfig-invalid", `Invalid TOML${location}.`);
     return findings;

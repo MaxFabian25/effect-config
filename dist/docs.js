@@ -271,15 +271,10 @@ function decodeURIComponentSafe(value) {
     return value;
   }
 }
+var decodeJsonUnknown = Schema2.decodeUnknownResult(Schema2.fromJsonString(Schema2.Unknown), { onExcessProperty: "error" });
 function parseJsonSafe(text) {
-  try {
-    return { ok: true, value: JSON.parse(text) };
-  } catch (error) {
-    return {
-      ok: false,
-      message: error instanceof Error ? error.message : String(error)
-    };
-  }
+  const parsed = decodeJsonUnknown(text);
+  return Result.isSuccess(parsed) ? { ok: true, value: parsed.success } : { ok: false, message: parsed.failure.message };
 }
 var loadPackageScripts = Effect2.fn("loadPackageScripts")(function* (pkgJsonPath) {
   const fsSvc = yield* DoctorFileSystem;

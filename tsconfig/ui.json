@@ -12,6 +12,7 @@
         },
         "allowedExperimentalApis": ["effect/ui", "@effect/ui-devtools"],
         "allowedUnstableApis": [
+          "effect/encoding",
           "effect/http",
           "effect/sql",
           "effect/ui",

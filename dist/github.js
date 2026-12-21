@@ -1,17 +1,19 @@
 // src/github.ts
 import { spawn } from "node:child_process";
-import { Context, Effect, Layer, Predicate, Result as Result2, Schema } from "effect";
+import { Context, Effect, Layer, Predicate, Result as Result2, Schema as Schema2 } from "effect";
 
 // src/jsonc.ts
-import { Result } from "effect";
-function stripJsonCommentsAndTrailingCommas(input) {
+import { Result, Schema } from "effect";
+var decodeJsonUnknown = Schema.decodeUnknownResult(Schema.fromJsonString(Schema.Unknown), { onExcessProperty: "error" });
+function stripJsonCommentsAndTrailingCommasResult(input) {
+  const source = input.startsWith("\uFEFF") ? input.slice(1) : input;
   let out = "";
   let inString = false;
   let escaping = false;
   let i = 0;
-  while (i < input.length) {
-    const ch = input[i];
-    const next = input[i + 1];
+  while (i < source.length) {
+    const ch = source[i];
+    const next = source[i + 1];
     if (inString) {
       out += ch ?? "";
       if (escaping) {
@@ -32,20 +34,25 @@ function stripJsonCommentsAndTrailingCommas(input) {
     }
     if (ch === "/" && next === "/") {
       i += 2;
-      while (i < input.length && input[i] !== `
-` && input[i] !== "\r") {
+      while (i < source.length && source[i] !== `
+` && source[i] !== "\r") {
         i += 1;
       }
       continue;
     }
     if (ch === "/" && next === "*") {
       i += 2;
-      while (i < input.length) {
-        if (input[i] === "*" && input[i + 1] === "/") {
+      let closed = false;
+      while (i < source.length) {
+        if (source[i] === "*" && source[i + 1] === "/") {
           i += 2;
+          closed = true;
           break;
         }
         i += 1;
+      }
+      if (!closed) {
+        return Result.fail("Unterminated block comment");
       }
       continue;
     }
@@ -91,23 +98,16 @@ function stripJsonCommentsAndTrailingCommas(input) {
     }
     cleaned += ch ?? "";
   }
-  return cleaned;
+  return Result.succeed(cleaned);
 }
 function parseJsonc(input) {
-  const sanitized = stripJsonCommentsAndTrailingCommas(input);
-  try {
-    const parsed = JSON.parse(sanitized);
-    return Result.succeed(parsed);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return Result.fail(message);
-  }
+  return Result.flatMap(stripJsonCommentsAndTrailingCommasResult(input), (sanitized) => Result.mapError(decodeJsonUnknown(sanitized), (error) => error.message));
 }
 
 // src/github.ts
-class DoctorGitHubError extends Schema.TaggedError()("DoctorGitHubError", {
-  repo: Schema.String,
-  message: Schema.String
+class DoctorGitHubError extends Schema2.TaggedError()("DoctorGitHubError", {
+  repo: Schema2.String,
+  message: Schema2.String
 }) {
 }
 

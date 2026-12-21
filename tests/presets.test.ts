@@ -55,6 +55,7 @@ describe("effect-config presets", () => {
     expect(plugins[0]?.diagnostics).toBe(false);
     expect(plugins[0]?.includeSuggestionsInTsc).toBe(false);
     expect(plugins[0]?.allowedUnstableApis).toEqual([
+      "effect/encoding",
       "effect/http",
       "effect/sql",
       "@effect/sql-pg",
@@ -76,6 +77,7 @@ describe("effect-config presets", () => {
       "@effect/ui-devtools",
     ]);
     expect(plugins[0]?.allowedUnstableApis).toEqual([
+      "effect/encoding",
       "effect/http",
       "effect/sql",
       "effect/ui",
@@ -137,6 +139,10 @@ describe("effect-config presets", () => {
 
     expect(rules["anti-slop/no-manual-effect-error-tag"]).toBeUndefined();
     expect(rules["anti-slop/no-service-constructor-imports"]).toBeUndefined();
+    // Strict boundary rules remain opt-in via oxlint/strict-boundaries.json so base.json stays backwards-compatible.
+    expect(rules["anti-slop/no-raw-json-parse"]).toBeUndefined();
+    expect(rules["anti-slop/no-throw-in-effect"]).toBeUndefined();
+    expect(rules["anti-slop/no-run-promise-in-effect-test"]).toBeUndefined();
 
     const overrides = expectRecordArray(base.overrides);
     expect(overrides).toHaveLength(1);
@@ -147,19 +153,48 @@ describe("effect-config presets", () => {
     expect(srcRules["effecttsgo/strict-effect-provide"]).toBe("error");
   });
 
-  test("anti-slop plugin exports exactly the 9 curated rules without dropped rules", () => {
+  test("oxlint/strict-boundaries.json extends base.json and enables all four strict boundary rules", async () => {
+    const strict = await readJson("oxlint/strict-boundaries.json");
+    expect(strict.extends).toEqual(["./base.json"]);
+    const rules = expectRecord(strict.rules);
+    expect(rules["anti-slop/no-raw-json-parse"]).toBe("error");
+    expect(rules["anti-slop/no-throw-in-effect"]).toBe("error");
+    expect(rules["anti-slop/no-run-promise-in-effect-test"]).toBe("error");
+    expect(rules["effecttsgo/prefer-schema-tagged-error"]).toBe("error");
+  });
+
+  test("anti-slop plugin exports exactly the 12 curated rules without dropped rules", () => {
     const exportedRules = Object.keys(antiSlopPlugin.rules ?? {}).sort();
     expect(exportedRules).toEqual([
       "no-chained-type-assertions",
       "no-cloud-sdk-in-src",
       "no-manual-tag-comparison",
       "no-manual-tagged-construction",
+      "no-raw-json-parse",
+      "no-run-promise-in-effect-test",
+      "no-throw-in-effect",
       "prefer-effect-match",
       "require-disable-comment-reason",
       "require-excess-property-error",
       "require-safety-comment-for-type-assertion",
       "require-try-promise-abort-signal",
     ]);
+  });
+
+  test("parseJsonc strips UTF-8 BOM, supports comments and trailing commas, and rejects unclosed block comments", () => {
+    const withBom = parseJsonc(
+      '\uFEFF{\n  // line comment\n  /* block comment */\n  "a": [1, 2,],\n}\n',
+    );
+    expect(Result.isSuccess(withBom)).toBe(true);
+    if (Result.isSuccess(withBom)) {
+      expect(withBom.success).toEqual({ a: [1, 2] });
+    }
+
+    const unclosed = parseJsonc('{\n  "a": 1 /* never closed\n}');
+    expect(Result.isFailure(unclosed)).toBe(true);
+    if (Result.isFailure(unclosed)) {
+      expect(unclosed.failure).toContain("Unterminated block comment");
+    }
   });
 
   test("vscode/settings.json exposes TS 7 editor settings", async () => {

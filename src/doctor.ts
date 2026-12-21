@@ -136,7 +136,9 @@ export function hasCombinedTypeCheck(text: string): boolean {
   const unfolded = text.replace(/\\\r?\n/gu, " ");
   for (const segment of unfolded.split(/\r?\n|&&|\|\||;/u)) {
     if (
-      /\b(?:effect-tsgo|effect-config\s+tsgo)\s+oxlint\b/u.test(segment) &&
+      /\b(?:effect-tsgo|effect-config\s+tsgo)\s+(?:--tsrs-lint(?:=[^\s]+)?\s+)?oxlint\b/u.test(
+        segment,
+      ) &&
       /(?:^|\s)--type-aware(?:\s|$)/u.test(segment) &&
       /(?:^|\s)--type-check(?:\s|$)/u.test(segment)
     ) {
@@ -147,6 +149,16 @@ export function hasCombinedTypeCheck(text: string): boolean {
 }
 
 function hasEffectTsgoCommand(text: string, subcommand: string): boolean {
+  if (subcommand === "tsc") {
+    return /\b(?:effect-tsgo|effect-config\s+tsgo)\s+(?:tsc|tsrs)(?:@[^\s]+)?\b/u.test(
+      text,
+    );
+  }
+  if (subcommand === "oxlint") {
+    return /\b(?:effect-tsgo|effect-config\s+tsgo)\s+(?:--tsrs-lint(?:=[^\s]+)?\s+)?oxlint\b/u.test(
+      text,
+    );
+  }
   return new RegExp(
     `\\b(?:effect-tsgo|effect-config\\s+tsgo)\\s+${subcommand}\\b`,
     "u",

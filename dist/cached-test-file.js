@@ -51,7 +51,8 @@ var list = async () => {
   const names = files.map((file) => relative2(process.cwd(), file)).sort();
   const { allowOnly, snapshotOptions } = vitest.config;
   const update = snapshotOptions.updateSnapshot;
-  process.stdout.write(`${JSON.stringify({ allowOnly, update, files: names })}
+  process.stdout.write(`
+__CACHED_TEST_LIST__\x00${[String(allowOnly), String(update), ...names].join("\x00")}\x00__END_CACHED_TEST_LIST__
 `);
 };
 var run = async (file, policy) => {

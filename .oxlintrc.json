@@ -1,5 +1,5 @@
 {
   "$schema": "./dist/effect-tsgo/oxlint-schema.json",
-  "extends": ["./oxlint/base.json"],
+  "extends": ["./oxlint/strict-boundaries.json"],
   "ignorePatterns": ["dist/**", "oxlint/anti-slop/**"]
 }

@@ -542,6 +542,286 @@ var noManualTaggedConstructionRule = defineRule({
   }
 });
 
+// oxlint/anti-slop/effect/rules/no-raw-json-parse.ts
+import * as path2 from "node:path";
+
+// oxlint/anti-slop/effect/shared/effect-callbacks.ts
+var EFFECT_BODY_METHODS = new Set([
+  "gen",
+  "fn",
+  "fnUntraced",
+  "sync",
+  "suspend",
+  "map",
+  "flatMap",
+  "andThen",
+  "tap"
+]);
+var EFFECT_TRY_METHODS = new Set([
+  "try",
+  "tryPromise"
+]);
+function getEffectMemberName(node) {
+  if (node.type === "MemberExpression" && !node.computed && node.object.type === "Identifier" && node.object.name === "Effect" && node.property.type === "Identifier") {
+    return node.property.name;
+  }
+  return;
+}
+function getPropertyKeyName(prop) {
+  if (prop.computed)
+    return;
+  if (prop.key.type === "Identifier")
+    return prop.key.name;
+  if (prop.key.type === "Literal" && typeof prop.key.value === "string") {
+    return prop.key.value;
+  }
+  return;
+}
+function getEffectCallbackInfo(fn) {
+  const parent = fn.parent;
+  if (parent === null || parent === undefined)
+    return;
+  if (parent.type === "CallExpression" && parent.arguments.includes(fn)) {
+    const directName = getEffectMemberName(parent.callee);
+    if (directName !== undefined) {
+      if (EFFECT_BODY_METHODS.has(directName)) {
+        return { method: directName, role: "body" };
+      }
+      if (directName === "try" || directName === "tryPromise") {
+        return { method: directName, role: "try" };
+      }
+    }
+    if (parent.callee.type === "CallExpression") {
+      const curriedName = getEffectMemberName(parent.callee.callee);
+      if (curriedName === "fn") {
+        return { method: "fn", role: "body" };
+      }
+    }
+    return;
+  }
+  if (parent.type === "Property" && parent.value === fn && parent.parent?.type === "ObjectExpression" && parent.parent.parent?.type === "CallExpression") {
+    const call = parent.parent.parent;
+    const method = getEffectMemberName(call.callee);
+    if (method === "try" || method === "tryPromise") {
+      const key = getPropertyKeyName(parent);
+      if (key === "try")
+        return { method, role: "try" };
+      if (key === "catch")
+        return { method, role: "catch" };
+    }
+  }
+  return;
+}
+function isInsideAnyEffectCallback(node) {
+  let current = node.parent;
+  while (current !== null && current !== undefined) {
+    if (current.type === "FunctionExpression" || current.type === "ArrowFunctionExpression") {
+      if (getEffectCallbackInfo(current) !== undefined) {
+        return true;
+      }
+    }
+    current = current.parent;
+  }
+  return false;
+}
+function getEnclosingEffectBodyForThrow(node) {
+  let current = node.parent;
+  while (current !== null && current !== undefined) {
+    if (current.type === "FunctionDeclaration") {
+      return;
+    }
+    if (current.type === "FunctionExpression" || current.type === "ArrowFunctionExpression") {
+      const info = getEffectCallbackInfo(current);
+      if (info !== undefined && (info.role === "body" || info.role === "catch")) {
+        return info.method;
+      }
+      return;
+    }
+    current = current.parent;
+  }
+  return;
+}
+
+// oxlint/anti-slop/effect/rules/no-raw-json-parse.ts
+var DEFAULT_SCOPED_DIRS2 = ["src"];
+function toRepoRelativePath2(cwd, filename) {
+  const rel = cwd.length > 0 && path2.isAbsolute(filename) ? path2.relative(cwd, filename) : filename;
+  return rel.replaceAll("\\", "/");
+}
+function isInsideScopedDir2(cwd, filename, scopedDirs) {
+  const normalized = toRepoRelativePath2(cwd, filename);
+  if (normalized.startsWith("../") || normalized === "..") {
+    return false;
+  }
+  for (const dir of scopedDirs) {
+    const clean = dir.replaceAll(/^\/+|\/+$/gu, "");
+    if (clean.length === 0)
+      continue;
+    if (normalized.startsWith(`${clean}/`) || normalized.includes(`/${clean}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+function isJsonParseCall(node) {
+  const callee = node.callee;
+  if (callee.type !== "MemberExpression")
+    return false;
+  if (callee.object.type !== "Identifier" || callee.object.name !== "JSON") {
+    return false;
+  }
+  if (!callee.computed) {
+    return callee.property.type === "Identifier" && callee.property.name === "parse";
+  }
+  return callee.property.type === "Literal" && callee.property.value === "parse";
+}
+var noRawJsonParseRule = defineRule({
+  meta: {
+    type: "problem",
+    docs: {
+      description: "Disallow raw JSON.parse(...) inside src/** or inside Effect callbacks so JSON boundaries decode through Schema.fromJsonString."
+    },
+    messages: {
+      rawJsonParse: "Avoid raw `JSON.parse(...)` in `src/` or Effect callbacks because it bypasses Schema validation and throws an untyped SyntaxError. Use `Schema.decodeUnknownEffect(Schema.fromJsonString(...))` or `Schema.decodeUnknownSync(Schema.fromJsonString(...))` instead."
+    }
+  },
+  createOnce(context) {
+    return {
+      CallExpression(node) {
+        if (!isJsonParseCall(node))
+          return;
+        const inSrc = isInsideScopedDir2(context.cwd, context.filename, DEFAULT_SCOPED_DIRS2);
+        if (!inSrc && !isInsideAnyEffectCallback(node))
+          return;
+        context.report({
+          node,
+          messageId: "rawJsonParse"
+        });
+      }
+    };
+  }
+});
+
+// oxlint/anti-slop/effect/rules/no-run-promise-in-effect-test.ts
+var TEST_FILE_RE = /\.(?:test|spec)\.(?:[cm]?[tj]sx?)$/u;
+var RUN_METHODS = new Set(["runPromise", "runSync"]);
+var LIFECYCLE_HOOKS = new Set([
+  "beforeAll",
+  "afterAll",
+  "beforeEach",
+  "afterEach"
+]);
+var VITEST_SOURCES = new Set([
+  "vitest",
+  "vite-plus/test",
+  "@effect/vitest"
+]);
+function isTestFile(filename) {
+  return TEST_FILE_RE.test(filename.replaceAll("\\", "/"));
+}
+function getRootIdentifierName(node) {
+  let current = node;
+  while (true) {
+    if (current.type === "Identifier")
+      return current.name;
+    if (current.type === "MemberExpression") {
+      current = current.object;
+      continue;
+    }
+    if (current.type === "CallExpression") {
+      current = current.callee;
+      continue;
+    }
+    return;
+  }
+}
+function isInsideTestCaseCallback(node) {
+  let current = node.parent;
+  while (current !== null && current !== undefined) {
+    if ((current.type === "FunctionExpression" || current.type === "ArrowFunctionExpression") && current.parent?.type === "CallExpression" && current.parent.arguments.includes(current)) {
+      const rootName = getRootIdentifierName(current.parent.callee);
+      if (rootName !== undefined) {
+        if (LIFECYCLE_HOOKS.has(rootName)) {
+          return false;
+        }
+        if (rootName === "test" || rootName === "it") {
+          return true;
+        }
+      }
+    }
+    current = current.parent;
+  }
+  return false;
+}
+var noRunPromiseInEffectTestRule = defineRule({
+  meta: {
+    type: "problem",
+    docs: {
+      description: "Disallow calling Effect.runPromise or Effect.runSync inside test(...) / it(...) callbacks in Vitest test files; use @effect/vitest it.effect / it.scoped / it.live instead. Scoped to files importing vitest, vite-plus/test, or @effect/vitest (excludes native bun:test files)."
+    },
+    messages: {
+      manualEffectRunInTest: "Avoid calling `Effect.{{method}}` inside a Vitest test callback. Use `it.effect`, `it.scoped`, or `it.live` from `@effect/vitest` instead."
+    }
+  },
+  createOnce(context) {
+    let hasVitestImport = false;
+    return {
+      Program(program) {
+        hasVitestImport = false;
+        for (const stmt of program.body) {
+          if (stmt.type === "ImportDeclaration" && typeof stmt.source.value === "string" && VITEST_SOURCES.has(stmt.source.value)) {
+            hasVitestImport = true;
+            break;
+          }
+        }
+      },
+      CallExpression(node) {
+        if (!hasVitestImport)
+          return;
+        if (!isTestFile(context.filename))
+          return;
+        const method = getEffectMemberName(node.callee);
+        if (method === undefined || !RUN_METHODS.has(method))
+          return;
+        if (!isInsideTestCaseCallback(node))
+          return;
+        context.report({
+          node,
+          messageId: "manualEffectRunInTest",
+          data: { method }
+        });
+      }
+    };
+  }
+});
+
+// oxlint/anti-slop/effect/rules/no-throw-in-effect.ts
+var noThrowInEffectRule = defineRule({
+  meta: {
+    type: "problem",
+    docs: {
+      description: "Disallow ThrowStatement directly inside Effect bodies (Effect.gen, Effect.fn, Effect.sync, etc.) so failures stay in the typed error channel."
+    },
+    messages: {
+      throwInEffect: "Throwing directly inside `Effect.{{method}}` creates an untyped Defect instead of a typed failure. Return `yield* new MyTaggedError(...)` or `Effect.fail(...)` with a `Schema.TaggedError` instead."
+    }
+  },
+  createOnce(context) {
+    return {
+      ThrowStatement(node) {
+        const method = getEnclosingEffectBodyForThrow(node);
+        if (method === undefined)
+          return;
+        context.report({
+          node,
+          messageId: "throwInEffect",
+          data: { method }
+        });
+      }
+    };
+  }
+});
+
 // oxlint/anti-slop/effect/rules/prefer-effect-match.ts
 var equalityOperators2 = new Set(["==", "===", "!=", "!=="]);
 var preferEffectMatchRule = defineRule({
@@ -881,6 +1161,9 @@ var index_default = eslintCompatPlugin({
     "require-safety-comment-for-type-assertion": requireSafetyCommentForTypeAssertionRule,
     "no-manual-tag-comparison": noManualTagComparisonRule,
     "no-manual-tagged-construction": noManualTaggedConstructionRule,
+    "no-raw-json-parse": noRawJsonParseRule,
+    "no-run-promise-in-effect-test": noRunPromiseInEffectTestRule,
+    "no-throw-in-effect": noThrowInEffectRule,
     "prefer-effect-match": preferEffectMatchRule,
     "require-excess-property-error": requireExcessPropertyErrorRule,
     "require-try-promise-abort-signal": requireTryPromiseAbortSignalRule

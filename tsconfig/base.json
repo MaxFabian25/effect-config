@@ -25,6 +25,7 @@
           "floatingEffect": "error"
         },
         "allowedUnstableApis": [
+          "effect/encoding",
           "effect/http",
           "effect/sql",
           "@effect/sql-pg",

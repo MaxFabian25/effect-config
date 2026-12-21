@@ -1,15 +1,22 @@
-import { Result } from "effect";
+import { Result, Schema } from "effect";
 
-/** Strip JSONC comments (`//`, `/* ... *\/`) and trailing commas outside string literals. */
-export function stripJsonCommentsAndTrailingCommas(input: string): string {
+const decodeJsonUnknown = Schema.decodeUnknownResult(
+  Schema.fromJsonString(Schema.Unknown),
+  { onExcessProperty: "error" },
+);
+
+function stripJsonCommentsAndTrailingCommasResult(
+  input: string,
+): Result.Result<string, string> {
+  const source = input.startsWith("\uFEFF") ? input.slice(1) : input;
   let out = "";
   let inString = false;
   let escaping = false;
   let i = 0;
 
-  while (i < input.length) {
-    const ch = input[i];
-    const next = input[i + 1];
+  while (i < source.length) {
+    const ch = source[i];
+    const next = source[i + 1];
 
     if (inString) {
       out += ch ?? "";
@@ -33,7 +40,7 @@ export function stripJsonCommentsAndTrailingCommas(input: string): string {
 
     if (ch === "/" && next === "/") {
       i += 2;
-      while (i < input.length && input[i] !== "\n" && input[i] !== "\r") {
+      while (i < source.length && source[i] !== "\n" && source[i] !== "\r") {
         i += 1;
       }
       continue;
@@ -41,12 +48,17 @@ export function stripJsonCommentsAndTrailingCommas(input: string): string {
 
     if (ch === "/" && next === "*") {
       i += 2;
-      while (i < input.length) {
-        if (input[i] === "*" && input[i + 1] === "/") {
+      let closed = false;
+      while (i < source.length) {
+        if (source[i] === "*" && source[i + 1] === "/") {
           i += 2;
+          closed = true;
           break;
         }
         i += 1;
+      }
+      if (!closed) {
+        return Result.fail("Unterminated block comment");
       }
       continue;
     }
@@ -98,16 +110,19 @@ export function stripJsonCommentsAndTrailingCommas(input: string): string {
     cleaned += ch ?? "";
   }
 
-  return cleaned;
+  return Result.succeed(cleaned);
+}
+
+/** Strip leading UTF-8 BOM, JSONC comments (`//`, `/* ... *\/`), and trailing commas outside string literals. */
+export function stripJsonCommentsAndTrailingCommas(input: string): string {
+  const result = stripJsonCommentsAndTrailingCommasResult(input);
+  return Result.isSuccess(result) ? result.success : input;
 }
 
 export function parseJsonc(input: string): Result.Result<unknown, string> {
-  const sanitized = stripJsonCommentsAndTrailingCommas(input);
-  try {
-    const parsed: unknown = JSON.parse(sanitized);
-    return Result.succeed(parsed);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return Result.fail(message);
-  }
+  return Result.flatMap(
+    stripJsonCommentsAndTrailingCommasResult(input),
+    (sanitized) =>
+      Result.mapError(decodeJsonUnknown(sanitized), (error) => error.message),
+  );
 }

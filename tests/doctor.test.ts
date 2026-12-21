@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vite-plus/test";
+import { describe, expect, it, test } from "@effect/vitest";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -189,8 +189,9 @@ function makeCleanRepoFiles(root: string): Record<string, string> {
 }
 
 describe("effect-doctor", () => {
-  test("clean repo extending effect-config/tsconfig/ui.json passes with zero errors and warnings", () =>
-    Effect.runPromise(
+  it.effect(
+    "clean repo extending effect-config/tsconfig/ui.json passes with zero errors and warnings",
+    () =>
       Effect.gen(function* () {
         const report = yield* inspectRepositories(["/repo"]);
         expect(report.totalErrors).toBe(0);
@@ -203,48 +204,49 @@ describe("effect-doctor", () => {
           makeMemoryFs(makeCleanRepoFiles("/repo")),
         ),
       ),
-    ));
+  );
 
-  test("detects range pins and co-released @effect/* version mismatch", () => {
-    const files = makeCleanRepoFiles("/repo");
-    files["/repo/package.json"] = JSON.stringify({
-      name: "bad-pins",
-      packageManager: "bun@1.4.5",
-      scripts: {
-        typecheck: "effect-tsgo tsc --noEmit",
-        lint: "effect-tsgo oxlint --type-aware",
-        check: "bun run typecheck && bun run lint",
-      },
-      dependencies: {
-        effect: "^4.1.6",
-        "@effect/platform-bun": "4.1.6",
-        "@effect/sql-pg": "4.1.5",
-      },
-      devDependencies: {
-        "@effect/tsgo": "0.73.7",
-        oxlint: "1.95.0",
-        "@oxlint/plugins": "1.95.0",
-        "oxlint-tsgolint": "7.0.2008",
-      },
-    });
+  it.effect(
+    "detects range pins and co-released @effect/* version mismatch",
+    () => {
+      const files = makeCleanRepoFiles("/repo");
+      files["/repo/package.json"] = JSON.stringify({
+        name: "bad-pins",
+        packageManager: "bun@1.4.5",
+        scripts: {
+          typecheck: "effect-tsgo tsc --noEmit",
+          lint: "effect-tsgo oxlint --type-aware",
+          check: "bun run typecheck && bun run lint",
+        },
+        dependencies: {
+          effect: "^4.1.6",
+          "@effect/platform-bun": "4.1.6",
+          "@effect/sql-pg": "4.1.5",
+        },
+        devDependencies: {
+          "@effect/tsgo": "0.73.7",
+          oxlint: "1.95.0",
+          "@oxlint/plugins": "1.95.0",
+          "oxlint-tsgolint": "7.0.2008",
+        },
+      });
 
-    return Effect.runPromise(
-      Effect.gen(function* () {
+      return Effect.gen(function* () {
         const summary = yield* inspectRepository("/repo");
         const codes = summary.findings.map((finding) => finding.code);
         expect(codes).toContain("effect-pin-range");
         expect(codes).toContain("effect-version-parity");
-      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
-    );
-  });
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files)));
+    },
+  );
 
-  test.each([
+  it.effect.each([
     ["0.73.7", "7.0.2009"],
     ["0.74.3", "7.0.2008"],
     ["0.79.0", "7.0.2009"],
-  ])(
+  ] as const)(
     "detects lint toolchain version mismatches for @effect/tsgo %s without installed dependencies",
-    (tsgoVersion, tsgolintVersion) => {
+    ([tsgoVersion, tsgolintVersion]) => {
       const files = makeCleanRepoFiles("/repo");
       files["/repo/package.json"] = JSON.stringify({
         name: "bad-lint-pins",
@@ -263,64 +265,63 @@ describe("effect-doctor", () => {
         },
       });
 
-      return Effect.runPromise(
-        Effect.gen(function* () {
-          const summary = yield* inspectRepository("/repo");
-          const codes = summary.findings.map((finding) => finding.code);
-          expect(codes).toContain("oxlint-plugins-mismatch");
-          expect(codes).toContain("tsgo-tsgolint-incompatible");
-        }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
-      );
+      return Effect.gen(function* () {
+        const summary = yield* inspectRepository("/repo");
+        const codes = summary.findings.map((finding) => finding.code);
+        expect(codes).toContain("oxlint-plugins-mismatch");
+        expect(codes).toContain("tsgo-tsgolint-incompatible");
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files)));
     },
   );
 
-  test("detects retired @effect/ui*, archived pkg.pr.new tarballs, @effect/ui-devtools parity, and multi-repo effect version drift", () => {
-    const files: Record<string, string> = {
-      ...makeCleanRepoFiles("/repo-a"),
-      ...makeCleanRepoFiles("/repo-b"),
-      ...makeCleanRepoFiles("/repo-c"),
-      "/repo-b/package.json": JSON.stringify({
-        name: "app-b",
-        packageManager: "bun@1.4.5",
-        scripts: {
-          typecheck: "effect-tsgo tsc --noEmit",
-          lint: "effect-tsgo oxlint --type-aware",
-          check: "bun run typecheck && bun run lint",
-        },
-        dependencies: {
-          effect: "4.1.7",
-        },
-        devDependencies: {
-          "@effect/tsgo": "0.74.1",
-          "@effect/ui-devtools": "4.2.0",
-          oxlint: "1.95.0",
-          "@oxlint/plugins": "1.95.0",
-          "oxlint-tsgolint": "7.0.2009",
-        },
-      }),
-      "/repo-c/package.json": JSON.stringify({
-        name: "app-c",
-        packageManager: "bun@1.4.5",
-        scripts: {
-          typecheck: "effect-tsgo tsc --noEmit",
-          lint: "effect-tsgo oxlint --type-aware",
-          check: "bun run typecheck && bun run lint",
-        },
-        dependencies: {
-          effect: "4.2.0",
-          "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@main",
-          "@effect/ui-kit":
-            "https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@d795fa2",
-        },
-        devDependencies: {
-          "@effect/ui-devtools":
-            "https://pkg.pr.new/Effect-TS/ui/@effect/ui-devtools@22128c6",
-        },
-      }),
-    };
+  it.effect(
+    "detects retired @effect/ui*, archived pkg.pr.new tarballs, @effect/ui-devtools parity, and multi-repo effect version drift",
+    () => {
+      const files: Record<string, string> = {
+        ...makeCleanRepoFiles("/repo-a"),
+        ...makeCleanRepoFiles("/repo-b"),
+        ...makeCleanRepoFiles("/repo-c"),
+        "/repo-b/package.json": JSON.stringify({
+          name: "app-b",
+          packageManager: "bun@1.4.5",
+          scripts: {
+            typecheck: "effect-tsgo tsc --noEmit",
+            lint: "effect-tsgo oxlint --type-aware",
+            check: "bun run typecheck && bun run lint",
+          },
+          dependencies: {
+            effect: "4.1.7",
+          },
+          devDependencies: {
+            "@effect/tsgo": "0.74.1",
+            "@effect/ui-devtools": "4.2.0",
+            oxlint: "1.95.0",
+            "@oxlint/plugins": "1.95.0",
+            "oxlint-tsgolint": "7.0.2009",
+          },
+        }),
+        "/repo-c/package.json": JSON.stringify({
+          name: "app-c",
+          packageManager: "bun@1.4.5",
+          scripts: {
+            typecheck: "effect-tsgo tsc --noEmit",
+            lint: "effect-tsgo oxlint --type-aware",
+            check: "bun run typecheck && bun run lint",
+          },
+          dependencies: {
+            effect: "4.2.0",
+            "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@main",
+            "@effect/ui-kit":
+              "https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@d795fa2",
+          },
+          devDependencies: {
+            "@effect/ui-devtools":
+              "https://pkg.pr.new/Effect-TS/ui/@effect/ui-devtools@22128c6",
+          },
+        }),
+      };
 
-    return Effect.runPromise(
-      Effect.gen(function* () {
+      return Effect.gen(function* () {
         const report = yield* inspectRepositories(
           ["/repo-a", "/repo-b", "/repo-c"],
           {
@@ -371,27 +372,28 @@ describe("effect-doctor", () => {
         expect(
           driftReport.crossRepoFindings.map((finding) => finding.code),
         ).toContain("cross-repo-effect-version-drift");
-      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
-    );
-  });
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files)));
+    },
+  );
 
-  test("warns when effect/ui or @effect/ui-devtools stability allowlists are missing from tsconfig.json", () => {
-    const files = makeCleanRepoFiles("/repo");
-    files["/repo/tsconfig.json"] = JSON.stringify({
-      extends: "effect-config/tsconfig/base.json",
-    });
-    files["/repo/src/view.ts"] =
-      'import { Component } from "effect/ui";\nexport { Component };\n';
+  it.effect(
+    "warns when effect/ui or @effect/ui-devtools stability allowlists are missing from tsconfig.json",
+    () => {
+      const files = makeCleanRepoFiles("/repo");
+      files["/repo/tsconfig.json"] = JSON.stringify({
+        extends: "effect-config/tsconfig/base.json",
+      });
+      files["/repo/src/view.ts"] =
+        'import { Component } from "effect/ui";\nexport { Component };\n';
 
-    return Effect.runPromise(
-      Effect.gen(function* () {
+      return Effect.gen(function* () {
         const summary = yield* inspectRepository("/repo");
         const codes = summary.findings.map((finding) => finding.code);
         expect(codes).toContain("tsconfig-effect-ui-allowlist");
         expect(codes).toContain("tsconfig-effect-ui-devtools-allowlist");
-      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
-    );
-  });
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files)));
+    },
+  );
 
   const withAge = (age: string, extra = "") => `[run]
 bun = true
@@ -402,7 +404,7 @@ minimumReleaseAge = ${age}
 ${extra}
 `;
   const ageError = ["bunfig-minimum-release-age"];
-  test.each<[string, string, string[]]>([
+  it.effect.each<[string, string, string[]]>([
     [
       "rejects 60 seconds despite a one-day multiline example",
       withAge("60", 'example = """\nminimumReleaseAge = 86400\n"""'),
@@ -422,28 +424,27 @@ ${extra}
     ["accepts more than one day", withAge("86401"), []],
     ["rejects a quoted number", withAge('"86400"'), ageError],
     ["rejects infinity", withAge("inf"), ageError],
-  ])("bunfig.toml %s", (_name, toml, expected) => {
+  ])("bunfig.toml %s", ([_name, toml, expected]) => {
     const files = makeCleanRepoFiles("/repo");
     files["/repo/bunfig.toml"] = toml;
 
-    return Effect.runPromise(
-      Effect.gen(function* () {
-        const { findings, errorCount } = yield* inspectRepository("/repo");
-        expect(findings.map(({ code }) => code)).toEqual(expected);
-        expect(errorCount).toBe(expected.length);
-      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
-    );
+    return Effect.gen(function* () {
+      const { findings, errorCount } = yield* inspectRepository("/repo");
+      expect(findings.map(({ code }) => code)).toEqual(expected);
+      expect(errorCount).toBe(expected.length);
+    }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files)));
   });
 
-  test("locates invalid TOML without printing configuration values", () => {
-    const files = makeCleanRepoFiles("/repo");
-    files["/repo/bunfig.toml"] = withAge(
-      "86400",
-      'registry = "example-unclosed',
-    );
+  it.effect(
+    "locates invalid TOML without printing configuration values",
+    () => {
+      const files = makeCleanRepoFiles("/repo");
+      files["/repo/bunfig.toml"] = withAge(
+        "86400",
+        'registry = "example-unclosed',
+      );
 
-    return Effect.runPromise(
-      Effect.gen(function* () {
+      return Effect.gen(function* () {
         const { findings } = yield* inspectRepository("/repo");
         expect(findings).toHaveLength(1);
         expect(findings[0]).toMatchObject({
@@ -453,11 +454,11 @@ ${extra}
         });
         expect(findings[0]?.message).toContain("line 7");
         expect(findings[0]?.message).not.toContain("example-unclosed");
-      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
-    );
-  });
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files)));
+    },
+  );
 
-  test.each([
+  it.effect.each([
     "[run]\nbun = false\n[install]\nminimumReleaseAge = 60\n",
     '[run]\nbun = "true"\n[fmt]\nprintWidth = "80"\n',
     "",
@@ -465,41 +466,40 @@ ${extra}
     const files = makeCleanRepoFiles("/repo");
     files["/repo/bunfig.toml"] = toml;
 
-    return Effect.runPromise(
-      Effect.gen(function* () {
-        const summary = yield* inspectRepository("/repo");
-        const codes = summary.findings.map((finding) => finding.code);
-        expect(codes).toContain("bunfig-run-bun");
-        expect(codes).toContain("bunfig-minimum-release-age");
-        expect(codes).toContain("bunfig-fmt-print-width");
-      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
-    );
+    return Effect.gen(function* () {
+      const summary = yield* inspectRepository("/repo");
+      const codes = summary.findings.map((finding) => finding.code);
+      expect(codes).toContain("bunfig-run-bun");
+      expect(codes).toContain("bunfig-minimum-release-age");
+      expect(codes).toContain("bunfig-fmt-print-width");
+    }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files)));
   });
 
-  test("detects missing tsconfig strictness, missing plugin, oxlint grandfathering, global stability disables, gitignore gaps, and missing AGENTS.md pointer", () => {
-    const files = makeCleanRepoFiles("/repo");
-    files["/repo/tsconfig.json"] = JSON.stringify({
-      compilerOptions: {
-        strict: false,
-      },
-    });
-    files["/repo/.oxlintrc.json"] = JSON.stringify({
-      rules: {
-        "effecttsgo/experimental-api-usage": "off",
-        "effecttsgo/unstable-api-usage": ["off"],
-      },
-      overrides: [
-        {
-          files: ["src/legacy.ts", "**/*.{js,ts}"],
-          rules: { "typescript/no-explicit-any": "off" },
+  it.effect(
+    "detects missing tsconfig strictness, missing plugin, oxlint grandfathering, global stability disables, gitignore gaps, and missing AGENTS.md pointer",
+    () => {
+      const files = makeCleanRepoFiles("/repo");
+      files["/repo/tsconfig.json"] = JSON.stringify({
+        compilerOptions: {
+          strict: false,
         },
-      ],
-    });
-    files["/repo/.gitignore"] = "node_modules/\ndist/\n";
-    files["/repo/AGENTS.md"] = "# Project\nNo Effect docs here.\n";
+      });
+      files["/repo/.oxlintrc.json"] = JSON.stringify({
+        rules: {
+          "effecttsgo/experimental-api-usage": "off",
+          "effecttsgo/unstable-api-usage": ["off"],
+        },
+        overrides: [
+          {
+            files: ["src/legacy.ts", "**/*.{js,ts}"],
+            rules: { "typescript/no-explicit-any": "off" },
+          },
+        ],
+      });
+      files["/repo/.gitignore"] = "node_modules/\ndist/\n";
+      files["/repo/AGENTS.md"] = "# Project\nNo Effect docs here.\n";
 
-    return Effect.runPromise(
-      Effect.gen(function* () {
+      return Effect.gen(function* () {
         const summary = yield* inspectRepository("/repo");
         const codes = summary.findings.map((finding) => finding.code);
         expect(codes).toContain("tsconfig-strict");
@@ -521,94 +521,96 @@ ${extra}
         });
         expect(formatted).toContain("FAIL  clean-app");
         expect(formatted).toContain("oxlint-grandfathering-override");
-      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
-    );
-  });
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files)));
+    },
+  );
 
-  test("flags retired node_modules/@effect/ui*/AGENTS.md pointers", () => {
+  it.effect("flags retired node_modules/@effect/ui*/AGENTS.md pointers", () => {
     const files = makeCleanRepoFiles("/repo");
     files["/repo/AGENTS.md"] =
       "Read `node_modules/effect/AGENTS.md` and `node_modules/@effect/ui/AGENTS.md`.\n";
 
-    return Effect.runPromise(
-      Effect.gen(function* () {
-        const summary = yield* inspectRepository("/repo");
-        const finding = summary.findings.find(
-          (f) => f.code === "agents-md-retired-effect-ui-pointer",
-        );
-        expect(finding).toBeDefined();
-        expect(finding?.severity).toBe("error");
-        expect(finding?.file).toBe("AGENTS.md");
-      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
-    );
+    return Effect.gen(function* () {
+      const summary = yield* inspectRepository("/repo");
+      const finding = summary.findings.find(
+        (f) => f.code === "agents-md-retired-effect-ui-pointer",
+      );
+      expect(finding).toBeDefined();
+      expect(finding?.severity).toBe("error");
+      expect(finding?.file).toBe("AGENTS.md");
+    }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files)));
   });
 
-  test("allows tightening-only overrides on TypeScript files when no rules are disabled", () => {
-    const files = makeCleanRepoFiles("/repo");
-    files["/repo/.oxlintrc.json"] = JSON.stringify({
-      extends: ["./node_modules/effect-config/oxlint/base.json"],
-      overrides: [
-        {
-          files: ["src/**"],
-          rules: { "effecttsgo/node-builtin-import": "error" },
-        },
-      ],
-    });
+  it.effect(
+    "allows tightening-only overrides on TypeScript files when no rules are disabled",
+    () => {
+      const files = makeCleanRepoFiles("/repo");
+      files["/repo/.oxlintrc.json"] = JSON.stringify({
+        extends: ["./node_modules/effect-config/oxlint/base.json"],
+        overrides: [
+          {
+            files: ["src/**"],
+            rules: { "effecttsgo/node-builtin-import": "error" },
+          },
+        ],
+      });
 
-    return Effect.runPromise(
-      Effect.gen(function* () {
+      return Effect.gen(function* () {
         const summary = yield* inspectRepository("/repo");
         const codes = summary.findings.map((finding) => finding.code);
         expect(codes).not.toContain("oxlint-grandfathering-override");
         expect(summary.errorCount).toBe(0);
-      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
-    );
-  });
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files)));
+    },
+  );
 
-  test("detects untyped JS tests, copied anti-slop, missing unchecked index, and CI workflow gaps", () => {
-    const files = makeCleanRepoFiles("/repo");
-    files["/repo/tests/legacy.test.mjs"] = "export {};\n";
-    files["/repo/tools/oxlint/anti-slop/index.ts"] = "export default {};\n";
-    files["/repo/.github/workflows/ci.yml"] = [
-      "name: CI",
-      "on: [pull_request]",
-      "jobs:",
-      "  test:",
-      "    runs-on: ubuntu-latest",
-      "    steps:",
-      "      - run: bun test",
-      "",
-    ].join("\n");
-    files["/repo/package.json"] = JSON.stringify({
-      name: "leaky-app",
-      packageManager: "bun@1.4.5",
-      scripts: {
-        typecheck: "effect-tsgo tsc --noEmit",
-        lint: "effect-tsgo oxlint --type-aware",
-        check: "bun run typecheck && bun run lint",
-      },
-      dependencies: { effect: "4.1.6" },
-      devDependencies: {
-        "@effect/tsgo": "0.73.7",
-        "@oxlint/plugins": "1.95.0",
-        "effect-config": "0.1.0",
-        oxlint: "1.95.0",
-        "oxlint-tsgolint": "7.0.2008",
-      },
-    });
-    files["/repo/.oxlintrc.json"] = JSON.stringify({
-      extends: ["./node_modules/@effect/tsgo/oxlint-presets/recommended.json"],
-    });
-    files["/repo/tsconfig.json"] = JSON.stringify({
-      compilerOptions: {
-        strict: true,
-        exactOptionalPropertyTypes: true,
-        plugins: [{ name: "@effect/language-service" }],
-      },
-    });
+  it.effect(
+    "detects untyped JS tests, copied anti-slop, missing unchecked index, and CI workflow gaps",
+    () => {
+      const files = makeCleanRepoFiles("/repo");
+      files["/repo/tests/legacy.test.mjs"] = "export {};\n";
+      files["/repo/tools/oxlint/anti-slop/index.ts"] = "export default {};\n";
+      files["/repo/.github/workflows/ci.yml"] = [
+        "name: CI",
+        "on: [pull_request]",
+        "jobs:",
+        "  test:",
+        "    runs-on: ubuntu-latest",
+        "    steps:",
+        "      - run: bun test",
+        "",
+      ].join("\n");
+      files["/repo/package.json"] = JSON.stringify({
+        name: "leaky-app",
+        packageManager: "bun@1.4.5",
+        scripts: {
+          typecheck: "effect-tsgo tsc --noEmit",
+          lint: "effect-tsgo oxlint --type-aware",
+          check: "bun run typecheck && bun run lint",
+        },
+        dependencies: { effect: "4.1.6" },
+        devDependencies: {
+          "@effect/tsgo": "0.73.7",
+          "@oxlint/plugins": "1.95.0",
+          "effect-config": "0.1.0",
+          oxlint: "1.95.0",
+          "oxlint-tsgolint": "7.0.2008",
+        },
+      });
+      files["/repo/.oxlintrc.json"] = JSON.stringify({
+        extends: [
+          "./node_modules/@effect/tsgo/oxlint-presets/recommended.json",
+        ],
+      });
+      files["/repo/tsconfig.json"] = JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          exactOptionalPropertyTypes: true,
+          plugins: [{ name: "@effect/language-service" }],
+        },
+      });
 
-    return Effect.runPromise(
-      Effect.gen(function* () {
+      return Effect.gen(function* () {
         const summary = yield* inspectRepository("/repo");
         const codes = summary.findings.map((finding) => finding.code);
         expect(codes).toContain("tsconfig-unchecked-indexed-access");
@@ -621,65 +623,66 @@ ${extra}
         expect(codes).toContain("ci-missing-bun-audit");
         expect(codes).toContain("ci-missing-actionlint");
         expect(codes).toContain("ci-missing-fault-checks");
-      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files))),
-    );
-  });
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files)));
+    },
+  );
 
-  test("detects missing prepare tsgo patch, missing or incomplete .vscode/settings.json, legacy prettier and oxfmt, and missing format:check", () => {
-    const missingFiles = makeCleanRepoFiles("/repo");
-    delete missingFiles["/repo/.vscode/settings.json"];
-    missingFiles["/repo/package.json"] = JSON.stringify({
-      name: "legacy-app",
-      packageManager: "bun@1.4.5",
-      scripts: {
-        typecheck: "effect-tsgo tsc --noEmit",
-        lint: "effect-tsgo oxlint --type-aware",
-        format: "prettier --write .",
-        check: "bun run typecheck && bun run lint",
-      },
-      dependencies: { effect: "4.1.6" },
-      devDependencies: {
-        "@effect/tsgo": "0.73.7",
-        "@oxlint/plugins": "1.95.0",
-        "effect-config": "0.1.0",
-        oxlint: "1.95.0",
-        "oxlint-tsgolint": "7.0.2008",
-        prettier: "3.9.10",
-        typescript: "7.0.2",
-      },
-    });
+  it.effect(
+    "detects missing prepare tsgo patch, missing or incomplete .vscode/settings.json, legacy prettier and oxfmt, and missing format:check",
+    () => {
+      const missingFiles = makeCleanRepoFiles("/repo");
+      delete missingFiles["/repo/.vscode/settings.json"];
+      missingFiles["/repo/package.json"] = JSON.stringify({
+        name: "legacy-app",
+        packageManager: "bun@1.4.5",
+        scripts: {
+          typecheck: "effect-tsgo tsc --noEmit",
+          lint: "effect-tsgo oxlint --type-aware",
+          format: "prettier --write .",
+          check: "bun run typecheck && bun run lint",
+        },
+        dependencies: { effect: "4.1.6" },
+        devDependencies: {
+          "@effect/tsgo": "0.73.7",
+          "@oxlint/plugins": "1.95.0",
+          "effect-config": "0.1.0",
+          oxlint: "1.95.0",
+          "oxlint-tsgolint": "7.0.2008",
+          prettier: "3.9.10",
+          typescript: "7.0.2",
+        },
+      });
 
-    const incompleteFiles = makeCleanRepoFiles("/repo-b");
-    incompleteFiles["/repo-b/.vscode/settings.json"] = JSON.stringify({
-      "js/ts.experimental.useTsgo": false,
-    });
-    incompleteFiles["/repo-b/.oxfmtrc.json"] = JSON.stringify({
-      printWidth: 80,
-    });
-    incompleteFiles["/repo-b/package.json"] = JSON.stringify({
-      name: "partial-app",
-      packageManager: "bun@1.4.5",
-      scripts: {
-        prepare: "echo custom",
-        typecheck: "effect-tsgo tsc --noEmit",
-        lint: "effect-tsgo oxlint --type-aware",
-        "format:check": "oxfmt --check .",
-        check: "bun run typecheck && bun run lint",
-      },
-      dependencies: { effect: "4.1.6" },
-      devDependencies: {
-        "@effect/tsgo": "0.73.7",
-        "@oxlint/plugins": "1.95.0",
-        "effect-config": "0.1.0",
-        oxfmt: "0.80.0",
-        oxlint: "1.95.0",
-        "oxlint-tsgolint": "7.0.2008",
-        typescript: "7.0.2",
-      },
-    });
+      const incompleteFiles = makeCleanRepoFiles("/repo-b");
+      incompleteFiles["/repo-b/.vscode/settings.json"] = JSON.stringify({
+        "js/ts.experimental.useTsgo": false,
+      });
+      incompleteFiles["/repo-b/.oxfmtrc.json"] = JSON.stringify({
+        printWidth: 80,
+      });
+      incompleteFiles["/repo-b/package.json"] = JSON.stringify({
+        name: "partial-app",
+        packageManager: "bun@1.4.5",
+        scripts: {
+          prepare: "echo custom",
+          typecheck: "effect-tsgo tsc --noEmit",
+          lint: "effect-tsgo oxlint --type-aware",
+          "format:check": "oxfmt --check .",
+          check: "bun run typecheck && bun run lint",
+        },
+        dependencies: { effect: "4.1.6" },
+        devDependencies: {
+          "@effect/tsgo": "0.73.7",
+          "@oxlint/plugins": "1.95.0",
+          "effect-config": "0.1.0",
+          oxfmt: "0.80.0",
+          oxlint: "1.95.0",
+          "oxlint-tsgolint": "7.0.2008",
+          typescript: "7.0.2",
+        },
+      });
 
-    return Effect.runPromise(
-      Effect.gen(function* () {
+      return Effect.gen(function* () {
         const missingSummary = yield* inspectRepository("/repo");
         const missingCodes = missingSummary.findings.map(
           (finding) => finding.code,
@@ -701,82 +704,84 @@ ${extra}
           DoctorFileSystem,
           makeMemoryFs({ ...missingFiles, ...incompleteFiles }),
         ),
-      ),
-    );
-  });
+      );
+    },
+  );
 
-  test("audits GitHub rulesets with --github and flags missing TypeScript required status checks", () => {
-    const files = makeCleanRepoFiles("/repo");
-    files["/repo/.github/workflows/verification.yml"] = [
-      "name: Verify",
-      "on: [pull_request]",
-      "jobs:",
-      "  verify:",
-      "    name: Portable verification",
-      "    runs-on: ubuntu-latest",
-      "    steps:",
-      "      - run: echo ok",
-      "  typescript:",
-      "    name: TypeScript",
-      "    runs-on: ubuntu-latest",
-      "    steps:",
-      "      - run: bun run check && bun run format:check && actionlint",
-      "",
-    ].join("\n");
+  it.effect(
+    "audits GitHub rulesets with --github and flags missing TypeScript required status checks",
+    () => {
+      const files = makeCleanRepoFiles("/repo");
+      files["/repo/.github/workflows/verification.yml"] = [
+        "name: Verify",
+        "on: [pull_request]",
+        "jobs:",
+        "  verify:",
+        "    name: Portable verification",
+        "    runs-on: ubuntu-latest",
+        "    steps:",
+        "      - run: echo ok",
+        "  typescript:",
+        "    name: TypeScript",
+        "    runs-on: ubuntu-latest",
+        "    steps:",
+        "      - run: bun run check && bun run format:check && actionlint",
+        "",
+      ].join("\n");
 
-    const partialProtection: GitHubProtectionState = {
-      defaultBranch: "main",
-      hasProtectionOrRuleset: true,
-      requiresPullRequest: true,
-      requiredStatusChecks: ["Portable verification"],
-    };
+      const partialProtection: GitHubProtectionState = {
+        defaultBranch: "main",
+        hasProtectionOrRuleset: true,
+        requiresPullRequest: true,
+        requiredStatusChecks: ["Portable verification"],
+      };
 
-    const fakeGitHub = DoctorGitHub.of({
-      inspectDefaultBranchProtection: () => Effect.succeed(partialProtection),
-    });
+      const fakeGitHub = DoctorGitHub.of({
+        inspectDefaultBranchProtection: () => Effect.succeed(partialProtection),
+      });
 
-    expect(
-      parseGitHubRepositoryUrl("https://github.com/example/clean-app.git"),
-    ).toEqual({
-      host: "github.com",
-      owner: "example",
-      repo: "clean-app",
-    });
-    expect(
-      parseGitHubRepositoryUrl("git@enterprise.ghe.com:org/repo.git"),
-    ).toEqual({
-      host: "enterprise.ghe.com",
-      owner: "org",
-      repo: "repo",
-    });
+      expect(
+        parseGitHubRepositoryUrl("https://github.com/example/clean-app.git"),
+      ).toEqual({
+        host: "github.com",
+        owner: "example",
+        repo: "clean-app",
+      });
+      expect(
+        parseGitHubRepositoryUrl("git@enterprise.ghe.com:org/repo.git"),
+      ).toEqual({
+        host: "enterprise.ghe.com",
+        owner: "org",
+        repo: "repo",
+      });
 
-    return Effect.runPromise(
-      Effect.gen(function* () {
+      return Effect.gen(function* () {
         const summary = yield* inspectRepository("/repo", { github: true });
         const codes = summary.findings.map((finding) => finding.code);
         expect(codes).toContain("github-ruleset-missing-ts-check");
       }).pipe(
         Effect.provideService(DoctorFileSystem, makeMemoryFs(files)),
         Effect.provideService(DoctorGitHub, fakeGitHub),
-      ),
-    );
-  });
+      );
+    },
+  );
 
-  test("detects production bun install without --ignore-scripts when package.json defines prepare", () => {
-    const badFiles = makeCleanRepoFiles("/repo-bad");
-    badFiles["/repo-bad/Dockerfile"] =
-      "FROM oven/bun:1.4.5\nRUN bun run build && bun install --frozen-lockfile --production\n";
-    badFiles["/repo-bad/.github/workflows/deploy.yml"] =
-      "name: Deploy\non: [workflow_dispatch]\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - run: bun install --frozen-lockfile --production\n";
+  it.effect(
+    "detects production bun install without --ignore-scripts when package.json defines prepare",
+    () => {
+      const badFiles = makeCleanRepoFiles("/repo-bad");
+      badFiles["/repo-bad/Dockerfile"] =
+        "FROM oven/bun:1.4.5\nRUN bun run build && bun install --frozen-lockfile --production\n";
+      badFiles["/repo-bad/.github/workflows/deploy.yml"] =
+        "name: Deploy\non: [workflow_dispatch]\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - run: bun install --frozen-lockfile --production\n";
 
-    const goodFiles = makeCleanRepoFiles("/repo-good");
-    goodFiles["/repo-good/Dockerfile"] =
-      "FROM oven/bun:1.4.5\nRUN bun run build && bun install --frozen-lockfile --production --ignore-scripts\n";
-    goodFiles["/repo-good/.github/workflows/deploy.yml"] =
-      "name: Deploy\non: [workflow_dispatch]\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - run: bun install --frozen-lockfile --production --ignore-scripts\n";
+      const goodFiles = makeCleanRepoFiles("/repo-good");
+      goodFiles["/repo-good/Dockerfile"] =
+        "FROM oven/bun:1.4.5\nRUN bun run build && bun install --frozen-lockfile --production --ignore-scripts\n";
+      goodFiles["/repo-good/.github/workflows/deploy.yml"] =
+        "name: Deploy\non: [workflow_dispatch]\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - run: bun install --frozen-lockfile --production --ignore-scripts\n";
 
-    return Effect.runPromise(
-      Effect.gen(function* () {
+      return Effect.gen(function* () {
         const badSummary = yield* inspectRepository("/repo-bad");
         const badHits = badSummary.findings.filter(
           (f) => f.code === "production-install-missing-ignore-scripts",
@@ -795,9 +800,9 @@ ${extra}
           DoctorFileSystem,
           makeMemoryFs({ ...badFiles, ...goodFiles }),
         ),
-      ),
-    );
-  });
+      );
+    },
+  );
 
   test("extracts module specifiers while ignoring comments, strings, vitest, and member calls", () => {
     const source = [
@@ -847,106 +852,107 @@ ${extra}
     ]);
   });
 
-  test("enforces Vite boundary: allows thin entry files in web apps and flags leaks or non-web Vite deps", () => {
-    const cleanWebFiles = makeCleanRepoFiles("/web-app");
-    cleanWebFiles["/web-app/package.json"] = JSON.stringify({
-      name: "clean-web-app",
-      packageManager: "bun@1.4.5",
-      scripts: {
-        prepare: "effect-tsgo patch --typescript --oxlint",
-        typecheck: "effect-tsgo tsc --noEmit",
-        lint: "effect-tsgo oxlint --type-aware",
-        "format:check": "bun fmt --check",
-        check: "bun run typecheck && bun run lint",
-      },
-      dependencies: {
-        effect: "4.2.0",
-      },
-      devDependencies: {
-        "@effect/tsgo": "0.74.1",
-        "@oxlint/plugins": "1.95.0",
-        "@tailwindcss/vite": "4.3.5",
-        "effect-config": "0.1.0",
-        oxlint: "1.95.0",
-        "oxlint-tsgolint": "7.0.2009",
-        typescript: "7.0.2",
-        vite: "8.4.0",
-      },
-    });
-    cleanWebFiles["/web-app/vite.config.ts"] =
-      'import { defineConfig } from "vite";\nimport { plugin } from "effect/ui/html/HtmlServerVite";\nexport default defineConfig({ plugins: [plugin()] });\n';
-    cleanWebFiles["/web-app/src/entry.server.ts"] =
-      'import { document } from "virtual:effect/ui/document";\nexport { document };\n';
-    cleanWebFiles["/web-app/server/vite-entry.ts"] =
-      'import { document } from "virtual:effect/ui/document";\nexport { document };\n';
-    cleanWebFiles["/web-app/src/server.ts"] =
-      '// docs mention: import { document } from "virtual:effect/ui/document"\nimport { Effect } from "effect";\nexport const ok = Effect.succeed(1);\n';
+  it.effect(
+    "enforces Vite boundary: allows thin entry files in web apps and flags leaks or non-web Vite deps",
+    () => {
+      const cleanWebFiles = makeCleanRepoFiles("/web-app");
+      cleanWebFiles["/web-app/package.json"] = JSON.stringify({
+        name: "clean-web-app",
+        packageManager: "bun@1.4.5",
+        scripts: {
+          prepare: "effect-tsgo patch --typescript --oxlint",
+          typecheck: "effect-tsgo tsc --noEmit",
+          lint: "effect-tsgo oxlint --type-aware",
+          "format:check": "bun fmt --check",
+          check: "bun run typecheck && bun run lint",
+        },
+        dependencies: {
+          effect: "4.2.0",
+        },
+        devDependencies: {
+          "@effect/tsgo": "0.74.1",
+          "@oxlint/plugins": "1.95.0",
+          "@tailwindcss/vite": "4.3.5",
+          "effect-config": "0.1.0",
+          oxlint: "1.95.0",
+          "oxlint-tsgolint": "7.0.2009",
+          typescript: "7.0.2",
+          vite: "8.4.0",
+        },
+      });
+      cleanWebFiles["/web-app/vite.config.ts"] =
+        'import { defineConfig } from "vite";\nimport { plugin } from "effect/ui/html/HtmlServerVite";\nexport default defineConfig({ plugins: [plugin()] });\n';
+      cleanWebFiles["/web-app/src/entry.server.ts"] =
+        'import { document } from "virtual:effect/ui/document";\nexport { document };\n';
+      cleanWebFiles["/web-app/server/vite-entry.ts"] =
+        'import { document } from "virtual:effect/ui/document";\nexport { document };\n';
+      cleanWebFiles["/web-app/src/server.ts"] =
+        '// docs mention: import { document } from "virtual:effect/ui/document"\nimport { Effect } from "effect";\nexport const ok = Effect.succeed(1);\n';
 
-    const devtoolsWebFiles = makeCleanRepoFiles("/devtools-web");
-    devtoolsWebFiles["/devtools-web/package.json"] = JSON.stringify({
-      name: "devtools-web-app",
-      packageManager: "bun@1.4.5",
-      scripts: {
-        prepare: "effect-tsgo patch --typescript --oxlint",
-        typecheck: "effect-tsgo tsc --noEmit",
-        lint: "effect-tsgo oxlint --type-aware",
-        "format:check": "bun fmt --check",
-        check: "bun run typecheck && bun run lint",
-      },
-      dependencies: {
-        effect: "4.2.0",
-      },
-      devDependencies: {
-        "@effect/tsgo": "0.74.1",
-        "@effect/ui-devtools": "4.2.0",
-        "@oxlint/plugins": "1.95.0",
-        "effect-config": "0.1.0",
-        oxlint: "1.95.0",
-        "oxlint-tsgolint": "7.0.2009",
-        typescript: "7.0.2",
-        vite: "8.4.0",
-      },
-    });
-    devtoolsWebFiles["/devtools-web/vite.config.ts"] =
-      'import { defineConfig } from "vite";\nexport default defineConfig({});\n';
+      const devtoolsWebFiles = makeCleanRepoFiles("/devtools-web");
+      devtoolsWebFiles["/devtools-web/package.json"] = JSON.stringify({
+        name: "devtools-web-app",
+        packageManager: "bun@1.4.5",
+        scripts: {
+          prepare: "effect-tsgo patch --typescript --oxlint",
+          typecheck: "effect-tsgo tsc --noEmit",
+          lint: "effect-tsgo oxlint --type-aware",
+          "format:check": "bun fmt --check",
+          check: "bun run typecheck && bun run lint",
+        },
+        dependencies: {
+          effect: "4.2.0",
+        },
+        devDependencies: {
+          "@effect/tsgo": "0.74.1",
+          "@effect/ui-devtools": "4.2.0",
+          "@oxlint/plugins": "1.95.0",
+          "effect-config": "0.1.0",
+          oxlint: "1.95.0",
+          "oxlint-tsgolint": "7.0.2009",
+          typescript: "7.0.2",
+          vite: "8.4.0",
+        },
+      });
+      devtoolsWebFiles["/devtools-web/vite.config.ts"] =
+        'import { defineConfig } from "vite";\nexport default defineConfig({});\n';
 
-    const leakedWebFiles = { ...cleanWebFiles };
-    const leakedFiles: Record<string, string> = {};
-    for (const [k, v] of Object.entries(leakedWebFiles)) {
-      leakedFiles[k.replace("/web-app", "/leaked-web")] = v;
-    }
-    leakedFiles["/leaked-web/src/server.ts"] =
-      'import { document } from "virtual:effect/ui/document";\nexport { document };\n';
-    leakedFiles["/leaked-web/ui/view.ts"] =
-      'import type { ViteDevServer } from "vite";\nimport { dev } from "@effect/ui-devtools/node/DevToolsVite";\nexport { dev };\nexport type S = ViteDevServer;\n';
+      const leakedWebFiles = { ...cleanWebFiles };
+      const leakedFiles: Record<string, string> = {};
+      for (const [k, v] of Object.entries(leakedWebFiles)) {
+        leakedFiles[k.replace("/web-app", "/leaked-web")] = v;
+      }
+      leakedFiles["/leaked-web/src/server.ts"] =
+        'import { document } from "virtual:effect/ui/document";\nexport { document };\n';
+      leakedFiles["/leaked-web/ui/view.ts"] =
+        'import type { ViteDevServer } from "vite";\nimport { dev } from "@effect/ui-devtools/node/DevToolsVite";\nexport { dev };\nexport type S = ViteDevServer;\n';
 
-    const nonWebViteFiles = makeCleanRepoFiles("/non-web");
-    nonWebViteFiles["/non-web/package.json"] = JSON.stringify({
-      name: "cli-with-vite",
-      packageManager: "bun@1.4.5",
-      scripts: {
-        prepare: "effect-tsgo patch --typescript --oxlint",
-        typecheck: "effect-tsgo tsc --noEmit",
-        lint: "effect-tsgo oxlint --type-aware",
-        "format:check": "bun fmt --check",
-        check: "bun run typecheck && bun run lint",
-      },
-      dependencies: { effect: "4.2.0" },
-      devDependencies: {
-        "@effect/tsgo": "0.74.1",
-        "@oxlint/plugins": "1.95.0",
-        "effect-config": "0.1.0",
-        oxlint: "1.95.0",
-        "oxlint-tsgolint": "7.0.2009",
-        typescript: "7.0.2",
-        vite: "8.4.0",
-      },
-    });
-    nonWebViteFiles["/non-web/vite.config.ts"] =
-      'import { defineConfig } from "vite";\nexport default defineConfig({});\n';
+      const nonWebViteFiles = makeCleanRepoFiles("/non-web");
+      nonWebViteFiles["/non-web/package.json"] = JSON.stringify({
+        name: "cli-with-vite",
+        packageManager: "bun@1.4.5",
+        scripts: {
+          prepare: "effect-tsgo patch --typescript --oxlint",
+          typecheck: "effect-tsgo tsc --noEmit",
+          lint: "effect-tsgo oxlint --type-aware",
+          "format:check": "bun fmt --check",
+          check: "bun run typecheck && bun run lint",
+        },
+        dependencies: { effect: "4.2.0" },
+        devDependencies: {
+          "@effect/tsgo": "0.74.1",
+          "@oxlint/plugins": "1.95.0",
+          "effect-config": "0.1.0",
+          oxlint: "1.95.0",
+          "oxlint-tsgolint": "7.0.2009",
+          typescript: "7.0.2",
+          vite: "8.4.0",
+        },
+      });
+      nonWebViteFiles["/non-web/vite.config.ts"] =
+        'import { defineConfig } from "vite";\nexport default defineConfig({});\n';
 
-    return Effect.runPromise(
-      Effect.gen(function* () {
+      return Effect.gen(function* () {
         const cleanSummary = yield* inspectRepository("/web-app");
         expect(cleanSummary.errorCount).toBe(0);
         expect(cleanSummary.warnCount).toBe(0);
@@ -979,113 +985,114 @@ ${extra}
             ...nonWebViteFiles,
           }),
         ),
-      ),
-    );
-  });
+      );
+    },
+  );
 
-  test("enforces Bun pin parity across packageManager, @types/bun, and Dockerfiles", () => {
-    expect(parseExactBunPackageManager("bun@1.5.0")).toBe("1.5.0");
-    expect(parseExactBunPackageManager("bun@^1.5.0")).toBeUndefined();
-    expect(parseExactBunPackageManager("pnpm@12.30.1")).toBeUndefined();
+  it.effect(
+    "enforces Bun pin parity across packageManager, @types/bun, and Dockerfiles",
+    () => {
+      expect(parseExactBunPackageManager("bun@1.5.0")).toBe("1.5.0");
+      expect(parseExactBunPackageManager("bun@^1.5.0")).toBeUndefined();
+      expect(parseExactBunPackageManager("pnpm@12.30.1")).toBeUndefined();
 
-    expect(
-      extractDockerfileBunVersions(
-        [
-          "# comment FROM oven/bun:latest",
-          "ARG BUN_VER=1.5.0",
-          "FROM --platform=linux/amd64 oven/bun:${BUN_VER}-slim@sha256:abc123 AS base",
-          "FROM docker.io/oven/bun:1.4.5-distroless@sha256:def456",
-          "FROM oven/bun:latest",
-          "FROM oven/bun:${UNRESOLVED_ARG}",
-        ].join("\n"),
-      ),
-    ).toEqual([
-      { raw: "1.5.0-slim", version: "1.5.0" },
-      { raw: "1.4.5-distroless", version: "1.4.5" },
-      { raw: "latest", version: undefined },
-    ]);
+      expect(
+        extractDockerfileBunVersions(
+          [
+            "# comment FROM oven/bun:latest",
+            "ARG BUN_VER=1.5.0",
+            "FROM --platform=linux/amd64 oven/bun:${BUN_VER}-slim@sha256:abc123 AS base",
+            "FROM docker.io/oven/bun:1.4.5-distroless@sha256:def456",
+            "FROM oven/bun:latest",
+            "FROM oven/bun:${UNRESOLVED_ARG}",
+          ].join("\n"),
+        ),
+      ).toEqual([
+        { raw: "1.5.0-slim", version: "1.5.0" },
+        { raw: "1.4.5-distroless", version: "1.4.5" },
+        { raw: "latest", version: undefined },
+      ]);
 
-    const cleanFiles = makeCleanRepoFiles("/bun-clean");
-    cleanFiles["/bun-clean/package.json"] = JSON.stringify({
-      name: "bun-clean",
-      packageManager: "bun@1.5.0",
-      scripts: {
-        prepare: "effect-tsgo patch --typescript --oxlint",
-        typecheck: "effect-tsgo tsc --noEmit",
-        lint: "effect-tsgo oxlint --type-aware",
-        format: "bun fmt",
-        "format:check": "bun fmt --check",
-        "verify:faults": "bun scripts/verify-faults.ts",
-        check: "bun run typecheck && bun run lint",
-      },
-      dependencies: { effect: "4.2.1" },
-      devDependencies: {
-        "@types/bun": "1.5.0",
-        "effect-config": "0.2.0",
-      },
-    });
-    cleanFiles["/bun-clean/Dockerfile"] =
-      "FROM oven/bun:1.5.0-slim@sha256:abc123\nRUN bun install --frozen-lockfile --production --ignore-scripts\n";
+      const cleanFiles = makeCleanRepoFiles("/bun-clean");
+      cleanFiles["/bun-clean/package.json"] = JSON.stringify({
+        name: "bun-clean",
+        packageManager: "bun@1.5.0",
+        scripts: {
+          prepare: "effect-tsgo patch --typescript --oxlint",
+          typecheck: "effect-tsgo tsc --noEmit",
+          lint: "effect-tsgo oxlint --type-aware",
+          format: "bun fmt",
+          "format:check": "bun fmt --check",
+          "verify:faults": "bun scripts/verify-faults.ts",
+          check: "bun run typecheck && bun run lint",
+        },
+        dependencies: { effect: "4.2.1" },
+        devDependencies: {
+          "@types/bun": "1.5.0",
+          "effect-config": "0.2.0",
+        },
+      });
+      cleanFiles["/bun-clean/Dockerfile"] =
+        "FROM oven/bun:1.5.0-slim@sha256:abc123\nRUN bun install --frozen-lockfile --production --ignore-scripts\n";
 
-    const badFiles = makeCleanRepoFiles("/bun-bad");
-    badFiles["/bun-bad/package.json"] = JSON.stringify({
-      name: "bun-bad",
-      packageManager: "bun@1.5.0",
-      scripts: {
-        prepare: "effect-tsgo patch --typescript --oxlint",
-        typecheck: "effect-tsgo tsc --noEmit",
-        lint: "effect-tsgo oxlint --type-aware",
-        "format:check": "bun fmt --check",
-        "verify:faults": "bun scripts/verify-faults.ts",
-        check: "bun run typecheck && bun run lint",
-      },
-      dependencies: { effect: "4.2.1" },
-      devDependencies: {
-        "@types/bun": "1.4.5",
-        "effect-config": "0.2.0",
-      },
-    });
-    badFiles["/bun-bad/Dockerfile"] =
-      "FROM oven/bun:1.4.5-debian@sha256:abc123\nFROM oven/bun:slim\nRUN bun install --frozen-lockfile --production --ignore-scripts\n";
+      const badFiles = makeCleanRepoFiles("/bun-bad");
+      badFiles["/bun-bad/package.json"] = JSON.stringify({
+        name: "bun-bad",
+        packageManager: "bun@1.5.0",
+        scripts: {
+          prepare: "effect-tsgo patch --typescript --oxlint",
+          typecheck: "effect-tsgo tsc --noEmit",
+          lint: "effect-tsgo oxlint --type-aware",
+          "format:check": "bun fmt --check",
+          "verify:faults": "bun scripts/verify-faults.ts",
+          check: "bun run typecheck && bun run lint",
+        },
+        dependencies: { effect: "4.2.1" },
+        devDependencies: {
+          "@types/bun": "1.4.5",
+          "effect-config": "0.2.0",
+        },
+      });
+      badFiles["/bun-bad/Dockerfile"] =
+        "FROM oven/bun:1.4.5-debian@sha256:abc123\nFROM oven/bun:slim\nRUN bun install --frozen-lockfile --production --ignore-scripts\n";
 
-    const missingPmFiles = makeCleanRepoFiles("/bun-missing-pm");
-    missingPmFiles["/bun-missing-pm/package.json"] = JSON.stringify({
-      name: "bun-missing-pm",
-      scripts: {
-        prepare: "effect-tsgo patch --typescript --oxlint",
-        typecheck: "effect-tsgo tsc --noEmit",
-        lint: "effect-tsgo oxlint --type-aware",
-        "format:check": "bun fmt --check",
-        "verify:faults": "bun scripts/verify-faults.ts",
-        check: "bun run typecheck && bun run lint",
-      },
-      dependencies: { effect: "4.2.1" },
-      devDependencies: {
-        "effect-config": "0.2.0",
-      },
-    });
-    missingPmFiles["/bun-missing-pm/bun.lock"] = "{}\n";
+      const missingPmFiles = makeCleanRepoFiles("/bun-missing-pm");
+      missingPmFiles["/bun-missing-pm/package.json"] = JSON.stringify({
+        name: "bun-missing-pm",
+        scripts: {
+          prepare: "effect-tsgo patch --typescript --oxlint",
+          typecheck: "effect-tsgo tsc --noEmit",
+          lint: "effect-tsgo oxlint --type-aware",
+          "format:check": "bun fmt --check",
+          "verify:faults": "bun scripts/verify-faults.ts",
+          check: "bun run typecheck && bun run lint",
+        },
+        dependencies: { effect: "4.2.1" },
+        devDependencies: {
+          "effect-config": "0.2.0",
+        },
+      });
+      missingPmFiles["/bun-missing-pm/bun.lock"] = "{}\n";
 
-    const rangePmFiles = makeCleanRepoFiles("/bun-range-pm");
-    rangePmFiles["/bun-range-pm/package.json"] = JSON.stringify({
-      name: "bun-range-pm",
-      packageManager: "bun@^1.5.0",
-      scripts: {
-        prepare: "effect-tsgo patch --typescript --oxlint",
-        typecheck: "effect-tsgo tsc --noEmit",
-        lint: "effect-tsgo oxlint --type-aware",
-        "format:check": "bun fmt --check",
-        "verify:faults": "bun scripts/verify-faults.ts",
-        check: "bun run typecheck && bun run lint",
-      },
-      dependencies: { effect: "4.2.1" },
-      devDependencies: {
-        "effect-config": "0.2.0",
-      },
-    });
+      const rangePmFiles = makeCleanRepoFiles("/bun-range-pm");
+      rangePmFiles["/bun-range-pm/package.json"] = JSON.stringify({
+        name: "bun-range-pm",
+        packageManager: "bun@^1.5.0",
+        scripts: {
+          prepare: "effect-tsgo patch --typescript --oxlint",
+          typecheck: "effect-tsgo tsc --noEmit",
+          lint: "effect-tsgo oxlint --type-aware",
+          "format:check": "bun fmt --check",
+          "verify:faults": "bun scripts/verify-faults.ts",
+          check: "bun run typecheck && bun run lint",
+        },
+        dependencies: { effect: "4.2.1" },
+        devDependencies: {
+          "effect-config": "0.2.0",
+        },
+      });
 
-    return Effect.runPromise(
-      Effect.gen(function* () {
+      return Effect.gen(function* () {
         const cleanSummary = yield* inspectRepository("/bun-clean");
         expect(cleanSummary.errorCount).toBe(0);
         expect(cleanSummary.warnCount).toBe(0);
@@ -1115,84 +1122,124 @@ ${extra}
             ...rangePmFiles,
           }),
         ),
-      ),
-    );
-  });
+      );
+    },
+  );
 
-  test("recognizes bundled static toolchain from effect-config and single-pass oxlint --type-aware --type-check", () => {
-    expect(
-      hasCombinedTypeCheck("effect-tsgo oxlint --type-aware --type-check"),
-    ).toBe(true);
-    expect(
-      hasCombinedTypeCheck("effect-tsgo oxlint --type-check --type-aware"),
-    ).toBe(true);
-    expect(
-      hasCombinedTypeCheck(
-        "effect-tsgo oxlint --type-aware && echo --type-check",
-      ),
-    ).toBe(false);
+  it.effect(
+    "recognizes bundled static toolchain from effect-config and single-pass oxlint --type-aware --type-check",
+    () => {
+      expect(
+        hasCombinedTypeCheck("effect-tsgo oxlint --type-aware --type-check"),
+      ).toBe(true);
+      expect(
+        hasCombinedTypeCheck("effect-tsgo oxlint --type-check --type-aware"),
+      ).toBe(true);
+      expect(
+        hasCombinedTypeCheck(
+          "effect-tsgo oxlint --type-aware && echo --type-check",
+        ),
+      ).toBe(false);
+      expect(
+        hasCombinedTypeCheck(
+          "effect-tsgo --tsrs-lint oxlint --type-aware --type-check",
+        ),
+      ).toBe(true);
 
-    const bundledClean = makeCleanRepoFiles("/bundled-clean");
-    bundledClean["/bundled-clean/package.json"] = JSON.stringify({
-      name: "bundled-clean",
-      packageManager: "bun@1.5.0",
-      scripts: {
-        prepare: "effect-tsgo patch --typescript --oxlint",
-        check: "effect-tsgo oxlint --type-aware --type-check",
-        format: "bun fmt",
-        "format:check": "bun fmt --check",
-        "verify:faults": "bun scripts/verify-faults.ts",
-      },
-      dependencies: { effect: "4.2.1" },
-      devDependencies: {
-        "@types/bun": "1.5.0",
-        "effect-config": "0.2.0",
-      },
-    });
-    bundledClean["/bundled-clean/.github/workflows/ci.yml"] = [
-      "name: CI",
-      "on: [pull_request]",
-      "jobs:",
-      "  verify:",
-      "    runs-on: ubuntu-latest",
-      "    steps:",
-      "      - run: bun run check && bun run format:check && bun audit && actionlint && bun run verify:faults",
-      "",
-    ].join("\n");
+      const tsrsClean = makeCleanRepoFiles("/tsrs-clean");
+      tsrsClean["/tsrs-clean/package.json"] = JSON.stringify({
+        name: "tsrs-clean",
+        packageManager: "bun@1.5.0",
+        scripts: {
+          prepare: "effect-tsgo patch --typescript --oxlint",
+          typecheck: "effect-tsgo tsrs@7.1.0 --noEmit",
+          lint: "effect-tsgo --tsrs-lint oxlint --type-aware",
+          format: "bun fmt",
+          "format:check": "bun fmt --check",
+          "verify:faults": "bun scripts/verify-faults.ts",
+          check: "bun run typecheck && bun run lint",
+        },
+        dependencies: { effect: "4.2.1" },
+        devDependencies: {
+          "@types/bun": "1.5.0",
+          "effect-config": "0.2.0",
+        },
+      });
+      tsrsClean["/tsrs-clean/.github/workflows/ci.yml"] = [
+        "name: CI",
+        "on: [pull_request]",
+        "jobs:",
+        "  verify:",
+        "    runs-on: ubuntu-latest",
+        "    steps:",
+        "      - run: bun run check && bun run format:check && bun audit && actionlint && bun run verify:faults",
+        "",
+      ].join("\n");
 
-    const bundledMissing = makeCleanRepoFiles("/bundled-missing");
-    delete bundledMissing["/bundled-missing/.oxlintrc.json"];
-    delete bundledMissing["/bundled-missing/.vscode/settings.json"];
-    bundledMissing["/bundled-missing/package.json"] = JSON.stringify({
-      name: "bundled-missing",
-      packageManager: "bun@1.5.0",
-      scripts: {
-        check: "bun test",
-        "format:check": "bun fmt --check",
-        "verify:faults": "bun scripts/verify-faults.ts",
-      },
-      dependencies: { effect: "4.2.1" },
-      devDependencies: {
-        "@types/bun": "1.5.0",
-        "effect-config": "0.2.0",
-      },
-    });
-    bundledMissing["/bundled-missing/.github/workflows/ci.yml"] = [
-      "name: CI",
-      "on: [pull_request]",
-      "jobs:",
-      "  verify:",
-      "    runs-on: ubuntu-latest",
-      "    steps:",
-      "      - run: bun test",
-      "",
-    ].join("\n");
+      const bundledClean = makeCleanRepoFiles("/bundled-clean");
+      bundledClean["/bundled-clean/package.json"] = JSON.stringify({
+        name: "bundled-clean",
+        packageManager: "bun@1.5.0",
+        scripts: {
+          prepare: "effect-tsgo patch --typescript --oxlint",
+          check: "effect-tsgo oxlint --type-aware --type-check",
+          format: "bun fmt",
+          "format:check": "bun fmt --check",
+          "verify:faults": "bun scripts/verify-faults.ts",
+        },
+        dependencies: { effect: "4.2.1" },
+        devDependencies: {
+          "@types/bun": "1.5.0",
+          "effect-config": "0.2.0",
+        },
+      });
+      bundledClean["/bundled-clean/.github/workflows/ci.yml"] = [
+        "name: CI",
+        "on: [pull_request]",
+        "jobs:",
+        "  verify:",
+        "    runs-on: ubuntu-latest",
+        "    steps:",
+        "      - run: bun run check && bun run format:check && bun audit && actionlint && bun run verify:faults",
+        "",
+      ].join("\n");
 
-    return Effect.runPromise(
-      Effect.gen(function* () {
+      const bundledMissing = makeCleanRepoFiles("/bundled-missing");
+      delete bundledMissing["/bundled-missing/.oxlintrc.json"];
+      delete bundledMissing["/bundled-missing/.vscode/settings.json"];
+      bundledMissing["/bundled-missing/package.json"] = JSON.stringify({
+        name: "bundled-missing",
+        packageManager: "bun@1.5.0",
+        scripts: {
+          check: "bun test",
+          "format:check": "bun fmt --check",
+          "verify:faults": "bun scripts/verify-faults.ts",
+        },
+        dependencies: { effect: "4.2.1" },
+        devDependencies: {
+          "@types/bun": "1.5.0",
+          "effect-config": "0.2.0",
+        },
+      });
+      bundledMissing["/bundled-missing/.github/workflows/ci.yml"] = [
+        "name: CI",
+        "on: [pull_request]",
+        "jobs:",
+        "  verify:",
+        "    runs-on: ubuntu-latest",
+        "    steps:",
+        "      - run: bun test",
+        "",
+      ].join("\n");
+
+      return Effect.gen(function* () {
         const cleanSummary = yield* inspectRepository("/bundled-clean");
         expect(cleanSummary.errorCount).toBe(0);
         expect(cleanSummary.warnCount).toBe(0);
+
+        const tsrsSummary = yield* inspectRepository("/tsrs-clean");
+        expect(tsrsSummary.errorCount).toBe(0);
+        expect(tsrsSummary.warnCount).toBe(0);
 
         const missingSummary = yield* inspectRepository("/bundled-missing");
         const codes = missingSummary.findings.map((f) => f.code);
@@ -1204,105 +1251,85 @@ ${extra}
       }).pipe(
         Effect.provideService(
           DoctorFileSystem,
-          makeMemoryFs({ ...bundledClean, ...bundledMissing }),
+          makeMemoryFs({ ...bundledClean, ...tsrsClean, ...bundledMissing }),
         ),
-      ),
-    );
-  });
+      );
+    },
+  );
 
-  test("flags unhoisted @effect/tsgo extends in isolated workspaces and missing node_modules extends targets", () => {
-    const wsBroken = makeCleanRepoFiles("/ws-broken");
-    wsBroken["/ws-broken/package.json"] = JSON.stringify({
-      name: "ws-broken",
-      workspaces: ["packages/*"],
-      packageManager: "bun@1.5.0",
-      scripts: {
-        prepare: "effect-tsgo patch --typescript --oxlint",
-        check: "effect-tsgo oxlint --type-aware --type-check",
-        format: "bun fmt",
-        "format:check": "bun fmt --check",
-        "verify:faults": "bun scripts/verify-faults.ts",
-      },
-      dependencies: { effect: "4.2.1" },
-      devDependencies: {
-        "@types/bun": "1.5.0",
-        "effect-config": "0.2.0",
-      },
-    });
-    wsBroken["/ws-broken/.oxlintrc.json"] = JSON.stringify({
-      extends: [
-        "./node_modules/@effect/tsgo/oxlint-presets/recommended.json",
-        "./node_modules/effect-config/oxlint/base.json",
-      ],
-    });
-    wsBroken["/ws-broken/node_modules/effect-config/package.json"] =
-      JSON.stringify({ name: "effect-config", version: "0.2.0" });
-    wsBroken["/ws-broken/node_modules/effect-config/oxlint/base.json"] = "{}";
-
-    const wsClean = makeCleanRepoFiles("/ws-clean");
-    wsClean["/ws-clean/package.json"] = wsBroken["/ws-broken/package.json"];
-    wsClean["/ws-clean/.oxlintrc.json"] = JSON.stringify({
-      extends: ["./node_modules/effect-config/oxlint/base.json"],
-    });
-    wsClean["/ws-clean/node_modules/effect-config/package.json"] =
-      JSON.stringify({ name: "effect-config", version: "0.2.0" });
-    wsClean["/ws-clean/node_modules/effect-config/oxlint/base.json"] = "{}";
-
-    const wsHoisted = makeCleanRepoFiles("/ws-hoisted");
-    wsHoisted["/ws-hoisted/package.json"] = wsBroken["/ws-broken/package.json"];
-    wsHoisted["/ws-hoisted/bunfig.toml"] = [
-      "[run]",
-      "bun = true",
-      "",
-      "[install]",
-      'linker = "hoisted"',
-      "minimumReleaseAge = 86400",
-      "",
-      "[fmt]",
-      "printWidth = 80",
-      "",
-    ].join("\n");
-    wsHoisted["/ws-hoisted/.oxlintrc.json"] =
-      wsBroken["/ws-broken/.oxlintrc.json"];
-    wsHoisted["/ws-hoisted/node_modules/effect-config/package.json"] =
-      JSON.stringify({ name: "effect-config", version: "0.2.0" });
-    wsHoisted["/ws-hoisted/node_modules/effect-config/oxlint/base.json"] = "{}";
-    wsHoisted[
-      "/ws-hoisted/node_modules/@effect/tsgo/oxlint-presets/recommended.json"
-    ] = "{}";
-
-    const wsPartialBare = makeCleanRepoFiles("/ws-partial-bare");
-    wsPartialBare["/ws-partial-bare/package.json"] = JSON.stringify({
-      name: "ws-partial-bare",
-      workspaces: ["packages/*"],
-      packageManager: "bun@1.5.0",
-      scripts: {
-        prepare: "effect-tsgo patch --typescript --oxlint",
-        check: "effect-tsgo oxlint --type-aware --type-check",
-        format: "bun fmt",
-        "format:check": "bun fmt --check",
-        "verify:faults": "bun scripts/verify-faults.ts",
-      },
-      dependencies: { effect: "4.2.1" },
-      devDependencies: {
-        "@effect/tsgo": "0.77.1",
-        "@types/bun": "1.5.0",
-        "effect-config": "0.2.0",
-      },
-    });
-    wsPartialBare["/ws-partial-bare/.oxlintrc.json"] = JSON.stringify({
-      extends: ["./node_modules/effect-config/oxlint/base.json"],
-    });
-
-    const wsPartialSubcommand = makeCleanRepoFiles("/ws-partial-subcommand");
-    wsPartialSubcommand["/ws-partial-subcommand/package.json"] = JSON.stringify(
-      {
-        name: "ws-partial-subcommand",
+  it.effect(
+    "flags unhoisted @effect/tsgo extends in isolated workspaces and missing node_modules extends targets",
+    () => {
+      const wsBroken = makeCleanRepoFiles("/ws-broken");
+      wsBroken["/ws-broken/package.json"] = JSON.stringify({
+        name: "ws-broken",
         workspaces: ["packages/*"],
         packageManager: "bun@1.5.0",
         scripts: {
-          prepare: "effect-config tsgo patch --typescript --oxlint",
-          check: "effect-config tsgo oxlint --type-aware --type-check",
+          prepare: "effect-tsgo patch --typescript --oxlint",
+          check: "effect-tsgo oxlint --type-aware --type-check",
+          format: "bun fmt",
+          "format:check": "bun fmt --check",
+          "verify:faults": "bun scripts/verify-faults.ts",
+        },
+        dependencies: { effect: "4.2.1" },
+        devDependencies: {
+          "@types/bun": "1.5.0",
+          "effect-config": "0.2.0",
+        },
+      });
+      wsBroken["/ws-broken/.oxlintrc.json"] = JSON.stringify({
+        extends: [
+          "./node_modules/@effect/tsgo/oxlint-presets/recommended.json",
+          "./node_modules/effect-config/oxlint/base.json",
+        ],
+      });
+      wsBroken["/ws-broken/node_modules/effect-config/package.json"] =
+        JSON.stringify({ name: "effect-config", version: "0.2.0" });
+      wsBroken["/ws-broken/node_modules/effect-config/oxlint/base.json"] = "{}";
+
+      const wsClean = makeCleanRepoFiles("/ws-clean");
+      wsClean["/ws-clean/package.json"] = wsBroken["/ws-broken/package.json"];
+      wsClean["/ws-clean/.oxlintrc.json"] = JSON.stringify({
+        extends: ["./node_modules/effect-config/oxlint/base.json"],
+      });
+      wsClean["/ws-clean/node_modules/effect-config/package.json"] =
+        JSON.stringify({ name: "effect-config", version: "0.2.0" });
+      wsClean["/ws-clean/node_modules/effect-config/oxlint/base.json"] = "{}";
+
+      const wsHoisted = makeCleanRepoFiles("/ws-hoisted");
+      wsHoisted["/ws-hoisted/package.json"] =
+        wsBroken["/ws-broken/package.json"];
+      wsHoisted["/ws-hoisted/bunfig.toml"] = [
+        "[run]",
+        "bun = true",
+        "",
+        "[install]",
+        'linker = "hoisted"',
+        "minimumReleaseAge = 86400",
+        "",
+        "[fmt]",
+        "printWidth = 80",
+        "",
+      ].join("\n");
+      wsHoisted["/ws-hoisted/.oxlintrc.json"] =
+        wsBroken["/ws-broken/.oxlintrc.json"];
+      wsHoisted["/ws-hoisted/node_modules/effect-config/package.json"] =
+        JSON.stringify({ name: "effect-config", version: "0.2.0" });
+      wsHoisted["/ws-hoisted/node_modules/effect-config/oxlint/base.json"] =
+        "{}";
+      wsHoisted[
+        "/ws-hoisted/node_modules/@effect/tsgo/oxlint-presets/recommended.json"
+      ] = "{}";
+
+      const wsPartialBare = makeCleanRepoFiles("/ws-partial-bare");
+      wsPartialBare["/ws-partial-bare/package.json"] = JSON.stringify({
+        name: "ws-partial-bare",
+        workspaces: ["packages/*"],
+        packageManager: "bun@1.5.0",
+        scripts: {
+          prepare: "effect-tsgo patch --typescript --oxlint",
+          check: "effect-tsgo oxlint --type-aware --type-check",
           format: "bun fmt",
           "format:check": "bun fmt --check",
           "verify:faults": "bun scripts/verify-faults.ts",
@@ -1313,31 +1340,53 @@ ${extra}
           "@types/bun": "1.5.0",
           "effect-config": "0.2.0",
         },
-      },
-    );
-    wsPartialSubcommand["/ws-partial-subcommand/.oxlintrc.json"] =
-      JSON.stringify({
+      });
+      wsPartialBare["/ws-partial-bare/.oxlintrc.json"] = JSON.stringify({
         extends: ["./node_modules/effect-config/oxlint/base.json"],
       });
 
-    const wsPartialCiBare = makeCleanRepoFiles("/ws-partial-ci-bare");
-    wsPartialCiBare["/ws-partial-ci-bare/package.json"] =
-      wsPartialSubcommand["/ws-partial-subcommand/package.json"];
-    wsPartialCiBare["/ws-partial-ci-bare/.oxlintrc.json"] =
-      wsPartialSubcommand["/ws-partial-subcommand/.oxlintrc.json"];
-    wsPartialCiBare["/ws-partial-ci-bare/.github/workflows/ci.yml"] = [
-      "name: CI",
-      "on: [pull_request]",
-      "jobs:",
-      "  verify:",
-      "    runs-on: ubuntu-latest",
-      "    steps:",
-      "      - run: bunx --bun effect-tsgo oxlint --type-aware --type-check && bun run format:check && bun audit && actionlint && bun run verify:faults",
-      "",
-    ].join("\n");
+      const wsPartialSubcommand = makeCleanRepoFiles("/ws-partial-subcommand");
+      wsPartialSubcommand["/ws-partial-subcommand/package.json"] =
+        JSON.stringify({
+          name: "ws-partial-subcommand",
+          workspaces: ["packages/*"],
+          packageManager: "bun@1.5.0",
+          scripts: {
+            prepare: "effect-config tsgo patch --typescript --oxlint",
+            check: "effect-config tsgo oxlint --type-aware --type-check",
+            format: "bun fmt",
+            "format:check": "bun fmt --check",
+            "verify:faults": "bun scripts/verify-faults.ts",
+          },
+          dependencies: { effect: "4.2.1" },
+          devDependencies: {
+            "@effect/tsgo": "0.77.1",
+            "@types/bun": "1.5.0",
+            "effect-config": "0.2.0",
+          },
+        });
+      wsPartialSubcommand["/ws-partial-subcommand/.oxlintrc.json"] =
+        JSON.stringify({
+          extends: ["./node_modules/effect-config/oxlint/base.json"],
+        });
 
-    return Effect.runPromise(
-      Effect.gen(function* () {
+      const wsPartialCiBare = makeCleanRepoFiles("/ws-partial-ci-bare");
+      wsPartialCiBare["/ws-partial-ci-bare/package.json"] =
+        wsPartialSubcommand["/ws-partial-subcommand/package.json"];
+      wsPartialCiBare["/ws-partial-ci-bare/.oxlintrc.json"] =
+        wsPartialSubcommand["/ws-partial-subcommand/.oxlintrc.json"];
+      wsPartialCiBare["/ws-partial-ci-bare/.github/workflows/ci.yml"] = [
+        "name: CI",
+        "on: [pull_request]",
+        "jobs:",
+        "  verify:",
+        "    runs-on: ubuntu-latest",
+        "    steps:",
+        "      - run: bunx --bun effect-tsgo oxlint --type-aware --type-check && bun run format:check && bun audit && actionlint && bun run verify:faults",
+        "",
+      ].join("\n");
+
+      return Effect.gen(function* () {
         const broken = yield* inspectRepository("/ws-broken");
         const brokenCodes = broken.findings.map((f) => f.code);
         expect(brokenCodes).toContain("oxlint-isolated-tsgo-extends");
@@ -1378,9 +1427,9 @@ ${extra}
             ...wsPartialCiBare,
           }),
         ),
-      ),
-    );
-  });
+      );
+    },
+  );
 
   test("CLI binary runs end-to-end with --json on a real temp fixture", async () => {
     const tmpDir = await fs.mkdtemp(

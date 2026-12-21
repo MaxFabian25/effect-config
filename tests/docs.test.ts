@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vite-plus/test";
+import { describe, expect, it, test } from "@effect/vitest";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -165,8 +165,9 @@ describe("effect-doctor docs", () => {
     ).toEqual({ source: "vendor", captured_at: "2026-11-29" });
   });
 
-  test("clean 4-class repository passes with zero errors and warnings", () =>
-    Effect.runPromise(
+  it.effect(
+    "clean 4-class repository passes with zero errors and warnings",
+    () =>
       Effect.gen(function* () {
         const root = "/virtual/clean-docs";
         const report = yield* inspectDocsRepositories([root], { strict: true });
@@ -179,23 +180,23 @@ describe("effect-doctor docs", () => {
           makeMemoryFs(makeClean4ClassRepo("/virtual/clean-docs")),
         ),
       ),
-    ));
+  );
 
-  test("fails closed when target directory does not exist", () =>
-    Effect.runPromise(
-      Effect.gen(function* () {
-        const report = yield* inspectDocsRepositories(
-          ["/virtual/does-not-exist"],
-          { strict: true },
-        );
-        expect(report.exitCode).toBe(1);
-        expect(report.totalErrors).toBe(1);
-        expect(report.repos[0]?.findings[0]?.code).toBe("docs-dir-missing");
-      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs({}))),
-    ));
+  it.effect("fails closed when target directory does not exist", () =>
+    Effect.gen(function* () {
+      const report = yield* inspectDocsRepositories(
+        ["/virtual/does-not-exist"],
+        { strict: true },
+      );
+      expect(report.exitCode).toBe(1);
+      expect(report.totalErrors).toBe(1);
+      expect(report.repos[0]?.findings[0]?.code).toBe("docs-dir-missing");
+    }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs({}))),
+  );
 
-  test("allows bun run <file> and bun run <bin> while keeping npm/pnpm strict", () =>
-    Effect.runPromise(
+  it.effect(
+    "allows bun run <file> and bun run <bin> while keeping npm/pnpm strict",
+    () =>
       Effect.gen(function* () {
         const root = "/virtual/bun-run";
         const findings = yield* inspectRepoDocs(root);
@@ -229,10 +230,11 @@ describe("effect-doctor docs", () => {
           }),
         ),
       ),
-    ));
+  );
 
-  test("resolves reference-style Markdown links for both reachability and broken-link checks", () =>
-    Effect.runPromise(
+  it.effect(
+    "resolves reference-style Markdown links for both reachability and broken-link checks",
+    () =>
       Effect.gen(function* () {
         const root = "/virtual/ref-links";
         const findings = yield* inspectRepoDocs(root);
@@ -258,10 +260,11 @@ describe("effect-doctor docs", () => {
           }),
         ),
       ),
-    ));
+  );
 
-  test("does not ignore build/tasks subdirs inside docs/ or nested tasks/AGENTS.md, but always skips node_modules and .venv", () =>
-    Effect.runPromise(
+  it.effect(
+    "does not ignore build/tasks subdirs inside docs/ or nested tasks/AGENTS.md, but always skips node_modules and .venv",
+    () =>
       Effect.gen(function* () {
         const root = "/virtual/depth-ignore";
         const findings = yield* inspectRepoDocs(root, { maxAgentsBytes: 100 });
@@ -317,10 +320,11 @@ describe("effect-doctor docs", () => {
           }),
         ),
       ),
-    ));
+  );
 
-  test("detects AGENTS.md byte budget overflow, nested AGENTS.md, and SKILL.md byte budget", () =>
-    Effect.runPromise(
+  it.effect(
+    "detects AGENTS.md byte budget overflow, nested AGENTS.md, and SKILL.md byte budget",
+    () =>
       Effect.gen(function* () {
         const root = "/virtual/oversized";
         const findings = yield* inspectRepoDocs(root, { maxAgentsBytes: 200 });
@@ -364,10 +368,11 @@ describe("effect-doctor docs", () => {
           }),
         ),
       ),
-    ));
+  );
 
-  test("detects missing SKILL.md entrypoints under .agents/skills and shadow .codex/skills trees", () =>
-    Effect.runPromise(
+  it.effect(
+    "detects missing SKILL.md entrypoints under .agents/skills and shadow .codex/skills trees",
+    () =>
       Effect.gen(function* () {
         const root = "/virtual/skill-hygiene";
         const findings = yield* inspectRepoDocs(root);
@@ -397,10 +402,11 @@ describe("effect-doctor docs", () => {
           }),
         ),
       ),
-    ));
+  );
 
-  test("detects wiki, WIP subdirs/filenames in allowed subdirs, root docs, unknown subdirs, and shadow features", () =>
-    Effect.runPromise(
+  it.effect(
+    "detects wiki, WIP subdirs/filenames in allowed subdirs, root docs, unknown subdirs, and shadow features",
+    () =>
       Effect.gen(function* () {
         const root = "/virtual/messy";
         const findings = yield* inspectRepoDocs(root);
@@ -492,10 +498,11 @@ describe("effect-doctor docs", () => {
           }),
         ),
       ),
-    ));
+  );
 
-  test("detects broken/escaping links, orphan docs, missing verify features, orphan features, and per-file vs missing reference metadata", () =>
-    Effect.runPromise(
+  it.effect(
+    "detects broken/escaping links, orphan docs, missing verify features, orphan features, and per-file vs missing reference metadata",
+    () =>
       Effect.gen(function* () {
         const root = "/virtual/broken";
         const findings = yield* inspectRepoDocs(root);
@@ -577,10 +584,11 @@ describe("effect-doctor docs", () => {
           }),
         ),
       ),
-    ));
+  );
 
-  test("inspectRepositories with { docs: true } merges doc findings with TS/Effect findings", () =>
-    Effect.runPromise(
+  it.effect(
+    "inspectRepositories with { docs: true } merges doc findings with TS/Effect findings",
+    () =>
       Effect.gen(function* () {
         const root = "/virtual/combined";
         const withoutDocs = yield* inspectRepositories([root], { docs: false });
@@ -616,10 +624,11 @@ describe("effect-doctor docs", () => {
           }),
         ),
       ),
-    ));
+  );
 
-  test("validates .effect-docs.json strictly and rejects excess properties", () =>
-    Effect.runPromise(
+  it.effect(
+    "validates .effect-docs.json strictly and rejects excess properties",
+    () =>
       Effect.gen(function* () {
         const root = "/virtual/bad-cfg";
         const findings = yield* inspectRepoDocs(root);
@@ -638,10 +647,11 @@ describe("effect-doctor docs", () => {
           }),
         ),
       ),
-    ));
+  );
 
-  test("honors allowPublicGuides and works on non-JS repos without package.json", () =>
-    Effect.runPromise(
+  it.effect(
+    "honors allowPublicGuides and works on non-JS repos without package.json",
+    () =>
       Effect.gen(function* () {
         const root = "/virtual/rust-repo";
         const report = yield* inspectDocsRepositories([root], { strict: true });
@@ -660,7 +670,7 @@ describe("effect-doctor docs", () => {
           }),
         ),
       ),
-    ));
+  );
 
   test("CLI supports docs, --docs, --max-agents-bytes, --allow-public-guides, and fails closed on bad flags or missing dirs", async () => {
     const tmpDir = await fs.mkdtemp(

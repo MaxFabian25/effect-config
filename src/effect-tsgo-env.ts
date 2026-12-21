@@ -8,6 +8,19 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const TOOLCHAIN_PACKAGES = [
+  "oxlint",
+  "oxlint-tsgolint",
+  "typescript",
+  "@effect/tsgo",
+] as const;
+
+function addUniqueDir(dirs: Array<string>, dir: string): void {
+  if (dir.length > 0 && !dirs.includes(dir) && fs.existsSync(dir)) {
+    dirs.push(dir);
+  }
+}
+
 export function resolveBundledNodeModules(pkgRoot: string): Array<string> {
   const realPkgRoot = fs.realpathSync(pkgRoot);
   const candidates = [
@@ -24,7 +37,50 @@ export function resolveBundledNodeModules(pkgRoot: string): Array<string> {
       dirs.push(dir);
     }
   }
+
+  // Also include the real node_modules parent of each bundled toolchain package
+  // so platform optional dependencies (such as @oxlint-tsgolint/<platform>,
+  // @oxlint/binding-<platform>, and @typescript/typescript-<platform>) under
+  // Bun's isolated .bun/ store are always discoverable before ancestor walks.
+  const baseDirs = [...dirs];
+  for (const dir of baseDirs) {
+    for (const pkg of TOOLCHAIN_PACKAGES) {
+      const pkgDir = path.join(dir, ...pkg.split("/"));
+      if (!fs.existsSync(pkgDir)) continue;
+      const realPkgDir = fs.realpathSync(pkgDir);
+      const nestedNodeModules = path.join(realPkgDir, "node_modules");
+      addUniqueDir(dirs, nestedNodeModules);
+      const parentNodeModules = pkg.startsWith("@")
+        ? path.dirname(path.dirname(realPkgDir))
+        : path.dirname(realPkgDir);
+      if (path.basename(parentNodeModules) === "node_modules") {
+        addUniqueDir(dirs, parentNodeModules);
+      }
+    }
+  }
+
   return dirs;
+}
+
+export function resolveProjectRoot(pkgRoot: string, cwd: string): string {
+  const realCwd = fs.realpathSync(cwd);
+  const realPkgRoot = fs.realpathSync(pkgRoot);
+
+  // If pkgRoot lives inside a node_modules tree (e.g. <repo>/node_modules/effect-config
+  // or <repo>/node_modules/.bun/effect-config@.../node_modules/effect-config),
+  // the directory owning the outermost node_modules segment containing it is the project root.
+  const sep = path.sep;
+  const marker = `${sep}node_modules${sep}`;
+  const markerIdx = realPkgRoot.indexOf(marker);
+  if (markerIdx > 0) {
+    const owner = realPkgRoot.slice(0, markerIdx);
+    const rel = path.relative(owner, realCwd);
+    if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
+      return owner;
+    }
+  }
+
+  return realCwd;
 }
 
 export function appendNodePath(
@@ -42,6 +98,20 @@ export function appendNodePath(
     }
   }
   return parts.length === 0 ? undefined : parts.join(delimiter);
+}
+
+function prependRuntimeOption(
+  existing: string | undefined,
+  option: string,
+  marker: string,
+): string {
+  if (existing === undefined || existing.trim().length === 0) {
+    return option;
+  }
+  if (existing.includes(marker)) {
+    return existing;
+  }
+  return `${option} ${existing}`;
 }
 
 export function extractEffectTsgoBin(pkgJson: unknown): string {
@@ -67,16 +137,17 @@ export function runBundledEffectTsgo(options: {
   readonly entryUrl: string;
   readonly args: ReadonlyArray<string>;
   readonly env: NodeJS.ProcessEnv;
+  readonly cwd?: string;
 }): number {
   const here = path.dirname(fileURLToPath(options.entryUrl));
   const pkgRoot = path.resolve(here, "..");
+  const cwd = options.cwd ?? process.cwd();
   const bundledDirs = resolveBundledNodeModules(pkgRoot);
+  const projectRoot = resolveProjectRoot(pkgRoot, cwd);
 
   const requireFromHere = createRequire(options.entryUrl);
   const tsgoPkgJsonPath = requireFromHere.resolve("@effect/tsgo/package.json");
-  const tsgoPkgJson: unknown = JSON.parse(
-    fs.readFileSync(tsgoPkgJsonPath, "utf8"),
-  );
+  const tsgoPkgJson: unknown = requireFromHere(tsgoPkgJsonPath);
   const tsgoBin = path.resolve(
     path.dirname(tsgoPkgJsonPath),
     extractEffectTsgoBin(tsgoPkgJson),
@@ -88,7 +159,38 @@ export function runBundledEffectTsgo(options: {
     nextEnv["NODE_PATH"] = nextNodePath;
   }
 
+  const guardCandidates = [
+    path.join(here, "effect-tsgo-guard.cjs"),
+    path.join(pkgRoot, "dist", "effect-tsgo-guard.cjs"),
+  ];
+  const guardPath = guardCandidates.find((candidate) =>
+    fs.existsSync(candidate),
+  );
+  if (bundledDirs.length > 0 && guardPath !== undefined) {
+    const normalizedGuard =
+      process.platform === "win32"
+        ? guardPath.replaceAll("\\", "/")
+        : guardPath;
+    if (!/["\\]/u.test(normalizedGuard)) {
+      nextEnv["EFFECT_CONFIG_BUNDLED_NODE_MODULES"] = bundledDirs.join(
+        path.delimiter,
+      );
+      nextEnv["EFFECT_CONFIG_PROJECT_ROOT"] = projectRoot;
+      nextEnv["NODE_OPTIONS"] = prependRuntimeOption(
+        nextEnv["NODE_OPTIONS"],
+        `--require "${normalizedGuard}"`,
+        normalizedGuard,
+      );
+      nextEnv["BUN_OPTIONS"] = prependRuntimeOption(
+        nextEnv["BUN_OPTIONS"],
+        `"--preload=${normalizedGuard}"`,
+        normalizedGuard,
+      );
+    }
+  }
+
   const result = spawnSync(process.execPath, [tsgoBin, ...options.args], {
+    cwd,
     env: nextEnv,
     stdio: "inherit",
   });
