@@ -4630,7 +4630,8 @@ function isNestedCheckout(absDir) {
   return fs5.existsSync(path9.join(absDir, ".git"));
 }
 function isInNestedCheckout(root, dirRel) {
-  return dirRel !== "." && (isNestedCheckout(path9.join(root, dirRel)) || isInNestedCheckout(root, path9.posix.dirname(dirRel)));
+  const names = dirRel.split("/").filter((name) => name.length > 0);
+  return names.some((_, i) => isNestedCheckout(path9.join(root, ...names.slice(0, i + 1))));
 }
 function readJsoncSync(filePath) {
   try {
