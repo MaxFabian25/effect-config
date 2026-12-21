@@ -68,6 +68,8 @@ describe("effect-boundaries / module-boundaries", () => {
                 packages: ["packages/*", "apps/*/*", "vendor/**"],
               },
             }),
+            // The scanned root is a checkout too, and is still scanned.
+            ".git": "gitdir: /elsewhere\n",
             // JSONC with UTF-8 BOM, comments, trailing commas, and wildcard path aliases.
             "tsconfig.json": [
               "\uFEFF{",

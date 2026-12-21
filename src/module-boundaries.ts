@@ -221,10 +221,9 @@ function isNestedCheckout(absDir: string): boolean {
 
 /** Whether `dirRel` is, or lies inside, another checkout below `root`. */
 function isInNestedCheckout(root: string, dirRel: string): boolean {
-  return (
-    dirRel !== "." &&
-    (isNestedCheckout(path.join(root, dirRel)) ||
-      isInNestedCheckout(root, path.posix.dirname(dirRel)))
+  const names = dirRel.split("/").filter((name) => name.length > 0);
+  return names.some((_, i) =>
+    isNestedCheckout(path.join(root, ...names.slice(0, i + 1))),
   );
 }
 
