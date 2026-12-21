@@ -1708,7 +1708,7 @@ var inspectRepoDocs = Effect4.fn("inspectRepoDocs")(function* (rawDir, options) 
   }
   for (const dirRel of [...dirs].sort()) {
     if (/^\.agents\/skills\/[^/]+$/u.test(dirRel)) {
-      if (!fileSet.has(`${dirRel}/SKILL.md`)) {
+      if (!(yield* fsSvc.exists(path5.join(repoDir, dirRel, "SKILL.md")))) {
         pushFinding("docs-skill-missing-entrypoint", "warn", `${dirRel} is missing SKILL.md. Remove retired skill folders or restore ${dirRel}/SKILL.md.`, dirRel);
       }
     } else if (/^\.codex\/skills\/[^/]+$/u.test(dirRel)) {
@@ -2358,7 +2358,7 @@ var inspectRepoDocs2 = Effect5.fn("inspectRepoDocs")(function* (rawDir, options)
   }
   for (const dirRel of [...dirs].sort()) {
     if (/^\.agents\/skills\/[^/]+$/u.test(dirRel)) {
-      if (!fileSet.has(`${dirRel}/SKILL.md`)) {
+      if (!(yield* fsSvc.exists(path6.join(repoDir, dirRel, "SKILL.md")))) {
         pushFinding("docs-skill-missing-entrypoint", "warn", `${dirRel} is missing SKILL.md. Remove retired skill folders or restore ${dirRel}/SKILL.md.`, dirRel);
       }
     } else if (/^\.codex\/skills\/[^/]+$/u.test(dirRel)) {
@@ -3469,6 +3469,8 @@ var findDockerfiles = Effect7.fn("findDockerfiles")(function* (rootDir) {
       return;
     const emptyEntries = [];
     const entries = yield* fsSvc.listDir(currentDir).pipe(Effect7.orElseSucceed(() => emptyEntries));
+    if (depth > 0 && entries.includes(".git"))
+      return;
     for (const entry of entries) {
       if (entry === "node_modules" || entry === "dist" || entry === "out" || entry.startsWith(".")) {
         continue;
@@ -5109,12 +5111,12 @@ function collectCandidatePackageDirs(root, currentDir, out) {
     if (DEFAULT_EXCLUDED_DIRS.has(entry.name))
       continue;
     const full = path9.join(currentDir, entry.name);
-    if (isNestedCheckout(full))
-      continue;
     const rel = normPosix(path9.relative(root, full));
     if (isFileSync(path9.join(full, "package.json"))) {
       out.push(rel);
     }
+    if (isNestedCheckout(full))
+      continue;
     collectCandidatePackageDirs(root, full, out);
   }
 }
@@ -5507,7 +5509,7 @@ var checkModuleBoundaries = Effect9.fn("checkModuleBoundaries")(function* (rootI
     }
   }
   const tsconfigPaths = loadTsconfigPaths(root);
-  const scanRoots = config.scanRoots ?? (workspaces.length > 0 ? workspaces.map((w) => w.dirRel) : ["src", "packages", "apps", "lib"]);
+  const scanRoots = config.scanRoots ?? (workspaces.length > 0 ? workspaces.map((w) => w.dirRel).filter((dirRel) => !isNestedCheckout(path9.join(root, dirRel))) : ["src", "packages", "apps", "lib"]);
   const excludeDirs = new Set([
     ...DEFAULT_EXCLUDED_DIRS,
     ...config.excludeDirs ?? []

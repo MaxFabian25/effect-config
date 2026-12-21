@@ -872,6 +872,8 @@ const findDockerfiles = Effect.fn("findDockerfiles")(function* (
       const entries = yield* fsSvc
         .listDir(currentDir)
         .pipe(Effect.orElseSucceed(() => emptyEntries));
+      // A nested `.git` marks another checkout, such as a worktree or a submodule.
+      if (depth > 0 && entries.includes(".git")) return;
       for (const entry of entries) {
         if (
           entry === "node_modules" ||

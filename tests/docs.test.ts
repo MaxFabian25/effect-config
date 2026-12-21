@@ -304,10 +304,18 @@ describe("effect-doctor docs", () => {
         expect(
           findings.some((f) => f.file?.includes(".worktrees") === true),
         ).toBe(false);
+        expect(findings.some((f) => f.file?.includes("shared") === true)).toBe(
+          false,
+        );
       }).pipe(
         Effect.provideService(
           DoctorFileSystem,
           makeMemoryFs({
+            "/virtual/depth-ignore/.git": "gitdir: /elsewhere\n",
+            "/virtual/depth-ignore/.agents/skills/shared/.git":
+              "gitdir: /virtual/depth-ignore/.git/modules/shared\n",
+            "/virtual/depth-ignore/.agents/skills/shared/SKILL.md":
+              "See [broken](missing.md).\n",
             "/virtual/depth-ignore/AGENTS.md":
               "See [ref](docs/reference/build/spec.md).\n",
             "/virtual/depth-ignore/docs/build/howto.md": "# Build\n",

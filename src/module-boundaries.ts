@@ -751,11 +751,11 @@ function collectCandidatePackageDirs(
     if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
     if (DEFAULT_EXCLUDED_DIRS.has(entry.name)) continue;
     const full = path.join(currentDir, entry.name);
-    if (isNestedCheckout(full)) continue;
     const rel = normPosix(path.relative(root, full));
     if (isFileSync(path.join(full, "package.json"))) {
       out.push(rel);
     }
+    if (isNestedCheckout(full)) continue;
     collectCandidatePackageDirs(root, full, out);
   }
 }
@@ -1242,7 +1242,10 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
     const scanRoots =
       config.scanRoots ??
       (workspaces.length > 0
-        ? workspaces.map((w) => w.dirRel)
+        ? workspaces
+            .map((w) => w.dirRel)
+            // A submodule package's exports bind its importers; its own files are its own repository's to check.
+            .filter((dirRel) => !isNestedCheckout(path.join(root, dirRel)))
         : ["src", "packages", "apps", "lib"]);
     const excludeDirs = new Set<string>([
       ...DEFAULT_EXCLUDED_DIRS,

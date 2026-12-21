@@ -1034,8 +1034,13 @@ ${extra}
       });
       cleanFiles["/bun-clean/Dockerfile"] =
         "FROM oven/bun:1.5.0-slim@sha256:abc123\nRUN bun install --frozen-lockfile --production --ignore-scripts\n";
+      // Another repository's checkout inside this one is not this one's to check.
+      cleanFiles["/bun-clean/tasks/clone/.git"] = "gitdir: /elsewhere\n";
+      cleanFiles["/bun-clean/tasks/clone/Dockerfile"] =
+        "FROM oven/bun:latest\nRUN bun install\n";
 
       const badFiles = makeCleanRepoFiles("/bun-bad");
+      badFiles["/bun-bad/.git"] = "gitdir: /elsewhere\n";
       badFiles["/bun-bad/package.json"] = JSON.stringify({
         name: "bun-bad",
         packageManager: "bun@1.5.0",

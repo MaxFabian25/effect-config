@@ -543,7 +543,8 @@ export const inspectRepoDocs = Effect.fn("inspectRepoDocs")(function* (
 
   for (const dirRel of [...dirs].sort()) {
     if (/^\.agents\/skills\/[^/]+$/u.test(dirRel)) {
-      if (!fileSet.has(`${dirRel}/SKILL.md`)) {
+      // On disk, because the walk leaves out the files of a skill that is a submodule.
+      if (!(yield* fsSvc.exists(path.join(repoDir, dirRel, "SKILL.md")))) {
         pushFinding(
           "docs-skill-missing-entrypoint",
           "warn",
