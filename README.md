@@ -16,13 +16,13 @@ bun add -D "github:MaxFabian25/effect-config#<sha>"
 
 `effect-config` bundles the exact lockstep static toolchain as direct dependencies and exposes the `effect-tsgo` binary alongside `@effect/tsgo`'s recommended preset and schemas, so both single-package repositories and isolated Bun workspaces work without duplicating these five pins in `devDependencies`:
 
-- `@effect/tsgo` 0.77.1
-- `oxlint` 1.97.0
-- `oxlint-tsgolint` 7.0.2009
-- `@oxlint/plugins` 1.97.0 (the same version as `oxlint`)
-- `typescript` 7.0.2
+- `@effect/tsgo` 0.79.0
+- `oxlint` 1.98.0
+- `oxlint-tsgolint` 7.1.2000
+- `@oxlint/plugins` 1.98.0 (the same version as `oxlint`)
+- `typescript` 7.1.2
 
-In an isolated Bun workspace (`"workspaces"` in `package.json`), treat these five pins as one lockstep bundle: remove all five from `devDependencies` (including `@effect/tsgo`) so `node_modules/.bin/effect-tsgo` resolves to `effect-config`'s wrapper. Keeping direct `@effect/tsgo` shadows `node_modules/.bin/effect-tsgo` with the raw binary, which cannot see transitive `typescript` or `oxlint` unless all five are pinned directly or scripts invoke `effect-config tsgo ...` (`effect-config`'s collision-free wrapper subcommand).
+When upgrading `effect-config`, remove all five direct pins from `devDependencies` (recommended, so `node_modules/.bin/effect-tsgo` resolves to `effect-config`'s wrapper and stays aligned with the rebuilt preset) or update all five together to the versions above. Keeping an older direct `@effect/tsgo` pin (such as `0.77.1`) fails before linting because it cannot load newer rules in `dist/effect-tsgo/recommended.json`, and in an isolated Bun workspace (`"workspaces"` in `package.json`) a direct `@effect/tsgo` shadows `node_modules/.bin/effect-tsgo` with the raw binary, which cannot see transitive `typescript` or `oxlint` unless all five are pinned directly or scripts invoke `effect-config tsgo ...` (`effect-config`'s collision-free wrapper subcommand).
 
 For repositories that also install `vite-plus` (hosted web apps), keep `overrides` for `oxlint` and `@oxlint/plugins` matching `effect-config` when `vite-plus` pins a newer `oxlint` than `@effect/tsgo` supports.
 
