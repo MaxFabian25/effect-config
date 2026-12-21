@@ -65,7 +65,7 @@ describe("effect-boundaries / module-boundaries", () => {
               name: "ws-root",
               private: true,
               workspaces: {
-                packages: ["packages/*", "apps/*/*"],
+                packages: ["packages/*", "apps/*/*", "vendor/**"],
               },
             }),
             // JSONC with UTF-8 BOM, comments, trailing commas, and wildcard path aliases.
@@ -77,6 +77,7 @@ describe("effect-boundaries / module-boundaries", () => {
               '    "paths": {',
               '      "@core": ["packages/core/src/index.ts"],',
               '      "@core/*": ["packages/core/src/*"],',
+              '      "@acme/inner": ["vendor/mono/packages/inner/src/index.ts"],',
               "    },",
               "  },",
               "}",
@@ -95,7 +96,10 @@ describe("effect-boundaries / module-boundaries", () => {
             "packages/billing/src/index.ts": "export const bill = 1;\n",
             "apps/web/portal/package.json": JSON.stringify({
               name: "@acme/portal",
-              dependencies: { "@acme/core": "workspace:*" },
+              dependencies: {
+                "@acme/core": "workspace:*",
+                "@acme/inner": "workspace:*",
+              },
             }),
             "apps/web/portal/src/ok.ts":
               'import { secret } from "@acme/core";\nexport const ok = secret;\n',
@@ -106,17 +110,25 @@ describe("effect-boundaries / module-boundaries", () => {
               "export const bad = deepAlias + deepRel + bill;",
               "",
             ].join("\n"),
-            "packages/other-checkout/.git": "gitdir: /elsewhere\n",
-            "packages/other-checkout/package.json": JSON.stringify({
-              name: "@acme/other-checkout",
+            // A submodule that is a workspace package and holds another one.
+            "vendor/mono/.git": "gitdir: /elsewhere\n",
+            "vendor/mono/package.json": JSON.stringify({ name: "@acme/mono" }),
+            "vendor/mono/src/index.ts":
+              'import { bill } from "@acme/billing";\nexport const m = bill;\n',
+            "vendor/mono/packages/inner/package.json": JSON.stringify({
+              name: "@acme/inner",
               exports: { ".": "./src/index.ts" },
             }),
-            "packages/other-checkout/src/index.ts":
+            "vendor/mono/packages/inner/src/index.ts":
               'import { bill } from "@acme/billing";\nexport const o = bill;\n',
-            "packages/other-checkout/src/internal.ts":
+            "vendor/mono/packages/inner/src/internal.ts":
               "export const hidden = 1;\n",
-            "apps/web/portal/src/submodule.ts":
-              'import { hidden } from "../../../../packages/other-checkout/src/internal.ts";\nexport const h = hidden;\n',
+            "apps/web/portal/src/submodule.ts": [
+              'import { o } from "@acme/inner";',
+              'import { hidden } from "../../../../vendor/mono/packages/inner/src/internal.ts";',
+              "export const h = o + hidden;",
+              "",
+            ].join("\n"),
             "packages/core/src/vendored/.git": "gitdir: /elsewhere\n",
             "packages/core/src/vendored/bad.ts":
               'import { bill } from "@acme/billing";\nexport const v = bill;\n',
@@ -125,7 +137,7 @@ describe("effect-boundaries / module-boundaries", () => {
 
         try {
           const report = yield* checkModuleBoundaries(dir, { strict: true });
-          expect(report.workspacesDetected).toBe(4);
+          expect(report.workspacesDetected).toBe(5);
           expect(report.exitCode).toBe(1);
           const rules = report.violations.map(
             (v) => `${v.rule}:${v.specifier}`,
@@ -135,15 +147,18 @@ describe("effect-boundaries / module-boundaries", () => {
             "no-deep-internal-import:../../../../packages/core/src/internal.ts",
           );
           expect(rules).toContain("no-cross-seam-leak:@acme/billing");
-          // A submodule package binds its importers, but its own files are not checked here.
-          expect(rules).toContain(
-            "no-deep-internal-import:../../../../packages/other-checkout/src/internal.ts",
-          );
+          // A submodule's package binds its importers, but its own files are not checked here.
+          expect(
+            report.violations
+              .filter((v) => v.from.endsWith("submodule.ts"))
+              .map((v) => `${v.rule}:${v.specifier}`),
+          ).toEqual([
+            "no-deep-internal-import:../../../../vendor/mono/packages/inner/src/internal.ts",
+          ]);
           expect(
             report.violations.filter(
               (v) =>
-                v.from.includes("vendored") ||
-                v.from.startsWith("packages/other-checkout/"),
+                v.from.includes("vendored") || v.from.startsWith("vendor/"),
             ),
           ).toEqual([]);
           // Allowed declared export via @acme/core produces no violation.

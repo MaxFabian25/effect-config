@@ -1911,7 +1911,8 @@ var inspectRepository = Effect4.fn("inspectRepository")(function* (rawDir, optio
   const hasEffectConfig = allDepsFlat["effect-config"] !== undefined;
   const hasTsgo = tsgoVersion !== undefined || hasEffectConfig;
   const hasOxlint = oxlintVersion !== undefined || hasEffectConfig;
-  const scanRoot = parentHasGit ? parentDir : repoDir;
+  const hasOwnGit = yield* fsSvc.exists(path3.join(repoDir, ".git"));
+  const scanRoot = parentHasGit && !hasOwnGit ? parentDir : repoDir;
   const repoDockerfiles = yield* findDockerfiles(scanRoot);
   const isBunProject = rootPkg.packageManager !== undefined && rootPkg.packageManager.startsWith("bun@") || (yield* fsSvc.exists(path3.join(repoDir, "bun.lock")));
   let bunfigLinker;
@@ -2258,7 +2259,7 @@ ${allScriptsText}`);
     if (!hasFaultChecks) {
       pushFinding("ci-missing-fault-checks", "warn", "Repository has no planted-error check (`verify:faults` or equivalent) proving its checks fail on broken code.", "package.json");
     }
-  } else if ((yield* fsSvc.exists(path3.join(repoDir, ".git"))) || parentHasGit) {
+  } else if (hasOwnGit || parentHasGit) {
     pushFinding("ci-workflow-missing", "warn", "Git repository has no `.github/workflows/*.yml` CI workflows.", ".github/workflows");
   }
   if (scripts.prepare !== undefined && scripts.prepare.trim().length > 0) {

@@ -3695,7 +3695,8 @@ var inspectRepository = Effect7.fn("inspectRepository")(function* (rawDir, optio
   const hasEffectConfig = allDepsFlat["effect-config"] !== undefined;
   const hasTsgo = tsgoVersion !== undefined || hasEffectConfig;
   const hasOxlint = oxlintVersion !== undefined || hasEffectConfig;
-  const scanRoot = parentHasGit ? parentDir : repoDir;
+  const hasOwnGit = yield* fsSvc.exists(path7.join(repoDir, ".git"));
+  const scanRoot = parentHasGit && !hasOwnGit ? parentDir : repoDir;
   const repoDockerfiles = yield* findDockerfiles(scanRoot);
   const isBunProject = rootPkg.packageManager !== undefined && rootPkg.packageManager.startsWith("bun@") || (yield* fsSvc.exists(path7.join(repoDir, "bun.lock")));
   let bunfigLinker;
@@ -4042,7 +4043,7 @@ ${allScriptsText}`);
     if (!hasFaultChecks) {
       pushFinding("ci-missing-fault-checks", "warn", "Repository has no planted-error check (`verify:faults` or equivalent) proving its checks fail on broken code.", "package.json");
     }
-  } else if ((yield* fsSvc.exists(path7.join(repoDir, ".git"))) || parentHasGit) {
+  } else if (hasOwnGit || parentHasGit) {
     pushFinding("ci-workflow-missing", "warn", "Git repository has no `.github/workflows/*.yml` CI workflows.", ".github/workflows");
   }
   if (scripts.prepare !== undefined && scripts.prepare.trim().length > 0) {
@@ -4628,6 +4629,9 @@ function isFileSync(absPath) {
 function isNestedCheckout(absDir) {
   return fs5.existsSync(path9.join(absDir, ".git"));
 }
+function isInNestedCheckout(root, dirRel) {
+  return dirRel !== "." && (isNestedCheckout(path9.join(root, dirRel)) || isInNestedCheckout(root, path9.posix.dirname(dirRel)));
+}
 function readJsoncSync(filePath) {
   try {
     const text = fs5.readFileSync(filePath, "utf8");
@@ -5115,8 +5119,6 @@ function collectCandidatePackageDirs(root, currentDir, out) {
     if (isFileSync(path9.join(full, "package.json"))) {
       out.push(rel);
     }
-    if (isNestedCheckout(full))
-      continue;
     collectCandidatePackageDirs(root, full, out);
   }
 }
@@ -5509,7 +5511,7 @@ var checkModuleBoundaries = Effect9.fn("checkModuleBoundaries")(function* (rootI
     }
   }
   const tsconfigPaths = loadTsconfigPaths(root);
-  const scanRoots = config.scanRoots ?? (workspaces.length > 0 ? workspaces.map((w) => w.dirRel).filter((dirRel) => !isNestedCheckout(path9.join(root, dirRel))) : ["src", "packages", "apps", "lib"]);
+  const scanRoots = config.scanRoots ?? (workspaces.length > 0 ? workspaces.map((w) => w.dirRel).filter((dirRel) => !isInNestedCheckout(root, dirRel)) : ["src", "packages", "apps", "lib"]);
   const excludeDirs = new Set([
     ...DEFAULT_EXCLUDED_DIRS,
     ...config.excludeDirs ?? []

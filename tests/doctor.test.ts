@@ -1039,9 +1039,11 @@ ${extra}
       cleanFiles["/bun-clean/tasks/clone/Dockerfile"] =
         "FROM oven/bun:latest\nRUN bun install\n";
 
-      const badFiles = makeCleanRepoFiles("/bun-bad");
-      badFiles["/bun-bad/.git"] = "gitdir: /elsewhere\n";
-      badFiles["/bun-bad/package.json"] = JSON.stringify({
+      const badFiles = makeCleanRepoFiles("/host/bun-bad");
+      badFiles["/host/bun-bad/.git"] = "gitdir: /elsewhere\n";
+      // It sits directly inside another checkout, as a worktree or a submodule can.
+      badFiles["/host/.git"] = "gitdir: /elsewhere\n";
+      badFiles["/host/bun-bad/package.json"] = JSON.stringify({
         name: "bun-bad",
         packageManager: "bun@1.5.0",
         scripts: {
@@ -1058,7 +1060,7 @@ ${extra}
           "effect-config": "0.2.0",
         },
       });
-      badFiles["/bun-bad/Dockerfile"] =
+      badFiles["/host/bun-bad/Dockerfile"] =
         "FROM oven/bun:1.4.5-debian@sha256:abc123\nFROM oven/bun:slim\nRUN bun install --frozen-lockfile --production --ignore-scripts\n";
 
       const missingPmFiles = makeCleanRepoFiles("/bun-missing-pm");
@@ -1102,7 +1104,7 @@ ${extra}
         expect(cleanSummary.errorCount).toBe(0);
         expect(cleanSummary.warnCount).toBe(0);
 
-        const badSummary = yield* inspectRepository("/bun-bad");
+        const badSummary = yield* inspectRepository("/host/bun-bad");
         const badCodes = badSummary.findings.map((f) => f.code);
         expect(badCodes).toContain("bun-types-mismatch");
         expect(badCodes).toContain("bun-dockerfile-mismatch");
