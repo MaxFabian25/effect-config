@@ -129,7 +129,10 @@ export function getEnclosingEffectBodyForThrow(
       current.type === "ArrowFunctionExpression"
     ) {
       const info = getEffectCallbackInfo(current);
-      if (info !== undefined && info.role === "body") {
+      if (
+        info !== undefined &&
+        (info.role === "body" || info.role === "catch")
+      ) {
         return info.method;
       }
       return undefined;

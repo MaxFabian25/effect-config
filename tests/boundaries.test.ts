@@ -237,4 +237,59 @@ describe("effect-config boundaries audit", () => {
       await fs.rm(tmp, { recursive: true, force: true });
     }
   });
+
+  it.effect(
+    "classifies throws accurately with typed function signatures, nested helpers, shorthand try(), and catch blocks",
+    () =>
+      Effect.gen(function* () {
+        const report = yield* inspectBoundaryRepositories(["/typed"], {
+          strict: true,
+        });
+        const repo = report.repos[0];
+        expect(repo?.filesScanned).toBe(1);
+        expect(repo?.counts["raw-throw-native-error"]).toBe(3);
+        expect(repo?.sites.map((s) => `${s.category}@${s.location}`)).toEqual([
+          "raw-throw-native-error@src/typed.ts:3",
+          "raw-throw-native-error@src/typed.ts:6",
+          "raw-throw-native-error@src/typed.ts:17",
+        ]);
+      }).pipe(
+        Effect.provideService(
+          DoctorFileSystem,
+          makeMemoryFs({
+            "/typed/package.json": JSON.stringify({ name: "typed-repo" }),
+            "/typed/.oxlintrc.json": JSON.stringify({
+              extends: [
+                "./node_modules/effect-config/oxlint/strict-boundaries.json",
+              ],
+            }),
+            "/typed/oxlint/anti-slop/skipped.ts":
+              'export const ignored = () => JSON.parse("{}");\n',
+            "/typed/src/typed.ts": [
+              'import { Effect } from "effect";',
+              'export const a = Effect.fn("a")(function* (opts: { readonly id: string }) {',
+              "  throw new Error(opts.id);",
+              "});",
+              "export const b = Effect.gen(function* (): Effect.Effect<{ ok: boolean }> {",
+              '  throw new Error("return type object");',
+              "});",
+              "export const c = Effect.gen(function* () {",
+              "  function helper(x: { a: number }) {",
+              "    throw new Error(String(x.a));",
+              "  }",
+              "  return yield* Effect.try({",
+              "    try() {",
+              "      return helper({ a: 1 });",
+              "    },",
+              "    catch: (e) => {",
+              "      throw new Error(String(e));",
+              "    },",
+              "  });",
+              "});",
+              "",
+            ].join("\n"),
+          }),
+        ),
+      ),
+  );
 });

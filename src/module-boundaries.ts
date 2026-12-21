@@ -19,7 +19,6 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import { builtinModules } from "node:module";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import { Console, Effect, Predicate, Result, Schema } from "effect";
 import { parseJsonc } from "./jsonc.ts";
 
@@ -852,11 +851,20 @@ function discoverWorkspaces(root: string): ReadonlyArray<WorkspacePackage> {
     if (Predicate.isString(rawExports)) {
       addExportMapping(".", rawExports);
     } else if (isRecord(rawExports)) {
-      for (const [sub, target] of Object.entries(rawExports)) {
-        if (!sub.startsWith(".")) continue;
-        const relTarget = extractExportTarget(target);
+      const entries = Object.entries(rawExports);
+      const hasSubpathKeys = entries.some(([key]) => key.startsWith("."));
+      if (hasSubpathKeys) {
+        for (const [sub, target] of entries) {
+          if (!sub.startsWith(".")) continue;
+          const relTarget = extractExportTarget(target);
+          if (relTarget !== undefined) {
+            addExportMapping(sub, relTarget);
+          }
+        }
+      } else {
+        const relTarget = extractExportTarget(rawExports);
         if (relTarget !== undefined) {
-          addExportMapping(sub, relTarget);
+          addExportMapping(".", relTarget);
         }
       }
     } else if (Predicate.isString(pkg["main"])) {
@@ -1012,6 +1020,10 @@ function walkSources(
   return out;
 }
 
+function compareCodepoints(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /** Canonicalize a cycle `[n0, ..., nk-1, n0]` by starting at its lexicographically smallest node. */
 export function canonicalizeCycle(
   loopNodes: ReadonlyArray<string>,
@@ -1025,7 +1037,7 @@ export function canonicalizeCycle(
   }
   let minIdx = 0;
   for (let i = 1; i < unique.length; i += 1) {
-    if ((unique[i] ?? "").localeCompare(unique[minIdx] ?? "") < 0) {
+    if (compareCodepoints(unique[i] ?? "", unique[minIdx] ?? "") < 0) {
       minIdx = i;
     }
   }
@@ -1102,11 +1114,11 @@ export function findCyclicSccs(
     }
   }
 
-  sccs.sort((a, b) => a.key.localeCompare(b.key));
+  sccs.sort((a, b) => compareCodepoints(a.key, b.key));
   return sccs;
 }
 
-/** Extract canonicalized elementary cycles deterministically from each cyclic SCC. */
+/** Extract canonicalized elementary cycles deterministically from each cyclic SCC using Johnson's algorithm. */
 export function findElementaryCycles(
   adjacency: ReadonlyMap<string, ReadonlyArray<string>>,
   sccs: ReadonlyArray<ModuleScc>,
@@ -1115,7 +1127,6 @@ export function findElementaryCycles(
 
   for (const scc of sccs) {
     const sccNodes = scc.nodes;
-    const sccSet = new Set<string>(sccNodes);
     let foundInScc = 0;
 
     for (let startIdx = 0; startIdx < sccNodes.length; startIdx += 1) {
@@ -1124,37 +1135,70 @@ export function findElementaryCycles(
       if (start === undefined) continue;
 
       const allowed = new Set<string>(sccNodes.slice(startIdx));
-      const pathStack: Array<string> = [start];
-      const visited = new Set<string>([start]);
+      const pathStack: Array<string> = [];
+      const blocked = new Set<string>();
+      const blockMap = new Map<string, Set<string>>();
 
-      const dfs = (current: string) => {
-        if (foundInScc >= MAX_CYCLES_PER_SCC) return;
-        const neighbors = adjacency.get(current) ?? [];
-        for (const nxt of neighbors) {
-          if (foundInScc >= MAX_CYCLES_PER_SCC) return;
-          if (!sccSet.has(nxt) || !allowed.has(nxt)) continue;
-          if (nxt === start) {
+      const unblock = (u: string) => {
+        blocked.delete(u);
+        const deps = blockMap.get(u);
+        if (deps !== undefined) {
+          blockMap.delete(u);
+          for (const w of deps) {
+            if (blocked.has(w)) {
+              unblock(w);
+            }
+          }
+        }
+      };
+
+      const circuit = (v: string): boolean => {
+        if (foundInScc >= MAX_CYCLES_PER_SCC) return false;
+        let foundCycle = false;
+        pathStack.push(v);
+        blocked.add(v);
+
+        const neighbors = adjacency.get(v) ?? [];
+        for (const w of neighbors) {
+          if (foundInScc >= MAX_CYCLES_PER_SCC) break;
+          if (!allowed.has(w)) continue;
+          if (w === start) {
             const cycle = canonicalizeCycle([...pathStack, start]);
             if (!byKey.has(cycle.key)) {
               byKey.set(cycle.key, cycle);
               foundInScc += 1;
             }
-            continue;
+            foundCycle = true;
+          } else if (!blocked.has(w)) {
+            if (circuit(w)) {
+              foundCycle = true;
+            }
           }
-          if (visited.has(nxt)) continue;
-          visited.add(nxt);
-          pathStack.push(nxt);
-          dfs(nxt);
-          pathStack.pop();
-          visited.delete(nxt);
         }
+
+        if (foundCycle) {
+          unblock(v);
+        } else {
+          for (const w of neighbors) {
+            if (!allowed.has(w)) continue;
+            let deps = blockMap.get(w);
+            if (deps === undefined) {
+              deps = new Set<string>();
+              blockMap.set(w, deps);
+            }
+            deps.add(v);
+          }
+        }
+
+        pathStack.pop();
+        return foundCycle;
       };
 
-      dfs(start);
+      circuit(start);
     }
   }
 
-  return [...byKey.values()].sort((a, b) => a.key.localeCompare(b.key));
+  return [...byKey.values()].sort((a, b) => compareCodepoints(a.key, b.key));
 }
 
 function makeViolationKey(
@@ -1219,11 +1263,19 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
     const workspaceOfFile = (rel: string): WorkspacePackage | undefined =>
       workspaces.find((w) => inDir(rel, w.dirRel));
 
+    const sortedZones =
+      config.zones === undefined
+        ? []
+        : Object.entries(config.zones)
+            .map(([zone, prefix]) => [zone, normPosix(prefix)] as const)
+            .sort(
+              (a, b) =>
+                b[1].length - a[1].length || compareCodepoints(a[1], b[1]),
+            );
+
     const zoneOfFile = (rel: string): string => {
-      if (config.zones !== undefined) {
-        for (const [zone, prefix] of Object.entries(config.zones)) {
-          if (inDir(rel, normPosix(prefix))) return zone;
-        }
+      for (const [zone, prefix] of sortedZones) {
+        if (inDir(rel, prefix)) return zone;
       }
       const ws = workspaceOfFile(rel);
       if (ws !== undefined) return ws.name;
@@ -1411,7 +1463,7 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
       cycleAdjacency.set(fromRel, [...cycleNeighbors].sort());
     }
 
-    violations.sort((a, b) => a.key.localeCompare(b.key));
+    violations.sort((a, b) => compareCodepoints(a.key, b.key));
 
     const sccs = enforceAcyclic ? findCyclicSccs(cycleAdjacency) : [];
     const cycles = enforceAcyclic
@@ -1570,7 +1622,7 @@ const MODULE_BOUNDARIES_USAGE = [
   "  --write-baseline <path>    Write current violations, cycles, and SCCs to a baseline JSON file",
   "  --update-baseline <path>   Prune resolved entries from an existing baseline (fails on new regressions)",
   "  --json                     Output machine-readable JSON",
-  "  --strict                   Exit with code 1 when any unbaselined violation or cycle exists",
+  "  --strict                   Exit with code 1 when any unbaselined violation or cycle exists (default behavior; accepted for parity)",
   "  -h, --help                 Show this help message",
 ].join("\n");
 
@@ -1780,23 +1832,3 @@ export const runModuleBoundariesCli = Effect.fn("runModuleBoundariesCli")(
     return report.exitCode;
   },
 );
-
-function isMainEntrypoint(metaUrl: string): boolean {
-  const entry = process.argv[1];
-  if (entry === undefined || entry.length === 0) return false;
-  try {
-    return fs.realpathSync(fileURLToPath(metaUrl)) === fs.realpathSync(entry);
-  } catch {
-    return path.resolve(fileURLToPath(metaUrl)) === path.resolve(entry);
-  }
-}
-
-if (isMainEntrypoint(import.meta.url)) {
-  process.exitCode = await Effect.runPromise(
-    runModuleBoundariesCli(process.argv.slice(2)).pipe(
-      Effect.catch((error) =>
-        Effect.as(Console.error(`Error: ${error.message}`), 2),
-      ),
-    ),
-  );
-}

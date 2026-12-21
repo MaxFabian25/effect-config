@@ -565,6 +565,151 @@ function hasVitestImport(tokens: ReadonlyArray<SourceToken>): boolean {
   return false;
 }
 
+const RETURN_TYPE_OBJECT_PREFIX_PUNCT = new Set([
+  ":",
+  "|",
+  "&",
+  "=>",
+  "?",
+  ",",
+]);
+
+const RETURN_TYPE_OBJECT_PREFIX_IDENTS = new Set([
+  "extends",
+  "is",
+  "asserts",
+  "readonly",
+  "keyof",
+  "typeof",
+  "infer",
+]);
+
+function skipBalancedBraces(
+  tokens: ReadonlyArray<SourceToken>,
+  openIdx: number,
+): number {
+  let depth = 0;
+  let j = openIdx;
+  while (j < tokens.length) {
+    if (isPunct(tokens[j], "{")) depth += 1;
+    else if (isPunct(tokens[j], "}")) {
+      depth -= 1;
+      if (depth === 0) return j + 1;
+    }
+    j += 1;
+  }
+  return j;
+}
+
+/**
+ * Given the token index of `function` or a shorthand method name (`try` / `catch`),
+ * return the token index of its body opening `{`, skipping parameter lists (including
+ * inline object types and destructured defaults) and TypeScript return type annotations.
+ */
+function findFunctionBodyBraceIndex(
+  tokens: ReadonlyArray<SourceToken>,
+  startIdx: number,
+): number | undefined {
+  let j = startIdx + 1;
+  if (isPunct(tokens[j], "*")) j += 1;
+  if (isIdent(tokens[startIdx], "function") && tokens[j]?.kind === "ident") {
+    j += 1;
+  }
+
+  // Optional generic parameter list `<T extends { ... }>`
+  if (isPunct(tokens[j], "<")) {
+    let angle = 0;
+    while (j < tokens.length) {
+      if (isPunct(tokens[j], "<")) angle += 1;
+      else if (isPunct(tokens[j], ">")) {
+        angle -= 1;
+        if (angle === 0) {
+          j += 1;
+          break;
+        }
+      }
+      j += 1;
+    }
+  }
+
+  if (!isPunct(tokens[j], "(")) return undefined;
+  let parenDepth = 0;
+  while (j < tokens.length) {
+    if (isPunct(tokens[j], "(")) parenDepth += 1;
+    else if (isPunct(tokens[j], ")")) {
+      parenDepth -= 1;
+      if (parenDepth === 0) {
+        j += 1;
+        break;
+      }
+    }
+    j += 1;
+  }
+
+  if (isPunct(tokens[j], "{")) return j;
+  if (!isPunct(tokens[j], ":")) return undefined;
+
+  // Walk return type annotation until the function body `{` at depth 0.
+  j += 1;
+  let paren = 0;
+  let bracket = 0;
+  let angle = 0;
+  while (j < tokens.length) {
+    const tok = tokens[j];
+    if (isPunct(tok, "(")) {
+      paren += 1;
+      j += 1;
+      continue;
+    }
+    if (isPunct(tok, ")")) {
+      if (paren > 0) paren -= 1;
+      j += 1;
+      continue;
+    }
+    if (isPunct(tok, "[")) {
+      bracket += 1;
+      j += 1;
+      continue;
+    }
+    if (isPunct(tok, "]")) {
+      if (bracket > 0) bracket -= 1;
+      j += 1;
+      continue;
+    }
+    if (isPunct(tok, "<")) {
+      angle += 1;
+      j += 1;
+      continue;
+    }
+    if (isPunct(tok, ">") && angle > 0) {
+      angle -= 1;
+      j += 1;
+      continue;
+    }
+    if (isPunct(tok, ";") && paren === 0 && bracket === 0 && angle === 0) {
+      return undefined;
+    }
+    if (isPunct(tok, "{")) {
+      const prev = tokens[j - 1];
+      const startsTypeLiteral =
+        paren > 0 ||
+        bracket > 0 ||
+        angle > 0 ||
+        (prev?.kind === "punct" &&
+          RETURN_TYPE_OBJECT_PREFIX_PUNCT.has(prev.value)) ||
+        (prev?.kind === "ident" &&
+          RETURN_TYPE_OBJECT_PREFIX_IDENTS.has(prev.value));
+      if (startsTypeLiteral) {
+        j = skipBalancedBraces(tokens, j);
+        continue;
+      }
+      return j;
+    }
+    j += 1;
+  }
+  return undefined;
+}
+
 function scanFileBoundaries(
   relPosix: string,
   source: string,
@@ -575,8 +720,9 @@ function scanFileBoundaries(
   const inVitestTest = TEST_FILE_RE.test(relPosix) && hasVitestImport(tokens);
 
   const stack: Array<DelimFrame> = [];
-  let pendingFnRole: DelimRole | undefined;
-  let pendingTryProp = false;
+  const fnBodyRoles = new Map<number, DelimRole>();
+  let signatureSkipUntil = -1;
+  let pendingTryKey: "try" | "catch" | undefined;
 
   const isInsideAnyEffect = (): boolean => {
     for (let s = stack.length - 1; s >= 0; s -= 1) {
@@ -621,7 +767,9 @@ function scanFileBoundaries(
       const frame = stack[s];
       if (frame === undefined) continue;
       if (frame.role === "effect-try-obj") {
-        return pendingTryProp ? "effect-try-fn" : "plain-fn";
+        if (pendingTryKey === "try") return "effect-try-fn";
+        if (pendingTryKey === "catch") return "effect-body-fn";
+        return "plain-fn";
       }
       if (frame.role === "effect-body-call") return "effect-body-fn";
       if (frame.role === "effect-try-call") return "effect-try-fn";
@@ -640,31 +788,47 @@ function scanFileBoundaries(
     const tok = tokens[i];
     if (tok === undefined) continue;
 
-    // Detect `try:` property inside `Effect.try({ try: ... })` / `Effect.tryPromise({ try: ... })`
-    if (
-      stack.at(-1)?.role === "effect-try-obj" &&
-      ((tok.kind === "ident" && tok.value === "try") ||
-        (tok.kind === "string" && tok.value === "try")) &&
-      isPunct(tokens[i + 1], ":")
-    ) {
-      pendingTryProp = true;
-    } else if (stack.at(-1)?.role === "effect-try-obj" && isPunct(tok, ",")) {
-      pendingTryProp = false;
+    // Detect `try:` / `catch:` properties and shorthand `try() {}` / `catch() {}` methods
+    // inside `Effect.try({ ... })` / `Effect.tryPromise({ ... })`.
+    if (stack.at(-1)?.role === "effect-try-obj") {
+      const keyName =
+        (tok.kind === "ident" || tok.kind === "string") &&
+        (tok.value === "try" || tok.value === "catch")
+          ? tok.value
+          : undefined;
+      if (keyName !== undefined && isPunct(tokens[i + 1], ":")) {
+        pendingTryKey = keyName;
+      } else if (
+        keyName !== undefined &&
+        (isPunct(tokens[i + 1], "(") || isPunct(tokens[i + 1], "<"))
+      ) {
+        const bodyIdx = findFunctionBodyBraceIndex(tokens, i);
+        if (bodyIdx !== undefined) {
+          fnBodyRoles.set(
+            bodyIdx,
+            keyName === "try" ? "effect-try-fn" : "effect-body-fn",
+          );
+          signatureSkipUntil = Math.max(signatureSkipUntil, bodyIdx - 1);
+        }
+      } else if (isPunct(tok, ",")) {
+        pendingTryKey = undefined;
+      }
     }
 
     // Track function keywords and arrow functions so we distinguish direct Effect bodies
     // from nested non-Effect functions and Effect.try callbacks.
-    if (isIdent(tok, "function")) {
-      pendingFnRole = enclosingCallRole();
+    if (isIdent(tok, "function") && i > signatureSkipUntil) {
+      const role = enclosingCallRole();
+      const bodyIdx = findFunctionBodyBraceIndex(tokens, i);
+      if (bodyIdx !== undefined) {
+        fnBodyRoles.set(bodyIdx, role);
+        signatureSkipUntil = Math.max(signatureSkipUntil, bodyIdx - 1);
+      }
       continue;
     }
-    if (isPunct(tok, "=>")) {
-      const role = enclosingCallRole();
+    if (isPunct(tok, "=>") && i > signatureSkipUntil) {
       if (isPunct(tokens[i + 1], "{")) {
-        pendingFnRole = role;
-      } else {
-        // Expression-bodied arrow: handled via enclosing call stack for single-expr arrows.
-        // Push nothing since there is no matching brace; single-expr arrows cannot contain ThrowStatement.
+        fnBodyRoles.set(i + 1, enclosingCallRole());
       }
       continue;
     }
@@ -687,12 +851,13 @@ function scanFileBoundaries(
 
     if (isPunct(tok, "{")) {
       let role: DelimRole = "other";
-      if (pendingFnRole !== undefined) {
-        role = pendingFnRole;
-        pendingFnRole = undefined;
+      const mappedRole = fnBodyRoles.get(i);
+      if (mappedRole !== undefined) {
+        role = mappedRole;
+        fnBodyRoles.delete(i);
       } else if (stack.at(-1)?.role === "effect-try-call") {
         role = "effect-try-obj";
-        pendingTryProp = false;
+        pendingTryKey = undefined;
       }
       stack.push({ open: "{", role });
       continue;
@@ -705,7 +870,9 @@ function scanFileBoundaries(
           break;
         }
       }
-      pendingTryProp = false;
+      if (stack.at(-1)?.role === "effect-try-obj") {
+        pendingTryKey = undefined;
+      }
       continue;
     }
 
@@ -933,12 +1100,14 @@ export const inspectRepoBoundaries = Effect.fn("inspectRepoBoundaries")(
     }
 
     const sourceFiles = yield* walkSourceFiles(resolvedDir, resolvedDir);
+    let filesScanned = 0;
     for (const fullPath of sourceFiles) {
       const relPosix = toPosix(path.relative(resolvedDir, fullPath));
       // Skip vendored or plugin AST rule source files outside src/tests when named anti-slop
       if (relPosix.startsWith("oxlint/anti-slop/")) continue;
       const textResult = yield* Effect.result(fsSvc.readText(fullPath));
       if (Result.isFailure(textResult)) continue;
+      filesScanned += 1;
       sites.push(...scanFileBoundaries(relPosix, textResult.success));
     }
 
@@ -963,7 +1132,7 @@ export const inspectRepoBoundaries = Effect.fn("inspectRepoBoundaries")(
     const audit: RepoBoundaryAudit = {
       path: resolvedDir,
       name: repoName,
-      filesScanned: sourceFiles.length,
+      filesScanned,
       counts,
       totalFindings: sites.length,
       sites,

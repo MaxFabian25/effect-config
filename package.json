@@ -25,7 +25,7 @@
   "bin": {
     "effect-config": "./dist/bin.js",
     "effect-doctor": "./dist/bin.js",
-    "effect-boundaries": "./dist/module-boundaries.js",
+    "effect-boundaries": "./dist/module-boundaries-bin.js",
     "effect-test": "./dist/run-tests.js",
     "effect-tsgo": "./dist/effect-tsgo.js"
   },

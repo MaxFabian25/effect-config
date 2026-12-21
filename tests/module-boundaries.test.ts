@@ -181,14 +181,14 @@ describe("effect-boundaries / module-boundaries", () => {
       }),
   );
 
-  test("CLI baseline ratchet supports --write-baseline, --baseline pass/fail, and --update-baseline via dist/module-boundaries.js", async () => {
+  test("CLI baseline ratchet supports --write-baseline, --baseline pass/fail, and --update-baseline via dist/module-boundaries-bin.js", async () => {
     const dir = await makeFixture({
       "package.json": JSON.stringify({ name: "ratchet-repo" }),
       "src/a.ts": 'import { b } from "./b.ts";\nexport const a = b;\n',
       "src/b.ts": 'import { a } from "./a.ts";\nexport const b = a;\n',
     });
     const baselinePath = path.join(dir, ".module-boundaries-baseline.json");
-    const binPath = path.join(ROOT, "dist", "module-boundaries.js");
+    const binPath = path.join(ROOT, "dist", "module-boundaries-bin.js");
 
     try {
       // 1. Fails without baseline.
@@ -258,5 +258,140 @@ describe("effect-boundaries / module-boundaries", () => {
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it.effect(
+    "resolves conditional root exports without '.' wrapper and matches longest zone prefix",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* Effect.promise(() =>
+          makeFixture({
+            "package.json": JSON.stringify({
+              name: "cond-exports-root",
+              private: true,
+              workspaces: ["packages/*"],
+            }),
+            "packages/billing/package.json": JSON.stringify({
+              name: "@acme/billing",
+              exports: {
+                bun: "./src/index.ts",
+                default: "./dist/index.js",
+              },
+            }),
+            "packages/billing/src/index.ts": "export const bill = 1;\n",
+            "packages/app/package.json": JSON.stringify({
+              name: "@acme/app",
+            }),
+            "packages/app/src/index.ts":
+              'import { bill } from "@acme/billing";\nexport const total = bill;\n',
+            "packages/app/src/nested/ui.ts":
+              'import { bill } from "@acme/billing";\nexport const ui = bill;\n',
+          }),
+        );
+        try {
+          const report = yield* checkModuleBoundaries(dir, {
+            config: {
+              zones: {
+                app: "packages/app/src",
+                ui: "packages/app/src/nested",
+                billing: "packages/billing/src",
+              },
+              forbidden: [
+                { from: "ui", to: "billing", rule: "no-ui-to-billing" },
+              ],
+            },
+          });
+          const rules = report.violations.map(
+            (v) => `${v.rule}:${v.from}:${v.specifier}`,
+          );
+          expect(rules).toContain(
+            "no-cross-seam-leak:packages/app/src/index.ts:@acme/billing",
+          );
+          expect(rules).toContain(
+            "no-ui-to-billing:packages/app/src/nested/ui.ts:@acme/billing",
+          );
+        } finally {
+          yield* Effect.promise(() =>
+            fs.rm(dir, { recursive: true, force: true }),
+          );
+        }
+      }),
+  );
+
+  it.effect(
+    "prunes dead-end SCC paths via Johnson's algorithm without hanging on 60-node layered barrel graphs",
+    () =>
+      Effect.gen(function* () {
+        const files: Record<string, string> = {
+          "package.json": JSON.stringify({ name: "large-scc-repo" }),
+          "src/a.ts":
+            'import { idx } from "./index.ts";\nexport const a = idx;\n',
+          "src/index.ts":
+            'import { a } from "./a.ts";\nimport { m01 } from "./m01.ts";\nexport const idx = a + m01;\n',
+        };
+        const count = 60;
+        for (let i = 1; i <= count; i += 1) {
+          const cur = `m${String(i).padStart(2, "0")}`;
+          const imports: Array<string> = [];
+          if (i < count) {
+            const n1 = `m${String(i + 1).padStart(2, "0")}`;
+            imports.push(`import { ${n1} } from "./${n1}.ts";`);
+          }
+          if (i + 1 < count) {
+            const n2 = `m${String(i + 2).padStart(2, "0")}`;
+            imports.push(`import { ${n2} } from "./${n2}.ts";`);
+          }
+          if (i === count) {
+            imports.push('import { idx } from "./index.ts";');
+          }
+          files[`src/${cur}.ts`] =
+            `${imports.join("\n")}\nexport const ${cur} = ${String(i)};\n`;
+        }
+        const dir = yield* Effect.promise(() => makeFixture(files));
+        try {
+          const startedAt = performance.now();
+          const report = yield* checkModuleBoundaries(dir, { strict: true });
+          const elapsedMs = performance.now() - startedAt;
+          expect(report.sccs.length).toBe(1);
+          expect(report.cycles.length).toBeGreaterThan(0);
+          expect(elapsedMs).toBeLessThan(2000);
+        } finally {
+          yield* Effect.promise(() =>
+            fs.rm(dir, { recursive: true, force: true }),
+          );
+        }
+      }),
+  );
+
+  test("built dist/bin.js executes single CLI command cleanly without running module-boundaries twice", () => {
+    const binJs = path.join(ROOT, "dist", "bin.js");
+    const doctorJson = spawnSync(process.execPath, [binJs, "--json", ROOT], {
+      cwd: ROOT,
+      encoding: "utf8",
+    });
+    expect(doctorJson.status, doctorJson.stderr).toBe(0);
+    expect(doctorJson.stderr).toBe("");
+    const parsedDoctor: unknown = JSON.parse(doctorJson.stdout);
+    expect(typeof parsedDoctor).toBe("object");
+
+    const boundariesJson = spawnSync(
+      process.execPath,
+      [binJs, "boundaries", "--json", ROOT],
+      { cwd: ROOT, encoding: "utf8" },
+    );
+    expect(boundariesJson.status, boundariesJson.stderr).toBe(0);
+    expect(boundariesJson.stderr).toBe("");
+    const parsedBoundaries: unknown = JSON.parse(boundariesJson.stdout);
+    expect(typeof parsedBoundaries).toBe("object");
+
+    const modBoundariesJson = spawnSync(
+      process.execPath,
+      [binJs, "module-boundaries", "--json", ROOT],
+      { cwd: ROOT, encoding: "utf8" },
+    );
+    expect(modBoundariesJson.status, modBoundariesJson.stderr).toBe(0);
+    expect(modBoundariesJson.stderr).toBe("");
+    const parsedMod: unknown = JSON.parse(modBoundariesJson.stdout);
+    expect(typeof parsedMod).toBe("object");
   });
 });

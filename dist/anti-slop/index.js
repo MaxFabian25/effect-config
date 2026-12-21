@@ -632,7 +632,7 @@ function getEnclosingEffectBodyForThrow(node) {
     }
     if (current.type === "FunctionExpression" || current.type === "ArrowFunctionExpression") {
       const info = getEffectCallbackInfo(current);
-      if (info !== undefined && info.role === "body") {
+      if (info !== undefined && (info.role === "body" || info.role === "catch")) {
         return info.method;
       }
       return;

@@ -117,6 +117,11 @@ const main = Effect.gen(function* () {
     entrypoint: "src/module-boundaries.ts",
     outdir: ".",
     external: ["effect"],
+  });
+  yield* buildEntry({
+    entrypoint: "src/module-boundaries-bin.ts",
+    outdir: ".",
+    external: ["effect"],
     executable: true,
   });
   yield* buildEntry({
