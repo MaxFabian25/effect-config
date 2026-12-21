@@ -33,6 +33,9 @@ async function runOxlintFixture(
             "anti-slop/require-excess-property-error": "error",
             "anti-slop/no-cloud-sdk-in-src": "error",
             "anti-slop/require-disable-comment-reason": "error",
+            "anti-slop/no-raw-json-parse": "error",
+            "anti-slop/no-throw-in-effect": "error",
+            "anti-slop/no-run-promise-in-effect-test": "error",
           },
         },
         null,
@@ -292,5 +295,137 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
     });
     expect(res.exitCode).toBe(1);
     expect(res.output).toContain("require-disable-comment-reason");
+  });
+
+  test("no-raw-json-parse flags JSON.parse in src/** and Effect callbacks, allows JSON.stringify and non-src plain scripts", async () => {
+    const badInSrc = await runOxlintFixture({
+      "src/bad.ts": [
+        "export const parse = (s: string) => JSON.parse(s);",
+        "",
+      ].join("\n"),
+    });
+    expect(badInSrc.exitCode).toBe(1);
+    expect(badInSrc.output).toContain("no-raw-json-parse");
+    expect(badInSrc.output).toContain(
+      "Schema.decodeUnknownEffect(Schema.fromJsonString(...))",
+    );
+
+    const badInEffectOutsideSrc = await runOxlintFixture({
+      "scripts/bad.ts": [
+        'import { Effect } from "effect";',
+        "export const load = (s: string) => Effect.gen(function* () { return JSON.parse(s); });",
+        "export const syncLoad = (s: string) => Effect.sync(() => JSON.parse(s));",
+        "export const fnLoad = Effect.fn('load')(function* (s: string) { return JSON.parse(s); });",
+        "",
+      ].join("\n"),
+    });
+    expect(badInEffectOutsideSrc.exitCode).toBe(1);
+    expect(badInEffectOutsideSrc.output).toContain("no-raw-json-parse");
+
+    // Parent dir named `src/example-repo` must NOT false-positive on scripts/ outside repo src/.
+    const okOutsideSrcUnderSrcParent = await runOxlintFixture(
+      {
+        "scripts/helper.ts": [
+          "export const okParse = (s: string) => JSON.parse(s);",
+          "export const okStringify = (v: unknown) => JSON.stringify(v);",
+          "",
+        ].join("\n"),
+        "src/stringify-only.ts": [
+          "export const encode = (v: unknown) => JSON.stringify(v);",
+          "",
+        ].join("\n"),
+      },
+      "src/example-repo",
+    );
+    expect(okOutsideSrcUnderSrcParent.exitCode).toBe(0);
+  });
+
+  test("no-throw-in-effect flags direct throw inside Effect bodies but allows Effect.try, Effect.tryPromise, and nested plain functions", async () => {
+    const bad = await runOxlintFixture({
+      "src/bad.ts": [
+        'import { Effect } from "effect";',
+        "export const inGen = Effect.gen(function* () {",
+        '  throw new Error("defect");',
+        "});",
+        "export const inFn = Effect.fn('inFn')(function* () {",
+        '  throw new Error("defect-fn");',
+        "});",
+        "export const inSync = Effect.sync(() => {",
+        '  throw new Error("defect-sync");',
+        "});",
+        "",
+      ].join("\n"),
+    });
+    expect(bad.exitCode).toBe(1);
+    expect(bad.output).toContain("no-throw-in-effect");
+    expect(bad.output).toContain("Schema.TaggedError");
+
+    const allowed = await runOxlintFixture({
+      "src/clean.ts": [
+        'import { Effect } from "effect";',
+        "export const inTryDirect = Effect.try(() => {",
+        '  throw new Error("caught");',
+        "});",
+        "export const inTryObj = Effect.try({",
+        "  try: () => {",
+        '    throw new Error("caught-obj");',
+        "  },",
+        "  catch: (e) => e,",
+        "});",
+        "export const inTryPromise = Effect.tryPromise({",
+        "  try: async (signal) => {",
+        "    if (signal.aborted) throw new Error('aborted');",
+        "    return 'ok';",
+        "  },",
+        "  catch: (e) => e,",
+        "});",
+        "export const nestedHelper = Effect.gen(function* () {",
+        "  const helper = () => {",
+        '    throw new Error("plain-helper");',
+        "  };",
+        "  return yield* Effect.try({ try: () => helper(), catch: (e) => e });",
+        "});",
+        "",
+      ].join("\n"),
+    });
+    expect(allowed.exitCode, allowed.output).toBe(0);
+  });
+
+  test("no-run-promise-in-effect-test flags Effect.runPromise/runSync inside Vitest test/it callbacks, allows bun:test, lifecycle hooks, and non-test scripts", async () => {
+    const bad = await runOxlintFixture({
+      "tests/sample.test.ts": [
+        'import { Effect } from "effect";',
+        'import { it, test } from "vitest";',
+        'test("a", () => Effect.runPromise(Effect.succeed(1)));',
+        'it("b", () => Effect.runSync(Effect.succeed(2)));',
+        "",
+      ].join("\n"),
+    });
+    expect(bad.exitCode).toBe(1);
+    expect(bad.output).toContain("no-run-promise-in-effect-test");
+    expect(bad.output).toContain("it.effect");
+
+    const allowed = await runOxlintFixture({
+      "tests/hooks.test.ts": [
+        'import { Effect } from "effect";',
+        'import { afterAll, beforeAll } from "vite-plus/test";',
+        "beforeAll(() => Effect.runPromise(Effect.void));",
+        "afterAll(() => Effect.runSync(Effect.void));",
+        "export const helper = () => Effect.runPromise(Effect.void);",
+        "",
+      ].join("\n"),
+      "tests/native-bun.test.ts": [
+        'import { test } from "bun:test";',
+        'import { Effect } from "effect";',
+        'test("native bun:test is excluded", () => Effect.runPromise(Effect.void));',
+        "",
+      ].join("\n"),
+      "scripts/main.ts": [
+        'import { Effect } from "effect";',
+        "export const run = () => Effect.runPromise(Effect.void);",
+        "",
+      ].join("\n"),
+    });
+    expect(allowed.exitCode, allowed.output).toBe(0);
   });
 });

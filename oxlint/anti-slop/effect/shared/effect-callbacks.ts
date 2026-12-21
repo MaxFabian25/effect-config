@@ -1,0 +1,140 @@
+import type { ESTree } from "@oxlint/plugins";
+
+export const EFFECT_BODY_METHODS: ReadonlySet<string> = new Set([
+  "gen",
+  "fn",
+  "fnUntraced",
+  "sync",
+  "suspend",
+  "map",
+  "flatMap",
+  "andThen",
+  "tap",
+]);
+
+export const EFFECT_TRY_METHODS: ReadonlySet<string> = new Set([
+  "try",
+  "tryPromise",
+]);
+
+export type EffectCallbackInfo =
+  | { readonly method: string; readonly role: "body" }
+  | { readonly method: "try" | "tryPromise"; readonly role: "try" | "catch" };
+
+/** Return the `name` in a plain `Effect.name` member expression. */
+export function getEffectMemberName(node: ESTree.Node): string | undefined {
+  if (
+    node.type === "MemberExpression" &&
+    !node.computed &&
+    node.object.type === "Identifier" &&
+    node.object.name === "Effect" &&
+    node.property.type === "Identifier"
+  ) {
+    return node.property.name;
+  }
+  return undefined;
+}
+
+function getPropertyKeyName(
+  prop: ESTree.ObjectProperty | ESTree.ObjectMethodProperty,
+): string | undefined {
+  if (prop.computed) return undefined;
+  if (prop.key.type === "Identifier") return prop.key.name;
+  if (prop.key.type === "Literal" && typeof prop.key.value === "string") {
+    return prop.key.value;
+  }
+  return undefined;
+}
+
+/** Determine whether `fn` is directly passed as a callback to a known Effect combinator. */
+export function getEffectCallbackInfo(
+  fn: ESTree.Function | ESTree.ArrowFunctionExpression,
+): EffectCallbackInfo | undefined {
+  const parent = fn.parent;
+  if (parent === null || parent === undefined) return undefined;
+
+  if (parent.type === "CallExpression" && parent.arguments.includes(fn)) {
+    const directName = getEffectMemberName(parent.callee);
+    if (directName !== undefined) {
+      if (EFFECT_BODY_METHODS.has(directName)) {
+        return { method: directName, role: "body" };
+      }
+      if (directName === "try" || directName === "tryPromise") {
+        return { method: directName, role: "try" };
+      }
+    }
+
+    // Curried Effect.fn("traceName")(function* () { ... })
+    if (parent.callee.type === "CallExpression") {
+      const curriedName = getEffectMemberName(parent.callee.callee);
+      if (curriedName === "fn") {
+        return { method: "fn", role: "body" };
+      }
+    }
+    return undefined;
+  }
+
+  // Object form: Effect.try({ try: () => ..., catch: (e) => ... })
+  if (
+    parent.type === "Property" &&
+    parent.value === fn &&
+    parent.parent?.type === "ObjectExpression" &&
+    parent.parent.parent?.type === "CallExpression"
+  ) {
+    const call = parent.parent.parent;
+    const method = getEffectMemberName(call.callee);
+    if (method === "try" || method === "tryPromise") {
+      const key = getPropertyKeyName(parent);
+      if (key === "try") return { method, role: "try" };
+      if (key === "catch") return { method, role: "catch" };
+    }
+  }
+
+  return undefined;
+}
+
+/** Return true if `node` is lexically inside any Effect callback (including Effect.try/tryPromise). */
+export function isInsideAnyEffectCallback(node: ESTree.Node): boolean {
+  let current: ESTree.Node | null | undefined = node.parent;
+  while (current !== null && current !== undefined) {
+    if (
+      current.type === "FunctionExpression" ||
+      current.type === "ArrowFunctionExpression"
+    ) {
+      if (getEffectCallbackInfo(current) !== undefined) {
+        return true;
+      }
+    }
+    current = current.parent;
+  }
+  return false;
+}
+
+/**
+ * Find the nearest enclosing function boundary around `node` and return its Effect
+ * method name if it is a direct Effect body callback (where `throw` becomes an
+ * untyped Defect). Returns undefined inside `Effect.try`/`Effect.tryPromise` `try`
+ * callbacks or inside nested non-Effect functions.
+ */
+export function getEnclosingEffectBodyForThrow(
+  node: ESTree.Node,
+): string | undefined {
+  let current: ESTree.Node | null | undefined = node.parent;
+  while (current !== null && current !== undefined) {
+    if (current.type === "FunctionDeclaration") {
+      return undefined;
+    }
+    if (
+      current.type === "FunctionExpression" ||
+      current.type === "ArrowFunctionExpression"
+    ) {
+      const info = getEffectCallbackInfo(current);
+      if (info !== undefined && info.role === "body") {
+        return info.method;
+      }
+      return undefined;
+    }
+    current = current.parent;
+  }
+  return undefined;
+}

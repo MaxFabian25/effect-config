@@ -1,0 +1,9 @@
+{
+  "extends": ["./base.json"],
+  "rules": {
+    "anti-slop/no-raw-json-parse": "error",
+    "anti-slop/no-throw-in-effect": "error",
+    "anti-slop/no-run-promise-in-effect-test": "error",
+    "effecttsgo/prefer-schema-tagged-error": "error"
+  }
+}

@@ -30,8 +30,8 @@ For repositories that also install `vite-plus` (hosted web apps), keep `override
 
 Extend one of the bundled presets from `tsconfig.json`:
 
-- `effect-config/tsconfig/base.json`: Strict TypeScript 7 (`strict`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, `verbatimModuleSyntax`, `isolatedModules`, `erasableSyntaxOnly`, `moduleDetection: "force"`, `noFallthroughCasesInSwitch`, `noImplicitOverride`, `noErrorTruncation`) plus the `@effect/language-service` plugin (`diagnostics: false`, `allowedUnstableApis: ["effect/http", "effect/sql", "@effect/sql-pg", "@effect/vitest"]`).
-- `effect-config/tsconfig/ui.json`: Extends `base.json`, adds DOM libs (`ESNext`, `DOM`, `DOM.Iterable`), and declares `allowedExperimentalApis` (`@effect/ui-devtools`) and `allowedUnstableApis` (`effect/http`, `effect/sql`, `effect/ui`, `@effect/sql-pg`, `@effect/vitest`).
+- `effect-config/tsconfig/base.json`: Strict TypeScript 7 (`strict`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, `verbatimModuleSyntax`, `isolatedModules`, `erasableSyntaxOnly`, `moduleDetection: "force"`, `noFallthroughCasesInSwitch`, `noImplicitOverride`, `noErrorTruncation`) plus the `@effect/language-service` plugin (`diagnostics: false`, `allowedUnstableApis: ["effect/encoding", "effect/http", "effect/sql", "@effect/sql-pg", "@effect/vitest"]`).
+- `effect-config/tsconfig/ui.json`: Extends `base.json`, adds DOM libs (`ESNext`, `DOM`, `DOM.Iterable`), and declares `allowedExperimentalApis` (`@effect/ui-devtools`) and `allowedUnstableApis` (`effect/encoding`, `effect/http`, `effect/sql`, `effect/ui`, `@effect/sql-pg`, `@effect/vitest`).
 - `effect-config/tsconfig/lib.json`: Extends `base.json` and enables `declaration`, `declarationMap`, and `sourceMap`.
 
 `diagnostics: false` avoids duplicate Effect diagnostics in VS Code/Cursor while keeping TS 7 quickinfo, refactors, and completions active; `effect-tsgo oxlint --type-aware` remains the single owner of Effect diagnostics (including `floating-effect` and stability allowlists).
@@ -62,23 +62,45 @@ Oxlint resolves `extends` entries relative to each config file (not via Node pac
 }
 ```
 
-`oxlint/base.json` loads the curated 9-rule `anti-slop` JS plugin directly from `effect-config` (no vendored files needed in consumer repositories), enables high-signal global `@effect/tsgo` and TypeScript rules (`any-unknown-in-error-context`, `unsafe-effect-type-assertion`, `effect-try-without-catch`, `process-env-in-effect`, `global-console-in-effect`, `global-date-in-effect`, `global-timers-in-effect`, `promise-all-in-effect`, `promise-race-in-effect`, `new-promise`, `extends-native-error`, `service-not-as-class`, `global-random-in-effect`, `nested-effect-gen-yield`, `global-fetch-in-effect`, `prefer-schema-type-property`, `missing-concurrency-option`, `crypto-random-uuid-in-effect`, `deterministic-keys`, `sql-tagged-row-type-to-sql-schema`, `typescript/no-explicit-any`), and enforces `process-env`, `global-console`, and `strict-effect-provide` across `src/**/*.{ts,tsx}`.
+`oxlint/base.json` loads the curated `anti-slop` JS plugin directly from `effect-config` (no vendored files needed in consumer repositories), enables high-signal global `@effect/tsgo` and TypeScript rules (`any-unknown-in-error-context`, `unsafe-effect-type-assertion`, `effect-try-without-catch`, `process-env-in-effect`, `global-console-in-effect`, `global-date-in-effect`, `global-timers-in-effect`, `promise-all-in-effect`, `promise-race-in-effect`, `new-promise`, `extends-native-error`, `service-not-as-class`, `global-random-in-effect`, `nested-effect-gen-yield`, `global-fetch-in-effect`, `prefer-schema-type-property`, `missing-concurrency-option`, `crypto-random-uuid-in-effect`, `deterministic-keys`, `sql-tagged-row-type-to-sql-schema`, `typescript/no-explicit-any`), and enforces `process-env`, `global-console`, and `strict-effect-provide` across `src/**/*.{ts,tsx}`.
 
-The four boundary-enforcement `anti-slop` rules prevent recurring agent mistakes mechanically:
+For stricter Effect boundary hygiene (opt-in, leaving `oxlint/base.json` backwards-compatible for existing repositories), extend `./node_modules/effect-config/oxlint/strict-boundaries.json`:
+
+```json
+{
+  "$schema": "./node_modules/effect-config/dist/effect-tsgo/oxlint-schema.json",
+  "extends": ["./node_modules/effect-config/oxlint/strict-boundaries.json"]
+}
+```
+
+`oxlint/strict-boundaries.json` extends `oxlint/base.json` and enables:
+
+- `anti-slop/no-raw-json-parse`: disallows raw `JSON.parse(...)` inside `src/**` or inside any Effect callback (allowing `JSON.stringify`); decode with `Schema.decodeUnknownEffect(Schema.fromJsonString(...))` or `Schema.decodeUnknownSync(Schema.fromJsonString(...))`.
+- `anti-slop/no-throw-in-effect`: disallows `throw` directly inside Effect bodies (`Effect.gen`, `Effect.fn`, `Effect.fnUntraced`, `Effect.sync`, `Effect.suspend`, `Effect.map`, `Effect.flatMap`, `Effect.andThen`, `Effect.tap`), while allowing `throw` inside `Effect.try` / `Effect.tryPromise` `try` callbacks and nested non-Effect functions; yield a `Schema.TaggedError` or `Effect.fail(...)` instead.
+- `anti-slop/no-run-promise-in-effect-test`: disallows `Effect.runPromise` and `Effect.runSync` inside `test(...)` / `it(...)` callbacks in Vitest test files (`vitest`, `vite-plus/test`, `@effect/vitest`), allowing `bun:test` files, lifecycle hooks, and standalone scripts; use `it.effect`, `it.scoped`, or `it.live` from `@effect/vitest`.
+- `effecttsgo/prefer-schema-tagged-error`: enforces `Schema.TaggedError` over `Data.TaggedError`.
+
+The four core boundary-enforcement `anti-slop` rules in `oxlint/base.json` prevent recurring agent mistakes mechanically:
 
 - `anti-slop/require-try-promise-abort-signal`: requires `Effect.tryPromise` callbacks to accept and forward the `AbortSignal`, unless the work is wrapped in or piped into `Effect.uninterruptible`. A timeout, a race, a fork or `Effect.interruptible` between the two can still interrupt the work, so the rule reports that. Disable the rule on a line, and say why, when the API you call takes no signal or the work is uninterruptible in another way, as in the acquire step of `Effect.acquireRelease`.
 - `anti-slop/require-excess-property-error`: requires `Schema.decode*` calls to pass `{ onExcessProperty: "error" }`.
 - `anti-slop/no-cloud-sdk-in-src`: blocks cloud-vendor and infrastructure SDK imports inside `src/` so application code stays cloud-free.
 - `anti-slop/require-disable-comment-reason`: requires `-- <reason>` on every `oxlint-disable` or `eslint-disable` directive.
 
-Run typechecking and linting in wrapper mode (or run the single-pass command when Oxlint covers every file included by `tsconfig.json`):
+Run typechecking and linting in wrapper mode (including opt-in `@effect/tsgo` `tsrs` mode, or single-pass when Oxlint covers every file included by `tsconfig.json`):
 
 ```bash
 effect-tsgo tsc --noEmit
 effect-tsgo oxlint --type-aware
+# Opt-in tsrs mode (always keep standalone tsrs --noEmit or tsc --noEmit alongside --tsrs-lint,
+# because Oxlint skips .gitignore-matched files even when tsconfig.json includes them):
+effect-tsgo tsrs@7.1.0 --noEmit
+effect-tsgo --tsrs-lint oxlint --type-aware
 # Single pass (only when Oxlint covers every tsconfig file):
 effect-tsgo oxlint --type-aware --type-check
 ```
+
+Keep `oxlint-tsgolint` bundled in `effect-config` until downstream macOS arm64 and Vite+/Effect-UI repositories verify cleanly under `--tsrs-lint`.
 
 List `node_modules/` in `.gitignore` before you lint. Without it, Oxlint also reads your dependencies, and a run on a small project can take minutes instead of a second.
 
@@ -427,3 +449,26 @@ Optional `.effect-docs.json` overrides (validated strictly with `{ onExcessPrope
 ```
 
 Pass `run-docs: true` to `.github/workflows/effect-verify.yml` to enforce the same Markdown checks in CI.
+
+## Audit Effect boundary hygiene (`effect-config boundaries`)
+
+Scan one or more repositories with a comment- and string-aware tokenizer for Effect boundary hygiene findings (`raw-json-parse`, `raw-throw-native-error`, `manual-effect-run-in-test`, `data-tagged-error`, and `strict-boundaries-preset`):
+
+```bash
+bunx --no-install --bun effect-config boundaries --strict .
+bunx --no-install --bun effect-config boundaries --json ../app-a ../app-b
+```
+
+## Enforce workspace module boundaries and cycle ratchets (`effect-boundaries`)
+
+Check entry-point encapsulation (`no-deep-internal-import`), workspace `package.json` dependency DAG seams (`no-cross-seam-leak`), explicit `boundaries.config.json` forbidden zone rules, and deterministic Tarjan SCC + canonicalized elementary circular dependencies (`no-circular-dependency`):
+
+```bash
+bunx --no-install effect-boundaries --strict .
+bunx --no-install effect-config module-boundaries --runtime-only --strict .
+bunx --no-install effect-boundaries --write-baseline .module-boundaries-baseline.json .
+bunx --no-install effect-boundaries --baseline .module-boundaries-baseline.json --strict .
+bunx --no-install effect-boundaries --update-baseline .module-boundaries-baseline.json .
+```
+
+`effect-boundaries` parses `tsconfig.json` `compilerOptions.paths` (including JSONC comments, trailing commas, and wildcard aliases such as `@app/*`) and supports both array- and object-form `package.json` `workspaces` with nested globs. Pass `--runtime-only` to ignore type-only import/export edges during cycle checks.

@@ -309,15 +309,10 @@ function decodeURIComponentSafe(value) {
     return value;
   }
 }
+var decodeJsonUnknown = Schema2.decodeUnknownResult(Schema2.fromJsonString(Schema2.Unknown), { onExcessProperty: "error" });
 function parseJsonSafe(text) {
-  try {
-    return { ok: true, value: JSON.parse(text) };
-  } catch (error) {
-    return {
-      ok: false,
-      message: error instanceof Error ? error.message : String(error)
-    };
-  }
+  const parsed = decodeJsonUnknown(text);
+  return Result.isSuccess(parsed) ? { ok: true, value: parsed.success } : { ok: false, message: parsed.failure.message };
 }
 var loadPackageScripts = Effect2.fn("loadPackageScripts")(function* (pkgJsonPath) {
   const fsSvc = yield* DoctorFileSystem;
@@ -740,18 +735,20 @@ var inspectDocsRepositories = Effect2.fn("inspectDocsRepositories")(function* (d
 
 // src/github.ts
 import { spawn } from "node:child_process";
-import { Context as Context2, Effect as Effect3, Layer as Layer2, Predicate as Predicate2, Result as Result3, Schema as Schema3 } from "effect";
+import { Context as Context2, Effect as Effect3, Layer as Layer2, Predicate as Predicate2, Result as Result3, Schema as Schema4 } from "effect";
 
 // src/jsonc.ts
-import { Result as Result2 } from "effect";
-function stripJsonCommentsAndTrailingCommas(input) {
+import { Result as Result2, Schema as Schema3 } from "effect";
+var decodeJsonUnknown2 = Schema3.decodeUnknownResult(Schema3.fromJsonString(Schema3.Unknown), { onExcessProperty: "error" });
+function stripJsonCommentsAndTrailingCommasResult(input) {
+  const source = input.startsWith("\uFEFF") ? input.slice(1) : input;
   let out = "";
   let inString = false;
   let escaping = false;
   let i = 0;
-  while (i < input.length) {
-    const ch = input[i];
-    const next = input[i + 1];
+  while (i < source.length) {
+    const ch = source[i];
+    const next = source[i + 1];
     if (inString) {
       out += ch ?? "";
       if (escaping) {
@@ -772,20 +769,25 @@ function stripJsonCommentsAndTrailingCommas(input) {
     }
     if (ch === "/" && next === "/") {
       i += 2;
-      while (i < input.length && input[i] !== `
-` && input[i] !== "\r") {
+      while (i < source.length && source[i] !== `
+` && source[i] !== "\r") {
         i += 1;
       }
       continue;
     }
     if (ch === "/" && next === "*") {
       i += 2;
-      while (i < input.length) {
-        if (input[i] === "*" && input[i + 1] === "/") {
+      let closed = false;
+      while (i < source.length) {
+        if (source[i] === "*" && source[i + 1] === "/") {
           i += 2;
+          closed = true;
           break;
         }
         i += 1;
+      }
+      if (!closed) {
+        return Result2.fail("Unterminated block comment");
       }
       continue;
     }
@@ -831,23 +833,16 @@ function stripJsonCommentsAndTrailingCommas(input) {
     }
     cleaned += ch ?? "";
   }
-  return cleaned;
+  return Result2.succeed(cleaned);
 }
 function parseJsonc(input) {
-  const sanitized = stripJsonCommentsAndTrailingCommas(input);
-  try {
-    const parsed = JSON.parse(sanitized);
-    return Result2.succeed(parsed);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return Result2.fail(message);
-  }
+  return Result2.flatMap(stripJsonCommentsAndTrailingCommasResult(input), (sanitized) => Result2.mapError(decodeJsonUnknown2(sanitized), (error) => error.message));
 }
 
 // src/github.ts
-class DoctorGitHubError extends Schema3.TaggedError()("DoctorGitHubError", {
-  repo: Schema3.String,
-  message: Schema3.String
+class DoctorGitHubError extends Schema4.TaggedError()("DoctorGitHubError", {
+  repo: Schema4.String,
+  message: Schema4.String
 }) {
 }
 
@@ -1038,16 +1033,17 @@ function findMissingTypeScriptStatusChecks(state, workflowJobNames) {
 }
 
 // src/toml.ts
-import { Result as Result4, Schema as Schema4 } from "effect";
-import { parse, TomlError } from "smol-toml";
-var runsWithBun = Schema4.is(Schema4.Struct({ bun: Schema4.Literal(true) }));
-var hasMinimumReleaseAge = Schema4.is(Schema4.Struct({
-  minimumReleaseAge: Schema4.Finite.check(Schema4.isGreaterThanOrEqualTo(86400))
+import { Result as Result4, Schema as Schema5 } from "effect";
+import * as Toml from "effect/encoding/Toml";
+var runsWithBun = Schema5.is(Schema5.Struct({ bun: Schema5.Literal(true) }));
+var hasMinimumReleaseAge = Schema5.is(Schema5.Struct({
+  minimumReleaseAge: Schema5.Finite.check(Schema5.isGreaterThanOrEqualTo(86400))
 }));
-var hasPrintWidth = Schema4.is(Schema4.Struct({ printWidth: Schema4.Literal(80) }));
-var hasInstallLinker = Schema4.is(Schema4.Struct({ linker: Schema4.String }));
+var hasPrintWidth = Schema5.is(Schema5.Struct({ printWidth: Schema5.Literal(80) }));
+var hasInstallLinker = Schema5.is(Schema5.Struct({ linker: Schema5.String }));
+var TOML_LOCATION_RE = /\bat line (\d+), column (\d+)\b/u;
 function extractBunfigLinker(input) {
-  const parsed = Result4.try(() => parse(input));
+  const parsed = Toml.parse(input);
   if (Result4.isFailure(parsed))
     return;
   const install = parsed.success["install"];
@@ -1058,10 +1054,10 @@ function inspectBunfig(input) {
   const report = (code, message) => {
     findings.push({ code, severity: "error", message, file: "bunfig.toml" });
   };
-  const parsed = Result4.try(() => parse(input));
+  const parsed = Toml.parse(input);
   if (Result4.isFailure(parsed)) {
-    const error = parsed.failure;
-    const location = error instanceof TomlError ? ` at line ${error.line}, column ${error.column}` : "";
+    const match = TOML_LOCATION_RE.exec(parsed.failure.message);
+    const location = match?.[1] !== undefined && match[2] !== undefined ? ` at line ${match[1]}, column ${match[2]}` : "";
     report("bunfig-invalid", `Invalid TOML${location}.`);
     return findings;
   }
@@ -1170,13 +1166,19 @@ function extractDockerfileBunVersions(dockerfileText) {
 function hasCombinedTypeCheck(text) {
   const unfolded = text.replace(/\\\r?\n/gu, " ");
   for (const segment of unfolded.split(/\r?\n|&&|\|\||;/u)) {
-    if (/\b(?:effect-tsgo|effect-config\s+tsgo)\s+oxlint\b/u.test(segment) && /(?:^|\s)--type-aware(?:\s|$)/u.test(segment) && /(?:^|\s)--type-check(?:\s|$)/u.test(segment)) {
+    if (/\b(?:effect-tsgo|effect-config\s+tsgo)\s+(?:--tsrs-lint(?:=[^\s]+)?\s+)?oxlint\b/u.test(segment) && /(?:^|\s)--type-aware(?:\s|$)/u.test(segment) && /(?:^|\s)--type-check(?:\s|$)/u.test(segment)) {
       return true;
     }
   }
   return false;
 }
 function hasEffectTsgoCommand(text, subcommand) {
+  if (subcommand === "tsc") {
+    return /\b(?:effect-tsgo|effect-config\s+tsgo)\s+(?:tsc|tsrs)(?:@[^\s]+)?\b/u.test(text);
+  }
+  if (subcommand === "oxlint") {
+    return /\b(?:effect-tsgo|effect-config\s+tsgo)\s+(?:--tsrs-lint(?:=[^\s]+)?\s+)?oxlint\b/u.test(text);
+  }
   return new RegExp(`\\b(?:effect-tsgo|effect-config\\s+tsgo)\\s+${subcommand}\\b`, "u").test(text);
 }
 function isCoReleasedEffectPackage(pkgName) {

@@ -1,6 +1,10 @@
 #!/usr/bin/env bun
 import { parseArgs } from "node:util";
 import { Console, Effect, Layer, Result } from "effect";
+import {
+  formatBoundaryAuditReport,
+  inspectBoundaryRepositories,
+} from "./boundaries.ts";
 import { runChecks } from "./checks.ts";
 import type { CiError, Place } from "./ci.ts";
 import { inspectDocsRepositories } from "./docs.ts";
@@ -11,9 +15,10 @@ import {
 } from "./doctor.ts";
 import { runBundledEffectTsgo } from "./effect-tsgo-env.ts";
 import { DoctorGitHub } from "./github.ts";
+import { runModuleBoundariesCli } from "./module-boundaries.ts";
 
 interface CliArgs {
-  readonly command: "doctor" | "docs";
+  readonly command: "doctor" | "docs" | "boundaries";
   readonly json: boolean;
   readonly strict: boolean;
   readonly github: boolean;
@@ -26,7 +31,7 @@ interface CliArgs {
 }
 
 function parseCliArgs(argv: ReadonlyArray<string>): CliArgs {
-  let command: "doctor" | "docs" = "doctor";
+  let command: "doctor" | "docs" | "boundaries" = "doctor";
   let json = false;
   let strict = false;
   let github = false;
@@ -40,6 +45,9 @@ function parseCliArgs(argv: ReadonlyArray<string>): CliArgs {
   let i = 0;
   if (argv[0] === "docs") {
     command = "docs";
+    i = 1;
+  } else if (argv[0] === "boundaries") {
+    command = "boundaries";
     i = 1;
   }
 
@@ -103,20 +111,24 @@ const USAGE = [
   "Usage:",
   "  effect-config [options] [dir...]",
   "  effect-config docs [options] [dir...]",
+  "  effect-config boundaries [--json] [--strict] [dir...]",
+  "  effect-config module-boundaries [options] [dir]",
   "  effect-config checks [--base <revision>] [--all] [--list]",
   "  effect-config tsgo <args...>",
   "",
-  "Inspect one or more repositories for TypeScript/Effect 4 config drift or Markdown doc hygiene.",
+  "Inspect one or more repositories for TypeScript/Effect 4 config drift, boundary hygiene, module boundaries, or Markdown doc hygiene.",
   "",
   "Subcommands:",
   "  docs                     Audit AGENTS.md budgets, 4-class docs/ taxonomy, links, scripts, orphans, and verify-* feature maps (works on any repo)",
+  "  boundaries               Audit Effect boundary hygiene (raw JSON.parse, raw throws in Effect, manual Effect.run* in tests, Data.TaggedError, strict-boundaries preset)",
+  "  module-boundaries        Check workspace entry-point encapsulation, package.json DAG seams, and circular dependencies with optional baseline ratchets",
   "  checks                   Run the commands in .effect-checks.json whose paths a change touches",
   "  tsgo                     Run the bundled @effect/tsgo CLI with effect-config's bundled toolchain on NODE_PATH",
   "",
   "Options:",
   "  --docs                   Also run Markdown doc checks alongside TypeScript/Effect checks",
   "  --json                   Output machine-readable JSON",
-  "  --strict                 Exit with code 1 when warnings are present",
+  "  --strict                 Exit with code 1 when warnings or findings are present",
   "  --github                 Audit GitHub branch rulesets and required status checks via gh CLI",
   "  --max-agents-bytes <N>   Override AGENTS.md byte budget (default: 6144)",
   "  --allow-public-guides    Allow docs/guide/ for public Diátaxis documentation",
@@ -132,6 +144,23 @@ const runCli = Effect.fn("effect-doctor")(function* (args: CliArgs) {
   if (args.error !== undefined) {
     yield* Console.error(`Error: ${args.error}\n\n${USAGE}`);
     return 2;
+  }
+
+  if (args.command === "boundaries") {
+    const boundaryReport = yield* inspectBoundaryRepositories(args.dirs, {
+      strict: args.strict,
+    }).pipe(
+      Effect.catchTag("BoundaryAuditError", (error) =>
+        Effect.as(Console.error(`Error: ${error.message}`), undefined),
+      ),
+    );
+    if (boundaryReport === undefined) return 2;
+    if (args.json) {
+      yield* Console.log(JSON.stringify(boundaryReport, null, 2));
+    } else {
+      yield* Console.log(formatBoundaryAuditReport(boundaryReport));
+    }
+    return boundaryReport.exitCode;
   }
 
   const report =
@@ -194,6 +223,14 @@ if (argv[0] === "tsgo") {
     args: argv.slice(1),
     env: currentEnv,
   });
+} else if (argv[0] === "module-boundaries") {
+  process.exitCode = await Effect.runPromise(
+    runModuleBoundariesCli(argv.slice(1)).pipe(
+      Effect.catch((error) =>
+        Effect.as(Console.error(`Error: ${error.message}`), 2),
+      ),
+    ),
+  );
 } else {
   const checks = checksCommand(argv)?.pipe(
     Effect.catch((error) =>

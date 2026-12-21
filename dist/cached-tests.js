@@ -27,6 +27,8 @@ var isCleanCheckout = (folder) => {
     return false;
   }
 };
+var LIST_START = "__CACHED_TEST_LIST__\x00";
+var LIST_END = "\x00__END_CACHED_TEST_LIST__";
 var separateFiles = (folder) => {
   const printed = execFileSync("bun", ["--no-env-file", SCRIPT], {
     cwd: folder,
@@ -35,14 +37,20 @@ var separateFiles = (folder) => {
     maxBuffer: 1 << 28,
     stdio: ["ignore", "pipe", "inherit"]
   });
-  const result = JSON.parse(printed.trimEnd().split(`
-`).at(-1) ?? "");
-  if (typeof result !== "object" || result === null || !("allowOnly" in result) || typeof result.allowOnly !== "boolean" || !("update" in result) || !("files" in result) || !Array.isArray(result.files))
+  const startIdx = printed.lastIndexOf(LIST_START);
+  const endIdx = printed.lastIndexOf(LIST_END);
+  if (startIdx < 0 || endIdx < startIdx + LIST_START.length) {
     throw new Error("Invalid test list from Vitest.");
+  }
+  const fields = printed.slice(startIdx + LIST_START.length, endIdx).split("\x00");
+  const [rawAllowOnly, rawUpdate, ...files] = fields;
+  if (rawAllowOnly !== "true" && rawAllowOnly !== "false") {
+    throw new Error("Invalid test list from Vitest.");
+  }
   return {
-    files: result.files.map(String),
-    allowOnly: result.allowOnly,
-    update: snapshotUpdate(result.update)
+    files,
+    allowOnly: rawAllowOnly === "true",
+    update: snapshotUpdate(rawUpdate)
   };
 };
 var executableAndLinkState = (checkout) => {

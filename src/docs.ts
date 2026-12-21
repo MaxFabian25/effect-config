@@ -282,19 +282,20 @@ function decodeURIComponentSafe(value: string): string {
   }
 }
 
+const decodeJsonUnknown = Schema.decodeUnknownResult(
+  Schema.fromJsonString(Schema.Unknown),
+  { onExcessProperty: "error" },
+);
+
 function parseJsonSafe(
   text: string,
 ):
   | { readonly ok: true; readonly value: unknown }
   | { readonly ok: false; readonly message: string } {
-  try {
-    return { ok: true, value: JSON.parse(text) };
-  } catch (error) {
-    return {
-      ok: false,
-      message: error instanceof Error ? error.message : String(error),
-    };
-  }
+  const parsed = decodeJsonUnknown(text);
+  return Result.isSuccess(parsed)
+    ? { ok: true, value: parsed.success }
+    : { ok: false, message: parsed.failure.message };
 }
 
 const loadPackageScripts = Effect.fn("loadPackageScripts")(function* (

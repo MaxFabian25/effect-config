@@ -28,11 +28,17 @@ interface CommandResult {
 
 interface PlantCase {
   readonly id: string;
-  readonly kind: "oxlint" | "tsgo" | "doctor" | "docs";
+  readonly kind:
+    "oxlint" | "tsgo" | "doctor" | "docs" | "boundaries" | "module-boundaries";
   readonly targetFile: string;
   readonly find: string;
   readonly replace: string;
   readonly addFile?: { readonly path: string; readonly content: string };
+  readonly addFiles?: ReadonlyArray<{
+    readonly path: string;
+    readonly content: string;
+  }>;
+  readonly oxlintTarget?: string;
   readonly expectedSubstring: string;
 }
 
@@ -147,7 +153,7 @@ function baseFixtureFiles(): Readonly<Record<string, string>> {
             "oxlint-presets",
             "recommended.json",
           ),
-          "./effect-config/oxlint/base.json",
+          "./effect-config/oxlint/strict-boundaries.json",
         ],
       },
       null,
@@ -456,6 +462,85 @@ const PLANTS: ReadonlyArray<PlantCase> = [
     replace: `Read \`node_modules/effect/AGENTS.md\` before writing Effect code.\n${"a".repeat(6_500)}`,
     expectedSubstring: "docs-agents-size",
   },
+  {
+    id: "strict-no-raw-json-parse",
+    kind: "oxlint",
+    targetFile: "src/app.ts",
+    find: '  yield* Effect.log("ready");',
+    replace:
+      '  const raw = JSON.parse("{}");\n  yield* Effect.log(String(raw));',
+    expectedSubstring: "no-raw-json-parse",
+  },
+  {
+    id: "strict-no-throw-in-effect",
+    kind: "oxlint",
+    targetFile: "src/app.ts",
+    find: '  yield* Effect.log("ready");',
+    replace:
+      '  if (Math.random() < 0) throw new Error("defect");\n  yield* Effect.log("ready");',
+    expectedSubstring: "no-throw-in-effect",
+  },
+  {
+    id: "strict-no-run-promise-in-effect-test",
+    kind: "oxlint",
+    targetFile: "AGENTS.md",
+    find: "Read `node_modules/effect/AGENTS.md`",
+    replace: "Read `node_modules/effect/AGENTS.md`",
+    addFile: {
+      path: "tests/planted.test.ts",
+      content: [
+        'import { Effect } from "effect";',
+        'import { test } from "vite-plus/test";',
+        'test("manual run", () => Effect.runPromise(Effect.succeed(1)));',
+        "",
+      ].join("\n"),
+    },
+    oxlintTarget: "tests/planted.test.ts",
+    expectedSubstring: "no-run-promise-in-effect-test",
+  },
+  {
+    id: "boundaries-raw-json-parse",
+    kind: "boundaries",
+    targetFile: "src/app.ts",
+    find: '  yield* Effect.log("ready");',
+    replace:
+      '  const raw = JSON.parse("{}");\n  yield* Effect.log(String(raw));',
+    expectedSubstring: "raw-json-parse",
+  },
+  {
+    id: "boundaries-raw-throw-native-error",
+    kind: "boundaries",
+    targetFile: "src/app.ts",
+    find: '  yield* Effect.log("ready");',
+    replace: '  throw new Error("defect");',
+    expectedSubstring: "raw-throw-native-error",
+  },
+  {
+    id: "boundaries-missing-strict-preset",
+    kind: "boundaries",
+    targetFile: ".oxlintrc.json",
+    find: "./effect-config/oxlint/strict-boundaries.json",
+    replace: "./effect-config/oxlint/base.json",
+    expectedSubstring: "strict-boundaries-preset",
+  },
+  {
+    id: "module-boundaries-circular-dependency",
+    kind: "module-boundaries",
+    targetFile: "AGENTS.md",
+    find: "Read `node_modules/effect/AGENTS.md`",
+    replace: "Read `node_modules/effect/AGENTS.md`",
+    addFiles: [
+      {
+        path: "src/cyc-a.ts",
+        content: 'import { b } from "./cyc-b.ts";\nexport const a = b;\n',
+      },
+      {
+        path: "src/cyc-b.ts",
+        content: 'import { a } from "./cyc-a.ts";\nexport const b = a;\n',
+      },
+    ],
+    expectedSubstring: "no-circular-dependency",
+  },
 ];
 
 const createTempFixture = Effect.fn("createTempFixture")(function* (
@@ -530,6 +615,26 @@ const main = Effect.gen(function* () {
       yield* Console.error(`CLEAN DOCS FAILED:\n${cleanDocs.output}`);
       return 1;
     }
+    const cleanBoundaries = yield* runCmd(
+      ["bun", DOCTOR_BIN, "boundaries", "--strict", cleanDir],
+      cleanDir,
+    );
+    if (cleanBoundaries.exitCode !== 0) {
+      yield* Console.error(
+        `CLEAN BOUNDARIES FAILED:\n${cleanBoundaries.output}`,
+      );
+      return 1;
+    }
+    const cleanModBoundaries = yield* runCmd(
+      ["bun", DOCTOR_BIN, "module-boundaries", "--strict", cleanDir],
+      cleanDir,
+    );
+    if (cleanModBoundaries.exitCode !== 0) {
+      yield* Console.error(
+        `CLEAN MODULE-BOUNDARIES FAILED:\n${cleanModBoundaries.output}`,
+      );
+      return 1;
+    }
   } finally {
     yield* removeDir(cleanDir);
   }
@@ -539,7 +644,11 @@ const main = Effect.gen(function* () {
 
   for (const plant of PLANTS) {
     const files: Record<string, string> = { ...baseFixtureFiles() };
-    if (plant.addFile !== undefined) {
+    if (plant.addFiles !== undefined) {
+      for (const extra of plant.addFiles) {
+        files[extra.path] = extra.content;
+      }
+    } else if (plant.addFile !== undefined) {
       files[plant.addFile.path] = plant.addFile.content;
     } else {
       const original = files[plant.targetFile];
@@ -564,7 +673,7 @@ const main = Effect.gen(function* () {
           EFFECT_TSGO_BIN,
           "oxlint",
           "--type-aware",
-          "src/app.ts",
+          plant.oxlintTarget ?? "src/app.ts",
         ]),
         Match.when("tsgo", () => [EFFECT_TSGO_BIN, "tsc", "--noEmit"]),
         Match.when("doctor", () => ["bun", DOCTOR_BIN, "--strict", plantDir]),
@@ -572,6 +681,20 @@ const main = Effect.gen(function* () {
           "bun",
           DOCTOR_BIN,
           "docs",
+          "--strict",
+          plantDir,
+        ]),
+        Match.when("boundaries", () => [
+          "bun",
+          DOCTOR_BIN,
+          "boundaries",
+          "--strict",
+          plantDir,
+        ]),
+        Match.when("module-boundaries", () => [
+          "bun",
+          DOCTOR_BIN,
+          "module-boundaries",
           "--strict",
           plantDir,
         ]),

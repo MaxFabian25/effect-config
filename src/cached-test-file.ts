@@ -50,7 +50,7 @@ const list = async () => {
   const { allowOnly, snapshotOptions } = vitest.config;
   const update = snapshotOptions.updateSnapshot;
   process.stdout.write(
-    `${JSON.stringify({ allowOnly, update, files: names })}\n`,
+    `\n__CACHED_TEST_LIST__\0${[String(allowOnly), String(update), ...names].join("\0")}\0__END_CACHED_TEST_LIST__\n`,
   );
 };
 

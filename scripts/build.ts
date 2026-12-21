@@ -6,7 +6,7 @@ import { Console, Effect, Schema } from "effect";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const DIST = path.join(ROOT, "dist");
-const doctorExternals = ["effect", "smol-toml"];
+const doctorExternals = ["effect"];
 
 class BuildError extends Schema.TaggedError<
   BuildError,
@@ -20,6 +20,8 @@ const buildEntry = Effect.fn("buildEntry")(function* (options: {
   readonly outdir: string;
   readonly external: ReadonlyArray<string>;
   readonly executable?: boolean;
+  readonly format?: "esm" | "cjs";
+  readonly naming?: string;
 }) {
   const result = yield* Effect.tryPromise({
     // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- Bun.build accepts no AbortSignal
@@ -28,7 +30,8 @@ const buildEntry = Effect.fn("buildEntry")(function* (options: {
         entrypoints: [path.join(ROOT, options.entrypoint)],
         outdir: path.join(DIST, options.outdir),
         target: "node",
-        format: "esm",
+        format: options.format ?? "esm",
+        ...(options.naming !== undefined ? { naming: options.naming } : {}),
         external: [...options.external],
         minify: false,
         sourcemap: "none",
@@ -106,6 +109,17 @@ const main = Effect.gen(function* () {
     external: doctorExternals,
   });
   yield* buildEntry({
+    entrypoint: "src/boundaries.ts",
+    outdir: ".",
+    external: ["effect"],
+  });
+  yield* buildEntry({
+    entrypoint: "src/module-boundaries.ts",
+    outdir: ".",
+    external: ["effect"],
+    executable: true,
+  });
+  yield* buildEntry({
     entrypoint: "src/docs.ts",
     outdir: ".",
     external: ["effect"],
@@ -133,6 +147,13 @@ const main = Effect.gen(function* () {
     outdir: ".",
     external: [],
     executable: true,
+  });
+  yield* buildEntry({
+    entrypoint: "src/effect-tsgo-guard.ts",
+    outdir: ".",
+    external: [],
+    format: "cjs",
+    naming: "[name].cjs",
   });
   const requireFromHere = createRequire(import.meta.url);
   const tsgoDir = path.dirname(

@@ -99,7 +99,6 @@ describe("effect-tsgo bundled launcher", () => {
         "oxlint",
         "oxlint-tsgolint",
         "typescript",
-        "smol-toml",
       ]) {
         linkDir(path.join(ROOT, "node_modules", pkg), path.join(storeNm, pkg));
       }
@@ -294,10 +293,10 @@ describe("effect-tsgo bundled launcher", () => {
       expect(typeErr.status).not.toBe(0);
       expect(typeErr.stdout + typeErr.stderr).toContain("TS2322");
 
-      // 5. Phantom import of bundled-only dependency (smol-toml) is STILL rejected with TS2307.
+      // 5. Phantom import of bundled-only dependency (@oxlint/plugins) is STILL rejected with TS2307.
       fs.writeFileSync(
         appFile,
-        'import { parse } from "smol-toml";\nexport const p = parse("a = 1");\n',
+        'import { defineRule } from "@oxlint/plugins";\nexport const r = defineRule;\n',
       );
       const phantom = runLauncher(process.execPath, [
         "oxlint",
@@ -313,6 +312,156 @@ describe("effect-tsgo bundled launcher", () => {
         encoding: "utf8",
       });
       expect(ver.status, ver.stdout + ver.stderr).toBe(0);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("ancestor node_modules/@oxlint-tsgolint and oxlint-tsgolint cannot shadow bundled toolchain under isolated linker", () => {
+    const tmp = makeTempDir("ec-ancestor-shadow-");
+    try {
+      const plat = `${process.platform}-${process.arch}`;
+      // Poison an ancestor directory above the workspace with incompatible
+      // @oxlint-tsgolint/<platform>, oxlint-tsgolint, and oxlint packages.
+      const ancestorNative = path.join(
+        tmp,
+        "node_modules",
+        "@oxlint-tsgolint",
+        plat,
+      );
+      fs.mkdirSync(ancestorNative, { recursive: true });
+      fs.writeFileSync(
+        path.join(ancestorNative, "package.json"),
+        JSON.stringify({
+          name: `@oxlint-tsgolint/${plat}`,
+          version: "0.0.1",
+        }),
+      );
+      fs.writeFileSync(
+        path.join(ancestorNative, "tsgolint"),
+        "#!/bin/sh\necho SHADOWED_BY_ANCESTOR >&2\nexit 99\n",
+        { mode: 0o755 },
+      );
+
+      const ancestorTsgolint = path.join(
+        tmp,
+        "node_modules",
+        "oxlint-tsgolint",
+      );
+      fs.mkdirSync(ancestorTsgolint, { recursive: true });
+      fs.writeFileSync(
+        path.join(ancestorTsgolint, "package.json"),
+        JSON.stringify({ name: "oxlint-tsgolint", version: "0.0.1" }),
+      );
+
+      const ancestorOxlint = path.join(tmp, "node_modules", "oxlint");
+      fs.mkdirSync(ancestorOxlint, { recursive: true });
+      fs.writeFileSync(
+        path.join(ancestorOxlint, "package.json"),
+        JSON.stringify({ name: "oxlint", version: "1.0.0" }),
+      );
+
+      const child = path.join(tmp, "child-workspace");
+      const storeNm = path.join(
+        child,
+        "node_modules",
+        ".bun",
+        "effect-config@test",
+        "node_modules",
+      );
+      const ecStoreDir = path.join(storeNm, "effect-config");
+      fs.mkdirSync(ecStoreDir, { recursive: true });
+      for (const entry of ["package.json", "dist", "oxlint", "tsconfig"]) {
+        fs.cpSync(path.join(ROOT, entry), path.join(ecStoreDir, entry), {
+          recursive: true,
+        });
+      }
+      for (const pkg of [
+        "@effect/tsgo",
+        "@oxlint/plugins",
+        "oxlint",
+        "oxlint-tsgolint",
+        "typescript",
+      ]) {
+        linkDir(path.join(ROOT, "node_modules", pkg), path.join(storeNm, pkg));
+      }
+      linkDir(ecStoreDir, path.join(child, "node_modules", "effect-config"));
+      linkDir(
+        path.join(ROOT, "node_modules", "effect"),
+        path.join(child, "node_modules", "effect"),
+      );
+      fs.mkdirSync(path.join(child, "src"), { recursive: true });
+      fs.writeFileSync(path.join(child, ".gitignore"), "node_modules/\n");
+      fs.writeFileSync(
+        path.join(child, "package.json"),
+        JSON.stringify({ name: "child-ws", private: true, type: "module" }),
+      );
+      fs.writeFileSync(
+        path.join(child, "tsconfig.json"),
+        JSON.stringify({
+          extends: "effect-config/tsconfig/base.json",
+          include: ["src"],
+        }),
+      );
+      fs.writeFileSync(
+        path.join(child, ".oxlintrc.json"),
+        JSON.stringify({
+          extends: [
+            "./node_modules/effect-config/oxlint/strict-boundaries.json",
+          ],
+        }),
+      );
+      fs.writeFileSync(
+        path.join(child, "src", "index.ts"),
+        "export const ok: number = 42;\n",
+      );
+
+      const launcher = path.join(
+        child,
+        "node_modules",
+        "effect-config",
+        "dist",
+        "effect-tsgo.js",
+      );
+
+      const oxlintRes = spawnSync(
+        process.execPath,
+        [launcher, "oxlint", "--type-aware"],
+        {
+          cwd: child,
+          env: { ...process.env, NODE_PATH: undefined },
+          encoding: "utf8",
+          timeout: 30_000,
+        },
+      );
+      expect(oxlintRes.status, oxlintRes.stdout + oxlintRes.stderr).toBe(0);
+      expect(oxlintRes.stderr).not.toContain("SHADOWED_BY_ANCESTOR");
+
+      const tsrsRes = spawnSync(
+        process.execPath,
+        [launcher, "tsrs@7.1.0", "--noEmit"],
+        {
+          cwd: child,
+          env: { ...process.env, NODE_PATH: undefined },
+          encoding: "utf8",
+          timeout: 30_000,
+        },
+      );
+      expect(tsrsRes.status, tsrsRes.stdout + tsrsRes.stderr).toBe(0);
+
+      const tsrsLintRes = spawnSync(
+        process.execPath,
+        [launcher, "--tsrs-lint", "oxlint", "--type-aware"],
+        {
+          cwd: child,
+          env: { ...process.env, NODE_PATH: undefined },
+          encoding: "utf8",
+          timeout: 30_000,
+        },
+      );
+      expect(tsrsLintRes.status, tsrsLintRes.stdout + tsrsLintRes.stderr).toBe(
+        0,
+      );
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
