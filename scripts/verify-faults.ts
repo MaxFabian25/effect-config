@@ -372,8 +372,8 @@ const PLANTS: ReadonlyArray<PlantCase> = [
     id: "doctor-vite-in-non-web-package",
     kind: "doctor",
     targetFile: "package.json",
-    find: '"typescript": "7.0.2"',
-    replace: '"typescript": "7.0.2",\n    "vite": "8.4.0"',
+    find: '"typescript": "7.1.2"',
+    replace: '"typescript": "7.1.2",\n    "vite": "8.4.0"',
     expectedSubstring: "vite-in-non-web-package",
   },
   {

@@ -241,6 +241,7 @@ describe("effect-doctor", () => {
   test.each([
     ["0.73.7", "7.0.2009"],
     ["0.74.3", "7.0.2008"],
+    ["0.79.0", "7.0.2009"],
   ])(
     "detects lint toolchain version mismatches for @effect/tsgo %s without installed dependencies",
     (tsgoVersion, tsgolintVersion) => {
