@@ -955,6 +955,9 @@ var walkSourceFiles = Effect2.fn("walkBoundarySourceFiles")(function* (repoDir, 
   const entries = yield* fsSvc.readDirEntries(currentDir).pipe(Effect2.orElseSucceed(() => emptyEntries));
   const sorted = [...entries].sort((a, b) => a.name.localeCompare(b.name));
   const files = [];
+  if (currentDir !== repoDir && entries.some((e) => e.name === ".git")) {
+    return files;
+  }
   for (const entry of sorted) {
     if (entry.isSymbolicLink)
       continue;

@@ -267,6 +267,9 @@ var walkRepo = Effect2.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
     const entriesResult = yield* Effect2.result(fsSvc.readDirEntries(absDir));
     if (Result.isFailure(entriesResult))
       continue;
+    if (relDir.length > 0 && entriesResult.success.some((entry) => entry.name === ".git")) {
+      continue;
+    }
     const insideDocsOrAgents = relDir === "docs" || relDir.startsWith("docs/") || relDir === ".agents" || relDir.startsWith(".agents/");
     for (const entry of entriesResult.success) {
       if (entry.isSymbolicLink)

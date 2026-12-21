@@ -198,6 +198,9 @@ function isFileSync(absPath) {
     return false;
   }
 }
+function isNestedCheckout(absDir) {
+  return fs.existsSync(path.join(absDir, ".git"));
+}
 function readJsoncSync(filePath) {
   try {
     const text = fs.readFileSync(filePath, "utf8");
@@ -681,6 +684,8 @@ function collectCandidatePackageDirs(root, currentDir, out) {
     if (DEFAULT_EXCLUDED_DIRS.has(entry.name))
       continue;
     const full = path.join(currentDir, entry.name);
+    if (isNestedCheckout(full))
+      continue;
     const rel = normPosix(path.relative(root, full));
     if (isFileSync(path.join(full, "package.json"))) {
       out.push(rel);
@@ -888,7 +893,7 @@ function walkSources(dir, excludeDirs, includeTests) {
       continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (excludeDirs.has(entry.name))
+      if (excludeDirs.has(entry.name) || isNestedCheckout(full))
         continue;
       if (!includeTests && (entry.name === "tests" || entry.name === "test" || entry.name === "__tests__")) {
         continue;

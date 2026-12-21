@@ -996,6 +996,9 @@ var walkSourceFiles = Effect2.fn("walkBoundarySourceFiles")(function* (repoDir, 
   const entries = yield* fsSvc.readDirEntries(currentDir).pipe(Effect2.orElseSucceed(() => emptyEntries));
   const sorted = [...entries].sort((a, b) => a.name.localeCompare(b.name));
   const files = [];
+  if (currentDir !== repoDir && entries.some((e) => e.name === ".git")) {
+    return files;
+  }
   for (const entry of sorted) {
     if (entry.isSymbolicLink)
       continue;
@@ -1502,6 +1505,9 @@ var walkRepo = Effect4.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
     const entriesResult = yield* Effect4.result(fsSvc.readDirEntries(absDir));
     if (Result5.isFailure(entriesResult))
       continue;
+    if (relDir.length > 0 && entriesResult.success.some((entry) => entry.name === ".git")) {
+      continue;
+    }
     const insideDocsOrAgents = relDir === "docs" || relDir.startsWith("docs/") || relDir === ".agents" || relDir.startsWith(".agents/");
     for (const entry of entriesResult.success) {
       if (entry.isSymbolicLink)
@@ -2149,6 +2155,9 @@ var walkRepo2 = Effect5.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
     const entriesResult = yield* Effect5.result(fsSvc.readDirEntries(absDir));
     if (Result6.isFailure(entriesResult))
       continue;
+    if (relDir.length > 0 && entriesResult.success.some((entry) => entry.name === ".git")) {
+      continue;
+    }
     const insideDocsOrAgents = relDir === "docs" || relDir.startsWith("docs/") || relDir === ".agents" || relDir.startsWith(".agents/");
     for (const entry of entriesResult.success) {
       if (entry.isSymbolicLink)
@@ -4614,6 +4623,9 @@ function isFileSync(absPath) {
     return false;
   }
 }
+function isNestedCheckout(absDir) {
+  return fs5.existsSync(path9.join(absDir, ".git"));
+}
 function readJsoncSync(filePath) {
   try {
     const text = fs5.readFileSync(filePath, "utf8");
@@ -5097,6 +5109,8 @@ function collectCandidatePackageDirs(root, currentDir, out) {
     if (DEFAULT_EXCLUDED_DIRS.has(entry.name))
       continue;
     const full = path9.join(currentDir, entry.name);
+    if (isNestedCheckout(full))
+      continue;
     const rel = normPosix(path9.relative(root, full));
     if (isFileSync(path9.join(full, "package.json"))) {
       out.push(rel);
@@ -5304,7 +5318,7 @@ function walkSources(dir, excludeDirs, includeTests) {
       continue;
     const full = path9.join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (excludeDirs.has(entry.name))
+      if (excludeDirs.has(entry.name) || isNestedCheckout(full))
         continue;
       if (!includeTests && (entry.name === "tests" || entry.name === "test" || entry.name === "__tests__")) {
         continue;

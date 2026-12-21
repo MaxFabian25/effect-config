@@ -214,6 +214,11 @@ function isFileSync(absPath: string): boolean {
   }
 }
 
+/** A nested `.git` marks another checkout, such as a worktree or a submodule. */
+function isNestedCheckout(absDir: string): boolean {
+  return fs.existsSync(path.join(absDir, ".git"));
+}
+
 function readJsoncSync(filePath: string): Result.Result<unknown, string> {
   try {
     const text = fs.readFileSync(filePath, "utf8");
@@ -746,6 +751,7 @@ function collectCandidatePackageDirs(
     if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
     if (DEFAULT_EXCLUDED_DIRS.has(entry.name)) continue;
     const full = path.join(currentDir, entry.name);
+    if (isNestedCheckout(full)) continue;
     const rel = normPosix(path.relative(root, full));
     if (isFileSync(path.join(full, "package.json"))) {
       out.push(rel);
@@ -990,7 +996,7 @@ function walkSources(
     if (entry.isSymbolicLink()) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (excludeDirs.has(entry.name)) continue;
+      if (excludeDirs.has(entry.name) || isNestedCheckout(full)) continue;
       if (
         !includeTests &&
         (entry.name === "tests" ||

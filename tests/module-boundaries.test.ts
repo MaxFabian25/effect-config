@@ -56,7 +56,7 @@ describe("effect-boundaries / module-boundaries", () => {
   });
 
   it.effect(
-    "supports object-form workspaces, nested globs, and JSONC tsconfig.json wildcard paths",
+    "supports object-form workspaces, nested globs, and JSONC tsconfig.json wildcard paths, and leaves out nested checkouts",
     () =>
       Effect.gen(function* () {
         const dir = yield* Effect.promise(() =>
@@ -106,6 +106,13 @@ describe("effect-boundaries / module-boundaries", () => {
               "export const bad = deepAlias + deepRel + bill;",
               "",
             ].join("\n"),
+            "packages/other-checkout/.git": "gitdir: /elsewhere\n",
+            "packages/other-checkout/package.json": JSON.stringify({
+              name: "@acme/other-checkout",
+            }),
+            "packages/core/src/vendored/.git": "gitdir: /elsewhere\n",
+            "packages/core/src/vendored/bad.ts":
+              'import { bill } from "@acme/billing";\nexport const v = bill;\n',
           }),
         );
 
@@ -121,6 +128,9 @@ describe("effect-boundaries / module-boundaries", () => {
             "no-deep-internal-import:../../../../packages/core/src/internal.ts",
           );
           expect(rules).toContain("no-cross-seam-leak:@acme/billing");
+          expect(
+            report.violations.some((v) => v.from.includes("vendored")),
+          ).toBe(false);
           // Allowed declared export via @acme/core produces no violation.
           expect(
             report.violations.some((v) => v.specifier === "@acme/core"),
