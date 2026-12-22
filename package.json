@@ -35,11 +35,6 @@
       "bun": "./src/doctor.ts",
       "default": "./dist/doctor.js"
     },
-    "./cached-tests": {
-      "types": "./src/cached-tests.ts",
-      "bun": "./src/cached-tests.ts",
-      "default": "./dist/cached-tests.js"
-    },
     "./vitest": {
       "types": "./src/vitest.ts",
       "bun": "./src/vitest.ts",
@@ -104,7 +99,6 @@
     "format:check": "bun fmt --check",
     "check": "bun run typecheck && bun run lint",
     "test": "export BUN_TEST_OPTIONS=\"$BUN_OPTIONS\"; [ -z \"$BUN_OPTIONS\" ] || export BUN_OPTIONS=; env bun --no-env-file src/run-tests.ts",
-    "test:affected": "bun --no-env-file --bun vp run --no-bail affected-tests",
     "doctor": "bun src/bin.ts",
     "doctor:docs": "bun src/bin.ts docs",
     "verify:faults": "bun scripts/verify-faults.ts",

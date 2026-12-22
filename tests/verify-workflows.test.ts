@@ -277,50 +277,6 @@ describe.each(WORKFLOWS)("%s", (workflow, job) => {
   });
 });
 
-describe("Vite+ test results", () => {
-  const workflow = readWorkflow("effect-verify.yml");
-  const steps = workflow.jobs["effect-verify"]?.steps ?? [];
-  const cache = steps.find(({ uses }) => uses?.startsWith("actions/cache@"));
-
-  test("only opted-in Linux pull requests with a base use the cache", () => {
-    const option = workflow.on.workflow_call?.inputs?.["cache-vite-tests"];
-    expect(option?.default).toBe(false);
-    const enabled = (
-      event_name: string,
-      optIn: boolean,
-      sha: string,
-      os = "Linux",
-    ) =>
-      evaluate(cache?.if ?? "false", {
-        github: { event_name },
-        inputs: { "cache-vite-tests": optIn },
-        runner: { os },
-        steps: { base: { outputs: { sha } } },
-      });
-    expect(enabled("pull_request", true, "base")).toBe("true");
-    expect(enabled("pull_request", false, "base")).toBe("false");
-    expect(enabled("pull_request", true, "")).toBe("false");
-    expect(enabled("pull_request", true, "base", "macOS")).toBe("false");
-    expect(enabled("push", true, "base")).toBe("false");
-    expect(enabled("workflow_dispatch", true, "base")).toBe("false");
-  });
-
-  test("restores only the task cache before the suite and saves a fresh key per attempt", () => {
-    const suite = steps.findIndex(({ name }) => name === "Run test suite");
-    expect(suite).toBeGreaterThan(0);
-    expect(steps[suite - 1]).toBe(cache);
-    expect(cache?.with?.["path"]).toBe(
-      "${{ inputs.working-directory }}/node_modules/.vite/task-cache",
-    );
-    const prefix = String(cache?.with?.["restore-keys"]);
-    expect(prefix).toContain("${{ runner.arch }}");
-    expect(prefix).toContain("${{ github.event.number }}");
-    expect(cache?.with?.["key"]).toBe(
-      prefix + "${{ github.run_id }}-${{ github.run_attempt }}",
-    );
-  });
-});
-
 describe("the checks whose paths changed", () => {
   const step = readStep(
     "effect-verify.yml",
@@ -463,9 +419,6 @@ test("every step with a second try runs the same script", () => {
 describe("this repository's ci.yml", () => {
   const { concurrency, jobs } = readWorkflow("ci.yml");
   const group = String(concurrency?.["group"]);
-  const steps = jobs["verify"]?.steps ?? [];
-  const cache = steps.find(({ uses }) => uses?.startsWith("actions/cache@"));
-  const suite = readStep("ci.yml", "verify", "Run test suite");
 
   test.each([
     ["pull_request", 1, true],
@@ -475,7 +428,7 @@ describe("this repository's ci.yml", () => {
     ["workflow_dispatch", 1, false],
     ["workflow_dispatch", 2, false],
   ] as const)(
-    "%s attempt %i can replace a pending run and reuse results: %s",
+    "%s attempt %i can replace a pending run: %s",
     (event_name, run_attempt, firstPR) => {
       const ref =
         event_name === "pull_request" ? "refs/pull/3/merge" : "refs/heads/main";
@@ -486,34 +439,8 @@ describe("this repository's ci.yml", () => {
       expect(
         evaluate(String(concurrency?.["cancel-in-progress"]), { github }),
       ).toBe(String(firstPR));
-      for (const sha of ["base", ""]) {
-        const event = { pull_request: { base: { sha } } };
-        const restore = evaluate(cache?.if ?? "false", {
-          github: { ...github, event },
-          runner: { os: "Linux" },
-        });
-        const affected = firstPR && sha !== "";
-        expect(restore).toBe(String(affected));
-        const outcome = restore === "true" ? "success" : "skipped";
-        const command = suite.run?.startsWith("${{")
-          ? evaluate(suite.run, { steps: { [cache?.id ?? ""]: { outcome } } })
-          : suite.run;
-        expect(command).toBe(
-          affected ? "bun run test:affected" : "bun run test",
-        );
-      }
     },
   );
-
-  test("saves Vite+ results only for this pull request and architecture", () => {
-    const index = steps.findIndex(({ name }) => name === suite.name);
-    expect(steps[index - 1]).toBe(cache);
-    expect(cache?.with?.["path"]).toBe("node_modules/.vite/task-cache");
-    const prefix = "vite-tests-${{ github.event.number }}-${{ runner.arch }}-";
-    expect(cache?.with?.["restore-keys"]).toBe(prefix);
-    expect(cache?.with?.["key"]).toBe(prefix + "${{ github.run_id }}");
-    expect(suite.env?.["VP_REMOTE_CACHE"]).toBe("off");
-  });
 
   test("reports on every job, after a failure too", () => {
     expect(jobs["main"]?.if).toBe("always()");
