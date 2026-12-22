@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { exitStatus, runHandedOff } from "./effect-tsgo-hand-off.ts";
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -142,6 +143,13 @@ export function runBundledEffectTsgo(options: {
   const here = path.dirname(fileURLToPath(options.entryUrl));
   const pkgRoot = path.resolve(here, "..");
   const cwd = options.cwd ?? process.cwd();
+  const handedOff = runHandedOff({
+    args: options.args,
+    env: options.env,
+    cwd,
+  });
+  if (handedOff !== undefined) return handedOff;
+
   const bundledDirs = resolveBundledNodeModules(pkgRoot);
   const projectRoot = resolveProjectRoot(pkgRoot, cwd);
 
@@ -194,12 +202,5 @@ export function runBundledEffectTsgo(options: {
     env: nextEnv,
     stdio: "inherit",
   });
-
-  if (result.error !== undefined) {
-    throw result.error;
-  }
-  if (result.signal !== null) {
-    process.kill(process.pid, result.signal);
-  }
-  return result.status ?? 1;
+  return exitStatus(result);
 }
