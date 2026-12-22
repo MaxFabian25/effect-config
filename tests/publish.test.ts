@@ -111,8 +111,25 @@ describe("npm release", () => {
     expect(stage?.permissions).toEqual({ "id-token": "write" });
     expect(stage?.needs).toBe("pack");
     expect(stage?.if).toBeUndefined();
-    expect(stage?.steps?.flatMap((step) => step.run ?? [])).toEqual([
+    expect(stage?.steps?.map((step) => step.uses ?? step.run)).toEqual([
+      expect.stringMatching(/^actions\/download-artifact@[0-9a-f]{40}$/u),
+      expect.stringMatching(/^actions\/setup-node@[0-9a-f]{40}$/u),
       "npm stage publish ./package/effect-config-*.tgz",
+    ]);
+  });
+
+  test("starts only by hand", () => {
+    const source = readFileSync(join(WORKFLOWS, "release.yml"), "utf8");
+    expect(Bun.YAML.parse(source)).toHaveProperty("on", {
+      workflow_dispatch: null,
+    });
+  });
+
+  test("the packed file is uploaded as it is", () => {
+    const steps = jobs["pack"]?.steps ?? [];
+    const pack = steps.findIndex((step) => step.run === "npm pack");
+    expect(steps.slice(pack + 1).map((step) => step.uses)).toEqual([
+      expect.stringMatching(/^actions\/upload-artifact@[0-9a-f]{40}$/u),
     ]);
   });
 
