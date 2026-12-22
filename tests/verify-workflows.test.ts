@@ -461,10 +461,10 @@ describe("this repository's ci.yml", () => {
     }
   });
 
-  test("ci.yml and publish.yml read Bun from package.json instead of hardcoding a version", () => {
+  test("ci.yml and release.yml read Bun from package.json instead of hardcoding a version", () => {
     for (const [wfName, jobName] of [
       ["ci.yml", "verify"],
-      ["publish.yml", "publish"],
+      ["release.yml", "pack"],
     ] as const) {
       const setupBun = readStep(wfName, jobName, "Set up Bun");
       expect(setupBun.with?.["bun-version"]).toBeUndefined();

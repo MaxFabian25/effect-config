@@ -1,6 +1,6 @@
 {
   "name": "effect-config",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Shared TypeScript 7, Oxlint, and Effect 4 configuration presets plus a repository health check.",
   "keywords": [
     "effect",

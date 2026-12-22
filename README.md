@@ -24,14 +24,16 @@ bun add -D "github:MaxFabian25/effect-config#<sha>"
 
 When upgrading `effect-config`, remove all five direct pins from `devDependencies` (recommended, so `node_modules/.bin/effect-tsgo` resolves to `effect-config`'s wrapper and stays aligned with the rebuilt preset) or update all five together to the versions above. Keeping an older direct `@effect/tsgo` pin (such as `0.77.1`) fails before linting because it cannot load newer rules in `dist/effect-tsgo/recommended.json`, and in an isolated Bun workspace (`"workspaces"` in `package.json`) a direct `@effect/tsgo` shadows `node_modules/.bin/effect-tsgo` with the raw binary, which cannot see transitive `typescript` or `oxlint` unless all five are pinned directly or scripts invoke `effect-config tsgo ...` (`effect-config`'s collision-free wrapper subcommand).
 
+Version 0.3.0 asks for two more changes when you come from 0.2.0. Take the line that extends `node_modules/@effect/tsgo/oxlint-presets/recommended.json` out of `.oxlintrc.json`, because `effect-config/oxlint/base.json` already brings that preset. Remove unused local variables and private class members as well, because `tsconfig/base.json` now sets `noUnusedLocals`. Lint can also report code that passed before, because the preset has three new rules.
+
 For repositories that also install `vite-plus` (hosted web apps), keep `overrides` for `oxlint` and `@oxlint/plugins` matching `effect-config` when `vite-plus` pins a newer `oxlint` than `@effect/tsgo` supports.
 
 ## TypeScript presets and TS 7 editor setup
 
 Extend one of the bundled presets from `tsconfig.json`:
 
-- `effect-config/tsconfig/base.json`: Strict TypeScript 7 (`strict`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, `verbatimModuleSyntax`, `isolatedModules`, `erasableSyntaxOnly`, `moduleDetection: "force"`, `noFallthroughCasesInSwitch`, `noImplicitOverride`, `noErrorTruncation`) plus the `@effect/language-service` plugin (`diagnostics: false`, `allowedUnstableApis: ["effect/encoding", "effect/http", "effect/sql", "@effect/sql-pg", "@effect/vitest"]`).
-- `effect-config/tsconfig/ui.json`: Extends `base.json`, adds DOM libs (`ESNext`, `DOM`, `DOM.Iterable`), and declares `allowedExperimentalApis` (`@effect/ui-devtools`) and `allowedUnstableApis` (`effect/encoding`, `effect/http`, `effect/sql`, `effect/ui`, `@effect/sql-pg`, `@effect/vitest`).
+- `effect-config/tsconfig/base.json`: Strict TypeScript 7 (`strict`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, `verbatimModuleSyntax`, `isolatedModules`, `erasableSyntaxOnly`, `moduleDetection: "force"`, `noFallthroughCasesInSwitch`, `noImplicitOverride`, `noUnusedLocals`, `noErrorTruncation`) plus the `@effect/language-service` plugin (`diagnostics: false`, `allowedUnstableApis: ["effect/encoding", "effect/http", "effect/sql", "@effect/sql-pg", "@effect/vitest"]`).
+- `effect-config/tsconfig/ui.json`: Extends `base.json`, adds DOM libs (`ESNext`, `DOM`, `DOM.Iterable`), and declares `allowedExperimentalApis` (`effect/ui`, `@effect/ui-devtools`) and `allowedUnstableApis` (`effect/encoding`, `effect/http`, `effect/sql`, `effect/ui`, `@effect/sql-pg`, `@effect/vitest`).
 - `effect-config/tsconfig/lib.json`: Extends `base.json` and enables `declaration`, `declarationMap`, and `sourceMap`.
 
 `diagnostics: false` avoids duplicate Effect diagnostics in VS Code/Cursor while keeping TS 7 quickinfo, refactors, and completions active; `effect-tsgo oxlint --type-aware` remains the single owner of Effect diagnostics (including `floating-effect` and stability allowlists).
@@ -61,6 +63,8 @@ Oxlint resolves `extends` entries relative to each config file (not via Node pac
   "extends": ["./node_modules/effect-config/oxlint/base.json"]
 }
 ```
+
+Oxlint reads every file that Git doesn't ignore, so list `node_modules` in `.gitignore` before the first run. Without that line, a run on two small files took more than 50 seconds instead of 3.
 
 `oxlint/base.json` loads the curated `anti-slop` JS plugin directly from `effect-config` (no vendored files needed in consumer repositories), enables high-signal global `@effect/tsgo` and TypeScript rules (`any-unknown-in-error-context`, `unsafe-effect-type-assertion`, `effect-try-without-catch`, `process-env-in-effect`, `global-console-in-effect`, `global-date-in-effect`, `global-timers-in-effect`, `promise-all-in-effect`, `promise-race-in-effect`, `new-promise`, `extends-native-error`, `service-not-as-class`, `global-random-in-effect`, `nested-effect-gen-yield`, `global-fetch-in-effect`, `prefer-schema-type-property`, `missing-concurrency-option`, `crypto-random-uuid-in-effect`, `deterministic-keys`, `sql-tagged-row-type-to-sql-schema`, `typescript/no-explicit-any`), and enforces `process-env`, `global-console`, and `strict-effect-provide` across `src/**/*.{ts,tsx}`.
 
@@ -101,8 +105,6 @@ effect-tsgo oxlint --type-aware --type-check
 ```
 
 Keep `oxlint-tsgolint` bundled in `effect-config` until downstream macOS arm64 and Vite+/Effect-UI repositories verify cleanly under `--tsrs-lint`.
-
-List `node_modules/` in `.gitignore` before you lint. Without it, Oxlint also reads your dependencies, and a run on a small project can take minutes instead of a second.
 
 ## Formatting with `bun fmt`
 
@@ -374,7 +376,7 @@ bunx --no-install --bun effect-config --docs --strict .
 bunx --no-install --bun effect-config docs --json ../app-a ../app-b
 ```
 
-In a repository without `effect-config` in `node_modules`, name an exact version, such as `bunx --bun effect-config@0.2.0 docs --strict .`.
+In a repository without `effect-config` in `node_modules`, name an exact version, such as `bunx --bun effect-config@0.3.0 docs --strict .`.
 
 ### Doc checks
 

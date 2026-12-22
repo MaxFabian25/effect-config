@@ -87,21 +87,50 @@ async function check({
 }
 
 describe("npm release", () => {
-  test("requires a tested checkout immediately before publishing", () => {
-    const steps = readWorkflow("publish.yml").jobs["publish"]?.steps ?? [];
-    const publish = steps.findIndex((step) =>
-      step.run?.startsWith("npm publish"),
-    );
-    expect(publish).toBeGreaterThan(0);
-    expect(steps[publish - 1]?.uses).toBe(guard);
-    expect(steps[publish - 1]?.if).toBeUndefined();
-    expect(steps[publish - 1]?.["continue-on-error"]).toBeUndefined();
-    expect(steps[publish]?.if).toBeUndefined();
+  const { jobs } = readWorkflow("release.yml");
+
+  test("requires a tested checkout immediately before packing", () => {
+    const steps = jobs["pack"]?.steps ?? [];
+    const pack = steps.findIndex((step) => step.run === "npm pack");
+    expect(pack).toBeGreaterThan(0);
+    expect(steps[pack - 1]?.uses).toBe(guard);
+    expect(steps[pack - 1]?.if).toBeUndefined();
+    expect(steps[pack - 1]?.["continue-on-error"]).toBeUndefined();
+    expect(steps[pack]?.if).toBeUndefined();
     expect(
       steps
-        .slice(0, publish)
+        .slice(0, pack)
         .some((step) => step.run?.includes("bun run verify:faults")),
     ).toBe(true);
+  });
+
+  test("only the job that runs no package code may upload, and only as a staged version", () => {
+    const { pack, stage } = jobs;
+    expect(Object.keys(jobs)).toEqual(["pack", "stage"]);
+    expect(pack?.permissions).toEqual({ contents: "read" });
+    expect(stage?.permissions).toEqual({ "id-token": "write" });
+    expect(stage?.needs).toBe("pack");
+    expect(stage?.if).toBeUndefined();
+    expect(stage?.steps?.map((step) => step.uses ?? step.run)).toEqual([
+      expect.stringMatching(/^actions\/download-artifact@[0-9a-f]{40}$/u),
+      expect.stringMatching(/^actions\/setup-node@[0-9a-f]{40}$/u),
+      "npm stage publish ./package/effect-config-*.tgz",
+    ]);
+  });
+
+  test("starts only by hand", () => {
+    const source = readFileSync(join(WORKFLOWS, "release.yml"), "utf8");
+    expect(Bun.YAML.parse(source)).toHaveProperty("on", {
+      workflow_dispatch: null,
+    });
+  });
+
+  test("the packed file is uploaded as it is", () => {
+    const steps = jobs["pack"]?.steps ?? [];
+    const pack = steps.findIndex((step) => step.run === "npm pack");
+    expect(steps.slice(pack + 1).map((step) => step.uses)).toEqual([
+      expect.stringMatching(/^actions\/upload-artifact@[0-9a-f]{40}$/u),
+    ]);
   });
 
   test.each(["refs/tags/v1.0.0", "refs/heads/main"])(
