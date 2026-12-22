@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Context, Effect, Layer, Match, Schema } from "effect";
+import { gitEnvironment } from "./git-env.ts";
 
 export type Severity = "error" | "warn";
 
@@ -43,19 +44,6 @@ export class DoctorFsError extends Schema.TaggedError<
   message: Schema.String,
 }) {}
 
-// A Git hook sets these for its own repository, which may not be the one to list.
-const GIT_LOCATION_VARIABLES = new Set([
-  "GIT_DIR",
-  "GIT_WORK_TREE",
-  "GIT_INDEX_FILE",
-  "GIT_PREFIX",
-]);
-const gitEnv = Object.fromEntries(
-  Object.entries(process.env).filter(
-    ([name]) => !GIT_LOCATION_VARIABLES.has(name),
-  ),
-);
-
 /** The files that Git tracks or would add, or undefined where it lists none. */
 function listGitFiles(
   dirPath: string,
@@ -69,7 +57,7 @@ function listGitFiles(
     ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
     {
       cwd: dirPath,
-      env: gitEnv,
+      env: gitEnvironment(process.env),
       signal,
       stdio: ["ignore", "pipe", "ignore"],
     },

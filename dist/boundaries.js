@@ -8,23 +8,28 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Context, Effect, Layer, Match, Schema } from "effect";
 
-class DoctorFsError extends Schema.TaggedError()("DoctorFsError", {
-  path: Schema.String,
-  message: Schema.String
-}) {
-}
+// src/git-env.ts
 var GIT_LOCATION_VARIABLES = new Set([
   "GIT_DIR",
   "GIT_WORK_TREE",
   "GIT_INDEX_FILE",
   "GIT_PREFIX"
 ]);
-var gitEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !GIT_LOCATION_VARIABLES.has(name)));
+function gitEnvironment(env) {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !GIT_LOCATION_VARIABLES.has(name)));
+}
+
+// src/fs.ts
+class DoctorFsError extends Schema.TaggedError()("DoctorFsError", {
+  path: Schema.String,
+  message: Schema.String
+}) {
+}
 function listGitFiles(dirPath, signal) {
   const { promise, resolve, reject } = Promise.withResolvers();
   const proc = spawn("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
     cwd: dirPath,
-    env: gitEnv,
+    env: gitEnvironment(process.env),
     signal,
     stdio: ["ignore", "pipe", "ignore"]
   });
