@@ -1,5 +1,6 @@
 import { describe, expect, it, test } from "@effect/vitest";
-import * as fs from "node:fs/promises";
+import * as fs from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Effect } from "effect";
@@ -14,6 +15,7 @@ import {
 import { inspectRepositories } from "../src/doctor.ts";
 import { DoctorFileSystem, DoctorFsError } from "../src/fs.ts";
 import { DoctorGitHub } from "../src/github.ts";
+import { Sandbox } from "./sandbox.ts";
 
 function makeMemoryFs(files: Readonly<Record<string, string>>) {
   const normalized = new Map<string, string>();
@@ -88,9 +90,46 @@ function makeMemoryFs(files: Readonly<Record<string, string>>) {
         })),
       );
     },
+    gitFiles: () => Effect.undefined,
     resolve: (...segments) => path.resolve(...segments),
   });
 }
+
+// Exactly as long as a sentence must be to count.
+const UPLOAD_FACT =
+  "The worker retries a failed upload three times and leaves `node_modules` in the outbox.";
+const QUEUE_FACT =
+  "An operator can empty the queue by hand, because every message in it names the file that it came from.";
+
+const HOME_TASKS = ["~", "/work/tasks"].join("");
+
+const EXEMPT_TEXT = [
+  "---",
+  "description: The front matter of both files holds this same long sentence about uploads, retries and the outbox.",
+  "---",
+  "",
+  "# A long heading that names a decision about uploads, retries, the outbox and the next run of the worker",
+  "",
+  "> The block quote of both files holds this same long sentence about uploads, retries, the outbox",
+  "and its second line, which continues the quote without a mark, about uploads, retries and the next run.",
+  "",
+  "| The name of the upload that failed | The number of times that the worker tried it | The folder that now holds the file |",
+  "| --- | --- | --- |",
+  "| a | 3 | outbox |",
+  "",
+  "<!-- A generator wrote this file from the list of uploads, so change the list and run the generator again. -->",
+  "",
+  "```text",
+  "The code block of both files holds this same long sentence about uploads, retries, the outbox and the next run.",
+  "```",
+  "",
+  "Before you change how the worker retries an upload, read [the page that explains the outbox](../home.md) from start to end.",
+  "",
+  "Source: the maintainer's answer in the planning meeting about uploads, retries and the outbox on 5 January 2026.",
+  "",
+  "The worker retries a failed upload three times and leaves it for later.",
+  "",
+].join("\n");
 
 function makeClean4ClassRepo(root: string): Record<string, string> {
   return {
@@ -666,6 +705,146 @@ describe("effect-doctor docs", () => {
   );
 
   it.effect(
+    "reports two files that share long sentences once, with both places",
+    () =>
+      Effect.gen(function* () {
+        const findings = yield* inspectRepoDocs("/virtual/copies");
+        const copies = findings.filter(
+          (f) => f.code === "docs-repeated-sentence",
+        );
+        expect(copies.map((f) => [f.severity, f.file])).toEqual([
+          ["error", "packages/a/README.md"],
+          ["error", "packages/b/README.md"],
+        ]);
+        expect(copies[0]?.message).toContain(
+          "README.md:5 and packages/a/README.md:9 share 2 long sentences",
+        );
+        expect(copies[0]?.message).toContain("leaves `node_modules` in");
+        expect(copies[0]?.message).toContain("link to it from the other");
+        expect(copies[1]?.message).toContain(
+          "README.md:5 and packages/b/README.md:3 share a long sentence",
+        );
+      }).pipe(
+        Effect.provideService(
+          DoctorFileSystem,
+          makeMemoryFs({
+            "/virtual/copies/README.md": [
+              "# Copies",
+              "",
+              "Short text.",
+              "Another line of the paragraph.",
+              UPLOAD_FACT,
+              "",
+              `- ${QUEUE_FACT}`,
+            ].join("\n"),
+            // Marks, case, line breaks and link targets differ, but the words agree.
+            "/virtual/copies/packages/a/README.md": [
+              "---",
+              "name: a",
+              "---",
+              "",
+              "```sh",
+              "echo code",
+              "```",
+              "",
+              UPLOAD_FACT.replace("failed upload", "**failed**\n`upload`"),
+              "",
+              `| 1 | ${QUEUE_FACT.replace("queue", "[queue](https://example.com/q)")} |`,
+            ].join("\n"),
+            "/virtual/copies/packages/b/README.md": `# B\n\n${UPLOAD_FACT}\n`,
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "accepts repeated text that is quoted, structural, short, a pointer or an allowed copy",
+    () =>
+      Effect.gen(function* () {
+        const findings = yield* inspectRepoDocs("/virtual/no-copies");
+        expect(findings).toEqual([]);
+      }).pipe(
+        Effect.provideService(
+          DoctorFileSystem,
+          makeMemoryFs({
+            "/virtual/no-copies/.effect-docs.json": JSON.stringify({
+              allowedCopyPaths: ["templates/"],
+            }),
+            "/virtual/no-copies/templates/README.md": `${UPLOAD_FACT}\n`,
+            "/virtual/no-copies/a/README.md": `${UPLOAD_FACT}\n\n${EXEMPT_TEXT}`,
+            "/virtual/no-copies/b/README.md": EXEMPT_TEXT,
+            "/virtual/no-copies/home.md": "# Home\n",
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "reports links and code marks that name an entry below a temporary folder",
+    () =>
+      Effect.gen(function* () {
+        const findings = yield* inspectRepoDocs("/virtual/temporary");
+        const pointers = findings.filter(
+          (f) => f.code === "docs-temporary-target",
+        );
+        expect(pointers.every((f) => f.severity === "error")).toBe(true);
+        expect(
+          pointers.map((f) => f.message.replace(/, which goes away.*/u, "")),
+        ).toEqual([
+          "README.md:4 points to `tasks/2026-01-05-trial/notes.md`",
+          `README.md:5 points to \`${HOME_TASKS}/2026-01-05-trial\``,
+          "README.md:6 points to `./tasks/trial/`",
+          "README.md:3 points to `tasks/2026-01-05-trial/log.md`",
+          "docs/adr/0001-x.md:1 points to `../../tasks/trial`",
+        ]);
+      }).pipe(
+        Effect.provideService(
+          DoctorFileSystem,
+          makeMemoryFs({
+            "/virtual/temporary/.effect-docs.json": JSON.stringify({
+              temporaryPaths: ["tasks/"],
+            }),
+            "/virtual/temporary/README.md": [
+              "# Temporary",
+              "",
+              "See the [log](tasks/2026-01-05-trial/log.md) and [ADR](docs/adr/0001-x.md).",
+              "See `tasks/2026-01-05-trial/notes.md`.",
+              `Run \`cat ${HOME_TASKS}/2026-01-05-trial\`.`,
+              "Open `./tasks/trial/`.",
+              "Each task keeps its files in `tasks/<date>-<name>/`, below `tasks/`.",
+              `Older ones are in \`${HOME_TASKS}/\`, \`tasks/YYYY-MM-DD-NAME/\` and \`tasks/*/notes.md\`.`,
+              "The server answers `tasks/get`, and `src/tasks/2026/run.ts` holds its code.",
+              "",
+              "```sh",
+              "cat tasks/2026-01-05-other/notes.md",
+              "```",
+            ].join("\n"),
+            "/virtual/temporary/docs/adr/0001-x.md":
+              "See [the trial](../../tasks/trial).\n",
+            "/virtual/temporary/tasks/trial/notes.md":
+              "See `tasks/2026-01-05-trial/notes.md`.\n",
+            "/virtual/temporary/tasks/2026-01-05-trial/log.md": "# Log\n",
+          }),
+        ),
+      ),
+  );
+
+  it.effect("names no temporary folder on its own", () =>
+    Effect.gen(function* () {
+      const findings = yield* inspectRepoDocs("/virtual/no-temporary");
+      expect(findings).toEqual([]);
+    }).pipe(
+      Effect.provideService(
+        DoctorFileSystem,
+        makeMemoryFs({
+          "/virtual/no-temporary/README.md":
+            "See `tasks/2026-01-05-trial/notes.md`.\n",
+        }),
+      ),
+    ),
+  );
+
+  it.effect(
     "honors allowPublicGuides and works on non-JS repos without package.json",
     () =>
       Effect.gen(function* () {
@@ -688,15 +867,122 @@ describe("effect-doctor docs", () => {
       ),
   );
 
+  it.effect(
+    "matches Git's names for a nested checkout and for letters that the disk stores in two parts",
+    () =>
+      Effect.gen(function* () {
+        const findings = yield* inspectRepoDocs("/virtual/names");
+        expect(findings.map((f) => [f.code, f.file])).toEqual([
+          ["docs-broken-link", "\u0061\u030A/README.md"],
+          ["docs-broken-link", "\u006F\u0308/README.md"],
+        ]);
+      }).pipe(
+        Effect.provideService(
+          DoctorFileSystem,
+          DoctorFileSystem.of({
+            ...makeMemoryFs({
+              "/virtual/names/README.md": "See [the checkout](nested).\n",
+              "/virtual/names/nested/README.md": "See [gone](missing.md).\n",
+              "/virtual/names/\u0061\u030A/README.md":
+                "See [gone](missing.md).\n",
+              "/virtual/names/\u006F\u0308/README.md":
+                "See [gone](missing.md).\n",
+            }),
+            gitFiles: () =>
+              Effect.succeed([
+                "README.md",
+                "nested/",
+                "\u00E5/README.md",
+                "\u006F\u0308/README.md",
+              ]),
+          }),
+        ),
+      ),
+  );
+
+  test("the built command reads its own … and curly quotes on Bun", () => {
+    using repo = new Sandbox({
+      ".effect-docs.json": JSON.stringify({ temporaryPaths: ["tasks"] }),
+      "README.md": `Each task keeps its notes in \`tasks/…/notes.md\`.\n\nThey said “done.” ${UPLOAD_FACT}\n`,
+      "packages/a/README.md": UPLOAD_FACT,
+    });
+    const built = path.resolve(import.meta.dirname, "../dist/bin.js");
+    const { output } = repo.run([
+      process.execPath,
+      "--no-env-file",
+      built,
+      "docs",
+      "--json",
+      ".",
+    ]);
+    expect(
+      [...output.matchAll(/"code": "([^"]+)"/gu)].map((match) => match[1]),
+    ).toEqual(["docs-repeated-sentence"]);
+  });
+
+  test("checks the files that Git does not ignore, and all files outside Git", () => {
+    const broken = "See [gone](missing.md).\n";
+    using repo = new Sandbox({
+      ".gitignore": "cache/\n",
+      "README.md": "See [deleted](deleted/README.md).\n",
+      "tracked/README.md": broken,
+      "new/README.md": broken,
+      "cache/README.md": broken,
+      "cache/forced/README.md": broken,
+      "deleted/README.md": "# Deleted\n",
+    });
+    using other = new Sandbox({ "README.md": "# Other\n" });
+    const brokenLinks = (dir = ".", env = {}) =>
+      [
+        ...repo
+          .cli(["docs", "--json", dir], env)
+          .output.matchAll(/"docs-broken-link"[^}]*"file": "([^"]+)"/gu),
+      ].map((match) => match[1]);
+
+    expect(brokenLinks()).toEqual([
+      "cache/README.md",
+      "cache/forced/README.md",
+      "new/README.md",
+      "tracked/README.md",
+    ]);
+
+    repo.git("init", "-q");
+    repo.git("add", ".gitignore", "README.md", "tracked", "deleted");
+    repo.git("add", "-f", "cache/forced/README.md");
+    fs.rmSync(path.join(repo.root, "deleted"), { recursive: true });
+    const visible = [
+      "README.md",
+      "cache/forced/README.md",
+      "new/README.md",
+      "tracked/README.md",
+    ];
+    expect(brokenLinks()).toEqual(visible);
+
+    // A hook of another repository points Git there through the environment.
+    other.git("init", "-q");
+    other.git("add", "README.md");
+    const gitDir = path.join(other.root, ".git");
+    expect(
+      brokenLinks(".", {
+        GIT_DIR: gitDir,
+        GIT_INDEX_FILE: path.join(gitDir, "index"),
+      }),
+    ).toEqual(visible);
+
+    // Git lists nothing in an ignored folder, which must not read as clean.
+    repo.git("rm", "-q", "--cached", "-r", "cache");
+    expect(brokenLinks("cache")).toEqual(["README.md", "forced/README.md"]);
+  });
+
   test("CLI supports docs, --docs, --max-agents-bytes, --allow-public-guides, and fails closed on bad flags or missing dirs", async () => {
-    const tmpDir = await fs.mkdtemp(
+    const tmpDir = await fsPromises.mkdtemp(
       path.join(os.tmpdir(), "effect-doctor-docs-cli-"),
     );
     try {
       const files = makeClean4ClassRepo(tmpDir);
       for (const [fullPath, content] of Object.entries(files)) {
-        await fs.mkdir(path.dirname(fullPath), { recursive: true });
-        await fs.writeFile(fullPath, content, "utf8");
+        await fsPromises.mkdir(path.dirname(fullPath), { recursive: true });
+        await fsPromises.writeFile(fullPath, content, "utf8");
       }
 
       const binPath = path.resolve(import.meta.dirname, "../src/bin.ts");
@@ -739,13 +1025,15 @@ describe("effect-doctor docs", () => {
       expect(tightBudget.stdout).toContain("docs-agents-size");
 
       // --allow-public-guides toggles docs/guide/
-      await fs.mkdir(path.join(tmpDir, "docs", "guide"), { recursive: true });
-      await fs.writeFile(
+      await fsPromises.mkdir(path.join(tmpDir, "docs", "guide"), {
+        recursive: true,
+      });
+      await fsPromises.writeFile(
         path.join(tmpDir, "docs", "guide", "start.md"),
         "# Start\n",
         "utf8",
       );
-      await fs.appendFile(
+      await fsPromises.appendFile(
         path.join(tmpDir, "AGENTS.md"),
         "- Guide: [Start](docs/guide/start.md)\n",
         "utf8",
@@ -779,7 +1067,7 @@ describe("effect-doctor docs", () => {
         expect(res.exitCode).toBe(2);
       }
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true });
+      await fsPromises.rm(tmpDir, { recursive: true, force: true });
     }
   }, 30_000);
 });

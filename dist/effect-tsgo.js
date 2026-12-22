@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-// @bun
 
 // src/effect-tsgo-env.ts
 import { spawnSync } from "node:child_process";

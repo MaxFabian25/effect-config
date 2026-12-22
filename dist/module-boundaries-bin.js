@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-// @bun
 
 // src/module-boundaries-bin.ts
 import { Console as Console2, Effect as Effect2 } from "effect";

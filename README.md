@@ -378,6 +378,8 @@ bunx --no-install --bun effect-config docs --json ../app-a ../app-b
 
 In a repository without `effect-config` in `node_modules`, name an exact version, such as `bunx --bun effect-config@0.3.0 docs --strict .`.
 
+In a Git repository, the checks read the files that Git tracks and new files that it does not ignore. Elsewhere, they read every file in the folder.
+
 ### Doc checks
 
 1. `AGENTS.md` byte budget (default 6,144 bytes) and `package.json` script verification for backticked `bun run` / `npm run` / `pnpm run` commands.
@@ -387,6 +389,8 @@ In a repository without `effect-config` in `node_modules`, name an exact version
 5. Orphan detection for `docs/**` files unreachable from `AGENTS.md` or `README.md`, and unindexed files in `.agents/skills/verify-*/features/`.
 6. Provenance frontmatter (`source` or `source_url` plus `captured_at` or `captured`) on `docs/reference/` files or their ancestor `README.md`.
 7. Project skill `SKILL.md` byte budget (default 15,000 bytes).
+8. One home per fact (`docs-repeated-sentence`): no sentence of 14 words or more stands word for word in two Markdown files. Each issue names one pair of files, however many sentences they share. Front matter, headings, block quotes, code blocks, HTML comments, `Source:` notes and sentences that link to a Markdown file may repeat.
+9. Pointers that last (`docs-temporary-target`): no link or path in code marks names an entry below a folder in `temporaryPaths`. With `"temporaryPaths": ["tasks"]`, `tasks/2026-01-05-trial/notes.md` is an error, also after a home folder or another absolute path. `tasks/` and `tasks/<date>-<name>/` only say where such files go, so they pass.
 
 Optional `.effect-docs.json` overrides (validated strictly with `{ onExcessProperty: "error" }`):
 
@@ -397,9 +401,13 @@ Optional `.effect-docs.json` overrides (validated strictly with `{ onExcessPrope
   "allowPublicGuides": false,
   "allowedDocsSubdirs": [],
   "ignorePaths": [],
-  "requireReferenceMetadata": true
+  "requireReferenceMetadata": true,
+  "allowedCopyPaths": [],
+  "temporaryPaths": []
 }
 ```
+
+`ignorePaths` leaves files out of every check. `allowedCopyPaths` leaves files or folders out of the check for repeated sentences only. List the texts that must stand alone there, such as dated records, prompts, templates and licences. Versions up to 0.3.0 reject `allowedCopyPaths` and `temporaryPaths`, so update `effect-config` before you add them.
 
 Pass `run-docs: true` to `.github/workflows/effect-verify.yml` to enforce the same Markdown checks in CI.
 

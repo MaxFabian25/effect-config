@@ -3,6 +3,7 @@ import * as path2 from "node:path";
 import { Effect as Effect2, Predicate, Result as Result2, Schema as Schema3 } from "effect";
 
 // src/fs.ts
+import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Context, Effect, Layer, Match, Schema } from "effect";
@@ -11,6 +12,31 @@ class DoctorFsError extends Schema.TaggedError()("DoctorFsError", {
   path: Schema.String,
   message: Schema.String
 }) {
+}
+var GIT_LOCATION_VARIABLES = new Set([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_PREFIX"
+]);
+var gitEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !GIT_LOCATION_VARIABLES.has(name)));
+function listGitFiles(dirPath, signal) {
+  const { promise, resolve, reject } = Promise.withResolvers();
+  const proc = spawn("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+    cwd: dirPath,
+    env: gitEnv,
+    signal,
+    stdio: ["ignore", "pipe", "ignore"]
+  });
+  const chunks = [];
+  proc.stdout.on("data", (chunk) => chunks.push(chunk));
+  proc.once("error", reject);
+  proc.once("close", (code) => {
+    const files = Buffer.concat(chunks).toString("utf8").split("\x00");
+    files.pop();
+    resolve(code === 0 && files.length > 0 ? files : undefined);
+  });
+  return promise;
 }
 
 class DoctorFileSystem extends Context.Service()("effect-config/fs/DoctorFileSystem") {
@@ -50,6 +76,14 @@ class DoctorFileSystem extends Context.Service()("effect-config/fs/DoctorFileSys
         message: error instanceof Error ? error.message : String(error)
       })
     }),
+    gitFiles: (dirPath) => Effect.tryPromise({
+      try: (signal) => listGitFiles(dirPath, signal),
+      catch: () => {
+        return;
+      }
+    }).pipe(Effect.orElseSucceed(() => {
+      return;
+    })),
     resolve: (...segments) => path.resolve(...segments)
   }));
 }

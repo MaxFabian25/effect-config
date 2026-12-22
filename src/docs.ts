@@ -2,6 +2,7 @@ import * as path from "node:path";
 import { Effect, Predicate, Result, Schema } from "effect";
 import { DoctorFileSystem } from "./fs.ts";
 import type { DoctorReport, Finding, RepoSummary, Severity } from "./fs.ts";
+import { findRepeatedSentences } from "./repeated-sentences.ts";
 
 export const DEFAULT_MAX_AGENTS_BYTES = 6_144;
 export const DEFAULT_MAX_SKILL_BYTES = 15_000;
@@ -16,6 +17,8 @@ export const DocsConfigSchema = Schema.Struct({
   allowedDocsSubdirs: Schema.optional(Schema.Array(Schema.String)),
   ignorePaths: Schema.optional(Schema.Array(Schema.String)),
   requireReferenceMetadata: Schema.optional(Schema.Boolean),
+  allowedCopyPaths: Schema.optional(Schema.Array(Schema.String)),
+  temporaryPaths: Schema.optional(Schema.Array(Schema.String)),
 });
 
 export type DocsConfig = typeof DocsConfigSchema.Type;
@@ -54,6 +57,10 @@ const MARKDOWN_REF_DEF_RE =
   /^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>\n]*>|\S+)/gmu;
 const SCRIPT_REF_RE =
   /`(bun|npm|pnpm|yarn)\s+run\s+([A-Za-z0-9:._/-]+)(?:\s[^`]*)?`/gu;
+
+const CODE_MARK_RE = /`([^`\n]+)`/gu;
+const HOME_OR_ROOT_RE = /^(?:~|\$HOME|\$\{HOME\})?\//u;
+const PLACEHOLDER_RE = /[<>{}[\]*?$…]|\.{3}|YYYY|^[A-Z_-]+$/u;
 
 export interface ScriptReference {
   readonly runner: "bun" | "npm" | "pnpm" | "yarn";
@@ -139,6 +146,42 @@ export function extractMarkdownLinks(markdown: string): ReadonlyArray<string> {
   return targets;
 }
 
+/** Paths inside code marks, also those that a command such as `cat a/b.md` names. */
+function extractCodePaths(markdown: string): ReadonlyArray<string> {
+  const paths: Array<string> = [];
+  for (const match of markdown.matchAll(CODE_MARK_RE)) {
+    for (const word of (match[1] ?? "").split(/[\s"'`=,;()|]+/u)) {
+      const cleaned = word.replace(/[.:]+$/u, "");
+      if (cleaned.includes("/")) paths.push(cleaned);
+    }
+  }
+  return paths;
+}
+
+/**
+ * Whether a path names one entry below a temporary folder, such as
+ * `tasks/a-task/notes.md`. The folder itself and a placeholder such as
+ * `tasks/<name>/` only say where such entries go. A path from the home folder or
+ * the root can lead into another checkout, so it may hold the folder at any depth.
+ */
+function isBelowTemporaryFolder(target: string, folder: string): boolean {
+  const segments = target.split("/").filter((s) => s !== "" && s !== ".");
+  const wanted = folder.split("/").filter((s) => s !== "" && s !== ".");
+  if (wanted.length === 0) return false;
+  const lastStart = HOME_OR_ROOT_RE.test(target) ? segments.length : 0;
+  for (let start = 0; start <= lastStart; start += 1) {
+    const entry = segments[start + wanted.length];
+    if (
+      entry !== undefined &&
+      !PLACEHOLDER_RE.test(entry) &&
+      wanted.every((name, i) => segments[start + i] === name)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function extractBacktickScripts(
   markdown: string,
 ): ReadonlyArray<ScriptReference> {
@@ -211,6 +254,23 @@ interface WalkResult {
   readonly dirs: ReadonlySet<string>;
 }
 
+/** The files that Git does not ignore and their folders, or undefined outside Git. */
+const loadGitPaths = Effect.fn("loadGitPaths")(function* (repoDir: string) {
+  const fsSvc = yield* DoctorFileSystem;
+  const gitFiles = yield* fsSvc.gitFiles(repoDir);
+  if (gitFiles === undefined) return undefined;
+  const paths = new Set<string>();
+  for (const file of gitFiles) {
+    // macOS can store a letter such as å in two parts, which Git lists as one.
+    let current = file.normalize("NFC");
+    while (current !== "." && !paths.has(current)) {
+      paths.add(current);
+      current = path.posix.dirname(current);
+    }
+  }
+  return paths;
+});
+
 const walkRepo = Effect.fn("walkRepo")(function* (
   repoDir: string,
   ignorePrefixes: ReadonlyArray<string>,
@@ -219,6 +279,7 @@ const walkRepo = Effect.fn("walkRepo")(function* (
   const files: Array<string> = [];
   const dirs = new Set<string>([""]);
   const stack: Array<string> = [""];
+  const gitPaths = yield* loadGitPaths(repoDir);
 
   while (stack.length > 0) {
     const relDir = stack.pop();
@@ -248,6 +309,9 @@ const walkRepo = Effect.fn("walkRepo")(function* (
       }
       const relPath =
         relDir.length === 0 ? entry.name : `${relDir}/${entry.name}`;
+      if (gitPaths !== undefined && !gitPaths.has(relPath.normalize("NFC"))) {
+        continue;
+      }
       if (isIgnoredRelPath(relPath, ignorePrefixes)) continue;
 
       if (entry.isDirectory) {
@@ -890,6 +954,72 @@ export const inspectRepoDocs = Effect.fn("inspectRepoDocs")(function* (
           refRel,
         );
       }
+    }
+  }
+
+  // 8. One home per fact, in a file that lasts
+  const temporaryPaths = config.temporaryPaths ?? [];
+  const lastingFiles = files.filter(
+    (rel) =>
+      rel.toLowerCase().endsWith(".md") &&
+      !isIgnoredRelPath(rel, temporaryPaths),
+  );
+  const lastingTexts: Array<{ readonly file: string; readonly text: string }> =
+    [];
+  for (const file of lastingFiles) {
+    const text = yield* readCached(file);
+    if (text !== undefined) {
+      lastingTexts.push({ file, text: stripCodeFences(text) });
+    }
+  }
+
+  const allowedCopyPaths = config.allowedCopyPaths ?? [];
+  for (const pair of findRepeatedSentences(
+    lastingTexts.filter(
+      ({ file }) => !isIgnoredRelPath(file, allowedCopyPaths),
+    ),
+  )) {
+    const { first, second, sentence, count } = pair;
+    const excerpt =
+      sentence.length > 120 ? `${sentence.slice(0, 119).trimEnd()}…` : sentence;
+    pushFinding(
+      "docs-repeated-sentence",
+      "error",
+      `${first.file}:${String(first.line)} and ${second.file}:${String(second.line)} share ${count === 1 ? "a long sentence" : `${String(count)} long sentences, the first being`} "${excerpt}". Keep the text in one of the files and link to it from the other. If the copy is intended, list its path under allowedCopyPaths in ${DOCS_CONFIG_FILENAME}.`,
+      second.file,
+    );
+  }
+
+  for (const { file, text } of lastingTexts) {
+    if (temporaryPaths.length === 0) break;
+    const targets = new Map<string, string>();
+    for (const target of extractCodePaths(text)) {
+      // `tasks/get` reads as the name of a method. A folder has a slash, a date
+      // or a file after it, or stands in a link.
+      if (/^[^/~$]+\/[a-z]+$/iu.test(target)) continue;
+      targets.set(target, target);
+    }
+    for (const target of extractMarkdownLinks(text)) {
+      const fromElsewhere = HOME_OR_ROOT_RE.test(target);
+      targets.set(
+        target,
+        fromElsewhere
+          ? target
+          : resolveLinkRelPath(repoDir, file, target).relPosix,
+      );
+    }
+    for (const [target, resolved] of targets) {
+      const folder = temporaryPaths.find((candidate) =>
+        isBelowTemporaryFolder(resolved, candidate),
+      );
+      if (folder === undefined) continue;
+      const line = text.slice(0, text.indexOf(target)).split("\n").length;
+      pushFinding(
+        "docs-temporary-target",
+        "error",
+        `${file}:${String(line)} points to \`${target}\`, which goes away with the temporary folder ${folder}. Move what the reader needs into a file that lasts and link to that, or remove the pointer.`,
+        file,
+      );
     }
   }
 

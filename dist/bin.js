@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-// @bun
 
 // src/bin.ts
 import { parseArgs } from "util";
@@ -10,6 +9,7 @@ import * as path2 from "node:path";
 import { Effect as Effect2, Predicate, Result as Result2, Schema as Schema3 } from "effect";
 
 // src/fs.ts
+import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Context, Effect, Layer, Match, Schema } from "effect";
@@ -18,6 +18,31 @@ class DoctorFsError extends Schema.TaggedError()("DoctorFsError", {
   path: Schema.String,
   message: Schema.String
 }) {
+}
+var GIT_LOCATION_VARIABLES = new Set([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_PREFIX"
+]);
+var gitEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !GIT_LOCATION_VARIABLES.has(name)));
+function listGitFiles(dirPath, signal) {
+  const { promise, resolve, reject } = Promise.withResolvers();
+  const proc = spawn("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+    cwd: dirPath,
+    env: gitEnv,
+    signal,
+    stdio: ["ignore", "pipe", "ignore"]
+  });
+  const chunks = [];
+  proc.stdout.on("data", (chunk) => chunks.push(chunk));
+  proc.once("error", reject);
+  proc.once("close", (code) => {
+    const files = Buffer.concat(chunks).toString("utf8").split("\x00");
+    files.pop();
+    resolve(code === 0 && files.length > 0 ? files : undefined);
+  });
+  return promise;
 }
 
 class DoctorFileSystem extends Context.Service()("effect-config/fs/DoctorFileSystem") {
@@ -57,6 +82,14 @@ class DoctorFileSystem extends Context.Service()("effect-config/fs/DoctorFileSys
         message: error instanceof Error ? error.message : String(error)
       })
     }),
+    gitFiles: (dirPath) => Effect.tryPromise({
+      try: (signal) => listGitFiles(dirPath, signal),
+      catch: () => {
+        return;
+      }
+    }).pipe(Effect.orElseSucceed(() => {
+      return;
+    })),
     resolve: (...segments) => path.resolve(...segments)
   }));
 }
@@ -1331,6 +1364,105 @@ ${name}: ${run}`);
 // src/docs.ts
 import * as path5 from "node:path";
 import { Effect as Effect4, Predicate as Predicate2, Result as Result5, Schema as Schema6 } from "effect";
+
+// src/repeated-sentences.ts
+var MIN_REPEATED_SENTENCE_WORDS = 14;
+var FRONTMATTER_RE = /^---\r?\n[\s\S]*?\r?\n---(?=\r?\n|$)/u;
+var HTML_COMMENT_RE = /<!--[\s\S]*?-->/gu;
+var HEADING_RE = /^ {0,3}#{1,6}(?:\s|$)/u;
+var LIST_ITEM_RE = /^\s*(?:[-*+]|\d+[.)])\s+/u;
+var SENTENCE_BREAK_RE = /(?<=[.!?]["”’)*_`]*)\s+(?=["“‘(*_`[]*[\p{Lu}\p{N}]|[`[])/gu;
+var LINK_RE = /!?\[((?:[^[\]]|\[[^\]]*\])*)\](?:\([^)]*\)|\[[^\]]*\])/gu;
+var POINTER_RE = /\]\((?![a-z][a-z0-9+.-]*:|#)[^)\s]*\.md(?:#[^)\s]*)?\)/iu;
+var SOURCE_NOTE_RE = /^sources?:/u;
+function blankLines(match) {
+  return match.replace(/[^\n]/gu, "");
+}
+function textBlocks(markdown) {
+  const lines = markdown.replace(FRONTMATTER_RE, blankLines).replace(HTML_COMMENT_RE, blankLines).split(/\r?\n/u);
+  const blocks = [];
+  let open;
+  for (const [index, raw] of lines.entries()) {
+    const line = index + 1;
+    const text = raw.trim();
+    if (text.length === 0 || HEADING_RE.test(raw)) {
+      open = undefined;
+    } else if (text.startsWith(">")) {
+      open = "quote";
+    } else if (text.startsWith("|")) {
+      open = undefined;
+      for (const cell of text.split(/(?<!\\)\|/u)) {
+        blocks.push([{ line, text: cell.trim() }]);
+      }
+    } else if (LIST_ITEM_RE.test(raw)) {
+      open = [{ line, text: raw.replace(LIST_ITEM_RE, "").trim() }];
+      blocks.push(open);
+    } else if (open === undefined) {
+      open = [{ line, text }];
+      blocks.push(open);
+    } else if (open !== "quote") {
+      open.push({ line, text });
+    }
+  }
+  return blocks;
+}
+function visibleWords(sentence) {
+  return sentence.replace(LINK_RE, "$1").replace(/[*_`]/gu, "").replace(/\s+/gu, " ").trim().replace(/[.!?:;]+$/u, "");
+}
+function longSentences(markdown) {
+  const found = new Map;
+  for (const block of textBlocks(markdown)) {
+    let start = 0;
+    const joined = block.map((part) => part.text).join(" ");
+    const ends = [...joined.matchAll(SENTENCE_BREAK_RE)].map((m) => m.index);
+    for (const end of [...ends, joined.length]) {
+      const raw = joined.slice(start, end);
+      const at = start + (raw.length - raw.trimStart().length);
+      start = end;
+      const key = visibleWords(raw).toLowerCase();
+      const words = key.split(" ").filter((word) => /[\p{L}\p{N}]/u.test(word));
+      if (words.length < MIN_REPEATED_SENTENCE_WORDS || found.has(key)) {
+        continue;
+      }
+      if (POINTER_RE.test(raw) || SOURCE_NOTE_RE.test(key))
+        continue;
+      let line = block[0]?.line ?? 1;
+      let offset = 0;
+      for (const part of block) {
+        if (offset > at)
+          break;
+        line = part.line;
+        offset += part.text.length + 1;
+      }
+      found.set(key, { line, sentence: raw.trim().replace(/[.!?:;]+$/u, "") });
+    }
+  }
+  return found;
+}
+function findRepeatedSentences(texts) {
+  const homes = new Map;
+  const pairs = new Map;
+  for (const { file, text } of texts) {
+    for (const [key, { line, sentence }] of longSentences(text)) {
+      const home = homes.get(key);
+      if (home === undefined) {
+        homes.set(key, { file, line, sentence });
+        continue;
+      }
+      const pairKey = `${home.file}\x00${file}`;
+      const known = pairs.get(pairKey);
+      pairs.set(pairKey, known === undefined ? {
+        first: { file: home.file, line: home.line },
+        second: { file, line },
+        sentence: home.sentence,
+        count: 1
+      } : { ...known, count: known.count + 1 });
+    }
+  }
+  return [...pairs.values()];
+}
+
+// src/docs.ts
 var DEFAULT_MAX_AGENTS_BYTES = 6144;
 var DEFAULT_MAX_SKILL_BYTES = 15000;
 var DOCS_CONFIG_FILENAME = ".effect-docs.json";
@@ -1341,7 +1473,9 @@ var DocsConfigSchema = Schema6.Struct({
   allowPublicGuides: Schema6.optional(Schema6.Boolean),
   allowedDocsSubdirs: Schema6.optional(Schema6.Array(Schema6.String)),
   ignorePaths: Schema6.optional(Schema6.Array(Schema6.String)),
-  requireReferenceMetadata: Schema6.optional(Schema6.Boolean)
+  requireReferenceMetadata: Schema6.optional(Schema6.Boolean),
+  allowedCopyPaths: Schema6.optional(Schema6.Array(Schema6.String)),
+  temporaryPaths: Schema6.optional(Schema6.Array(Schema6.String))
 });
 var ALWAYS_IGNORED_DIRS = new Set([
   ".git",
@@ -1366,6 +1500,9 @@ var URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
 var MARKDOWN_LINK_RE = /!?\[(?:[^[\]]|\[[^\]]*\])*\]\(([^)]+)\)/gu;
 var MARKDOWN_REF_DEF_RE = /^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>\n]*>|\S+)/gmu;
 var SCRIPT_REF_RE = /`(bun|npm|pnpm|yarn)\s+run\s+([A-Za-z0-9:._/-]+)(?:\s[^`]*)?`/gu;
+var CODE_MARK_RE = /`([^`\n]+)`/gu;
+var HOME_OR_ROOT_RE = /^(?:~|\$HOME|\$\{HOME\})?\//u;
+var PLACEHOLDER_RE = /[<>{}[\]*?$…]|\.{3}|YYYY|^[A-Z_-]+$/u;
 function toPosix2(relPath) {
   return relPath.split(path5.sep).join("/");
 }
@@ -1440,6 +1577,31 @@ function extractMarkdownLinks(markdown) {
   }
   return targets;
 }
+function extractCodePaths(markdown) {
+  const paths = [];
+  for (const match of markdown.matchAll(CODE_MARK_RE)) {
+    for (const word of (match[1] ?? "").split(/[\s"'`=,;()|]+/u)) {
+      const cleaned = word.replace(/[.:]+$/u, "");
+      if (cleaned.includes("/"))
+        paths.push(cleaned);
+    }
+  }
+  return paths;
+}
+function isBelowTemporaryFolder(target, folder) {
+  const segments = target.split("/").filter((s) => s !== "" && s !== ".");
+  const wanted = folder.split("/").filter((s) => s !== "" && s !== ".");
+  if (wanted.length === 0)
+    return false;
+  const lastStart = HOME_OR_ROOT_RE.test(target) ? segments.length : 0;
+  for (let start = 0;start <= lastStart; start += 1) {
+    const entry = segments[start + wanted.length];
+    if (entry !== undefined && !PLACEHOLDER_RE.test(entry) && wanted.every((name, i) => segments[start + i] === name)) {
+      return true;
+    }
+  }
+  return false;
+}
 function extractBacktickScripts(markdown) {
   const body = stripCodeFences(markdown);
   const scripts = [];
@@ -1492,11 +1654,27 @@ function isIgnoredRelPath(relPosix, ignorePrefixes) {
   }
   return false;
 }
+var loadGitPaths = Effect4.fn("loadGitPaths")(function* (repoDir) {
+  const fsSvc = yield* DoctorFileSystem;
+  const gitFiles = yield* fsSvc.gitFiles(repoDir);
+  if (gitFiles === undefined)
+    return;
+  const paths = new Set;
+  for (const file of gitFiles) {
+    let current = file.normalize("NFC");
+    while (current !== "." && !paths.has(current)) {
+      paths.add(current);
+      current = path5.posix.dirname(current);
+    }
+  }
+  return paths;
+});
 var walkRepo = Effect4.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
   const fsSvc = yield* DoctorFileSystem;
   const files = [];
   const dirs = new Set([""]);
   const stack = [""];
+  const gitPaths = yield* loadGitPaths(repoDir);
   while (stack.length > 0) {
     const relDir = stack.pop();
     if (relDir === undefined)
@@ -1519,6 +1697,9 @@ var walkRepo = Effect4.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
           continue;
       }
       const relPath = relDir.length === 0 ? entry.name : `${relDir}/${entry.name}`;
+      if (gitPaths !== undefined && !gitPaths.has(relPath.normalize("NFC"))) {
+        continue;
+      }
       if (isIgnoredRelPath(relPath, ignorePrefixes))
         continue;
       if (entry.isDirectory) {
@@ -1930,6 +2111,43 @@ var inspectRepoDocs = Effect4.fn("inspectRepoDocs")(function* (rawDir, options) 
       }
     }
   }
+  const temporaryPaths = config.temporaryPaths ?? [];
+  const lastingFiles = files.filter((rel) => rel.toLowerCase().endsWith(".md") && !isIgnoredRelPath(rel, temporaryPaths));
+  const lastingTexts = [];
+  for (const file of lastingFiles) {
+    const text = yield* readCached(file);
+    if (text !== undefined) {
+      lastingTexts.push({ file, text: stripCodeFences(text) });
+    }
+  }
+  const allowedCopyPaths = config.allowedCopyPaths ?? [];
+  for (const pair of findRepeatedSentences(lastingTexts.filter(({ file }) => !isIgnoredRelPath(file, allowedCopyPaths)))) {
+    const { first, second, sentence, count } = pair;
+    const excerpt = sentence.length > 120 ? `${sentence.slice(0, 119).trimEnd()}…` : sentence;
+    pushFinding("docs-repeated-sentence", "error", `${first.file}:${String(first.line)} and ${second.file}:${String(second.line)} share ${count === 1 ? "a long sentence" : `${String(count)} long sentences, the first being`} "${excerpt}". Keep the text in one of the files and link to it from the other. If the copy is intended, list its path under allowedCopyPaths in ${DOCS_CONFIG_FILENAME}.`, second.file);
+  }
+  for (const { file, text } of lastingTexts) {
+    if (temporaryPaths.length === 0)
+      break;
+    const targets = new Map;
+    for (const target of extractCodePaths(text)) {
+      if (/^[^/~$]+\/[a-z]+$/iu.test(target))
+        continue;
+      targets.set(target, target);
+    }
+    for (const target of extractMarkdownLinks(text)) {
+      const fromElsewhere = HOME_OR_ROOT_RE.test(target);
+      targets.set(target, fromElsewhere ? target : resolveLinkRelPath(repoDir, file, target).relPosix);
+    }
+    for (const [target, resolved] of targets) {
+      const folder = temporaryPaths.find((candidate) => isBelowTemporaryFolder(resolved, candidate));
+      if (folder === undefined)
+        continue;
+      const line = text.slice(0, text.indexOf(target)).split(`
+`).length;
+      pushFinding("docs-temporary-target", "error", `${file}:${String(line)} points to \`${target}\`, which goes away with the temporary folder ${folder}. Move what the reader needs into a file that lasts and link to that, or remove the pointer.`, file);
+    }
+  }
   return findings;
 });
 var inspectDocsRepositories = Effect4.fn("inspectDocsRepositories")(function* (dirs, options) {
@@ -1991,7 +2209,9 @@ var DocsConfigSchema2 = Schema7.Struct({
   allowPublicGuides: Schema7.optional(Schema7.Boolean),
   allowedDocsSubdirs: Schema7.optional(Schema7.Array(Schema7.String)),
   ignorePaths: Schema7.optional(Schema7.Array(Schema7.String)),
-  requireReferenceMetadata: Schema7.optional(Schema7.Boolean)
+  requireReferenceMetadata: Schema7.optional(Schema7.Boolean),
+  allowedCopyPaths: Schema7.optional(Schema7.Array(Schema7.String)),
+  temporaryPaths: Schema7.optional(Schema7.Array(Schema7.String))
 });
 var ALWAYS_IGNORED_DIRS2 = new Set([
   ".git",
@@ -2016,6 +2236,9 @@ var URI_SCHEME_RE2 = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
 var MARKDOWN_LINK_RE2 = /!?\[(?:[^[\]]|\[[^\]]*\])*\]\(([^)]+)\)/gu;
 var MARKDOWN_REF_DEF_RE2 = /^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>\n]*>|\S+)/gmu;
 var SCRIPT_REF_RE2 = /`(bun|npm|pnpm|yarn)\s+run\s+([A-Za-z0-9:._/-]+)(?:\s[^`]*)?`/gu;
+var CODE_MARK_RE2 = /`([^`\n]+)`/gu;
+var HOME_OR_ROOT_RE2 = /^(?:~|\$HOME|\$\{HOME\})?\//u;
+var PLACEHOLDER_RE2 = /[<>{}[\]*?$…]|\.{3}|YYYY|^[A-Z_-]+$/u;
 function toPosix3(relPath) {
   return relPath.split(path6.sep).join("/");
 }
@@ -2090,6 +2313,31 @@ function extractMarkdownLinks2(markdown) {
   }
   return targets;
 }
+function extractCodePaths2(markdown) {
+  const paths = [];
+  for (const match of markdown.matchAll(CODE_MARK_RE2)) {
+    for (const word of (match[1] ?? "").split(/[\s"'`=,;()|]+/u)) {
+      const cleaned = word.replace(/[.:]+$/u, "");
+      if (cleaned.includes("/"))
+        paths.push(cleaned);
+    }
+  }
+  return paths;
+}
+function isBelowTemporaryFolder2(target, folder) {
+  const segments = target.split("/").filter((s) => s !== "" && s !== ".");
+  const wanted = folder.split("/").filter((s) => s !== "" && s !== ".");
+  if (wanted.length === 0)
+    return false;
+  const lastStart = HOME_OR_ROOT_RE2.test(target) ? segments.length : 0;
+  for (let start = 0;start <= lastStart; start += 1) {
+    const entry = segments[start + wanted.length];
+    if (entry !== undefined && !PLACEHOLDER_RE2.test(entry) && wanted.every((name, i) => segments[start + i] === name)) {
+      return true;
+    }
+  }
+  return false;
+}
 function extractBacktickScripts2(markdown) {
   const body = stripCodeFences2(markdown);
   const scripts = [];
@@ -2142,11 +2390,27 @@ function isIgnoredRelPath2(relPosix, ignorePrefixes) {
   }
   return false;
 }
+var loadGitPaths2 = Effect5.fn("loadGitPaths")(function* (repoDir) {
+  const fsSvc = yield* DoctorFileSystem;
+  const gitFiles = yield* fsSvc.gitFiles(repoDir);
+  if (gitFiles === undefined)
+    return;
+  const paths = new Set;
+  for (const file of gitFiles) {
+    let current = file.normalize("NFC");
+    while (current !== "." && !paths.has(current)) {
+      paths.add(current);
+      current = path6.posix.dirname(current);
+    }
+  }
+  return paths;
+});
 var walkRepo2 = Effect5.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
   const fsSvc = yield* DoctorFileSystem;
   const files = [];
   const dirs = new Set([""]);
   const stack = [""];
+  const gitPaths = yield* loadGitPaths2(repoDir);
   while (stack.length > 0) {
     const relDir = stack.pop();
     if (relDir === undefined)
@@ -2169,6 +2433,9 @@ var walkRepo2 = Effect5.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
           continue;
       }
       const relPath = relDir.length === 0 ? entry.name : `${relDir}/${entry.name}`;
+      if (gitPaths !== undefined && !gitPaths.has(relPath.normalize("NFC"))) {
+        continue;
+      }
       if (isIgnoredRelPath2(relPath, ignorePrefixes))
         continue;
       if (entry.isDirectory) {
@@ -2580,6 +2847,43 @@ var inspectRepoDocs2 = Effect5.fn("inspectRepoDocs")(function* (rawDir, options)
       }
     }
   }
+  const temporaryPaths = config.temporaryPaths ?? [];
+  const lastingFiles = files.filter((rel) => rel.toLowerCase().endsWith(".md") && !isIgnoredRelPath2(rel, temporaryPaths));
+  const lastingTexts = [];
+  for (const file of lastingFiles) {
+    const text = yield* readCached(file);
+    if (text !== undefined) {
+      lastingTexts.push({ file, text: stripCodeFences2(text) });
+    }
+  }
+  const allowedCopyPaths = config.allowedCopyPaths ?? [];
+  for (const pair of findRepeatedSentences(lastingTexts.filter(({ file }) => !isIgnoredRelPath2(file, allowedCopyPaths)))) {
+    const { first, second, sentence, count } = pair;
+    const excerpt = sentence.length > 120 ? `${sentence.slice(0, 119).trimEnd()}…` : sentence;
+    pushFinding("docs-repeated-sentence", "error", `${first.file}:${String(first.line)} and ${second.file}:${String(second.line)} share ${count === 1 ? "a long sentence" : `${String(count)} long sentences, the first being`} "${excerpt}". Keep the text in one of the files and link to it from the other. If the copy is intended, list its path under allowedCopyPaths in ${DOCS_CONFIG_FILENAME2}.`, second.file);
+  }
+  for (const { file, text } of lastingTexts) {
+    if (temporaryPaths.length === 0)
+      break;
+    const targets = new Map;
+    for (const target of extractCodePaths2(text)) {
+      if (/^[^/~$]+\/[a-z]+$/iu.test(target))
+        continue;
+      targets.set(target, target);
+    }
+    for (const target of extractMarkdownLinks2(text)) {
+      const fromElsewhere = HOME_OR_ROOT_RE2.test(target);
+      targets.set(target, fromElsewhere ? target : resolveLinkRelPath2(repoDir, file, target).relPosix);
+    }
+    for (const [target, resolved] of targets) {
+      const folder = temporaryPaths.find((candidate) => isBelowTemporaryFolder2(resolved, candidate));
+      if (folder === undefined)
+        continue;
+      const line = text.slice(0, text.indexOf(target)).split(`
+`).length;
+      pushFinding("docs-temporary-target", "error", `${file}:${String(line)} points to \`${target}\`, which goes away with the temporary folder ${folder}. Move what the reader needs into a file that lasts and link to that, or remove the pointer.`, file);
+    }
+  }
   return findings;
 });
 var inspectDocsRepositories2 = Effect5.fn("inspectDocsRepositories")(function* (dirs, options) {
@@ -2625,7 +2929,7 @@ var inspectDocsRepositories2 = Effect5.fn("inspectDocsRepositories")(function* (
 });
 
 // src/github.ts
-import { spawn } from "node:child_process";
+import { spawn as spawn2 } from "node:child_process";
 import { Context as Context2, Effect as Effect6, Layer as Layer2, Predicate as Predicate4, Result as Result7, Schema as Schema8 } from "effect";
 class DoctorGitHubError extends Schema8.TaggedError()("DoctorGitHubError", {
   repo: Schema8.String,
@@ -2670,7 +2974,7 @@ var runGhApi = Effect6.fn("runGhApi")(function* (host, endpoint) {
     try: (signal) => {
       const { promise, resolve, reject } = Promise.withResolvers();
       const args = host === "github.com" ? ["api", endpoint] : ["api", "--hostname", host, endpoint];
-      const proc = spawn("gh", args, {
+      const proc = spawn2("gh", args, {
         stdio: ["ignore", "pipe", "pipe"],
         signal
       });
@@ -4377,7 +4681,7 @@ function runBundledEffectTsgo(options) {
 }
 
 // src/github.ts
-import { spawn as spawn2 } from "node:child_process";
+import { spawn as spawn3 } from "node:child_process";
 import { Context as Context3, Effect as Effect8, Layer as Layer3, Predicate as Predicate6, Result as Result10, Schema as Schema10 } from "effect";
 class DoctorGitHubError2 extends Schema10.TaggedError()("DoctorGitHubError", {
   repo: Schema10.String,
@@ -4398,7 +4702,7 @@ var runGhApi2 = Effect8.fn("runGhApi")(function* (host, endpoint) {
     try: (signal) => {
       const { promise, resolve, reject } = Promise.withResolvers();
       const args = host === "github.com" ? ["api", endpoint] : ["api", "--hostname", host, endpoint];
-      const proc = spawn2("gh", args, {
+      const proc = spawn3("gh", args, {
         stdio: ["ignore", "pipe", "pipe"],
         signal
       });
@@ -6015,7 +6319,7 @@ var USAGE = [
   "Inspect one or more repositories for TypeScript/Effect 4 config drift, boundary hygiene, module boundaries, or Markdown doc hygiene.",
   "",
   "Subcommands:",
-  "  docs                     Audit AGENTS.md budgets, 4-class docs/ taxonomy, links, scripts, orphans, and verify-* feature maps (works on any repo)",
+  "  docs                     Audit AGENTS.md budgets, 4-class docs/ taxonomy, links, scripts, orphans, verify-* feature maps, repeated sentences, and pointers into temporary folders (works on any repo)",
   "  boundaries               Audit Effect boundary hygiene (raw JSON.parse, raw throws in Effect, manual Effect.run* in tests, Data.TaggedError, strict-boundaries preset)",
   "  module-boundaries        Check workspace entry-point encapsulation, package.json DAG seams, and circular dependencies with optional baseline ratchets",
   "  checks                   Run the commands in .effect-checks.json whose paths a change touches",

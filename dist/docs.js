@@ -3,6 +3,7 @@ import * as path2 from "node:path";
 import { Effect as Effect2, Predicate, Result, Schema as Schema2 } from "effect";
 
 // src/fs.ts
+import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Context, Effect, Layer, Match, Schema } from "effect";
@@ -11,6 +12,31 @@ class DoctorFsError extends Schema.TaggedError()("DoctorFsError", {
   path: Schema.String,
   message: Schema.String
 }) {
+}
+var GIT_LOCATION_VARIABLES = new Set([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_PREFIX"
+]);
+var gitEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !GIT_LOCATION_VARIABLES.has(name)));
+function listGitFiles(dirPath, signal) {
+  const { promise, resolve, reject } = Promise.withResolvers();
+  const proc = spawn("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+    cwd: dirPath,
+    env: gitEnv,
+    signal,
+    stdio: ["ignore", "pipe", "ignore"]
+  });
+  const chunks = [];
+  proc.stdout.on("data", (chunk) => chunks.push(chunk));
+  proc.once("error", reject);
+  proc.once("close", (code) => {
+    const files = Buffer.concat(chunks).toString("utf8").split("\x00");
+    files.pop();
+    resolve(code === 0 && files.length > 0 ? files : undefined);
+  });
+  return promise;
 }
 
 class DoctorFileSystem extends Context.Service()("effect-config/fs/DoctorFileSystem") {
@@ -50,8 +76,113 @@ class DoctorFileSystem extends Context.Service()("effect-config/fs/DoctorFileSys
         message: error instanceof Error ? error.message : String(error)
       })
     }),
+    gitFiles: (dirPath) => Effect.tryPromise({
+      try: (signal) => listGitFiles(dirPath, signal),
+      catch: () => {
+        return;
+      }
+    }).pipe(Effect.orElseSucceed(() => {
+      return;
+    })),
     resolve: (...segments) => path.resolve(...segments)
   }));
+}
+
+// src/repeated-sentences.ts
+var MIN_REPEATED_SENTENCE_WORDS = 14;
+var FRONTMATTER_RE = /^---\r?\n[\s\S]*?\r?\n---(?=\r?\n|$)/u;
+var HTML_COMMENT_RE = /<!--[\s\S]*?-->/gu;
+var HEADING_RE = /^ {0,3}#{1,6}(?:\s|$)/u;
+var LIST_ITEM_RE = /^\s*(?:[-*+]|\d+[.)])\s+/u;
+var SENTENCE_BREAK_RE = /(?<=[.!?]["”’)*_`]*)\s+(?=["“‘(*_`[]*[\p{Lu}\p{N}]|[`[])/gu;
+var LINK_RE = /!?\[((?:[^[\]]|\[[^\]]*\])*)\](?:\([^)]*\)|\[[^\]]*\])/gu;
+var POINTER_RE = /\]\((?![a-z][a-z0-9+.-]*:|#)[^)\s]*\.md(?:#[^)\s]*)?\)/iu;
+var SOURCE_NOTE_RE = /^sources?:/u;
+function blankLines(match) {
+  return match.replace(/[^\n]/gu, "");
+}
+function textBlocks(markdown) {
+  const lines = markdown.replace(FRONTMATTER_RE, blankLines).replace(HTML_COMMENT_RE, blankLines).split(/\r?\n/u);
+  const blocks = [];
+  let open;
+  for (const [index, raw] of lines.entries()) {
+    const line = index + 1;
+    const text = raw.trim();
+    if (text.length === 0 || HEADING_RE.test(raw)) {
+      open = undefined;
+    } else if (text.startsWith(">")) {
+      open = "quote";
+    } else if (text.startsWith("|")) {
+      open = undefined;
+      for (const cell of text.split(/(?<!\\)\|/u)) {
+        blocks.push([{ line, text: cell.trim() }]);
+      }
+    } else if (LIST_ITEM_RE.test(raw)) {
+      open = [{ line, text: raw.replace(LIST_ITEM_RE, "").trim() }];
+      blocks.push(open);
+    } else if (open === undefined) {
+      open = [{ line, text }];
+      blocks.push(open);
+    } else if (open !== "quote") {
+      open.push({ line, text });
+    }
+  }
+  return blocks;
+}
+function visibleWords(sentence) {
+  return sentence.replace(LINK_RE, "$1").replace(/[*_`]/gu, "").replace(/\s+/gu, " ").trim().replace(/[.!?:;]+$/u, "");
+}
+function longSentences(markdown) {
+  const found = new Map;
+  for (const block of textBlocks(markdown)) {
+    let start = 0;
+    const joined = block.map((part) => part.text).join(" ");
+    const ends = [...joined.matchAll(SENTENCE_BREAK_RE)].map((m) => m.index);
+    for (const end of [...ends, joined.length]) {
+      const raw = joined.slice(start, end);
+      const at = start + (raw.length - raw.trimStart().length);
+      start = end;
+      const key = visibleWords(raw).toLowerCase();
+      const words = key.split(" ").filter((word) => /[\p{L}\p{N}]/u.test(word));
+      if (words.length < MIN_REPEATED_SENTENCE_WORDS || found.has(key)) {
+        continue;
+      }
+      if (POINTER_RE.test(raw) || SOURCE_NOTE_RE.test(key))
+        continue;
+      let line = block[0]?.line ?? 1;
+      let offset = 0;
+      for (const part of block) {
+        if (offset > at)
+          break;
+        line = part.line;
+        offset += part.text.length + 1;
+      }
+      found.set(key, { line, sentence: raw.trim().replace(/[.!?:;]+$/u, "") });
+    }
+  }
+  return found;
+}
+function findRepeatedSentences(texts) {
+  const homes = new Map;
+  const pairs = new Map;
+  for (const { file, text } of texts) {
+    for (const [key, { line, sentence }] of longSentences(text)) {
+      const home = homes.get(key);
+      if (home === undefined) {
+        homes.set(key, { file, line, sentence });
+        continue;
+      }
+      const pairKey = `${home.file}\x00${file}`;
+      const known = pairs.get(pairKey);
+      pairs.set(pairKey, known === undefined ? {
+        first: { file: home.file, line: home.line },
+        second: { file, line },
+        sentence: home.sentence,
+        count: 1
+      } : { ...known, count: known.count + 1 });
+    }
+  }
+  return [...pairs.values()];
 }
 
 // src/docs.ts
@@ -65,7 +196,9 @@ var DocsConfigSchema = Schema2.Struct({
   allowPublicGuides: Schema2.optional(Schema2.Boolean),
   allowedDocsSubdirs: Schema2.optional(Schema2.Array(Schema2.String)),
   ignorePaths: Schema2.optional(Schema2.Array(Schema2.String)),
-  requireReferenceMetadata: Schema2.optional(Schema2.Boolean)
+  requireReferenceMetadata: Schema2.optional(Schema2.Boolean),
+  allowedCopyPaths: Schema2.optional(Schema2.Array(Schema2.String)),
+  temporaryPaths: Schema2.optional(Schema2.Array(Schema2.String))
 });
 var ALWAYS_IGNORED_DIRS = new Set([
   ".git",
@@ -90,6 +223,9 @@ var URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
 var MARKDOWN_LINK_RE = /!?\[(?:[^[\]]|\[[^\]]*\])*\]\(([^)]+)\)/gu;
 var MARKDOWN_REF_DEF_RE = /^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>\n]*>|\S+)/gmu;
 var SCRIPT_REF_RE = /`(bun|npm|pnpm|yarn)\s+run\s+([A-Za-z0-9:._/-]+)(?:\s[^`]*)?`/gu;
+var CODE_MARK_RE = /`([^`\n]+)`/gu;
+var HOME_OR_ROOT_RE = /^(?:~|\$HOME|\$\{HOME\})?\//u;
+var PLACEHOLDER_RE = /[<>{}[\]*?$…]|\.{3}|YYYY|^[A-Z_-]+$/u;
 function toPosix(relPath) {
   return relPath.split(path2.sep).join("/");
 }
@@ -164,6 +300,31 @@ function extractMarkdownLinks(markdown) {
   }
   return targets;
 }
+function extractCodePaths(markdown) {
+  const paths = [];
+  for (const match of markdown.matchAll(CODE_MARK_RE)) {
+    for (const word of (match[1] ?? "").split(/[\s"'`=,;()|]+/u)) {
+      const cleaned = word.replace(/[.:]+$/u, "");
+      if (cleaned.includes("/"))
+        paths.push(cleaned);
+    }
+  }
+  return paths;
+}
+function isBelowTemporaryFolder(target, folder) {
+  const segments = target.split("/").filter((s) => s !== "" && s !== ".");
+  const wanted = folder.split("/").filter((s) => s !== "" && s !== ".");
+  if (wanted.length === 0)
+    return false;
+  const lastStart = HOME_OR_ROOT_RE.test(target) ? segments.length : 0;
+  for (let start = 0;start <= lastStart; start += 1) {
+    const entry = segments[start + wanted.length];
+    if (entry !== undefined && !PLACEHOLDER_RE.test(entry) && wanted.every((name, i) => segments[start + i] === name)) {
+      return true;
+    }
+  }
+  return false;
+}
 function extractBacktickScripts(markdown) {
   const body = stripCodeFences(markdown);
   const scripts = [];
@@ -216,11 +377,27 @@ function isIgnoredRelPath(relPosix, ignorePrefixes) {
   }
   return false;
 }
+var loadGitPaths = Effect2.fn("loadGitPaths")(function* (repoDir) {
+  const fsSvc = yield* DoctorFileSystem;
+  const gitFiles = yield* fsSvc.gitFiles(repoDir);
+  if (gitFiles === undefined)
+    return;
+  const paths = new Set;
+  for (const file of gitFiles) {
+    let current = file.normalize("NFC");
+    while (current !== "." && !paths.has(current)) {
+      paths.add(current);
+      current = path2.posix.dirname(current);
+    }
+  }
+  return paths;
+});
 var walkRepo = Effect2.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
   const fsSvc = yield* DoctorFileSystem;
   const files = [];
   const dirs = new Set([""]);
   const stack = [""];
+  const gitPaths = yield* loadGitPaths(repoDir);
   while (stack.length > 0) {
     const relDir = stack.pop();
     if (relDir === undefined)
@@ -243,6 +420,9 @@ var walkRepo = Effect2.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
           continue;
       }
       const relPath = relDir.length === 0 ? entry.name : `${relDir}/${entry.name}`;
+      if (gitPaths !== undefined && !gitPaths.has(relPath.normalize("NFC"))) {
+        continue;
+      }
       if (isIgnoredRelPath(relPath, ignorePrefixes))
         continue;
       if (entry.isDirectory) {
@@ -652,6 +832,43 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
       if (!inherited) {
         pushFinding("docs-reference-missing-metadata", "warn", `${refRel} lacks provenance frontmatter (\`source\` and \`captured_at\`), and no ancestor README.md under docs/reference/ declares it.`, refRel);
       }
+    }
+  }
+  const temporaryPaths = config.temporaryPaths ?? [];
+  const lastingFiles = files.filter((rel) => rel.toLowerCase().endsWith(".md") && !isIgnoredRelPath(rel, temporaryPaths));
+  const lastingTexts = [];
+  for (const file of lastingFiles) {
+    const text = yield* readCached(file);
+    if (text !== undefined) {
+      lastingTexts.push({ file, text: stripCodeFences(text) });
+    }
+  }
+  const allowedCopyPaths = config.allowedCopyPaths ?? [];
+  for (const pair of findRepeatedSentences(lastingTexts.filter(({ file }) => !isIgnoredRelPath(file, allowedCopyPaths)))) {
+    const { first, second, sentence, count } = pair;
+    const excerpt = sentence.length > 120 ? `${sentence.slice(0, 119).trimEnd()}…` : sentence;
+    pushFinding("docs-repeated-sentence", "error", `${first.file}:${String(first.line)} and ${second.file}:${String(second.line)} share ${count === 1 ? "a long sentence" : `${String(count)} long sentences, the first being`} "${excerpt}". Keep the text in one of the files and link to it from the other. If the copy is intended, list its path under allowedCopyPaths in ${DOCS_CONFIG_FILENAME}.`, second.file);
+  }
+  for (const { file, text } of lastingTexts) {
+    if (temporaryPaths.length === 0)
+      break;
+    const targets = new Map;
+    for (const target of extractCodePaths(text)) {
+      if (/^[^/~$]+\/[a-z]+$/iu.test(target))
+        continue;
+      targets.set(target, target);
+    }
+    for (const target of extractMarkdownLinks(text)) {
+      const fromElsewhere = HOME_OR_ROOT_RE.test(target);
+      targets.set(target, fromElsewhere ? target : resolveLinkRelPath(repoDir, file, target).relPosix);
+    }
+    for (const [target, resolved] of targets) {
+      const folder = temporaryPaths.find((candidate) => isBelowTemporaryFolder(resolved, candidate));
+      if (folder === undefined)
+        continue;
+      const line = text.slice(0, text.indexOf(target)).split(`
+`).length;
+      pushFinding("docs-temporary-target", "error", `${file}:${String(line)} points to \`${target}\`, which goes away with the temporary folder ${folder}. Move what the reader needs into a file that lasts and link to that, or remove the pointer.`, file);
     }
   }
   return findings;

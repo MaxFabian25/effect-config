@@ -487,6 +487,35 @@ const PLANTS: ReadonlyArray<PlantCase> = [
     expectedSubstring: "docs-missing-script",
   },
   {
+    id: "docs-repeated-sentence",
+    kind: "docs",
+    targetFile: "AGENTS.md",
+    find: "Read `node_modules/effect/AGENTS.md`",
+    replace: "Read `node_modules/effect/AGENTS.md`",
+    addFiles: ["README.md", "packages/app/README.md"].map((file) => ({
+      path: file,
+      content:
+        "# App\n\nThe worker retries a failed upload three times and then leaves the file in the outbox for the next run.\n",
+    })),
+    expectedSubstring: "docs-repeated-sentence",
+  },
+  {
+    id: "docs-temporary-target",
+    kind: "docs",
+    targetFile: "AGENTS.md",
+    find: "Read `node_modules/effect/AGENTS.md`",
+    replace: "Read `node_modules/effect/AGENTS.md`",
+    addFiles: [
+      { path: ".effect-docs.json", content: '{ "temporaryPaths": ["tasks"] }' },
+      {
+        path: "README.md",
+        content:
+          "# App\n\nThe results are in `tasks/2026-01-05-trial/notes.md`.\n",
+      },
+    ],
+    expectedSubstring: "docs-temporary-target",
+  },
+  {
     id: "docs-agents-oversized",
     kind: "docs",
     targetFile: "AGENTS.md",

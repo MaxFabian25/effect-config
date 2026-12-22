@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Context, Effect, Layer, Match, Schema } from "effect";
@@ -42,6 +43,48 @@ export class DoctorFsError extends Schema.TaggedError<
   message: Schema.String,
 }) {}
 
+// A Git hook sets these for its own repository, which may not be the one to list.
+const GIT_LOCATION_VARIABLES = new Set([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_PREFIX",
+]);
+const gitEnv = Object.fromEntries(
+  Object.entries(process.env).filter(
+    ([name]) => !GIT_LOCATION_VARIABLES.has(name),
+  ),
+);
+
+/** The files that Git tracks or would add, or undefined where it lists none. */
+function listGitFiles(
+  dirPath: string,
+  signal: AbortSignal,
+): Promise<ReadonlyArray<string> | undefined> {
+  const { promise, resolve, reject } = Promise.withResolvers<
+    ReadonlyArray<string> | undefined
+  >();
+  const proc = spawn(
+    "git",
+    ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+    {
+      cwd: dirPath,
+      env: gitEnv,
+      signal,
+      stdio: ["ignore", "pipe", "ignore"],
+    },
+  );
+  const chunks: Array<Buffer> = [];
+  proc.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
+  proc.once("error", reject);
+  proc.once("close", (code) => {
+    const files = Buffer.concat(chunks).toString("utf8").split("\0");
+    files.pop();
+    resolve(code === 0 && files.length > 0 ? files : undefined);
+  });
+  return promise;
+}
+
 export class DoctorFileSystem extends Context.Service<
   DoctorFileSystem,
   {
@@ -55,6 +98,13 @@ export class DoctorFileSystem extends Context.Service<
     readonly readDirEntries: (
       dirPath: string,
     ) => Effect.Effect<ReadonlyArray<DirEntry>, DoctorFsError>;
+    /**
+     * Paths below the folder that Git does not ignore, or undefined where Git
+     * lists none, such as outside a repository.
+     */
+    readonly gitFiles: (
+      dirPath: string,
+    ) => Effect.Effect<ReadonlyArray<string> | undefined>;
     readonly resolve: (...segments: ReadonlyArray<string>) => string;
   }
 >()("effect-config/fs/DoctorFileSystem") {
@@ -106,6 +156,11 @@ export class DoctorFileSystem extends Context.Service<
               message: error instanceof Error ? error.message : String(error),
             }),
         }),
+      gitFiles: (dirPath) =>
+        Effect.tryPromise({
+          try: (signal) => listGitFiles(dirPath, signal),
+          catch: () => undefined,
+        }).pipe(Effect.orElseSucceed(() => undefined)),
       resolve: (...segments) => path.resolve(...segments),
     }),
   );

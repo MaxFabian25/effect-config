@@ -73,6 +73,7 @@ function makeMemoryFs(files: Readonly<Record<string, string>>) {
           })),
       );
     },
+    gitFiles: () => Effect.undefined,
     resolve: (...segments) => path.resolve(...segments),
   });
 }
