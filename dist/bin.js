@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-// @bun
 
 // src/bin.ts
 import { parseArgs } from "util";

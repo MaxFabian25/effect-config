@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-// @bun
 
 // src/run-tests.ts
 import { spawnSync } from "child_process";

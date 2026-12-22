@@ -1,5 +1,4 @@
 #!/usr/bin/env bun
-// @bun
 
 // src/module-boundaries.ts
 import * as fs from "fs";

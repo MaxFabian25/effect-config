@@ -900,6 +900,26 @@ describe("effect-doctor docs", () => {
       ),
   );
 
+  test("the built command reads its own … and curly quotes on Bun", () => {
+    using repo = new Sandbox({
+      ".effect-docs.json": JSON.stringify({ temporaryPaths: ["tasks"] }),
+      "README.md": `Each task keeps its notes in \`tasks/…/notes.md\`.\n\nThey said “done.” ${UPLOAD_FACT}\n`,
+      "packages/a/README.md": UPLOAD_FACT,
+    });
+    const built = path.resolve(import.meta.dirname, "../dist/bin.js");
+    const { output } = repo.run([
+      process.execPath,
+      "--no-env-file",
+      built,
+      "docs",
+      "--json",
+      ".",
+    ]);
+    expect(
+      [...output.matchAll(/"code": "([^"]+)"/gu)].map((match) => match[1]),
+    ).toEqual(["docs-repeated-sentence"]);
+  });
+
   test("checks the files that Git does not ignore, and all files outside Git", () => {
     const broken = "See [gone](missing.md).\n";
     using repo = new Sandbox({

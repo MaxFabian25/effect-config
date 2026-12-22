@@ -47,12 +47,7 @@ const buildEntry = Effect.fn("buildEntry")(function* (options: {
       message: `Build failed for ${options.entrypoint}: ${details}`,
     });
   }
-  if (options.executable === true) {
-    const outFile = path.join(
-      DIST,
-      options.outdir,
-      path.basename(options.entrypoint).replace(/\.ts$/u, ".js"),
-    );
+  for (const { path: outFile } of result.outputs) {
     const content = yield* Effect.tryPromise({
       try: (signal) => fs.readFile(outFile, { encoding: "utf8", signal }),
       catch: (error) =>
@@ -60,10 +55,16 @@ const buildEntry = Effect.fn("buildEntry")(function* (options: {
           message: error instanceof Error ? error.message : String(error),
         }),
     });
-    const stripped = content.replace(/^#!.*\n/u, "");
+    // An entry that starts with `#!/usr/bin/env bun` gets the line `// @bun`. Bun then
+    // reads the file as Latin-1, which breaks characters such as `…`.
+    const portable = content.replace(/^(#!.*\n)?\/\/ @bun.*\n/u, "$1");
+    const text =
+      options.executable === true
+        ? `#!/usr/bin/env node\n${portable.replace(/^#!.*\n/u, "")}`
+        : portable;
     yield* Effect.tryPromise({
       try: (signal) =>
-        fs.writeFile(outFile, `#!/usr/bin/env node\n${stripped}`, {
+        fs.writeFile(outFile, text, {
           encoding: "utf8",
           signal,
         }),
@@ -72,6 +73,7 @@ const buildEntry = Effect.fn("buildEntry")(function* (options: {
           message: error instanceof Error ? error.message : String(error),
         }),
     });
+    if (options.executable !== true) continue;
     yield* Effect.tryPromise({
       // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- fs.chmod accepts no AbortSignal
       try: () => fs.chmod(outFile, 0o755),
