@@ -81,12 +81,17 @@ export function parseProjectRun(
   const [tool = "", ...rest] = args;
   if (tool === "tsc" || tool.startsWith("tsc@")) {
     // tsc takes one dash or two, and capitals make no difference.
-    const local = rest.some(
-      (arg) =>
-        arg.startsWith("-") &&
-        LOCAL_TSC_OPTIONS.has(arg.replace(/^--?/u, "").toLowerCase()),
+    const options = rest.map((arg) =>
+      arg.startsWith("-") ? arg.replace(/^--?/u, "").toLowerCase() : undefined,
     );
-    return local ? undefined : { targets: [], mentions: possiblePaths(rest) };
+    const noEmit = options.lastIndexOf("noemit");
+    const writes = noEmit === -1 || rest[noEmit + 1]?.toLowerCase() === "false";
+    const local = options.some(
+      (option) => option !== undefined && LOCAL_TSC_OPTIONS.has(option),
+    );
+    return writes || local
+      ? undefined
+      : { targets: [], mentions: possiblePaths(rest) };
   }
   if (tool !== "oxlint") return undefined;
 

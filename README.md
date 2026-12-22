@@ -120,18 +120,19 @@ Write the command to `effect-config/hand-off.json` in `$XDG_CONFIG_HOME`, or in 
 
 These runs are handed over:
 
-- `tsc` with or without a version, such as `tsc@7.0.2`.
+- `tsc --noEmit`, also with a version, such as `tsc@7.0.2 --noEmit`.
 - `oxlint` with `--type-aware` or `--type-check`, unless it names only files.
 
 These runs stay on the computer that starts them:
 
+- `tsc` without `--noEmit`, because the files that it writes would stay in the copy.
 - Runs that watch files, serve an editor, write a new configuration, or print help, the version or the configuration.
 - `oxlint` with `--fix`, `--fix-suggestions` or `--fix-dangerously`, because the corrected files would stay in the copy, and with `--no-ignore`, because the copy has no ignored files.
 - Runs in a folder that is outside a Git worktree or ignored by Git, and runs with an argument that names such a path or an absolute path.
 - Runs in a project whose `node_modules` is a link, because its packages belong to another folder.
 - Everything else, such as `tsrs`, `--tsrs-lint`, `patch` and `oxlint` without type information.
 
-`tsc` is handed over even when it writes files, and those files then stay on the other computer. Keep such a build on your own computer with `EFFECT_CONFIG_HAND_OFF=off`, which switches the setting off for one run:
+To run a check on your own computer once, switch the setting off with `EFFECT_CONFIG_HAND_OFF=off`:
 
 ```bash
 EFFECT_CONFIG_HAND_OFF=off bun run check

@@ -4571,8 +4571,11 @@ function possiblePaths(args) {
 function parseProjectRun(args) {
   const [tool = "", ...rest] = args;
   if (tool === "tsc" || tool.startsWith("tsc@")) {
-    const local = rest.some((arg) => arg.startsWith("-") && LOCAL_TSC_OPTIONS.has(arg.replace(/^--?/u, "").toLowerCase()));
-    return local ? undefined : { targets: [], mentions: possiblePaths(rest) };
+    const options = rest.map((arg) => arg.startsWith("-") ? arg.replace(/^--?/u, "").toLowerCase() : undefined);
+    const noEmit = options.lastIndexOf("noemit");
+    const writes = noEmit === -1 || rest[noEmit + 1]?.toLowerCase() === "false";
+    const local = options.some((option) => option !== undefined && LOCAL_TSC_OPTIONS.has(option));
+    return writes || local ? undefined : { targets: [], mentions: possiblePaths(rest) };
   }
   if (tool !== "oxlint")
     return;
