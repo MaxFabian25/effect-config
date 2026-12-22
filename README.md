@@ -407,7 +407,7 @@ Optional `.effect-docs.json` overrides (validated strictly with `{ onExcessPrope
 }
 ```
 
-`ignorePaths` leaves files out of every check. `allowedCopyPaths` leaves files or folders, such as templates, out of the check for repeated sentences only. Versions up to 0.3.0 reject `allowedCopyPaths` and `temporaryPaths`, so update `effect-config` before you add them.
+`ignorePaths` leaves files out of every check. `allowedCopyPaths` leaves files or folders out of the check for repeated sentences only. List the texts that must stand alone there, such as dated records, prompts, templates and licences. Versions up to 0.3.0 reject `allowedCopyPaths` and `temporaryPaths`, so update `effect-config` before you add them.
 
 Pass `run-docs: true` to `.github/workflows/effect-verify.yml` to enforce the same Markdown checks in CI.
 

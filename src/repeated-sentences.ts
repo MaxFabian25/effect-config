@@ -25,7 +25,7 @@ export interface MarkdownText {
 export interface RepeatedSentencePair {
   readonly first: { readonly file: string; readonly line: number };
   readonly second: { readonly file: string; readonly line: number };
-  /** The first sentence that the two files share, as it stands in `first`. */
+  /** The first sentence that the two files share, with its marks as in `first`. */
   readonly sentence: string;
   readonly count: number;
 }
@@ -100,8 +100,7 @@ function longSentences(
       const raw = joined.slice(start, end);
       const at = start + (raw.length - raw.trimStart().length);
       start = end;
-      const sentence = visibleWords(raw);
-      const key = sentence.toLowerCase();
+      const key = visibleWords(raw).toLowerCase();
       const words = key.split(" ").filter((word) => /[\p{L}\p{N}]/u.test(word));
       if (words.length < MIN_REPEATED_SENTENCE_WORDS || found.has(key)) {
         continue;
@@ -116,7 +115,7 @@ function longSentences(
         line = part.line;
         offset += part.text.length + 1;
       }
-      found.set(key, { line, sentence });
+      found.set(key, { line, sentence: raw.trim().replace(/[.!?:;]+$/u, "") });
     }
   }
   return found;

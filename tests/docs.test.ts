@@ -95,8 +95,9 @@ function makeMemoryFs(files: Readonly<Record<string, string>>) {
   });
 }
 
+// Exactly as long as a sentence must be to count.
 const UPLOAD_FACT =
-  "The worker retries a failed upload three times and then leaves the file in the outbox for the next run.";
+  "The worker retries a failed upload three times and leaves `node_modules` in the outbox.";
 const QUEUE_FACT =
   "An operator can empty the queue by hand, because every message in it names the file that it came from.";
 
@@ -126,7 +127,7 @@ const EXEMPT_TEXT = [
   "",
   "Source: the maintainer's answer in the planning meeting about uploads, retries and the outbox on 5 January 2026.",
   "",
-  "The worker retries a failed upload three times.",
+  "The worker retries a failed upload three times and leaves it for later.",
   "",
 ].join("\n");
 
@@ -718,6 +719,7 @@ describe("effect-doctor docs", () => {
         expect(copies[0]?.message).toContain(
           "README.md:5 and packages/a/README.md:9 share 2 long sentences",
         );
+        expect(copies[0]?.message).toContain("leaves `node_modules` in");
         expect(copies[0]?.message).toContain("link to it from the other");
         expect(copies[1]?.message).toContain(
           "README.md:5 and packages/b/README.md:3 share a long sentence",
@@ -860,6 +862,39 @@ describe("effect-doctor docs", () => {
             "/virtual/rust-repo/AGENTS.md":
               "# rust-repo\n\nSee [Guide](docs/guide/quickstart.md).\n",
             "/virtual/rust-repo/docs/guide/quickstart.md": "# Quickstart\n",
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "matches Git's names for a nested checkout and for letters that the disk stores in two parts",
+    () =>
+      Effect.gen(function* () {
+        const findings = yield* inspectRepoDocs("/virtual/names");
+        expect(findings.map((f) => [f.code, f.file])).toEqual([
+          ["docs-broken-link", "\u0061\u030A/README.md"],
+          ["docs-broken-link", "\u006F\u0308/README.md"],
+        ]);
+      }).pipe(
+        Effect.provideService(
+          DoctorFileSystem,
+          DoctorFileSystem.of({
+            ...makeMemoryFs({
+              "/virtual/names/README.md": "See [the checkout](nested).\n",
+              "/virtual/names/nested/README.md": "See [gone](missing.md).\n",
+              "/virtual/names/\u0061\u030A/README.md":
+                "See [gone](missing.md).\n",
+              "/virtual/names/\u006F\u0308/README.md":
+                "See [gone](missing.md).\n",
+            }),
+            gitFiles: () =>
+              Effect.succeed([
+                "README.md",
+                "nested/",
+                "\u00E5/README.md",
+                "\u006F\u0308/README.md",
+              ]),
           }),
         ),
       ),

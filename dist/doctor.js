@@ -180,8 +180,7 @@ function longSentences(markdown) {
       const raw = joined.slice(start, end);
       const at = start + (raw.length - raw.trimStart().length);
       start = end;
-      const sentence = visibleWords(raw);
-      const key = sentence.toLowerCase();
+      const key = visibleWords(raw).toLowerCase();
       const words = key.split(" ").filter((word) => /[\p{L}\p{N}]/u.test(word));
       if (words.length < MIN_REPEATED_SENTENCE_WORDS || found.has(key)) {
         continue;
@@ -196,7 +195,7 @@ function longSentences(markdown) {
         line = part.line;
         offset += part.text.length + 1;
       }
-      found.set(key, { line, sentence });
+      found.set(key, { line, sentence: raw.trim().replace(/[.!?:;]+$/u, "") });
     }
   }
   return found;
@@ -344,9 +343,8 @@ function extractCodePaths(markdown) {
   for (const match of markdown.matchAll(CODE_MARK_RE)) {
     for (const word of (match[1] ?? "").split(/[\s"'`=,;()|]+/u)) {
       const cleaned = word.replace(/[.:]+$/u, "");
-      if (cleaned.includes("/") && !/^[a-z][a-z0-9+.-]*:/iu.test(cleaned)) {
+      if (cleaned.includes("/"))
         paths.push(cleaned);
-      }
     }
   }
   return paths;
@@ -424,7 +422,7 @@ var loadGitPaths = Effect2.fn("loadGitPaths")(function* (repoDir) {
     return;
   const paths = new Set;
   for (const file of gitFiles) {
-    let current = file.replace(/\/$/u, "");
+    let current = file.normalize("NFC");
     while (current !== "." && !paths.has(current)) {
       paths.add(current);
       current = path2.posix.dirname(current);
@@ -460,8 +458,9 @@ var walkRepo = Effect2.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
           continue;
       }
       const relPath = relDir.length === 0 ? entry.name : `${relDir}/${entry.name}`;
-      if (gitPaths !== undefined && !gitPaths.has(relPath))
+      if (gitPaths !== undefined && !gitPaths.has(relPath.normalize("NFC"))) {
         continue;
+      }
       if (isIgnoredRelPath(relPath, ignorePrefixes))
         continue;
       if (entry.isDirectory) {

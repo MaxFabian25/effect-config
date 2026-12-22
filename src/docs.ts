@@ -152,9 +152,7 @@ function extractCodePaths(markdown: string): ReadonlyArray<string> {
   for (const match of markdown.matchAll(CODE_MARK_RE)) {
     for (const word of (match[1] ?? "").split(/[\s"'`=,;()|]+/u)) {
       const cleaned = word.replace(/[.:]+$/u, "");
-      if (cleaned.includes("/") && !/^[a-z][a-z0-9+.-]*:/iu.test(cleaned)) {
-        paths.push(cleaned);
-      }
+      if (cleaned.includes("/")) paths.push(cleaned);
     }
   }
   return paths;
@@ -263,8 +261,8 @@ const loadGitPaths = Effect.fn("loadGitPaths")(function* (repoDir: string) {
   if (gitFiles === undefined) return undefined;
   const paths = new Set<string>();
   for (const file of gitFiles) {
-    // A trailing slash marks a nested checkout.
-    let current = file.replace(/\/$/u, "");
+    // macOS can store a letter such as å in two parts, which Git lists as one.
+    let current = file.normalize("NFC");
     while (current !== "." && !paths.has(current)) {
       paths.add(current);
       current = path.posix.dirname(current);
@@ -311,7 +309,9 @@ const walkRepo = Effect.fn("walkRepo")(function* (
       }
       const relPath =
         relDir.length === 0 ? entry.name : `${relDir}/${entry.name}`;
-      if (gitPaths !== undefined && !gitPaths.has(relPath)) continue;
+      if (gitPaths !== undefined && !gitPaths.has(relPath.normalize("NFC"))) {
+        continue;
+      }
       if (isIgnoredRelPath(relPath, ignorePrefixes)) continue;
 
       if (entry.isDirectory) {
