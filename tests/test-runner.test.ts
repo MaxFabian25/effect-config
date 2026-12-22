@@ -59,8 +59,6 @@ test("worker and child see the chosen profile", () => {
       "vite.config.ts",
       "src/run-tests.ts",
       "src/vitest.ts",
-      "src/cached-tests.ts",
-      "src/cached-test-file.ts",
     ]) {
       fs.cpSync(path.join(root, file), path.join(project.root, file), {
         recursive: true,

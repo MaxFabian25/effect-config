@@ -161,49 +161,11 @@ export default defineConfig(bunVitest());
 
 Pass `{ envMode: "isolated" }` when a repository excludes local `.env` files during tests, and `{ bunMetaAliases: true }` when imported sources rely on `import.meta.dir` or `import.meta.path`. When `config.plugins` is set for a Vite web app, `bunVitest` keeps normal Vite `.env` and Oxc build settings outside Vitest.
 
-To speed up pull-request checks, prefer declared path selection (`pull-request-test-command` / `pull-request-test-groups` or `effect-config checks`) first, falling back to full runs on shared, unknown, or new files and on `main` and manual runs.
-
-`effect-config/cached-tests` wraps a Vite+ config so `vp run affected-tests` caches per-file task results on Linux. Enable it only for slow suites where matched CI runs prove end-to-end wall-clock savings, because per-file task startup and cache transfer add overhead on first pushes and shared edits. Have CI run the full suite on `main` and on manual runs. The helper itself checks the platform and working tree, so select the command in the workflow.
-
-```ts
-// vite.config.ts (only when matched CI runs prove per-file caching wins)
-import { defineConfig } from "vite-plus";
-import { cachedTests } from "effect-config/cached-tests";
-import { bunVitest } from "effect-config/vitest";
-
-export default defineConfig(
-  cachedTests(bunVitest({ test: { include: ["tests/**/*.test.ts"] } }), {
-    folder: import.meta.dirname,
-    alwaysRun: ["tests/network.test.ts"],
-  }),
-);
-```
+To speed up pull-request checks, use declared path selection (`pull-request-test-command` / `pull-request-test-groups` or `effect-config checks`), and fall back to full runs on shared, unknown, or new files and on `main` and manual runs.
 
 The overrides keep one copy of Oxlint, Vite and Vitest. `$oxlint` takes the version in your own `devDependencies`, which has to be one that `@effect/tsgo` accepts. Copy the versions of `vite` and `vitest` from the `package.json` of the `vite-plus` that you install. Set `flavor = "prettier"` under `[fmt]` in `bunfig.toml` as well, because `bun fmt` switches to another style when it finds `vite-plus`. It then skips TOML files.
 
-If tests must ignore local `.env` files, disable both loaders. Set `env = false` at the top of `bunfig.toml` for Bun and its workers. In the first argument to `cachedTests`, set `envDir: false` next to `test` for Vite. These settings apply to other commands that share those configs. Pass test inputs through the shell.
-
-A saved result counts only for the same processor architecture, Bun version and Vitest settings for focused tests (`.only`) and snapshot updates. Run `vp` under Bun as above. A failure is never saved. These changes also rerun tests:
-
-- A commit or another branch reruns the tests that run `git` on the checkout.
-- Changing the target of a symbolic link or an execute bit on a regular file reruns every test file. The helper checks tracked and untracked paths that Git lists in this checkout, including ignored build output. It skips installed dependencies and the contents of separate nested Git checkouts.
-- A new file in the root folder can rerun tests that don't need it.
-
-`affected-tests` runs the whole suite, and saves nothing, in three cases:
-
-- On macOS and Windows. On macOS, Vite+ can't record what Apple's own programs read, such as `/usr/bin/git`.
-- Outside Git, or while `git status` shows a change that isn't committed.
-- When the suite has several Vitest projects or type tests, because the name of such a file doesn't say how to run it.
-
-A saved pass can be out of date when a test depends on something that Vite+ doesn't record. List these test files in `alwaysRun`:
-
-- Tests that read files outside the project, which is the workspace root in a monorepo, or that use the network or the clock.
-- Tests that check directory permissions or file permissions other than execute bits. Also list tests that inspect permissions or links inside `node_modules` or nested Git checkouts.
-- Tests that need an environment variable such as `DATABASE_URL`. A cached test gets only a small part of your environment.
-- Tests that reach Git in another way than by running `git` with the `PATH` that they inherited. Examples are `git` with another `PATH` or with no `PATH`, a file inside `.git`, and Git's own settings.
-- Tests that write files in the project. Vite+ then misses that one was deleted, or that a file was added beside them.
-
-With `isolate: false`, a test that fails only after another test file passes here, because each file runs alone.
+If tests must ignore local `.env` files, disable both loaders. Set `env = false` at the top of `bunfig.toml` for Bun and its workers. In the first argument to `bunVitest`, set `envDir: false` next to `test` for Vite. These settings apply to other commands that share those configs. Pass test inputs through the shell.
 
 ## One CI pattern for every repository
 
@@ -316,18 +278,7 @@ On each attempt, the workflow runs `pull-request-test-command` first and then ea
 
 Leave shared inputs out of the list. An unlisted file, an addition, a removal, a rename, a file mode change, or an uncertain comparison runs the full `test-command`. Include the quick checks in that command too.
 
-For a slow suite that uses Vite+ tasks, set `cache-vite-tests: true` in `effect-verify.yml`'s caller. For example:
-
-```yaml
-with:
-  test-command: bun run test
-  pull-request-test-command: bun run test:affected
-  cache-vite-tests: true
-```
-
-On Linux, the first push runs the tasks and a successful job saves `node_modules/.vite/task-cache` under the working directory. Later pushes to the same pull request can reuse those results on the same processor architecture. Set `working-directory` to the Vite+ workspace root. The cache step stays off by default and skips runs without a pull request base or command.
-
-On `main` and on a run by hand, the workflow skips the cache and runs `test-command` with `VP_REMOTE_CACHE=off`. Use a full command such as `bun --bun vp test run`. If it runs a Vite+ task instead, use `vp run --no-cache test` to turn off local results too.
+On `main` and on a run by hand, the workflow runs `test-command` with `VP_REMOTE_CACHE=off`. Use a full command such as `bun --bun vp test run`. If it runs a Vite+ task instead, use `vp run --no-cache test` to turn off local results.
 
 ### Run Rust, Swift, Python or browser checks only when their files change
 

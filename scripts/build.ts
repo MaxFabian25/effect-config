@@ -134,13 +134,11 @@ const main = Effect.gen(function* () {
     outdir: ".",
     external: ["effect"],
   });
-  for (const name of ["cached-tests", "cached-test-file", "vitest"]) {
-    yield* buildEntry({
-      entrypoint: `src/${name}.ts`,
-      outdir: ".",
-      external: ["vite-plus", "vite-plus/test/node"],
-    });
-  }
+  yield* buildEntry({
+    entrypoint: "src/vitest.ts",
+    outdir: ".",
+    external: ["vite-plus", "vite-plus/test/node"],
+  });
   yield* buildEntry({
     entrypoint: "src/run-tests.ts",
     outdir: ".",
