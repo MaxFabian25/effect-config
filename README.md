@@ -62,6 +62,8 @@ Oxlint resolves `extends` entries relative to each config file (not via Node pac
 }
 ```
 
+Oxlint reads every file that Git doesn't ignore, so list `node_modules` in `.gitignore` before the first run. Without that line, a run on two small files took more than 50 seconds instead of 3.
+
 `oxlint/base.json` loads the curated `anti-slop` JS plugin directly from `effect-config` (no vendored files needed in consumer repositories), enables high-signal global `@effect/tsgo` and TypeScript rules (`any-unknown-in-error-context`, `unsafe-effect-type-assertion`, `effect-try-without-catch`, `process-env-in-effect`, `global-console-in-effect`, `global-date-in-effect`, `global-timers-in-effect`, `promise-all-in-effect`, `promise-race-in-effect`, `new-promise`, `extends-native-error`, `service-not-as-class`, `global-random-in-effect`, `nested-effect-gen-yield`, `global-fetch-in-effect`, `prefer-schema-type-property`, `missing-concurrency-option`, `crypto-random-uuid-in-effect`, `deterministic-keys`, `sql-tagged-row-type-to-sql-schema`, `typescript/no-explicit-any`), and enforces `process-env`, `global-console`, and `strict-effect-provide` across `src/**/*.{ts,tsx}`.
 
 For stricter Effect boundary hygiene (opt-in, leaving `oxlint/base.json` backwards-compatible for existing repositories), extend `./node_modules/effect-config/oxlint/strict-boundaries.json`:
@@ -374,7 +376,7 @@ bunx --no-install --bun effect-config --docs --strict .
 bunx --no-install --bun effect-config docs --json ../app-a ../app-b
 ```
 
-In a repository without `effect-config` in `node_modules`, name an exact version, such as `bunx --bun effect-config@0.2.0 docs --strict .`.
+In a repository without `effect-config` in `node_modules`, name an exact version, such as `bunx --bun effect-config@0.3.0 docs --strict .`.
 
 ### Doc checks
 
