@@ -106,6 +106,40 @@ effect-tsgo oxlint --type-aware --type-check
 
 Keep `oxlint-tsgolint` bundled in `effect-config` until downstream macOS arm64 and Vite+/Effect-UI repositories verify cleanly under `--tsrs-lint`.
 
+## Run whole-project checks on another computer
+
+A type check or a type-aware lint of a whole project can need more memory than a small computer has. A setting on that computer makes `effect-tsgo` hand such a run to a command of your choice. Without the setting, every run stays on the computer that starts it.
+
+Write the command to `effect-config/hand-off.json` in `$XDG_CONFIG_HOME`, or in `$HOME/.config` when that variable isn't set:
+
+```json
+{ "command": ["run-elsewhere", "--"] }
+```
+
+`effect-tsgo tsc --noEmit` then runs `run-elsewhere -- effect-tsgo tsc --noEmit` in the same folder and ends with its exit status. The command sets up the project on the other computer. It has to copy every file that `git ls-files -co --exclude-standard` lists and install the packages there.
+
+Exactly these two forms are handed over, and every other run stays:
+
+- `effect-tsgo tsc --noEmit`, with or without `-p PATH`, and also with a version, such as `tsc@7.0.2`.
+- `effect-tsgo oxlint --type-aware`, `--type-check` or both, with or without folders and files to lint. A lint that names only files stays.
+
+A check in one of these forms also stays when a copy would lack part of the project:
+
+- The current folder, a path in the arguments, or the `tsconfig.json` or `.oxlintrc.json` in one of those folders is ignored by Git or outside the worktree.
+- A path is absolute or doesn't exist.
+- `node_modules` is a link, because its packages belong to another folder.
+- The repository has submodules, because Git lists them without their files.
+
+A handed-over check judges what a fresh clone with your changes holds, as CI does. It doesn't see source files that Git ignores, such as generated types, or files outside the worktree that a `tsconfig.json` includes. Keep the check on your own computer when those matter. `EFFECT_CONFIG_HAND_OFF=off` switches the setting off for one run:
+
+```bash
+EFFECT_CONFIG_HAND_OFF=off bun run check
+```
+
+The command gets the same variable, so it can't hand the run over again on this computer. Pass the variable on if the other computer has such a setting too. If the command isn't installed, `effect-tsgo` says so and runs the check itself. If the setting file holds something else than a command, `effect-tsgo` stops with exit status 1.
+
+The setting reaches `bun run check` only when `node_modules/.bin/effect-tsgo` belongs to `effect-config`. A direct `@effect/tsgo` dependency puts its own command there. `effect-config tsgo` always runs the check itself.
+
 ## Formatting with `bun fmt`
 
 Use Bun's built-in `bun fmt` instead of Prettier or `oxfmt` (zero formatter `devDependencies`). Configure `[fmt]` in `bunfig.toml`:

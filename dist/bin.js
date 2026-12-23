@@ -14,23 +14,28 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Context, Effect, Layer, Match, Schema } from "effect";
 
-class DoctorFsError extends Schema.TaggedError()("DoctorFsError", {
-  path: Schema.String,
-  message: Schema.String
-}) {
-}
+// src/git-env.ts
 var GIT_LOCATION_VARIABLES = new Set([
   "GIT_DIR",
   "GIT_WORK_TREE",
   "GIT_INDEX_FILE",
   "GIT_PREFIX"
 ]);
-var gitEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !GIT_LOCATION_VARIABLES.has(name)));
+function gitEnvironment(env) {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !GIT_LOCATION_VARIABLES.has(name)));
+}
+
+// src/fs.ts
+class DoctorFsError extends Schema.TaggedError()("DoctorFsError", {
+  path: Schema.String,
+  message: Schema.String
+}) {
+}
 function listGitFiles(dirPath, signal) {
   const { promise, resolve, reject } = Promise.withResolvers();
   const proc = spawn("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
     cwd: dirPath,
-    env: gitEnv,
+    env: gitEnvironment(process.env),
     signal,
     stdio: ["ignore", "pipe", "ignore"]
   });
@@ -4543,6 +4548,19 @@ import * as fs4 from "node:fs";
 import { createRequire } from "node:module";
 import * as path8 from "node:path";
 import { fileURLToPath } from "node:url";
+
+// src/effect-tsgo-hand-off.ts
+function exitStatus(result) {
+  if (result.error !== undefined) {
+    throw result.error;
+  }
+  if (result.signal !== null) {
+    process.kill(process.pid, result.signal);
+  }
+  return result.status ?? 1;
+}
+
+// src/effect-tsgo-env.ts
 function isRecord6(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -4671,13 +4689,7 @@ function runBundledEffectTsgo(options) {
     env: nextEnv,
     stdio: "inherit"
   });
-  if (result.error !== undefined) {
-    throw result.error;
-  }
-  if (result.signal !== null) {
-    process.kill(process.pid, result.signal);
-  }
-  return result.status ?? 1;
+  return exitStatus(result);
 }
 
 // src/github.ts
