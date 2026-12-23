@@ -784,7 +784,7 @@ describe("effect-doctor docs", () => {
           "/virtual/dated/b/README.md": `2026-11-16 09:30 CET, finding: ${UPLOAD_FACT}\n`,
           "/virtual/dated/c/README.md": `- 2026-11-17 09:30 CET,\n  finding: ${UPLOAD_FACT}\n`,
           // A date or label that links to the fact's home makes the sentence a pointer.
-          "/virtual/dated/f/README.md": `- [2026-11-14](../README.md): ${UPLOAD_FACT}\n- 2026-11-14, [log](../README.md): ${UPLOAD_FACT}\n- 2026-11-14, source: ${UPLOAD_FACT}\n- 2026-11-14: Source: ${UPLOAD_FACT}\n`,
+          "/virtual/dated/f/README.md": `- [2026-11-14](../README.md): ${UPLOAD_FACT}\n- 2026-11-14, [log](../README.md): ${UPLOAD_FACT}\n- 2026-11-14, source: ${UPLOAD_FACT}\n- 2026-11-14: Source: ${UPLOAD_FACT}\n- 2026-11-14 09:30 CET: Source: ${UPLOAD_FACT}\n- 2026-11-14 09:30 CET, source: ${UPLOAD_FACT}\n- 2026-11-14, finding: Source: ${UPLOAD_FACT}\n`,
           // This date is part of the sentence.
           "/virtual/dated/g/README.md": `${DATED_PROSE}\n`,
           "/virtual/dated/h/README.md": `${DATED_PROSE}\n`,

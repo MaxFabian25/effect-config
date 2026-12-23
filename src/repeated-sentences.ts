@@ -20,7 +20,7 @@ const POINTER_RE = /\]\((?![a-z][a-z0-9+.-]*:|#)[^)\s]*\.md(?:#[^)\s]*)?\)/iu;
  */
 const ENTRY_DATE_RE =
   /^\s*[*_`]*\d{4}-\d{2}-\d{2}[*_`]*(?:(?:,| \d)[^[]{0,30}?)?:[*_`]*\s+/u;
-const SOURCE_NOTE_RE = /^(?:\d{4}-\d{2}-\d{2}[:,] )?sources?:/u;
+const SOURCE_NOTE_RE = /^(?:\d{4}-\d{2}-\d{2}[^[]{0,30}?[:,] )?sources?:/u;
 
 export interface MarkdownText {
   readonly file: string;
