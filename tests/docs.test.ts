@@ -100,6 +100,12 @@ const UPLOAD_FACT =
   "The worker retries a failed upload three times and leaves `node_modules` in the outbox.";
 const QUEUE_FACT =
   "An operator can empty the queue by hand, because every message in it names the file that it came from.";
+/** 13 words, so a counted date would make it a long sentence. */
+const SHORT_ENTRY =
+  "The worker retries a failed upload three times before it gives up entirely.";
+/** Only 11 words follow the colon. */
+const DATED_PROSE =
+  "2026-11-14 is when we agreed: the worker retries a failed upload three times before it stops.";
 
 const HOME_TASKS = ["~", "/work/tasks"].join("");
 
@@ -755,6 +761,39 @@ describe("effect-doctor docs", () => {
           }),
         ),
       ),
+  );
+
+  it.effect("compares dated entries without their dates", () =>
+    Effect.gen(function* () {
+      const findings = yield* inspectRepoDocs("/virtual/dated");
+      const copies = findings.filter(
+        (f) => f.code === "docs-repeated-sentence",
+      );
+      expect(copies.map((f) => f.message.split(". Keep")[0])).toEqual([
+        `README.md:3 and a/README.md:3 share a long sentence "${UPLOAD_FACT.slice(0, -1)}"`,
+        `README.md:3 and b/README.md:1 share a long sentence "${UPLOAD_FACT.slice(0, -1)}"`,
+        `README.md:3 and c/README.md:2 share a long sentence "${UPLOAD_FACT.slice(0, -1)}"`,
+        `g/README.md:1 and h/README.md:1 share a long sentence "${DATED_PROSE.slice(0, -1)}"`,
+      ]);
+    }).pipe(
+      Effect.provideService(
+        DoctorFileSystem,
+        makeMemoryFs({
+          "/virtual/dated/README.md": `# Log\n\n- 2026-11-14: ${UPLOAD_FACT}\n`,
+          "/virtual/dated/a/README.md": `# A\n\n- **2026-11-15:** ${UPLOAD_FACT}\n`,
+          "/virtual/dated/b/README.md": `2026-11-16 09:30 CET, finding: ${UPLOAD_FACT}\n`,
+          "/virtual/dated/c/README.md": `- 2026-11-17 09:30 CET,\n  finding: ${UPLOAD_FACT}\n`,
+          // A date or label that links to the fact's home makes the sentence a pointer.
+          "/virtual/dated/f/README.md": `- [2026-11-14](../README.md): ${UPLOAD_FACT}\n- 2026-11-14, [log](../README.md): ${UPLOAD_FACT}\n- 2026-11-14, source: ${UPLOAD_FACT}\n- 2026-11-14: Source: ${UPLOAD_FACT}\n- 2026-11-14 09:30 CET: Source: ${UPLOAD_FACT}\n- 2026-11-14 09:30 CET, source: ${UPLOAD_FACT}\n- 2026-11-14, finding: Source: ${UPLOAD_FACT}\n`,
+          // This date is part of the sentence.
+          "/virtual/dated/g/README.md": `${DATED_PROSE}\n`,
+          "/virtual/dated/h/README.md": `${DATED_PROSE}\n`,
+          // The words after the date are too few to count as a long sentence.
+          "/virtual/dated/d/README.md": `- 2026-11-14: ${SHORT_ENTRY}\n`,
+          "/virtual/dated/e/README.md": `- 2026-11-14: ${SHORT_ENTRY}\n`,
+        }),
+      ),
+    ),
   );
 
   it.effect(
