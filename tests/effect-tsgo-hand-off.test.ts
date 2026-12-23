@@ -90,12 +90,12 @@ describe("a whole-project run goes to the command in the setting", () => {
       ["tsc", "--noEmit"],
       ["tsc@7.0.2", "--noEmit"],
       ["tsc", "--noEmit", "-p", "src/../tsconfig.json"],
+      ["tsc", "--project", "tsconfig.json", "--noEmit"],
+      ["tsc", "-p", ".", "--noEmit"],
       ["oxlint", "--type-aware"],
       ["oxlint", "--type-check"],
       ["oxlint", "--type-aware", "src"],
       ["oxlint", "--type-aware", "src", "src/a.ts"],
-      ["oxlint", "--type-aware", "-c", ".oxlintrc.json"],
-      ["oxlint", "--type-aware", "--config", ".oxlintrc.json"],
     ].map(named),
   )("$name", ({ args }) => {
     const ran = launch(args);
@@ -120,20 +120,24 @@ describe("a whole-project run goes to the command in the setting", () => {
     useReceiver("killed");
     expect(launch(["tsc", "--noEmit"]).signal).toBe("SIGTERM");
   });
-
-  test("and `effect-config tsgo` does the same", () => {
-    project.cli(["tsgo", "tsc", "--noEmit"], {
-      XDG_CONFIG_HOME: computer.root,
-    });
-    expect(computer.read("record.json")).toContain(
-      '["effect-tsgo","tsc","--noEmit"]',
-    );
-  });
 });
 
 describe("other runs stay here", () => {
   test.each(
     [
+      ["tsc", "--noEmit", "--noEmit", "false"],
+      ["tsc", "--noEmit", "--incremental"],
+      ["tsc", "--noEmit", "-b", "--clean"],
+      ["tsc", "--noEmit", "--generateTrace", "trace"],
+      ["tsc", "--noEmit", "--pprofDir", "profiles"],
+      ["tsc", "--outDir", "--noEmit"],
+      ["tsc", "--noEmit", "-p"],
+      ["tsc", "--noEmit", "-p", "missing.json"],
+      ["tsc", "--noEmit", "src/a.ts"],
+      ["oxlint", "--type-aware", "missing"],
+      ["oxlint", "--type-aware", "--print-config"],
+      ["oxlint", "--type-aware", "-c", ".oxlintrc.json"],
+      ["oxlint", "--type-aware", "--", "src"],
       // The unknown option ends the run, which would otherwise keep watching.
       ["tsc", "--noEmit", "--watch", "--unknown"],
       ["tsc", "--noEmit", "-w", "--unknown"],
@@ -168,7 +172,17 @@ describe("other runs stay here", () => {
       ["get-exe-path"],
     ].map(named),
   )("$name", ({ args }) => {
-    expect(launch(args).record).toBeNull();
+    const handedOff = launch(args);
+    const env = { EFFECT_CONFIG_HAND_OFF: "off" };
+    const { status, stderr } = launch(args, { env });
+    expect(handedOff).toMatchObject({ record: null, status, stderr });
+  });
+
+  test("`effect-config tsgo`, whose project has another `effect-tsgo`", () => {
+    const env = { XDG_CONFIG_HOME: computer.root };
+    const ran = project.cli(["tsgo", "tsc", "--noEmit"], env);
+    expect(ran.output).toContain(TYPE_ERROR);
+    expect(computer.read("record.json")).toBe("");
   });
 
   test.each(
@@ -231,6 +245,29 @@ describe("a project that a copy would miss is checked here", () => {
     expectCheckedHere(launch(args));
   });
 
+  test.each(["tsconfig.json", ".oxlintrc.json"])(
+    "with a %s that Git ignores",
+    (config) => {
+      using local = new Sandbox({ ...PROJECT, ".gitignore": `${config}\n` });
+      local.commit();
+      const args = ["oxlint", "--type-aware", "--type-check"];
+      expectCheckedHere(launch(args, { cwd: local.root }));
+    },
+  );
+
+  test("through a link that Git ignores", () => {
+    fs.mkdirSync(path.join(project.root, "ignored"));
+    const link = path.join(project.root, "ignored", "linked.json");
+    fs.symlinkSync("../tsconfig.json", link);
+    const ran = launch(["tsc", "--noEmit", "-p", "ignored/linked.json"]);
+    expect(ran.record).toBeNull();
+  });
+
+  test("with a submodule, which Git lists without its files", () => {
+    project.write({ ".gitmodules": "" });
+    expectCheckedHere(launch(["tsc", "--noEmit"]));
+  });
+
   test("with an argument outside the worktree, also through a link", () => {
     using copy = new Sandbox(PROJECT);
     const config = path.relative(
@@ -240,11 +277,16 @@ describe("a project that a copy would miss is checked here", () => {
     expectCheckedHere(launch(["tsc", "--noEmit", "-p", config]));
     fs.symlinkSync(copy.root, path.join(project.root, "linked"));
     expectCheckedHere(launch(["tsc", "--noEmit", "-p", "linked"]));
+    fs.symlinkSync(config, path.join(project.root, "linked.json"));
+    const ran = launch(["tsc", "--noEmit", "-p", "linked.json"]);
+    expect(ran.record).toBeNull();
   });
 
   test("with an absolute path, which another computer may not have", () => {
     const config = path.join(project.root, "tsconfig.json");
     expectCheckedHere(launch(["tsc", "--noEmit", "-p", config]));
+    const missing = "/not-on-this-computer/tsconfig.json";
+    expect(launch(["tsc", "--noEmit", "-p", missing]).record).toBeNull();
   });
 
   test("with packages linked from another folder, also from a folder below", () => {
@@ -256,6 +298,14 @@ describe("a project that a copy would miss is checked here", () => {
     expectCheckedHere(launch(["tsc", "--noEmit"]));
     const cwd = path.join(project.root, "src");
     expectCheckedHere(launch(["tsc", "--noEmit", "-p", ".."], { cwd }));
+  });
+
+  test("with packages linked in the folder that an argument names", () => {
+    project.write({
+      "app/tsconfig.json": JSON.stringify({ include: ["../src"] }),
+    });
+    fs.symlinkSync("../src", path.join(project.root, "app", "node_modules"));
+    expectCheckedHere(launch(["tsc", "--noEmit", "-p", "app"]));
   });
 });
 
@@ -272,6 +322,21 @@ describe("the setting", () => {
     computer.write({ ".config/effect-config/hand-off.json": setting });
     const env = { XDG_CONFIG_HOME: "", HOME: computer.root };
     expect(launch(["tsc", "--noEmit"], { env }).record).not.toBeNull();
+  });
+
+  test.each([
+    ["a relative XDG_CONFIG_HOME", { XDG_CONFIG_HOME: "settings" }],
+    [
+      "a home folder without folders",
+      { XDG_CONFIG_HOME: "", HOME: "/dev/null" },
+    ],
+  ])("is absent with %s", (_, env) => {
+    project.write({
+      "settings/effect-config/hand-off.json": "{",
+    });
+    const ran = launch(["tsc", "--noEmit"], { env });
+    expect(ran.output).toContain(TYPE_ERROR);
+    expect(ran.stderr).toBe("");
   });
 
   test("is ignored for a run with EFFECT_CONFIG_HAND_OFF=off", () => {

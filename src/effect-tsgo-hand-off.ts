@@ -7,190 +7,100 @@ import { gitEnvironment } from "./git-env.ts";
 
 type Command = readonly [program: string, ...args: ReadonlyArray<string>];
 
-/** A run that reads a whole project, unless every target turns out to be a file. */
-export interface ProjectRun {
-  /** The paths that Oxlint is asked to lint. `tsc` always reads its project. */
-  readonly targets: ReadonlyArray<string>;
-  /** Everything in the arguments that could be a path, the targets included. */
-  readonly mentions: ReadonlyArray<string>;
+/** A check of a whole project, in one of the forms that lose nothing when they run in a copy. */
+interface ProjectCheck {
+  /** `tsc` reads the project at a path. Oxlint lints the paths, unless they are all files. */
+  readonly tool: "tsc" | "oxlint";
+  readonly paths: ReadonlyArray<string>;
 }
 
 type Setting =
-  | { readonly setting: "off" | "absent" }
-  | { readonly setting: "malformed"; readonly problem: string }
-  | { readonly setting: "present"; readonly command: Command };
+  | { readonly kind: "none" }
+  | { readonly kind: "malformed"; readonly problem: string }
+  | { readonly kind: "command"; readonly command: Command };
 
-export type Facts =
-  | Exclude<Setting, { readonly setting: "present" }>
-  | {
-      readonly setting: "present";
-      readonly command: Command;
-      /** The mentions that exist on disk. */
-      readonly existing: ReadonlyMap<string, "file" | "directory">;
-      /** `node_modules` is a link, so the packages belong to another folder. */
-      readonly linkedPackages: boolean;
-      /** Git lists the current folder and every existing mention. */
-      readonly listedByGit: boolean;
-    };
-
-export type Decision =
-  | {
-      readonly kind: "run-here";
-      readonly reason:
-        | "off"
-        | "absent"
-        | "names-only-files"
-        | "absolute-path"
-        | "linked-packages"
-        | "not-listed-by-git";
-    }
-  | { readonly kind: "hand-off"; readonly argv: Command }
-  | { readonly kind: "stop"; readonly problem: string };
-
-// Besides help and version, these start a server, write files that a copy of the
-// project would lose, or read files that Git ignores.
-const LOCAL_TSC_OPTIONS = new Set(
-  "watch w version v help h ? all init showconfig lsp api".split(" "),
-);
-const LOCAL_OXLINT_OPTIONS = new Set(
-  "--help -h --version -V --lsp --init --fix --fix-suggestions --fix-dangerously --no-ignore".split(
-    " ",
-  ),
-);
-const OXLINT_OPTIONS_WITH_VALUE = new Set(
-  "-c --config --tsconfig -A --allow -W --warn -D --deny --ignore-path --ignore-pattern --max-warnings -f --format --debug --threads --report-unused-disable-directives-severity".split(
-    " ",
-  ),
-);
-
-function possiblePaths(args: ReadonlyArray<string>): ReadonlyArray<string> {
-  return args
-    .flatMap((arg) => {
-      if (arg.startsWith("@")) return [arg, arg.slice(1)];
-      if (!arg.startsWith("-")) return [arg];
-      if (arg.includes("=")) return [arg.slice(arg.indexOf("=") + 1)];
-      return arg.startsWith("--") ? [] : [arg.slice(2)];
-    })
-    .filter((candidate) => candidate.length > 0);
-}
-
-/** The project run that `args` ask for, or undefined for any other command. */
-export function parseProjectRun(
+/**
+ * Knows `tsc --noEmit [-p PATH]` and `oxlint --type-aware|--type-check [PATH...]`.
+ * Returns undefined for every other form, because many options write files,
+ * read a file of arguments or print paths, and new versions add more.
+ */
+export function parseProjectCheck(
   args: ReadonlyArray<string>,
-): ProjectRun | undefined {
+): ProjectCheck | undefined {
   const [tool = "", ...rest] = args;
+  const paths: Array<string> = [];
+  let asked = false;
   if (tool === "tsc" || tool.startsWith("tsc@")) {
-    // tsc takes one dash or two, and capitals make no difference.
-    const options = rest.map((arg) =>
-      arg.startsWith("-") ? arg.replace(/^--?/u, "").toLowerCase() : undefined,
-    );
-    const noEmit = options.lastIndexOf("noemit");
-    const writes = noEmit === -1 || rest[noEmit + 1]?.toLowerCase() === "false";
-    const local = options.some(
-      (option) => option !== undefined && LOCAL_TSC_OPTIONS.has(option),
-    );
-    return writes || local
-      ? undefined
-      : { targets: [], mentions: possiblePaths(rest) };
+    for (let i = 0; i < rest.length; i += 1) {
+      const next = rest[i + 1];
+      if (rest[i] === "--noEmit") asked = true;
+      else if (
+        (rest[i] === "-p" || rest[i] === "--project") &&
+        next !== undefined &&
+        isPath(next)
+      ) {
+        paths.push(next);
+        i += 1;
+      } else return undefined;
+    }
+    return asked ? { tool: "tsc", paths } : undefined;
   }
   if (tool !== "oxlint") return undefined;
-
-  const targets: Array<string> = [];
-  let typeAware = false;
-  for (let i = 0; i < rest.length; i += 1) {
-    const arg = rest[i] ?? "";
-    const [option = ""] = arg.split("=", 1);
-    if (LOCAL_OXLINT_OPTIONS.has(option)) return undefined;
-    if (arg === "--type-aware" || arg === "--type-check") typeAware = true;
-    else if (OXLINT_OPTIONS_WITH_VALUE.has(arg)) i += 1;
-    else if (!arg.startsWith("-")) targets.push(arg);
+  for (const arg of rest) {
+    if (arg === "--type-aware" || arg === "--type-check") asked = true;
+    else if (isPath(arg)) paths.push(arg);
+    else return undefined;
   }
-  return typeAware ? { targets, mentions: possiblePaths(rest) } : undefined;
+  return asked ? { tool, paths } : undefined;
 }
 
-export function decide(
-  args: ReadonlyArray<string>,
-  run: ProjectRun,
-  facts: Facts,
-): Decision {
-  if (facts.setting === "malformed") {
-    return { kind: "stop", problem: facts.problem };
-  }
-  if (facts.setting !== "present") {
-    return { kind: "run-here", reason: facts.setting };
-  }
-  const { existing } = facts;
+/** Whether an argument can name a path that another computer has too. */
+function isPath(arg: string): boolean {
+  return arg.length > 0 && !/^[-@]/u.test(arg) && !path.isAbsolute(arg);
+}
+
+/** Whether a copy of the files that Git lists, with its own packages, holds what `check` reads. */
+function fitsInCopy(
+  check: ProjectCheck,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  const targets = check.paths.map((target) => path.resolve(cwd, target));
+  const kinds = targets.map((target) =>
+    fs.statSync(target, { throwIfNoEntry: false }),
+  );
+  if (kinds.includes(undefined)) return false;
   if (
-    run.targets.length > 0 &&
-    run.targets.every((target) => existing.get(target) === "file")
+    check.tool === "oxlint" &&
+    targets.length > 0 &&
+    kinds.every((kind) => kind?.isFile())
   ) {
-    return { kind: "run-here", reason: "names-only-files" };
+    return false;
   }
-  if ([...existing.keys()].some((mention) => path.isAbsolute(mention))) {
-    return { kind: "run-here", reason: "absolute-path" };
-  }
-  if (facts.linkedPackages) {
-    return { kind: "run-here", reason: "linked-packages" };
-  }
-  if (!facts.listedByGit) {
-    return { kind: "run-here", reason: "not-listed-by-git" };
-  }
-  return {
-    kind: "hand-off",
-    argv: [...facts.command, "effect-tsgo", ...args],
-  };
+  const folderOf = (target: string, i: number) =>
+    kinds[i]?.isDirectory() ? target : path.dirname(target);
+  const folders = [cwd, ...targets.map(folderOf)];
+  const configs = folders
+    .flatMap((folder) => [
+      path.join(folder, "tsconfig.json"),
+      path.join(folder, ".oxlintrc.json"),
+    ])
+    .filter((file) => fs.existsSync(file));
+  const real = targets.map((target) => fs.realpathSync(target));
+  return (
+    ![cwd, ...real.map(folderOf)].some(borrowsFiles) &&
+    listsAll(cwd, env, [cwd, ...targets, ...real, ...configs])
+  );
 }
 
-function errorCode(error: unknown): unknown {
-  return error instanceof Error && "code" in error ? error.code : undefined;
-}
-
-function settingFile(env: NodeJS.ProcessEnv): string {
-  const configHome =
-    env["XDG_CONFIG_HOME"] || path.join(os.homedir(), ".config");
-  return path.join(configHome, "effect-config", "hand-off.json");
-}
-
-function isWord(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0;
-}
-
-function readSetting(env: NodeJS.ProcessEnv): Setting {
-  if (env["EFFECT_CONFIG_HAND_OFF"] === "off") return { setting: "off" };
-  const file = settingFile(env);
-  let content: unknown;
-  try {
-    // oxlint-disable-next-line anti-slop/no-raw-json-parse -- This command starts without Effect, and the lines below check the value
-    content = JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch (error) {
-    return errorCode(error) === "ENOENT"
-      ? { setting: "absent" }
-      : {
-          setting: "malformed",
-          problem: `effect-tsgo can't read ${file}: ${String(error)}`,
-        };
-  }
-  const command: unknown =
-    typeof content === "object" && content !== null && "command" in content
-      ? content.command
-      : undefined;
-  if (Array.isArray(command) && command.every(isWord)) {
-    const [program, ...args] = command;
-    if (program !== undefined) {
-      return { setting: "present", command: [program, ...args] };
-    }
-  }
-  return {
-    setting: "malformed",
-    problem: `effect-tsgo can't use ${file}: "command" must be a list with at least one text, and no text may be empty.`,
-  };
-}
-
-/** Whether a folder from `cwd` up to the top of its worktree links its packages. */
-function linksPackages(cwd: string): boolean {
-  for (let folder = cwd; ; folder = path.dirname(folder)) {
+/** Whether packages are linked or files belong to a submodule, from `start` up to the top of the worktree. */
+function borrowsFiles(start: string): boolean {
+  for (let folder = start; ; folder = path.dirname(folder)) {
     const packages = path.join(folder, "node_modules");
-    if (fs.lstatSync(packages, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    if (
+      fs.lstatSync(packages, { throwIfNoEntry: false })?.isSymbolicLink() ||
+      fs.existsSync(path.join(folder, ".gitmodules"))
+    ) {
       return true;
     }
     if (
@@ -225,28 +135,56 @@ function listsAll(
   return listed.status === 0;
 }
 
-function readFacts(
-  run: ProjectRun,
-  env: NodeJS.ProcessEnv,
-  cwd: string,
-): Facts {
-  const setting = readSetting(env);
-  if (setting.setting !== "present") return setting;
+function errorCode(error: unknown): unknown {
+  return error instanceof Error && "code" in error ? error.code : undefined;
+}
 
-  const existing = new Map<string, "file" | "directory">();
-  const realPaths = [fs.realpathSync(cwd)];
-  for (const mention of run.mentions) {
-    const target = path.resolve(cwd, mention);
-    const found = fs.statSync(target, { throwIfNoEntry: false });
-    if (found === undefined) continue;
-    existing.set(mention, found.isDirectory() ? "directory" : "file");
-    realPaths.push(fs.realpathSync(target));
+function settingFile(env: NodeJS.ProcessEnv): string {
+  const xdg = env["XDG_CONFIG_HOME"] ?? "";
+  const configHome = path.isAbsolute(xdg)
+    ? xdg
+    : path.join(env["HOME"] || os.homedir(), ".config");
+  return path.join(configHome, "effect-config", "hand-off.json");
+}
+
+function isWord(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function readSetting(env: NodeJS.ProcessEnv): Setting {
+  if (env["EFFECT_CONFIG_HAND_OFF"] === "off") return { kind: "none" };
+  let file: string;
+  let text: string;
+  try {
+    file = settingFile(env);
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    // Most computers have no setting, and some no readable home folder.
+    return { kind: "none" };
+  }
+  let content: unknown;
+  try {
+    // oxlint-disable-next-line anti-slop/no-raw-json-parse -- This command starts without Effect, and the lines below check the value
+    content = JSON.parse(text);
+  } catch (error) {
+    return {
+      kind: "malformed",
+      problem: `effect-tsgo can't read ${file}: ${String(error)}`,
+    };
+  }
+  const command: unknown =
+    typeof content === "object" && content !== null && "command" in content
+      ? content.command
+      : undefined;
+  if (Array.isArray(command) && command.every(isWord)) {
+    const [program, ...args] = command;
+    if (program !== undefined) {
+      return { kind: "command", command: [program, ...args] };
+    }
   }
   return {
-    ...setting,
-    existing,
-    linkedPackages: linksPackages(cwd),
-    listedByGit: listsAll(cwd, env, realPaths),
+    kind: "malformed",
+    problem: `effect-tsgo can't use ${file}: "command" must be a list with at least one text, and no text may be empty.`,
   };
 }
 
@@ -271,18 +209,18 @@ export function runHandedOff(options: {
   readonly cwd: string;
 }): number | undefined {
   const { args, env, cwd } = options;
-  const run = parseProjectRun(args);
-  if (run === undefined) return undefined;
-
-  const decision = decide(args, run, readFacts(run, env, cwd));
-  if (decision.kind === "run-here") return undefined;
-  if (decision.kind === "stop") {
-    process.stderr.write(`${decision.problem}\n`);
+  const check = parseProjectCheck(args);
+  if (check === undefined) return undefined;
+  const setting = readSetting(env);
+  if (setting.kind === "none") return undefined;
+  if (setting.kind === "malformed") {
+    process.stderr.write(`${setting.problem}\n`);
     return 1;
   }
+  if (!fitsInCopy(check, fs.realpathSync(cwd), env)) return undefined;
 
-  const [program, ...rest] = decision.argv;
-  const result = spawnSync(program, rest, {
+  const [program, ...before] = setting.command;
+  const result = spawnSync(program, [...before, "effect-tsgo", ...args], {
     cwd,
     env: { ...env, EFFECT_CONFIG_HAND_OFF: "off" },
     stdio: "inherit",
