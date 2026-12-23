@@ -1379,7 +1379,8 @@ var LIST_ITEM_RE = /^\s*(?:[-*+]|\d+[.)])\s+/u;
 var SENTENCE_BREAK_RE = /(?<=[.!?]["”’)*_`]*)\s+(?=["“‘(*_`[]*[\p{Lu}\p{N}]|[`[])/gu;
 var LINK_RE = /!?\[((?:[^[\]]|\[[^\]]*\])*)\](?:\([^)]*\)|\[[^\]]*\])/gu;
 var POINTER_RE = /\]\((?![a-z][a-z0-9+.-]*:|#)[^)\s]*\.md(?:#[^)\s]*)?\)/iu;
-var SOURCE_NOTE_RE = /^sources?:/u;
+var ENTRY_DATE_RE = /^\s*[*_`]*\d{4}-\d{2}-\d{2}[*_`]*(?:(?:,| \d)[^[]{0,30}?)?:[*_`]*\s+/u;
+var SOURCE_NOTE_RE = /^(?:\d{4}-\d{2}-\d{2}[:,] )?sources?:/u;
 function blankLines(match) {
   return match.replace(/[^\n]/gu, "");
 }
@@ -1421,15 +1422,18 @@ function longSentences(markdown) {
     const joined = block.map((part) => part.text).join(" ");
     const ends = [...joined.matchAll(SENTENCE_BREAK_RE)].map((m) => m.index);
     for (const end of [...ends, joined.length]) {
-      const raw = joined.slice(start, end);
-      const at = start + (raw.length - raw.trimStart().length);
+      const entry = joined.slice(start, end);
+      const raw = entry.replace(ENTRY_DATE_RE, "").trim();
+      const at = end - raw.length;
       start = end;
       const key = visibleWords(raw).toLowerCase();
       const words = key.split(" ").filter((word) => /[\p{L}\p{N}]/u.test(word));
       if (words.length < MIN_REPEATED_SENTENCE_WORDS || found.has(key)) {
         continue;
       }
-      if (POINTER_RE.test(raw) || SOURCE_NOTE_RE.test(key))
+      if (POINTER_RE.test(raw))
+        continue;
+      if (SOURCE_NOTE_RE.test(visibleWords(entry).toLowerCase()))
         continue;
       let line = block[0]?.line ?? 1;
       let offset = 0;
@@ -1439,7 +1443,7 @@ function longSentences(markdown) {
         line = part.line;
         offset += part.text.length + 1;
       }
-      found.set(key, { line, sentence: raw.trim().replace(/[.!?:;]+$/u, "") });
+      found.set(key, { line, sentence: raw.replace(/[.!?:;]+$/u, "") });
     }
   }
   return found;

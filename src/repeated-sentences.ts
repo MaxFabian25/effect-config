@@ -14,10 +14,13 @@ const SENTENCE_BREAK_RE =
   /(?<=[.!?]["”’)*_`]*)\s+(?=["“‘(*_`[]*[\p{Lu}\p{N}]|[`[])/gu;
 const LINK_RE = /!?\[((?:[^[\]]|\[[^\]]*\])*)\](?:\([^)]*\)|\[[^\]]*\])/gu;
 const POINTER_RE = /\]\((?![a-z][a-z0-9+.-]*:|#)[^)\s]*\.md(?:#[^)\s]*)?\)/iu;
-/** The date of a dated entry, with a short label such as in "2026-11-14, finding:". */
+/**
+ * The date that opens an entry, with a time or a label, such as in
+ * "2026-11-14 09:30 CET:" and "2026-11-14, finding:". It never covers a link.
+ */
 const ENTRY_DATE_RE =
-  /^\s*[*_`([]*\d{4}-\d{2}-\d{2}(?!\d)[^[]{0,30}?:[*_`]*\s+/u;
-const SOURCE_NOTE_RE = /^sources?:/u;
+  /^\s*[*_`]*\d{4}-\d{2}-\d{2}[*_`]*(?:(?:,| \d)[^[]{0,30}?)?:[*_`]*\s+/u;
+const SOURCE_NOTE_RE = /^(?:\d{4}-\d{2}-\d{2}[:,] )?sources?:/u;
 
 export interface MarkdownText {
   readonly file: string;
@@ -100,7 +103,8 @@ function longSentences(
     const joined = block.map((part) => part.text).join(" ");
     const ends = [...joined.matchAll(SENTENCE_BREAK_RE)].map((m) => m.index);
     for (const end of [...ends, joined.length]) {
-      const raw = joined.slice(start, end).replace(ENTRY_DATE_RE, "").trim();
+      const entry = joined.slice(start, end);
+      const raw = entry.replace(ENTRY_DATE_RE, "").trim();
       const at = end - raw.length;
       start = end;
       const key = visibleWords(raw).toLowerCase();
@@ -109,7 +113,8 @@ function longSentences(
         continue;
       }
       // A link to the fact's home, or the source of a dated entry, may repeat.
-      if (POINTER_RE.test(raw) || SOURCE_NOTE_RE.test(key)) continue;
+      if (POINTER_RE.test(raw)) continue;
+      if (SOURCE_NOTE_RE.test(visibleWords(entry).toLowerCase())) continue;
 
       let line = block[0]?.line ?? 1;
       let offset = 0;
