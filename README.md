@@ -423,7 +423,7 @@ In a Git repository, the checks read the files that Git tracks and new files tha
 5. Orphan detection for `docs/**` files unreachable from `AGENTS.md` or `README.md`, and unindexed files in `.agents/skills/verify-*/features/`.
 6. Provenance frontmatter (`source` or `source_url` plus `captured_at` or `captured`) on `docs/reference/` files or their ancestor `README.md`.
 7. Project skill `SKILL.md` byte budget (default 15,000 bytes).
-8. One home per fact (`docs-repeated-sentence`): no sentence of 14 words or more stands word for word in two Markdown files. Each issue names one pair of files, however many sentences they share. Front matter, headings, block quotes, code blocks, HTML comments, `Source:` notes and sentences that link to a Markdown file may repeat.
+8. One home per fact (`docs-repeated-sentence`): no sentence of 14 words or more stands word for word in two Markdown files. Each issue names one pair of files, however many sentences they share. The date that opens a dated entry, such as `2026-11-14:` or `2026-11-14, finding:`, doesn't count as part of its sentence. Front matter, headings, block quotes, code blocks, HTML comments, `Source:` notes and sentences that link to a Markdown file may repeat.
 9. Pointers that last (`docs-temporary-target`): no link or path in code marks names an entry below a folder in `temporaryPaths`. With `"temporaryPaths": ["tasks"]`, `tasks/2026-01-05-trial/notes.md` is an error, also after a home folder or another absolute path. `tasks/` and `tasks/<date>-<name>/` only say where such files go, so they pass.
 
 Optional `.effect-docs.json` overrides (validated strictly with `{ onExcessProperty: "error" }`):

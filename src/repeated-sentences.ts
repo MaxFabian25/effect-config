@@ -14,6 +14,9 @@ const SENTENCE_BREAK_RE =
   /(?<=[.!?]["”’)*_`]*)\s+(?=["“‘(*_`[]*[\p{Lu}\p{N}]|[`[])/gu;
 const LINK_RE = /!?\[((?:[^[\]]|\[[^\]]*\])*)\](?:\([^)]*\)|\[[^\]]*\])/gu;
 const POINTER_RE = /\]\((?![a-z][a-z0-9+.-]*:|#)[^)\s]*\.md(?:#[^)\s]*)?\)/iu;
+/** The date of a dated entry, with a short label such as in "2026-11-14, finding:". */
+const ENTRY_DATE_RE =
+  /^\s*[*_`([]*\d{4}-\d{2}-\d{2}(?!\d)[^[]{0,30}?:[*_`]*\s+/u;
 const SOURCE_NOTE_RE = /^sources?:/u;
 
 export interface MarkdownText {
@@ -97,8 +100,8 @@ function longSentences(
     const joined = block.map((part) => part.text).join(" ");
     const ends = [...joined.matchAll(SENTENCE_BREAK_RE)].map((m) => m.index);
     for (const end of [...ends, joined.length]) {
-      const raw = joined.slice(start, end);
-      const at = start + (raw.length - raw.trimStart().length);
+      const raw = joined.slice(start, end).replace(ENTRY_DATE_RE, "").trim();
+      const at = end - raw.length;
       start = end;
       const key = visibleWords(raw).toLowerCase();
       const words = key.split(" ").filter((word) => /[\p{L}\p{N}]/u.test(word));
@@ -115,7 +118,7 @@ function longSentences(
         line = part.line;
         offset += part.text.length + 1;
       }
-      found.set(key, { line, sentence: raw.trim().replace(/[.!?:;]+$/u, "") });
+      found.set(key, { line, sentence: raw.replace(/[.!?:;]+$/u, "") });
     }
   }
   return found;
