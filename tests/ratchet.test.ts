@@ -31,23 +31,10 @@ const TSCONFIG = JSON.stringify({
 /** One line for each kind of code that the ratchet counts, by the rule that reports it. */
 const OLD_STYLE = {
   "async-function": "export async function a() { return 1; }",
-  "crypto-random-uuid": "export const a = () => crypto.randomUUID();",
-  "global-console": 'export const a = () => { console.log("a"); };',
-  "global-date": "export const a = () => Date.now();",
-  "global-fetch": 'export const a = () => fetch("https://example.com");',
-  "global-json":
-    "export const a = (text: string): unknown => JSON.parse(text);",
-  "global-random": "export const a = () => Math.random();",
-  "global-timers": "export const a = () => setTimeout(() => undefined, 1);",
-  "new-promise":
-    "export const a = () => new Promise<void>((resolve) => { resolve(); });",
-  "process-env": 'export const a = () => process.env["HOME"];',
-  "schema-sync":
-    'import { Schema } from "effect";\nexport const a = Schema.decodeUnknownSync(Schema.String);',
-  "no-runtime-io-outside-effect":
-    'import { readFileSync } from "node:fs";\nexport const a = () => readFileSync("a");',
   "no-throw-outside-try":
     'export const a = (n: number) => { if (n < 0) throw new Error("a"); return n; };',
+  "require-effect":
+    'import { readFileSync } from "node:fs";\nexport const a = () => readFileSync("a");',
 };
 
 /** The same work as Effects, and calculations that can't fail. */
@@ -106,8 +93,104 @@ export const read = Effect.gen(function* () {
 });
 `;
 
-/** Each use of the runtime's input and output, and how many places it is. */
-const RUNTIME_IO: Readonly<Record<string, readonly [number, string]>> = {
+/** What the rule `require-effect` reports, and how many places each file has. */
+const NEEDS_EFFECT: Readonly<Record<string, readonly [number, string]>> = {
+  "without-an-import": [
+    15,
+    `export const a = () => crypto.randomUUID();
+export const b = () => { console.log("a"); console.table([1]); };
+export const c = () => [Date.now(), new Date(), Date()];
+export const d = () => fetch("https://example.com");
+export const e = (text: string): unknown => JSON.parse(text);
+export const f = () => Math.random();
+export const g = () => { setTimeout(() => undefined, 1); queueMicrotask(() => undefined); };
+export const h = () => new Promise<void>((resolve) => { resolve(); });
+export const i = () => Promise.all([Array.fromAsync([1])]);
+export const j = () => AbortSignal.any([AbortSignal.timeout(1)]);`,
+  ],
+  "passed-along": [
+    13,
+    `export const a = (now = Date.now, send = fetch) => [now(), send("a")];
+export const b = (env = process.env) => ({ ...process.env, ...env });
+export const c = (key: string) => [process.env[key], key in process.env];
+export const d = (texts: string[]) => texts.map(JSON.parse).map(decodeURIComponent);
+export const e = { log: console.log, random: Math.random };
+export const f = () => { const { HOME } = process.env; return HOME; };
+export const g = () => { process.env["A"] = "b"; };
+export const h = (sleep = setTimeout) => sleep;`,
+  ],
+  "text-that-can-be-wrong": [
+    5,
+    `import { URL as NodeUrl } from "node:url";
+import { Schema } from "effect";
+const BASE = "https://example.com";
+export const a = (path: string) => [new URL(path, BASE), new NodeUrl(path)];
+export const b = (text: string) => [decodeURIComponent(text), atob(text)];
+export const c = [new URL(BASE), new URL("a", \`\${BASE}/b\`), decodeURI("%20")];
+export const d = new URL("./a.txt", import.meta.url);
+export const e = (path: string) => URL.canParse(path) && URL.parse(path);
+export const f = [Schema.instanceOf(URL), Schema.instanceOf(Date)];
+let last = "https://example.com";
+export const g = (next: string) => { last = next; return new URL(last); };`,
+  ],
+  "runs-an-effect": [
+    8,
+    `import { Effect, Layer, ManagedRuntime, pipe } from "effect";
+import { runSync } from "effect/Effect";
+const runtime = ManagedRuntime.make(Layer.empty);
+export const a = () => Effect.runPromise(Effect.void);
+export const b = () => runSync(Effect.void);
+export const c = () => runtime.runPromiseExit(Effect.void);
+export const d = () => { const { runFork } = runtime; return runFork(Effect.void); };
+export const run = Effect.runSync;
+export const e = () => run(Effect.void);
+export const f = () => Effect.void.pipe(Effect.runCallback);
+export const g = () => { process.exitCode = 1; };
+await Effect.runPromise(Effect.void);
+Effect.void.pipe(Effect.runFork);
+pipe(Effect.void, Effect.runSync);
+if (import.meta.main) { Effect.runFork(Effect.void); process.exitCode = 1; }`,
+  ],
+  "throws-in-effect": [
+    6,
+    `import { DateTime, Option, Schema } from "effect";
+import { getOrThrow as must } from "effect/Result";
+import * as Result from "effect/Result";
+export const a = Schema.decodeUnknownSync(Schema.String);
+export const b = Schema.String.pipe(Schema.encodeSync);
+export const c = () => [DateTime.nowUnsafe(), Option.getOrThrow(Option.some(1))];
+export const d = () => must(Result.succeed(1));
+export const e = Schema.decodeUnknownPromise(Schema.String);
+export const f = (policy: { readonly isUnsafe: boolean }) => policy.isUnsafe;`,
+  ],
+  "in-a-page": [
+    6,
+    `export const a = () => document.title;
+export const b = () => [window.location.href, globalThis.window.fetch];
+export const c = () => { requestAnimationFrame(() => undefined); };
+export const d = (key: string) => (globalThis as Record<string, unknown>)[key];
+export const e = () => { localStorage.setItem("a", "b"); };
+export const f = (node: Node) => node.nodeType === Node.TEXT_NODE;
+export const g = (node: Node) => node instanceof HTMLElement;
+export const h = () => window.Math.max(1, 2);`,
+  ],
+  "t3-workflow": [
+    1,
+    `export default T3.workflow({
+  steps: Effect.gen(function* () { yield* Effect.sleep(Duration.seconds(1)); }),
+  input: Schema.String,
+  started: Date.now(),
+});`,
+  ],
+  "code-that-loads": [
+    6,
+    `export const a = () => import("./a.ts");
+export const b = (name: string) => import(name);
+export const c = () => [require("./a.cjs"), require.resolve("a")];
+export const d = () => [import.meta.env["A"], import.meta.dir];
+export const e = () => eval("1");
+export type F = typeof import("./a.ts");`,
+  ],
   "each-call": [
     3,
     `import { rmSync } from "node:fs";
@@ -155,6 +238,7 @@ export const e = import(\`node:fs\`);`,
 export * from "node:child_process";
 export * from "node:path";
 export type { Stats } from "node:fs";
+export { type BigIntStats } from "node:fs";
 import type { Dirent } from "node:fs";
 import { type Dir, type FSWatcher, ReadStream } from "node:fs";
 export type { ReadStream };
@@ -207,14 +291,25 @@ export const b = () => process.exit(1);
 export const c = (process: { readonly cwd: string }) => process.cwd;`,
   ],
   "inside-an-effect": [
-    3,
+    6,
     `import * as fs from "node:fs";
 import { Context, Effect, Layer } from "effect";
 class Files extends Context.Service<Files, { readonly read: () => string }>()("Files") {}
 export const a = Effect.sync(() => { [1].forEach(() => { fs.rmSync("a"); }); });
+export const h = Effect.sync((() => (() => fs.readFileSync("a"))()) as () => Buffer);
 export const b = Effect.succeed(fs.readFileSync("a"));
 export const c = () => Array.from([1], () => fs.readFileSync("a"));
-export const d = Layer.succeed(Files, { read: () => fs.readFileSync("a", "utf8") });`,
+export const d = Layer.succeed(Files, { read: () => fs.readFileSync("a", "utf8") });
+export const e = Effect.sync(() => ({ read: () => fs.readFileSync("a") }));
+export const f = Effect.gen(function* () {
+  const read = () => fs.readFileSync("a");
+  function reread() { return fs.readFileSync("b"); }
+  return yield* Effect.sync(() => [read(), reread()]);
+});
+export const g = Effect.try({
+  try: () => { const read = () => fs.readFileSync("a"); return read(); },
+  catch: () => "failed" as const,
+});`,
   ],
 };
 
@@ -230,8 +325,9 @@ const COMMENTS_THAT_HIDE = [
   "// oxlint-disable-next-line effecttsgo/async-function--why",
   "// oxlint-disable-next-line effecttsgo/async-function: why",
   "// eslint-disable-next-line anti-slop/no-throw-outside-try -- why",
+  String.raw`// oxlint-disable-next-line no-console\n, async-function`,
   "// @effect-diagnostics asyncFunction:off",
-  "// @effect-diagnostics-next-line globalDate:off asyncFunction:off",
+  "// @effect-diagnostics-next-line floatingEffect:off asyncFunction:off",
   "/** why @effect-diagnostics *:off */",
   "// @effect-diagnostics asyncfunction:skip-file",
   "// @effect-diagnostics asyncFunction:OFF",
@@ -240,6 +336,7 @@ const OTHER_COMMENTS = [
   "// oxlint-disable-next-line no-console",
   "/* eslint-disable @typescript-eslint/no-explicit-any, react/jsx-key */",
   "// oxlint-disable-next-line anti-slop/require-excess-property-error -- async-function",
+  String.raw`"// oxlint-disable-next-line no-console\nexport const a = 1;"`,
   "// oxlint-disabled",
   "// see oxlint-disable",
   "// @effect-diagnostics missingEffectContext:off",
@@ -276,7 +373,7 @@ describe("effect-config ratchet", () => {
       "tests/helper.ts": `${OLD_STYLE["async-function"]}\n`,
     });
     expect(box.cli(["ratchet", "--write"]).output).toContain(
-      "Saved .effect-ratchet.json: 13 place(s) in 13 file(s)",
+      "Saved .effect-ratchet.json: 3 place(s) in 3 file(s)",
     );
     expect(saved(box)).toEqual({
       files: Object.fromEntries(
@@ -288,14 +385,14 @@ describe("effect-config ratchet", () => {
     expect(box.cli(["ratchet"])).toEqual({
       exitCode: 0,
       output:
-        "PASS effect-ratchet: 13 place(s) in 13 file(s) are outside Effect.\n",
+        "PASS effect-ratchet: 3 place(s) in 3 file(s) are outside Effect.\n",
     });
   });
 
-  test("counts every use of the runtime's input and output outside an Effect", () => {
+  test("counts whatever can fail or works on something outside the program", () => {
     using box = repository(
       Object.fromEntries(
-        Object.entries(RUNTIME_IO).map(([name, [, text]]) => [
+        Object.entries(NEEDS_EFFECT).map(([name, [, text]]) => [
           `src/${name}.ts`,
           `${text}\n`,
         ]),
@@ -304,11 +401,11 @@ describe("effect-config ratchet", () => {
     box.cli(["ratchet", "--write"]);
     expect(saved(box)).toEqual({
       files: Object.fromEntries(
-        Object.entries(RUNTIME_IO)
+        Object.entries(NEEDS_EFFECT)
           .sort(([a], [b]) => (a < b ? -1 : 1))
           .map(([name, [places]]) => [
             `src/${name}.ts`,
-            { "no-runtime-io-outside-effect": places },
+            { "require-effect": places },
           ]),
       ),
     });
@@ -338,7 +435,7 @@ export const b = Effect.gen(function* () {
       OTHER_COMMENTS.filter((text) => hidingComments(text).length !== 0),
     ).toEqual([]);
 
-    const old = `${OLD_STYLE["async-function"]}\n${OLD_STYLE["new-promise"].replace(" a ", " b ")}\n`;
+    const old = `${OLD_STYLE["async-function"]}\n${OLD_STYLE["no-throw-outside-try"].replace(" a ", " b ")}\n`;
     using box = repository({ "src/a.ts": old });
     expect(box.cli(["ratchet", "--write"]).exitCode).toBe(0);
     box.write({ "src/a.ts": `\n/* oxlint-disable */\n${old}` });

@@ -101,10 +101,11 @@ const ownText = (cause: unknown): string =>
 /** `no-console` or `typescript/no-explicit-any`, without a reason stuck to it. */
 const RULE_NAME = /^@?[a-z][\w-]*(?:\/[a-z][\w-]*)*$/iu;
 
+const isRatchetRule = (word: string): boolean =>
+  RULES.has(word.replace(/^.*\//u, ""));
+
 const isOtherRule = (word: string): boolean =>
-  RULE_NAME.test(word) &&
-  !word.includes("--") &&
-  !RULES.has(word.replace(/^.*\//u, ""));
+  RULE_NAME.test(word) && !word.includes("--") && !isRatchetRule(word);
 
 /** The comments that hide code from the ratchet, each with its line. */
 export function hidingComments(
@@ -123,8 +124,12 @@ export function hidingComments(
       .split(/\s--+(?:\s|$)/u, 1)
       .join("")
       .trim();
+    // A string such as "// oxlint-disable-line no-console\nconst a" goes on after the comment.
+    const own = names.split(String.raw`\n`, 1).join("");
     // Without the name of a rule, the comment turns off every rule.
-    const hides = !names.split(/[\s,]+/u).every(isOtherRule);
+    const hides =
+      names.split(/[\s,]+/u).some(isRatchetRule) ||
+      !own.split(/[\s,]+/u).every(isOtherRule);
     return hides ? [{ index, comment }] : [];
   });
   const effect = /@effect-diagnostics(?:-next-line)?[ \t][^\n]*/gu;

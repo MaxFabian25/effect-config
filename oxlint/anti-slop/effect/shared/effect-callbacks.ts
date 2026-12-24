@@ -136,25 +136,53 @@ function isEffectCall(node: ESTree.Node): boolean {
         );
 }
 
+const isFunction = (node: ESTree.Node): boolean =>
+  node.type === "ArrowFunctionExpression" ||
+  node.type === "FunctionDeclaration" ||
+  node.type === "FunctionExpression";
+
+/** The call that receives `fn`, directly or in an object. */
+function receiverOf(fn: ESTree.Node): ESTree.Node | undefined {
+  let node = fn;
+  while (
+    node.parent?.type === "ObjectExpression" ||
+    node.parent?.type === "Property" ||
+    node.parent?.type === "TSAsExpression" ||
+    node.parent?.type === "TSSatisfiesExpression"
+  ) {
+    node = node.parent;
+  }
+  const { parent } = node;
+  return parent?.type === "CallExpression" || parent?.type === "NewExpression"
+    ? parent
+    : undefined;
+}
+
+const catchesErrors = (call: ESTree.Node): boolean =>
+  call.type === "CallExpression" &&
+  EFFECT_TRY_METHODS.has(getEffectMemberName(call.callee) ?? "");
+
 /**
- * Return true if `node` is in a function that a call into Effect receives and
- * runs, directly or in an object, at any depth.
+ * Return true if `node` runs as a part of an Effect: in a function that a call
+ * into Effect receives, or in a callback in there, such as `forEach`'s. A
+ * function that has a name or is returned there is a plain one, and somebody
+ * can call it later. Only `Effect.try` and `Effect.tryPromise` catch what
+ * fails in it.
  */
 export function isInsideEffectCall(node: ESTree.Node): boolean {
-  let inFunction = false;
+  let inPlainFunction = false;
   let current: ESTree.Node | null | undefined = node;
   while (current !== null && current !== undefined) {
-    if (inFunction && isEffectCall(current)) return true;
-    if (
-      current.type === "FunctionExpression" ||
-      current.type === "ArrowFunctionExpression"
-    ) {
-      inFunction = true;
-    } else if (
-      current.type !== "ObjectExpression" &&
-      current.type !== "Property"
-    ) {
-      inFunction = false;
+    if (isFunction(current)) {
+      const receiver = receiverOf(current);
+      if (
+        receiver !== undefined &&
+        isEffectCall(receiver) &&
+        (!inPlainFunction || catchesErrors(receiver))
+      ) {
+        return true;
+      }
+      if (receiver === undefined) inPlainFunction = true;
     }
     current = current.parent;
   }

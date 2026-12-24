@@ -637,16 +637,27 @@ function isEffectCall(node) {
   const { callee } = node;
   return callee.type === "CallExpression" ? isEffectCall(callee) : callee.type === "MemberExpression" && callee.object.type === "Identifier" && EFFECT_MODULES.has(callee.object.name) && !(callee.property.type === "Identifier" && callee.property.name === "succeed");
 }
+var isFunction = (node) => node.type === "ArrowFunctionExpression" || node.type === "FunctionDeclaration" || node.type === "FunctionExpression";
+function receiverOf(fn) {
+  let node = fn;
+  while (node.parent?.type === "ObjectExpression" || node.parent?.type === "Property" || node.parent?.type === "TSAsExpression" || node.parent?.type === "TSSatisfiesExpression") {
+    node = node.parent;
+  }
+  const { parent } = node;
+  return parent?.type === "CallExpression" || parent?.type === "NewExpression" ? parent : undefined;
+}
+var catchesErrors = (call) => call.type === "CallExpression" && EFFECT_TRY_METHODS.has(getEffectMemberName(call.callee) ?? "");
 function isInsideEffectCall(node) {
-  let inFunction = false;
+  let inPlainFunction = false;
   let current = node;
   while (current !== null && current !== undefined) {
-    if (inFunction && isEffectCall(current))
-      return true;
-    if (current.type === "FunctionExpression" || current.type === "ArrowFunctionExpression") {
-      inFunction = true;
-    } else if (current.type !== "ObjectExpression" && current.type !== "Property") {
-      inFunction = false;
+    if (isFunction(current)) {
+      const receiver = receiverOf(current);
+      if (receiver !== undefined && isEffectCall(receiver) && (!inPlainFunction || catchesErrors(receiver))) {
+        return true;
+      }
+      if (receiver === undefined)
+        inPlainFunction = true;
     }
     current = current.parent;
   }
@@ -833,267 +844,6 @@ var noRunPromiseInEffectTestRule = defineRule({
   }
 });
 
-// oxlint/anti-slop/effect/rules/no-runtime-io-outside-effect.ts
-var only = (...members) => (member) => members.includes(member);
-var BUN = only("CryptoHasher", "color", "concatArrayBuffers", "deepEquals", "deepMatch", "escapeHTML", "fileURLToPath", "hash", "indexOfLine", "inspect", "pathToFileURL", "revision", "semver", "stringWidth", "stripANSI", "version", "wrapAnsi");
-var PROCESS = only("arch", "config", "execPath", "exitCode", "features", "pid", "platform", "ppid", "release", "title", "version", "versions");
-var MODULES = new Map([
-  ["assert", () => false],
-  ["assert/strict", () => false],
-  ["async_hooks", true],
-  ["buffer", true],
-  ["bun", BUN],
-  ["bun:ffi", only("FFIType", "suffix")],
-  ["bun:sqlite", only("SQLiteError", "constants")],
-  ["child_process", () => false],
-  ["crypto", only("constants", "createHash", "createHmac", "timingSafeEqual")],
-  ["events", true],
-  ["fs", only("constants")],
-  ["fs/promises", only("constants")],
-  ["http", only("METHODS", "STATUS_CODES")],
-  ["os", only("EOL", "constants", "devNull")],
-  ["path", true],
-  ["path/posix", true],
-  ["path/win32", true],
-  ["process", PROCESS],
-  ["punycode", true],
-  ["querystring", true],
-  ["string_decoder", true],
-  ["url", true],
-  ["util", (member) => member !== "parseArgs"],
-  ["util/types", true]
-]);
-var SOCKET = only("CLOSED", "CLOSING", "CONNECTING", "OPEN");
-var GLOBALS = new Map([
-  ["Bun", BUN],
-  ["process", PROCESS],
-  ["performance", () => false],
-  ["crypto", only("randomUUID")],
-  ["BroadcastChannel", () => false],
-  ["EventSource", SOCKET],
-  ["WebSocket", SOCKET],
-  ["Worker", () => false],
-  ["XMLHttpRequest", () => false],
-  ["indexedDB", () => false],
-  ["localStorage", () => false],
-  ["sessionStorage", () => false]
-]);
-var BARE = /^(?:cluster|dgram|dns(?:\/promises)?|https?|http2|inspector|module|net|perf_hooks|readline(?:\/promises)?|repl|stream(?:\/.+)?|timers(?:\/promises)?|tls|tty|v8|vm|worker_threads|zlib)$/u;
-function runtimeModule(source) {
-  if (source === undefined)
-    return;
-  const name = source.replace(/^node:/u, "");
-  const known = MODULES.get(name);
-  if (known !== undefined)
-    return known;
-  return name !== source || source.startsWith("bun:") || BARE.test(source) ? () => false : undefined;
-}
-var calculates = (part, member) => part === true || part(member);
-function fixedText(node) {
-  if (node?.type === "TemplateLiteral" && node.expressions.length === 0) {
-    return node.quasis[0]?.value.cooked ?? undefined;
-  }
-  return node?.type === "Literal" && typeof node.value === "string" ? node.value : undefined;
-}
-function memberName(node) {
-  if (node.computed)
-    return fixedText(node.property);
-  return node.property.type === "Identifier" ? node.property.name : undefined;
-}
-var isModuleAgain = (member) => member === "default" || member === "promises";
-var exportedName = (name) => name.type === "Literal" ? name.value : name.name;
-var isExported = (declarator) => declarator.parent.parent?.type === "ExportNamedDeclaration";
-var TYPE_PARENTS = new Set([
-  "TSClassImplements",
-  "TSInterfaceHeritage",
-  "TSQualifiedName",
-  "TSTypeQuery",
-  "TSTypeReference"
-]);
-var isType = ({ parent }) => parent?.type === "ExportSpecifier" ? parent.exportKind === "type" || parent.parent.type === "ExportNamedDeclaration" && parent.parent.exportKind === "type" : parent !== null && parent !== undefined && TYPE_PARENTS.has(parent.type);
-function outermost(node) {
-  let current = node;
-  while (current.parent?.type === "AwaitExpression" || current.parent?.type === "ParenthesizedExpression" || current.parent?.type === "TSAsExpression" || current.parent?.type === "TSNonNullExpression" || current.parent?.type === "TSSatisfiesExpression") {
-    current = current.parent;
-  }
-  return current;
-}
-function isOnlyCompared(node) {
-  const value = outermost(node);
-  const { parent } = value;
-  return isType(value) || parent?.type === "UnaryExpression" && parent.operator === "typeof" || parent?.type === "BinaryExpression" && parent.operator === "instanceof" && parent.right === value;
-}
-var noRuntimeIoOutsideEffectRule = defineRule({
-  meta: {
-    type: "problem",
-    docs: {
-      description: "Disallow the input and output of Bun, process and the built-in modules outside a callback of an Effect, where a failure has no typed error."
-    },
-    messages: {
-      runtimeIoOutsideEffect: "`{{name}}` works outside an Effect. Use the Effect service for it, such as `FileSystem`, `ChildProcess` or `Clock`, or call it in `Effect.try` or `Effect.tryPromise`."
-    }
-  },
-  createOnce(context) {
-    const report = (node, name) => {
-      if (isOnlyCompared(node) || isInsideEffectCall(node))
-        return;
-      context.report({
-        node,
-        messageId: "runtimeIoOutsideEffect",
-        data: { name }
-      });
-    };
-    const findVariable = (declared) => {
-      if (declared.type !== "Identifier")
-        return;
-      let scope = context.sourceCode.getScope(declared);
-      while (scope !== null) {
-        const found = scope.set.get(declared.name);
-        if (found !== undefined)
-          return found;
-        scope = scope.upper;
-      }
-      return;
-    };
-    const everyUse = (declared, visit) => {
-      for (const { identifier, init } of findVariable(declared)?.references ?? []) {
-        if (!init)
-          visit(identifier);
-      }
-    };
-    const use = (node, part, name) => {
-      const value = outermost(node);
-      const { parent } = value;
-      if (parent?.type === "MemberExpression" && parent.object === value) {
-        const member = memberName(parent);
-        if (member !== undefined) {
-          useMember(parent, part, member, name);
-          return;
-        }
-      }
-      if (parent?.type === "VariableDeclarator" && parent.init === value) {
-        if (part !== true && isExported(parent))
-          report(node, name);
-        follow(parent.id, part, name);
-        return;
-      }
-      if (part !== true)
-        report(node, name);
-    };
-    const useMember = (node, part, member, name) => {
-      if (isModuleAgain(member)) {
-        use(node, part, name);
-        return;
-      }
-      if (calculates(part, member) || part === PROCESS && member === "env") {
-        return;
-      }
-      report(node, `${name}.${member}`);
-      const value = outermost(node);
-      const { parent } = value;
-      if (parent?.type === "VariableDeclarator" && parent.init === value) {
-        everyUse(parent.id, (reference) => {
-          report(reference, `${name}.${member}`);
-        });
-      }
-    };
-    const follow = (id, part, name) => {
-      if (id.type !== "ObjectPattern") {
-        everyUse(id, (reference) => {
-          use(reference, part, name);
-        });
-        return;
-      }
-      for (const property of id.properties) {
-        if (property.type !== "Property") {
-          follow(property.argument, part, name);
-          continue;
-        }
-        const member = !property.computed && property.key.type === "Identifier" ? property.key.name : undefined;
-        if (member === undefined) {
-          report(property, name);
-          continue;
-        }
-        const { value } = property;
-        followMember(value.type === "AssignmentPattern" ? value.left : value, part, member, name);
-      }
-    };
-    const followMember = (local, part, member, name) => {
-      if (isModuleAgain(member)) {
-        follow(local, part, name);
-      } else if (!calculates(part, member)) {
-        everyUse(local, (reference) => {
-          report(reference, `${name}.${member}`);
-        });
-      }
-    };
-    return {
-      Program() {
-        const scope = context.sourceCode.scopeManager.globalScope;
-        if (scope === null)
-          return;
-        const known = [...scope.set.values()].flatMap((variable) => variable.defs.length === 0 ? variable.references : []);
-        for (const { identifier } of new Set([...scope.through, ...known])) {
-          const { name } = identifier;
-          const { parent } = outermost(identifier);
-          const viaGlobalThis = name === "globalThis" && parent?.type === "MemberExpression";
-          const global = viaGlobalThis ? memberName(parent) : name;
-          const part = global === undefined ? undefined : GLOBALS.get(global);
-          if (global !== undefined && part !== undefined) {
-            use(viaGlobalThis ? parent : identifier, part, global);
-          }
-        }
-      },
-      ImportDeclaration(node) {
-        const part = runtimeModule(node.source.value);
-        if (part === undefined || node.importKind === "type")
-          return;
-        const name = node.source.value.replace(/^node:/u, "");
-        for (const specifier of node.specifiers) {
-          if (specifier.type !== "ImportSpecifier") {
-            follow(specifier.local, part, name);
-          } else if (specifier.importKind !== "type") {
-            followMember(specifier.local, part, exportedName(specifier.imported), name);
-          }
-        }
-      },
-      ExportNamedDeclaration(node) {
-        const part = runtimeModule(node.source?.value);
-        if (part === undefined || node.exportKind === "type")
-          return;
-        for (const specifier of node.specifiers) {
-          const member = exportedName(specifier.local);
-          if (specifier.exportKind !== "type" && !calculates(part, member)) {
-            report(specifier, member);
-          }
-        }
-      },
-      ExportAllDeclaration(node) {
-        const part = runtimeModule(node.source.value);
-        if (part === undefined || part === true || node.exportKind === "type") {
-          return;
-        }
-        report(node, node.source.value);
-      },
-      ImportExpression(node) {
-        const source = fixedText(node.source);
-        const part = runtimeModule(source);
-        if (source !== undefined && part !== undefined)
-          use(node, part, source);
-      },
-      CallExpression(node) {
-        const source = fixedText(node.arguments[0]);
-        if (node.callee.type !== "Identifier" || node.callee.name !== "require" || source === undefined) {
-          return;
-        }
-        const part = runtimeModule(source);
-        if (part !== undefined)
-          use(node, part, source);
-      }
-    };
-  }
-});
-
 // oxlint/anti-slop/effect/rules/no-throw-in-effect.ts
 var noThrowInEffectRule = defineRule({
   meta: {
@@ -1184,6 +934,351 @@ var preferEffectMatchRule = defineRule({
         }
         if (literalChecks > 1) {
           context.report({ node, messageId: "preferMatch" });
+        }
+      }
+    };
+  }
+});
+
+// oxlint/anti-slop/effect/shared/runtime-parts.ts
+var CALCULATES = {};
+var WORKS = { use: {} };
+var all = (part) => (...names) => Object.fromEntries(names.map((name) => [name, part]));
+var calculate = all(CALCULATES);
+var work = all(WORKS);
+var parts = (use, members, rest) => ({
+  ...use === undefined ? {} : { use },
+  member: (name) => Object.hasOwn(members, name) ? members[name] : rest
+});
+function worksExcept(...names) {
+  const members = Object.assign({}, ...names.map((name) => typeof name === "string" ? calculate(name) : name));
+  return parts({}, members, WORKS);
+}
+var calculatesExcept = (members) => parts(undefined, members, CALCULATES);
+var URL_CLASS = parts({ onlyCalled: true, unlessFixedText: true }, work("createObjectURL", "revokeObjectURL"), CALCULATES);
+var READS_TEXT = all({ use: { unlessFixedText: true } });
+var BUN = worksExcept("CryptoHasher", "color", "concatArrayBuffers", "deepEquals", "deepMatch", "escapeHTML", "fileURLToPath", "hash", "indexOfLine", "inspect", "pathToFileURL", "revision", "semver", "stringWidth", "stripANSI", "version", "wrapAnsi");
+var PROCESS = worksExcept("arch", "config", "execPath", "features", "pid", "platform", "ppid", "release", "title", "version", "versions", { exitCode: { use: { onlyInFunctions: true } } });
+var MODULES = {
+  async_hooks: CALCULATES,
+  buffer: calculatesExcept(READS_TEXT("atob", "btoa")),
+  bun: BUN,
+  "bun:ffi": worksExcept("FFIType", "suffix"),
+  "bun:sqlite": worksExcept("SQLiteError", "constants"),
+  crypto: worksExcept("constants", "createHash", "createHmac", "timingSafeEqual"),
+  events: calculatesExcept(work("on", "once")),
+  fs: worksExcept("constants"),
+  "fs/promises": worksExcept("constants"),
+  http: worksExcept("METHODS", "STATUS_CODES"),
+  os: worksExcept("EOL", "constants", "devNull"),
+  path: CALCULATES,
+  "path/posix": CALCULATES,
+  "path/win32": CALCULATES,
+  process: PROCESS,
+  punycode: CALCULATES,
+  querystring: CALCULATES,
+  string_decoder: CALCULATES,
+  url: calculatesExcept({ URL: URL_CLASS }),
+  util: calculatesExcept(work("parseArgs")),
+  "util/types": CALCULATES
+};
+var BARE = /^(?:assert(?:\/strict)?|child_process|cluster|dgram|dns(?:\/promises)?|https|http2|inspector|module|net|perf_hooks|readline(?:\/promises)?|repl|stream(?:\/.+)?|timers(?:\/promises)?|tls|tty|v8|vm|worker_threads|zlib)$/u;
+function runtimeModule(source) {
+  if (source === undefined)
+    return;
+  const name = source.replace(/^node:/u, "");
+  if (Object.hasOwn(MODULES, name))
+    return MODULES[name];
+  return name !== source || source.startsWith("bun:") || BARE.test(source) ? worksExcept() : undefined;
+}
+var GLOBALS = {
+  ...calculate("AbortController", "AggregateError", "ArrayBuffer", "AsyncDisposableStack", "BigInt", "BigInt64Array", "BigUint64Array", "Blob", "Boolean", "Buffer", "CSS", "CustomEvent", "DOMException", "DataView", "DisposableStack", "Error", "EvalError", "Event", "EventTarget", "File", "FinalizationRegistry", "Float16Array", "Float32Array", "Float64Array", "FormData", "Headers", "Infinity", "Int16Array", "Int32Array", "Int8Array", "Intl", "Iterator", "Map", "NaN", "Number", "Object", "Proxy", "RangeError", "ReferenceError", "Reflect", "RegExp", "Response", "Set", "SharedArrayBuffer", "String", "SuppressedError", "Symbol", "SyntaxError", "TextDecoder", "TextEncoder", "TypeError", "URIError", "URLSearchParams", "Uint16Array", "Uint32Array", "Uint8Array", "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet", "__dirname", "__filename", "arguments", "encodeURI", "encodeURIComponent", "escape", "exports", "isFinite", "isNaN", "module", "parseFloat", "parseInt", "structuredClone", "undefined", "unescape", "Duration", "Effect", "Option", "Schedule", "Schema", "T3", "cancelAnimationFrame", "clearImmediate", "clearInterval", "clearTimeout"),
+  ...READS_TEXT("atob", "btoa", "decodeURI", "decodeURIComponent"),
+  AbortSignal: calculatesExcept(work("timeout")),
+  Array: calculatesExcept(work("fromAsync")),
+  Bun: BUN,
+  Date: parts({ onlyCalled: true }, work("now"), CALCULATES),
+  Function: { use: { onlyCalled: true } },
+  Math: calculatesExcept(work("random")),
+  Promise: parts({ onlyCalled: true }, calculate("prototype"), WORKS),
+  Request: { use: { onlyCalled: true, unlessFixedText: true } },
+  URL: URL_CLASS,
+  process: PROCESS,
+  require: calculatesExcept(work("resolve"))
+};
+var CONSTANT = /^[A-Z][A-Z\d_]*$/u;
+var UNKNOWN = {
+  use: {},
+  member: (name) => CONSTANT.test(name) ? CALCULATES : WORKS
+};
+var THIS = new Set(["global", "globalThis", "self", "window"]);
+var GLOBAL_THIS = { use: {}, member: globalPart };
+function globalPart(name) {
+  if (THIS.has(name))
+    return GLOBAL_THIS;
+  return Object.hasOwn(GLOBALS, name) ? GLOBALS[name] : UNKNOWN;
+}
+var IMPORT_META = worksExcept("dir", "dirname", "file", "filename", "main", "path", "url");
+var RUNS = /^run(?:Callback|Fork|Promise|Sync)(?:Exit)?(?:With)?$/u;
+var THROWS = /^(?!(?:allow|has|is)Unsafe$).*(?:Unsafe|OrThrow(?:With)?)$|^(?:decode|encode)(?:Unknown)?(?:Promise|Sync)$|^asserts$/u;
+var runsEffect = (name) => RUNS.test(name);
+var leavesEffect = (name) => RUNS.test(name) || THROWS.test(name);
+
+// oxlint/anti-slop/effect/rules/require-effect.ts
+function fixedText(node) {
+  if (node?.type === "TemplateLiteral" && node.expressions.length === 0) {
+    return node.quasis[0]?.value.cooked ?? undefined;
+  }
+  return node?.type === "Literal" && typeof node.value === "string" ? node.value : undefined;
+}
+var keyName = (key, computed) => !computed && key.type === "Identifier" ? key.name : fixedText(key);
+var memberName = (node) => keyName(node.property, node.computed);
+var exportedName = (name) => name.type === "Literal" ? name.value : name.name;
+var isExported = (declarator) => declarator.parent.parent?.type === "ExportNamedDeclaration";
+var TYPE_PARENTS = new Set([
+  "TSClassImplements",
+  "TSInterfaceHeritage",
+  "TSQualifiedName",
+  "TSTypeQuery",
+  "TSTypeReference"
+]);
+var isType = ({ parent }) => parent?.type === "ExportSpecifier" ? parent.exportKind === "type" || parent.parent.type === "ExportNamedDeclaration" && parent.parent.exportKind === "type" : parent !== null && parent !== undefined && TYPE_PARENTS.has(parent.type);
+function outermost(node) {
+  let current = node;
+  while (current.parent?.type === "AwaitExpression" || current.parent?.type === "TSAsExpression" || current.parent?.type === "TSNonNullExpression" || current.parent?.type === "TSSatisfiesExpression") {
+    current = current.parent;
+  }
+  return current;
+}
+function isOnlyCompared(node) {
+  const value = outermost(node);
+  const { parent } = value;
+  return isType(value) || parent?.type === "UnaryExpression" && parent.operator === "typeof" || parent?.type === "BinaryExpression" && parent.operator === "instanceof" && parent.right === value;
+}
+function callOf(node) {
+  const value = outermost(node);
+  const { parent } = value;
+  return (parent?.type === "CallExpression" || parent?.type === "NewExpression") && parent.callee === value ? parent : undefined;
+}
+function declaratorOf(node) {
+  const value = outermost(node);
+  const { parent } = value;
+  return parent?.type === "VariableDeclarator" && parent.init === value ? parent : undefined;
+}
+function isPiped({ parent }) {
+  if (parent?.type !== "CallExpression")
+    return false;
+  const { callee } = parent;
+  return callee.type === "MemberExpression" ? memberName(callee) === "pipe" : callee.type === "Identifier" && callee.name === "pipe";
+}
+function isInFunction(node) {
+  let current = node.parent;
+  while (current !== null && current !== undefined) {
+    if (current.type === "ArrowFunctionExpression" || current.type === "FunctionDeclaration" || current.type === "FunctionExpression") {
+      return true;
+    }
+    current = current.parent;
+  }
+  return false;
+}
+var memberPart = (part, member) => member === "default" || member === "promises" ? part : part.member?.(member) ?? {};
+var requireEffectRule = defineRule({
+  meta: {
+    type: "problem",
+    docs: {
+      description: "Require an Effect for whatever can fail or works on something outside the program, such as files, the clock, settings or JSON text."
+    },
+    messages: {
+      outsideEffect: "`{{name}}` can fail, or works on something outside the program. Use Effect's service or function for it, such as `FileSystem`, `Clock`, `Config` or `Schema`, or call it in `Effect.try` or `Effect.tryPromise`.",
+      runsEffect: "`{{name}}` makes a plain function of an Effect, so its error has no type. Return the Effect, and run it once at the top level of the file that starts the program."
+    }
+  },
+  createOnce(context) {
+    const report = (node, name, messageId = "outsideEffect") => {
+      if (isOnlyCompared(node) || isInsideEffectCall(node))
+        return;
+      context.report({ node, messageId, data: { name } });
+    };
+    const findVariable = (declared) => {
+      if (declared.type !== "Identifier")
+        return;
+      let scope = context.sourceCode.getScope(declared);
+      while (scope !== null) {
+        const found = scope.set.get(declared.name);
+        if (found !== undefined)
+          return found;
+        scope = scope.upper;
+      }
+      return;
+    };
+    const everyUse = (declared, visit) => {
+      for (const { identifier, init } of findVariable(declared)?.references ?? []) {
+        if (!init)
+          visit(identifier);
+      }
+    };
+    const isFixed = (node) => {
+      if (node.type === "Identifier") {
+        const definition = findVariable(node)?.defs[0]?.node;
+        return definition?.type === "VariableDeclarator" && definition.parent.type === "VariableDeclaration" && definition.parent.kind === "const" && definition.id.type === "Identifier" && definition.init !== null && definition.init !== undefined && isFixed(definition.init);
+      }
+      return node.type === "Literal" || node.type === "TemplateLiteral" && node.expressions.every(isFixed) || node.type === "MemberExpression" && node.object.type === "MetaProperty" && IMPORT_META.member?.(memberName(node) ?? "").use === undefined;
+    };
+    const check = (node, { use }, name) => {
+      if (use === undefined)
+        return;
+      const call = callOf(node);
+      if (use.onlyCalled && call === undefined)
+        return;
+      if (use.unlessFixedText && call?.arguments.every(isFixed))
+        return;
+      if (use.onlyInFunctions && !isInFunction(node))
+        return;
+      report(node, name);
+    };
+    const visit = (node, part, name) => {
+      const value = outermost(node);
+      const { parent } = value;
+      if (part.member !== undefined && parent?.type === "MemberExpression" && parent.object === value) {
+        const member = memberName(parent);
+        if (member !== undefined) {
+          visit(parent, memberPart(part, member), `${name}.${member}`);
+          return;
+        }
+      }
+      const declarator = declaratorOf(node);
+      if (declarator === undefined) {
+        check(node, part, name);
+        return;
+      }
+      if (part.member === undefined || isExported(declarator)) {
+        check(node, part, name);
+      }
+      follow(declarator.id, part, name);
+    };
+    const follow = (id, part, name) => {
+      if (id.type !== "ObjectPattern") {
+        everyUse(id, (reference) => {
+          visit(reference, part, name);
+        });
+        return;
+      }
+      if (part.member === undefined)
+        return;
+      for (const property of id.properties) {
+        if (property.type !== "Property") {
+          follow(property.argument, part, name);
+          continue;
+        }
+        const member = keyName(property.key, property.computed);
+        if (member === undefined) {
+          check(property, part, name);
+          continue;
+        }
+        const { value } = property;
+        follow(value.type === "AssignmentPattern" ? value.left : value, memberPart(part, member), `${name}.${member}`);
+      }
+    };
+    const visitLeaving = (node, name) => {
+      const starts = runsEffect(name) && !isInFunction(node) && (callOf(node) !== undefined || isPiped(node));
+      if (!starts) {
+        report(node, name, runsEffect(name) ? "runsEffect" : "outsideEffect");
+      }
+      const declarator = declaratorOf(node);
+      if (declarator !== undefined) {
+        everyUse(declarator.id, (reference) => {
+          visitLeaving(reference, name);
+        });
+      }
+    };
+    const visitLoaded = (node, source) => {
+      const part = runtimeModule(source);
+      if (part === undefined)
+        report(node, source ?? "import");
+      else
+        visit(node, part, source?.replace(/^node:/u, "") ?? "");
+    };
+    return {
+      Program() {
+        const scope = context.sourceCode.scopeManager.globalScope;
+        if (scope === null)
+          return;
+        const known = [...scope.set.values()].flatMap((variable) => variable.defs.length === 0 ? variable.references : []);
+        for (const { identifier } of new Set([...scope.through, ...known])) {
+          visit(identifier, globalPart(identifier.name), identifier.name);
+        }
+      },
+      ImportDeclaration(node) {
+        if (node.importKind === "type")
+          return;
+        const source = node.source.value;
+        const part = runtimeModule(source);
+        const isEffect = /^(?:@effect\/|effect(?:\/|$))/u.test(source);
+        const name = source.replace(/^node:/u, "");
+        for (const specifier of node.specifiers) {
+          if (specifier.type !== "ImportSpecifier") {
+            if (part !== undefined)
+              follow(specifier.local, part, name);
+            continue;
+          }
+          if (specifier.importKind === "type")
+            continue;
+          const member = exportedName(specifier.imported);
+          if (part !== undefined) {
+            follow(specifier.local, memberPart(part, member), `${name}.${member}`);
+          } else if (isEffect && leavesEffect(member)) {
+            everyUse(specifier.local, (reference) => {
+              visitLeaving(reference, member);
+            });
+          }
+        }
+      },
+      ExportNamedDeclaration(node) {
+        const part = runtimeModule(node.source?.value);
+        if (part === undefined || node.exportKind === "type")
+          return;
+        for (const specifier of node.specifiers) {
+          const member = exportedName(specifier.local);
+          if (specifier.exportKind !== "type" && memberPart(part, member).use !== undefined) {
+            report(specifier, member);
+          }
+        }
+      },
+      ExportAllDeclaration(node) {
+        const { use } = runtimeModule(node.source.value) ?? {};
+        if (use !== undefined && node.exportKind !== "type") {
+          report(node, node.source.value);
+        }
+      },
+      ImportExpression(node) {
+        visitLoaded(node, fixedText(node.source));
+      },
+      CallExpression(node) {
+        if (node.callee.type === "Identifier" && node.callee.name === "require") {
+          visitLoaded(node, fixedText(node.arguments[0]));
+        }
+      },
+      MetaProperty(node) {
+        if (node.meta.name === "import") {
+          visit(node, IMPORT_META, "import.meta");
+        }
+      },
+      MemberExpression(node) {
+        const name = memberName(node);
+        if (name !== undefined && leavesEffect(name))
+          visitLeaving(node, name);
+      },
+      ObjectPattern(node) {
+        for (const property of node.properties) {
+          if (property.type !== "Property")
+            continue;
+          const name = keyName(property.key, property.computed);
+          if (name === undefined || !leavesEffect(name))
+            continue;
+          const { value } = property;
+          everyUse(value.type === "AssignmentPattern" ? value.left : value, (reference) => {
+            visitLeaving(reference, name);
+          });
         }
       }
     };
@@ -1484,10 +1579,10 @@ var index_default = eslintCompatPlugin({
     "no-manual-tagged-construction": noManualTaggedConstructionRule,
     "no-raw-json-parse": noRawJsonParseRule,
     "no-run-promise-in-effect-test": noRunPromiseInEffectTestRule,
-    "no-runtime-io-outside-effect": noRuntimeIoOutsideEffectRule,
     "no-throw-in-effect": noThrowInEffectRule,
     "no-throw-outside-try": noThrowOutsideTryRule,
     "prefer-effect-match": preferEffectMatchRule,
+    "require-effect": requireEffectRule,
     "require-excess-property-error": requireExcessPropertyErrorRule,
     "require-try-promise-abort-signal": requireTryPromiseAbortSignalRule
   }

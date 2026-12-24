@@ -6278,18 +6278,8 @@ var ratchet_default = {
   },
   rules: {
     "effecttsgo/async-function": "error",
-    "effecttsgo/crypto-random-uuid": "error",
-    "effecttsgo/global-console": "error",
-    "effecttsgo/global-date": "error",
-    "effecttsgo/global-fetch": "error",
-    "effecttsgo/global-json": "error",
-    "effecttsgo/global-random": "error",
-    "effecttsgo/global-timers": "error",
-    "effecttsgo/new-promise": "error",
-    "effecttsgo/process-env": "error",
-    "effecttsgo/schema-sync": "error",
-    "anti-slop/no-runtime-io-outside-effect": "error",
-    "anti-slop/no-throw-outside-try": "error"
+    "anti-slop/no-throw-outside-try": "error",
+    "anti-slop/require-effect": "error"
   }
 };
 
@@ -6584,7 +6574,8 @@ var decodeReport = Schema13.decodeUnknownResult(Schema13.Struct({
 }), { onExcessProperty: "ignore" });
 var ownText = (cause) => cause instanceof Error ? cause.message : String(cause);
 var RULE_NAME = /^@?[a-z][\w-]*(?:\/[a-z][\w-]*)*$/iu;
-var isOtherRule = (word) => RULE_NAME.test(word) && !word.includes("--") && !RULES.has(word.replace(/^.*\//u, ""));
+var isRatchetRule = (word) => RULES.has(word.replace(/^.*\//u, ""));
+var isOtherRule = (word) => RULE_NAME.test(word) && !word.includes("--") && !isRatchetRule(word);
 function hidingComments(text) {
   const lint = /(?:\/\/|\/\*)[\s*]*(?:oxlint|eslint)-disable(?:-next-line|-line)?(?![\w-])/gu;
   const linted = [...text.matchAll(lint)].flatMap(({ 0: start, index }) => {
@@ -6592,7 +6583,8 @@ function hidingComments(text) {
 ` : "*/", index + start.length);
     const comment = text.slice(index, end === -1 ? undefined : end);
     const names = comment.slice(start.length).split(/\s--+(?:\s|$)/u, 1).join("").trim();
-    const hides = !names.split(/[\s,]+/u).every(isOtherRule);
+    const own = names.split(String.raw`\n`, 1).join("");
+    const hides = names.split(/[\s,]+/u).some(isRatchetRule) || !own.split(/[\s,]+/u).every(isOtherRule);
     return hides ? [{ index, comment }] : [];
   });
   const effect = /@effect-diagnostics(?:-next-line)?[ \t][^\n]*/gu;

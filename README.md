@@ -482,20 +482,35 @@ A lower count passes, with a note, in a file that the current change doesn't tou
 }
 ```
 
-`oxlint/ratchet.json` holds the rules. Eleven come from `@effect/tsgo`, which leaves them off by default: `async-function`, `crypto-random-uuid`, `global-console`, `global-date`, `global-fetch`, `global-json`, `global-random`, `global-timers`, `new-promise`, `process-env` and `schema-sync`. Two are `anti-slop` rules:
+`oxlint/ratchet.json` holds the three rules:
 
+- `effecttsgo/async-function`: reports every `async` function. It comes from `@effect/tsgo`, which leaves it off by default.
 - `anti-slop/no-throw-outside-try`: reports every `throw` outside the `try` callback of `Effect.try` or `Effect.tryPromise`.
-- `anti-slop/no-runtime-io-outside-effect`: reports each use of `Bun`, `process`, `performance`, `crypto`, a socket, a worker, the browser's storage or a built-in module, such as `fs.rmSync` or `execFile`, outside a function that a call into `Effect`, `Stream`, `Layer`, `Sink` or `Channel` receives. `Layer.succeed` and `Effect.succeed` don't run a function, so code in there counts. Imports, types and parts that only calculate, such as `node:path` and `createHash`, don't.
+- `anti-slop/require-effect`: reports each use of something that can fail or that works on something outside the program, unless it's in a function that a call into `Effect`, `Stream`, `Layer`, `Sink` or `Channel` receives. A use is a call, or passing the thing along, as in `(now = Date.now) => now()`.
+
+`require-effect` counts what it doesn't know. [`runtime-parts.ts`](oxlint/anti-slop/effect/shared/runtime-parts.ts) lists what only calculates, such as `Map`, `Math.max`, `node:path` and `createHash`. Every other name that the runtime or a page gives without an import counts, and so does every other built-in module:
+
+| Counts                                                                                                                        | Doesn't count                                                                                 |
+| ----------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `fs.rmSync`, `Bun.file`, `process.env`, `fetch`, `Date.now`, `new Date()`, `console.log`, `setTimeout`                        | types, `typeof Bun`, `x instanceof Date`, imports of a built-in module                        |
+| `JSON.parse`, `JSON.stringify`, `new URL(text)`, `decodeURIComponent(text)`                                                   | `new URL("https://example.com")` and other text that stands in the code, `URL.canParse(text)` |
+| `new Promise`, `Promise.all`, `import("./file.ts")`, `require("./file.cjs")`                                                  | `import("node:path")`                                                                         |
+| `Effect.runSync`, `runtime.runPromise` and `process.exitCode` in a function                                                   | the same at the top level of a file, where a program starts and ends                          |
+| `Schema.decodeUnknownSync`, `Option.getOrThrow`, `DateTime.nowUnsafe` and every other name that ends in `OrThrow` or `Unsafe` | `Schema.decodeUnknownEffect`, `Option.getOrElse`                                              |
+
+A plain function inside an Effect counts as plain code when it has a name or is returned, such as `Effect.sync(() => ({ read: () => fs.readFileSync("a") }))`, because somebody can call it later. `Layer.succeed` and `Effect.succeed` don't run a function, so code in there counts too.
 
 A comment that turns off one of these rules, or every rule, counts as `rule-turned-off`, for example `/* oxlint-disable */` or `// @effect-diagnostics asyncFunction:off`. Use `exempt` instead. A comment for another rule doesn't count when its reason comes after `--`.
 
 The ratchet doesn't see:
 
 - a function that returns another function's promise without `async`, or that calls another function that can throw
-- a call into a library, or on a value that such a call returned, such as `socket.write`
-- a failure inside `Effect.sync` or `Effect.promise`, which has no typed error
-- a plain function that an Effect returns, such as `Effect.sync(() => ({ read: () => fs.readFileSync("a") }))`
+- a call into a library, or on a value that such a call returned, such as `socket.write` or `date.toISOString`
+- a wrong value from the code itself, such as `new RegExp("(")`, `BigInt(0.5)` or a schema class made with a missing field
+- a failure in `Effect.sync`, `Effect.gen` or `Effect.promise`, or in a callback in there, which has no typed error
 - a program in a string, such as a script that another process runs.
+
+When the pull request that adds the file fails because `main` changed meanwhile, merge `main` and run `--raise` again.
 
 ## Enforce workspace module boundaries and cycle ratchets (`effect-boundaries`)
 
