@@ -344,7 +344,7 @@ describe("effect-config boundaries audit", () => {
       ),
     );
 
-  it.effect.each([
+  it.effect.each<[string, string]>([
     ["a backtick in a tag", "const a = <p>the ` key</p>;"],
     ["the start of a comment in a tag", "const a = <p>src/*.ts files</p>;"],
     ["a backtick in a nested tag", "const a = <p>{b && <i>it`s</i>}</p>;"],
@@ -353,7 +353,7 @@ describe("effect-config boundaries audit", () => {
     ["a tag over two lines", "const a = <p>\n  ` {b}\n</p>;"],
     ["a template over two lines", "const a = `\n${b}\n`;"],
     ["a line for the shell", "#!/usr/bin/env bun"],
-  ])("finds code below %s", ([, code]) =>
+  ])("finds code below %s", ([_name, code]) =>
     Effect.gen(function* () {
       const line = code.split("\n").length + 1;
       expect(
@@ -362,11 +362,11 @@ describe("effect-config boundaries audit", () => {
     }),
   );
 
-  it.effect.each([
+  it.effect.each<[string, string]>([
     ["in a value of a tag", "const a = <p>{JSON.parse(raw)}</p>;"],
     ["in a template", "const a = `${JSON.parse(raw)}`;"],
     ["after three dots", "const a = { ...JSON.parse(raw) };"],
-  ])("finds code %s", ([, code]) =>
+  ])("finds code %s", ([_name, code]) =>
     Effect.gen(function* () {
       expect(yield* scan("src/a.tsx", code)).toEqual([
         "raw-json-parse@src/a.tsx:1",
