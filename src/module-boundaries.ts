@@ -22,11 +22,19 @@ import * as fsp from "node:fs/promises";
 import { builtinModules } from "node:module";
 import * as path from "node:path";
 import { Console, Effect, Predicate, Result, Schema } from "effect";
+import * as Yaml from "effect/encoding/Yaml";
 import { DoctorFileSystem } from "./fs.ts";
 import { extractModuleImports, isRuntimeKind } from "./import-reader.ts";
 import type { ImportKind } from "./import-reader.ts";
 import { parseJsonc } from "./jsonc.ts";
-import { isRecord, resolveTsconfigPaths } from "./tsconfig.ts";
+import {
+  allTargets,
+  exportEntries,
+  isRecord,
+  matchPattern,
+  targetsOf,
+} from "./package-names.ts";
+import { getStringArray, resolveTsconfigPaths } from "./tsconfig.ts";
 import type { TsconfigPaths } from "./tsconfig.ts";
 
 export { extractModuleImports };
@@ -69,18 +77,13 @@ export type ZoneRule = typeof ZoneRuleSchema.Type;
 export type ModuleBoundaryConfig = typeof BoundaryConfigSchema.Type;
 export type ModuleBoundaryBaseline = typeof BaselineFileSchema.Type;
 
-export interface WorkspaceExportPattern {
-  readonly prefix: string;
-  readonly suffix: string;
-  readonly targetTemplate: string;
-}
-
 export interface WorkspacePackage {
   readonly dirRel: string;
   readonly name: string;
   readonly entryFilesRel: ReadonlySet<string>;
   readonly exportSubpaths: ReadonlyMap<string, string>;
-  readonly wildcardExports: ReadonlyArray<WorkspaceExportPattern>;
+  /** Each name with a `*` that the package exports, and each name that leads nowhere, such as to `null`. */
+  readonly wildcardExports: ReadonlyMap<string, ReadonlyArray<string>>;
   readonly allowedWorkspaceDeps: ReadonlySet<string>;
 }
 
@@ -220,6 +223,18 @@ function isFileSync(absPath: string): boolean {
   }
 }
 
+/** The first of these files that exists, each named from `root` and with or without its ending. */
+function firstFile(
+  root: string,
+  files: ReadonlyArray<string>,
+): string | undefined {
+  for (const file of files) {
+    const found = resolveFileCandidate(root, path.join(root, file));
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
 /** A nested `.git` marks another checkout, such as a worktree or a submodule. */
 function isNestedCheckout(absDir: string): boolean {
   return fs.existsSync(path.join(absDir, ".git"));
@@ -340,46 +355,6 @@ function extractExportTarget(val: unknown): string | undefined {
   return undefined;
 }
 
-/** Every file that an entry of `exports` or `imports` can lead to, those for Bun first. */
-function allTargets(entry: unknown): ReadonlyArray<string> {
-  if (Predicate.isString(entry)) return [entry];
-  if (Array.isArray(entry)) return entry.flatMap(allTargets);
-  if (!isRecord(entry)) return [];
-  const conditions = new Set([
-    ...["bun", "types", "import", "default"].filter((key) => key in entry),
-    ...Object.keys(entry),
-  ]);
-  return [...conditions].flatMap((key) => allTargets(entry[key]));
-}
-
-/**
- * The pattern that TypeScript and Bun pick for a name, and what its `*` stands for. A
- * pattern without `*` comes first, then the one with the longest text before it.
- */
-function matchPattern(
-  patterns: Iterable<string>,
-  specifier: string,
-): { readonly pattern: string; readonly matched: string } | undefined {
-  let best: { pattern: string; matched: string; star: number } | undefined;
-  for (const pattern of patterns) {
-    if (pattern === specifier) return { pattern, matched: "" };
-    const star = pattern.indexOf("*");
-    const suffix = pattern.slice(star + 1);
-    if (
-      star === -1 ||
-      star <= (best?.star ?? -1) ||
-      specifier.length < pattern.length - 1 ||
-      !specifier.startsWith(pattern.slice(0, star)) ||
-      !specifier.endsWith(suffix)
-    ) {
-      continue;
-    }
-    const matched = specifier.slice(star, specifier.length - suffix.length);
-    best = { pattern, matched, star };
-  }
-  return best;
-}
-
 function extractWorkspacePatterns(pkgJson: unknown): ReadonlyArray<string> {
   if (!isRecord(pkgJson)) return [];
   const raw = pkgJson["workspaces"];
@@ -391,6 +366,24 @@ function extractWorkspacePatterns(pkgJson: unknown): ReadonlyArray<string> {
   }
   return [];
 }
+
+/** The packages that pnpm reads from a file of its own, instead of `workspaces`. */
+const readPnpmPatterns = Effect.fnUntraced(function* (root: string) {
+  const file = path.join(root, "pnpm-workspace.yaml");
+  if (!isFileSync(file)) return [];
+  const failed = (error: unknown) =>
+    new ModuleBoundaryError({
+      message: `Failed to read ${file}: ${error instanceof Error ? error.message : String(error)}`,
+    });
+  const text = yield* Effect.tryPromise({
+    try: (signal) => fsp.readFile(file, { encoding: "utf8", signal }),
+    catch: failed,
+  });
+  const settings = yield* Effect.fromResult(Yaml.parse(text)).pipe(
+    Effect.mapError(failed),
+  );
+  return isRecord(settings) ? getStringArray(settings["packages"]) : [];
+});
 
 function collectCandidatePackageDirs(
   root: string,
@@ -449,13 +442,17 @@ function matchWorkspacePatterns(
   return [...matched].sort();
 }
 
-function discoverWorkspaces(root: string): ReadonlyArray<WorkspacePackage> {
-  const pkgPath = path.join(root, "package.json");
-  if (!isFileSync(pkgPath)) return [];
-  const rootPkgRes = readJsoncSync(pkgPath);
-  if (Result.isFailure(rootPkgRes)) return [];
-
-  const patterns = extractWorkspacePatterns(rootPkgRes.success);
+function discoverWorkspaces(
+  root: string,
+  pnpmPatterns: ReadonlyArray<string>,
+): ReadonlyArray<WorkspacePackage> {
+  const rootPkgRes = readJsoncSync(path.join(root, "package.json"));
+  const patterns = [
+    ...(Result.isSuccess(rootPkgRes)
+      ? extractWorkspacePatterns(rootPkgRes.success)
+      : []),
+    ...pnpmPatterns,
+  ];
   if (patterns.length === 0) return [];
 
   const candidateDirs: Array<string> = [];
@@ -487,24 +484,23 @@ function discoverWorkspaces(root: string): ReadonlyArray<WorkspacePackage> {
 
     const entryFilesRel = new Set<string>();
     const exportSubpaths = new Map<string, string>();
-    const wildcardExports: Array<WorkspaceExportPattern> = [];
+    const wildcardExports = new Map<string, ReadonlyArray<string>>();
 
-    const addExportMapping = (subpath: string, relTarget: string) => {
+    const addExportMapping = (
+      subpath: string,
+      relTargets: ReadonlyArray<string>,
+    ) => {
       const fullSpec =
         subpath === "." ? name : `${name}/${subpath.replace(/^\.\//u, "")}`;
-      if (fullSpec.includes("*") && relTarget.includes("*")) {
-        const starIdx = fullSpec.indexOf("*");
-        wildcardExports.push({
-          prefix: fullSpec.slice(0, starIdx),
-          suffix: fullSpec.slice(starIdx + 1),
-          targetTemplate: normPosix(path.posix.join(dirRel, relTarget)),
-        });
+      const targets = relTargets.map((target) =>
+        normPosix(path.posix.join(dirRel, target)),
+      );
+      const [first] = targets;
+      if (fullSpec.includes("*") || first === undefined) {
+        wildcardExports.set(fullSpec, targets);
         return;
       }
-      const absTarget = path.join(root, dirRel, relTarget);
-      const resolved =
-        resolveFileCandidate(root, absTarget) ??
-        normPosix(path.posix.join(dirRel, relTarget));
+      const resolved = firstFile(root, targets) ?? first;
       entryFilesRel.add(resolved);
       exportSubpaths.set(fullSpec, resolved);
     };
@@ -515,29 +511,23 @@ function discoverWorkspaces(root: string): ReadonlyArray<WorkspacePackage> {
 
     const rawExports = pkg["exports"];
     if (Predicate.isString(rawExports)) {
-      addExportMapping(".", rawExports);
+      addExportMapping(".", [rawExports]);
     } else if (isRecord(rawExports)) {
       const entries = Object.entries(rawExports);
       const hasSubpathKeys = entries.some(([key]) => key.startsWith("."));
       if (hasSubpathKeys) {
         for (const [sub, target] of entries) {
           if (!sub.startsWith(".")) continue;
-          const relTarget = extractExportTarget(target);
-          if (relTarget !== undefined) {
-            addExportMapping(sub, relTarget);
-          }
+          addExportMapping(sub, entryTargets(target));
         }
       } else {
-        const relTarget = extractExportTarget(rawExports);
-        if (relTarget !== undefined) {
-          addExportMapping(".", relTarget);
-        }
+        addExportMapping(".", entryTargets(rawExports));
       }
     } else {
       if (Predicate.isString(pkg["main"])) {
-        addExportMapping(".", pkg["main"]);
+        addExportMapping(".", [pkg["main"]]);
       } else if (entry !== undefined) {
-        addExportMapping(".", path.posix.relative(dirRel, entry));
+        addExportMapping(".", [path.posix.relative(dirRel, entry)]);
       }
     }
 
@@ -591,6 +581,12 @@ function resolveAlias(
   return undefined;
 }
 
+/** The files that an entry of `exports` names, where a list or another condition can stand too. */
+function entryTargets(entry: unknown): ReadonlyArray<string> {
+  const target = extractExportTarget(entry);
+  return target === undefined ? allTargets(entry) : [target];
+}
+
 /**
  * Where a name leads that the importing package gives itself, either a `#name` from
  * `imports` or its own name through `exports`. `bare` is the package that a `#name` stands for.
@@ -603,28 +599,19 @@ function resolveOwnName(
   if (manifest === undefined) return {};
   const { dir, fields } = manifest;
   const name = fields["name"];
-  let entries: Record<string, unknown> = {};
-  let key = specifier;
+  let targets: ReadonlyArray<string> = [];
   if (specifier.startsWith("#")) {
-    if (isRecord(fields["imports"])) entries = fields["imports"];
+    const { imports } = fields;
+    if (isRecord(imports)) targets = targetsOf(imports, specifier);
   } else if (
     Predicate.isString(name) &&
     `${specifier}/`.startsWith(`${name}/`)
   ) {
-    const raw = fields["exports"];
-    const hasSubpaths =
-      isRecord(raw) && Object.keys(raw).some((sub) => sub.startsWith("."));
-    entries = hasSubpaths ? raw : { ".": raw };
-    key = `.${specifier.slice(name.length)}`;
+    targets = targetsOf(
+      exportEntries(fields["exports"]),
+      `.${specifier.slice(name.length)}`,
+    );
   }
-  // Of two patterns with the same text before `*`, the longer one counts here, unlike in `paths`.
-  const patterns = Object.keys(entries).toSorted((a, b) => b.length - a.length);
-  const match = matchPattern(patterns, key);
-  if (match === undefined) return {};
-
-  const targets = allTargets(entries[match.pattern]).map((target) =>
-    target.replaceAll("*", () => match.matched),
-  );
   const file = preferSource(
     targets
       .filter((target) => target.startsWith("./"))
@@ -909,7 +896,10 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
 
     const config: ModuleBoundaryConfig = options.config ?? {};
     const runtimeOnly = options.runtimeOnly ?? config.runtimeOnly ?? false;
-    const workspaces = discoverWorkspaces(root);
+    const pnpmPatterns = yield* readPnpmPatterns(root);
+    const workspaces = discoverWorkspaces(root, pnpmPatterns);
+    // For pnpm, the root is always a package too, and its code mostly lies in these folders.
+    const ownRoots = pnpmPatterns.length > 0 ? ["src", "lib"] : [];
     const exportSpecToRel = new Map<string, ImportTarget>();
     for (const ws of workspaces) {
       for (const [spec, fileRel] of ws.exportSubpaths) {
@@ -920,10 +910,13 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
     const scanRoots =
       config.scanRoots ??
       (workspaces.length > 0
-        ? workspaces
-            .map((w) => w.dirRel)
-            // A submodule's packages bind their importers here; their own files are the submodule's to check.
-            .filter((dirRel) => !isInNestedCheckout(root, dirRel))
+        ? [
+            ...ownRoots,
+            ...workspaces
+              .map((w) => w.dirRel)
+              // A submodule's packages bind their importers here; their own files are the submodule's to check.
+              .filter((dirRel) => !isInNestedCheckout(root, dirRel)),
+          ]
         : ["src", "packages", "apps", "lib"]);
     const excludeDirs = new Set<string>([
       ...DEFAULT_EXCLUDED_DIRS,
@@ -992,29 +985,25 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
     const resolvePackage = (specifier: string): ImportTarget | undefined => {
       const declared = exportSpecToRel.get(specifier);
       if (declared !== undefined) return declared;
-      for (const ws of workspaces) {
-        for (const { prefix, suffix, targetTemplate } of ws.wildcardExports) {
-          const match = matchPattern([`${prefix}*${suffix}`], specifier);
-          if (match === undefined) continue;
-          const fileRel = resolveFileCandidate(
-            root,
-            path.join(
-              root,
-              targetTemplate.replace("*", () => match.matched),
-            ),
-          );
-          if (fileRel !== undefined) return { fileRel, ws, isDeclared: true };
-        }
-      }
       const ws = workspaces.find((w) => specifier.startsWith(`${w.name}/`));
       if (ws === undefined) return undefined;
       const inner = path.posix.join(
         ws.dirRel,
         specifier.slice(ws.name.length + 1),
       );
-      const fileRel =
-        resolveFileCandidate(root, path.join(root, inner)) ?? normPosix(inner);
-      return { fileRel, ws, isDeclared: false };
+      const inside = resolveFileCandidate(root, path.join(root, inner));
+      const exported = targetsOf(
+        Object.fromEntries(ws.wildcardExports),
+        specifier,
+      );
+      if (exported[0] !== undefined) {
+        const file = firstFile(root, exported);
+        // Before a build, nothing is there yet. A name that leads to a file by its folders goes deep.
+        if (file !== undefined || inside === undefined) {
+          return { fileRel: file ?? exported[0], ws, isDeclared: true };
+        }
+      }
+      return { fileRel: inside ?? normPosix(inner), ws, isDeclared: false };
     };
 
     /** Follows a name in TypeScript's order: an alias, a name of the package itself, another package. */
@@ -1031,11 +1020,7 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
         return { ...target, isDeclared: target.isDeclared || isExported };
       };
       const alias = resolveAlias(root, specifier, scope.tsconfigs);
-      const isSource =
-        alias !== undefined &&
-        !isBuildOutput(alias) &&
-        !alias.startsWith("../");
-      if (isSource) return viaAlias(alias);
+      if (alias !== undefined && !isBuildOutput(alias)) return viaAlias(alias);
 
       const own = resolveOwnName(root, specifier, scope);
       const other =
@@ -1044,8 +1029,7 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
             ? viaPackage
             : resolveName(own.bare, scope)
           : enter(own.file);
-      // An alias into `dist` or out of `root` counts last, because the others can name the source.
-      // It leads out of a worktree that links the `node_modules` of another checkout.
+      // An alias into `dist` counts last, because the others can name the source.
       return other ?? (alias === undefined ? undefined : viaAlias(alias));
     };
 

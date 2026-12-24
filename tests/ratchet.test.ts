@@ -574,6 +574,8 @@ export const b = Effect.gen(function* () {
 
     box.git("rm", "-qf", "src/b.ts");
     expect(box.cli(["ratchet"]).exitCode).toBe(0);
+    box.git("checkout", "-q", "HEAD", "--", "src/a.ts");
+    expect(box.cli(["ratchet"]).exitCode).toBe(0);
   });
 
   test("compares a pull request with the main that GitHub merged it into", () => {

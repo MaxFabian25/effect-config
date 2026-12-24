@@ -15,12 +15,8 @@ import {
   parseGitHubRepositoryUrl,
 } from "./github.ts";
 import { extractBunfigLinker, inspectBunfig } from "./toml.ts";
-import {
-  getStringArray,
-  isRecord,
-  readJsoncFile,
-  resolveTsconfig,
-} from "./tsconfig.ts";
+import { isRecord } from "./package-names.ts";
+import { getStringArray, readJsoncFile, resolveTsconfig } from "./tsconfig.ts";
 
 export { DoctorFileSystem, DoctorFsError, formatReport };
 export type { DirEntry, DoctorReport, Finding, RepoSummary, Severity };

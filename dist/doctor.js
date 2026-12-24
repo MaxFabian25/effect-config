@@ -1,6 +1,6 @@
 // src/doctor.ts
 import * as path4 from "node:path";
-import { Effect as Effect5, Option, Predicate as Predicate4, Result as Result6 } from "effect";
+import { Effect as Effect5, Option, Predicate as Predicate5, Result as Result6 } from "effect";
 
 // src/docs.ts
 import * as path2 from "node:path";
@@ -1217,15 +1217,56 @@ function inspectBunfig(input) {
   return findings;
 }
 
-// src/tsconfig.ts
-import * as fsp from "node:fs/promises";
-import * as path3 from "node:path";
-import { Effect as Effect4, Predicate as Predicate3, Result as Result5 } from "effect";
+// src/package-names.ts
+import { Predicate as Predicate3 } from "effect";
 function isRecord3(value) {
   return Predicate3.isObject(value) && !Array.isArray(value);
 }
+var CONDITIONS = new Set(["node", "types", "import", "default"]);
+var SOURCE_CONDITIONS = new Set(["bun", "source"]);
+function allTargets(entry) {
+  if (Predicate3.isString(entry))
+    return [entry];
+  if (Array.isArray(entry))
+    return entry.flatMap(allTargets);
+  if (!isRecord3(entry))
+    return [];
+  const rank = (key) => SOURCE_CONDITIONS.has(key) ? 0 : CONDITIONS.has(key) ? 1 : 2;
+  return Object.keys(entry).toSorted((a, b) => rank(a) - rank(b)).flatMap((key) => allTargets(entry[key]));
+}
+function matchPattern(patterns, specifier) {
+  let best;
+  for (const pattern of patterns) {
+    if (pattern === specifier)
+      return { pattern, matched: "" };
+    const star = pattern.indexOf("*");
+    const suffix = pattern.slice(star + 1);
+    if (star === -1 || star <= (best?.star ?? -1) || specifier.length < pattern.length - 1 || !specifier.startsWith(pattern.slice(0, star)) || !specifier.endsWith(suffix)) {
+      continue;
+    }
+    const matched = specifier.slice(star, specifier.length - suffix.length);
+    best = { pattern, matched, star };
+  }
+  return best;
+}
+function exportEntries(raw) {
+  const hasPaths = isRecord3(raw) && Object.keys(raw).some((key) => key.startsWith("."));
+  return hasPaths ? raw : { ".": raw };
+}
+function targetsOf(entries, key) {
+  const patterns = Object.keys(entries).toSorted((a, b) => b.length - a.length);
+  const match = matchPattern(patterns, key);
+  if (match === undefined)
+    return [];
+  return allTargets(entries[match.pattern]).map((target) => target.replaceAll("*", () => match.matched));
+}
+
+// src/tsconfig.ts
+import * as fsp from "node:fs/promises";
+import * as path3 from "node:path";
+import { Effect as Effect4, Predicate as Predicate4, Result as Result5 } from "effect";
 function getStringArray(value) {
-  return Array.isArray(value) ? value.filter(Predicate3.isString) : [];
+  return Array.isArray(value) ? value.filter(Predicate4.isString) : [];
 }
 var readJsoncFile = Effect4.fn("readJsoncFile")(function* (filePath) {
   const fsSvc = yield* DoctorFileSystem;
@@ -1245,6 +1286,24 @@ var followLink = (filePath) => Effect4.tryPromise({
     return;
   }
 }).pipe(Effect4.orElseSucceed(() => filePath));
+var followInstalled = Effect4.fnUntraced(function* (fromDir, dir, config) {
+  const fsSvc = yield* DoctorFileSystem;
+  const real = yield* followLink(config);
+  let checkout = fromDir;
+  while (checkout !== dir && !(yield* fsSvc.exists(path3.join(checkout, ".git")))) {
+    checkout = path3.dirname(checkout);
+  }
+  let here = yield* followLink(checkout);
+  let there = path3.dirname(yield* followLink(path3.join(dir, "node_modules")));
+  while (here !== there && path3.basename(here) === path3.basename(there)) {
+    here = path3.dirname(here);
+    there = path3.dirname(there);
+  }
+  if (here === there || !real.startsWith(there + path3.sep))
+    return real;
+  const own = path3.join(here, path3.relative(there, real));
+  return (yield* fsSvc.exists(own)) ? own : real;
+});
 var resolveTsconfigExtendsPath = Effect4.fn("resolveTsconfigExtendsPath")(function* (fromDir, specifier) {
   const fsSvc = yield* DoctorFileSystem;
   const tryCandidates = Effect4.fn("tryCandidates")(function* (basePath) {
@@ -1256,33 +1315,32 @@ var resolveTsconfigExtendsPath = Effect4.fn("resolveTsconfigExtendsPath")(functi
     }
     return;
   });
+  const firstConfig = Effect4.fnUntraced(function* (paths) {
+    for (const candidate of paths) {
+      const config = yield* tryCandidates(candidate);
+      if (config !== undefined)
+        return config;
+    }
+    return;
+  });
   if (specifier.startsWith(".") || path3.isAbsolute(specifier)) {
     return yield* tryCandidates(path3.resolve(fromDir, specifier));
   }
+  const parts = specifier.split("/");
+  const nameLength = specifier.startsWith("@") ? 2 : 1;
+  const inner = parts.slice(nameLength).join("/");
   let searchDir = fromDir;
   for (let depth = 0;depth < 8; depth += 1) {
-    const direct = path3.join(searchDir, "node_modules", specifier);
-    const resolvedDirect = yield* tryCandidates(direct);
-    if (resolvedDirect !== undefined) {
-      return yield* followLink(resolvedDirect);
-    }
-    const parts = specifier.split("/");
-    const pkgName = specifier.startsWith("@") && parts.length >= 2 ? `${parts[0] ?? ""}/${parts[1] ?? ""}` : parts[0] ?? "";
-    const subpath = specifier.startsWith("@") ? `./${parts.slice(2).join("/")}` : `./${parts.slice(1).join("/")}`;
-    const pkgJsonPath = path3.join(searchDir, "node_modules", pkgName, "package.json");
-    if (pkgName.length > 0 && (yield* fsSvc.exists(pkgJsonPath))) {
-      const pkgRaw = yield* readJsoncFile(pkgJsonPath).pipe(Effect4.orElseSucceed(() => {
-        return;
-      }));
-      if (isRecord3(pkgRaw) && isRecord3(pkgRaw["exports"])) {
-        const mapped = pkgRaw["exports"][subpath];
-        if (Predicate3.isString(mapped)) {
-          const resolvedExport = yield* tryCandidates(path3.resolve(path3.dirname(pkgJsonPath), mapped));
-          if (resolvedExport !== undefined) {
-            return yield* followLink(resolvedExport);
-          }
-        }
-      }
+    const pkgDir = path3.join(searchDir, "node_modules", ...parts.slice(0, nameLength));
+    const pkgRaw = yield* readJsoncFile(path3.join(pkgDir, "package.json")).pipe(Effect4.orElseSucceed(() => {
+      return;
+    }));
+    const fields = isRecord3(pkgRaw) ? pkgRaw : {};
+    const exported = targetsOf(exportEntries(fields["exports"]), inner === "" ? "." : `./${inner}`).filter((target) => /^\.\/.*(?<!\.[cm]?[jt]sx?)$/u.test(target));
+    const byFolder = inner === "" ? getStringArray([fields["tsconfig"], "tsconfig.json"]) : [inner];
+    const found = yield* firstConfig([...exported, ...byFolder].map((target) => path3.join(pkgDir, target)));
+    if (found !== undefined) {
+      return yield* followInstalled(fromDir, searchDir, found);
     }
     const parent = path3.dirname(searchDir);
     if (parent === searchDir)
@@ -1296,7 +1354,7 @@ function withAbsoluteFolders(options, dir) {
   const result = { ...options };
   for (const key of ["baseUrl", "outDir", "declarationDir", "rootDir"]) {
     const folder = result[key];
-    if (Predicate3.isString(folder) && !folder.startsWith(CONFIG_DIR)) {
+    if (Predicate4.isString(folder) && !folder.startsWith(CONFIG_DIR)) {
       result[key] = path3.resolve(dir, folder);
     }
   }
@@ -1324,7 +1382,7 @@ var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect4.gen(function*
   const mergedOptions = {};
   let pathsDir;
   const unresolvedExtends = [];
-  const extList = Predicate3.isString(raw["extends"]) ? [raw["extends"]] : getStringArray(raw["extends"]);
+  const extList = Predicate4.isString(raw["extends"]) ? [raw["extends"]] : getStringArray(raw["extends"]);
   for (const ext of extList) {
     const resolvedExt = yield* resolveTsconfigExtendsPath(dir, ext);
     if (resolvedExt === undefined) {
@@ -1355,7 +1413,7 @@ var resolveTsconfigPaths = Effect4.fn("resolveTsconfigPaths")(function* (tsconfi
   const absolute = (folder, from) => path3.resolve(from, folder.replace(CONFIG_DIR, () => configDir));
   const folder = (key) => {
     const value = compilerOptions[key];
-    return Predicate3.isString(value) ? absolute(value, configDir) : undefined;
+    return Predicate4.isString(value) ? absolute(value, configDir) : undefined;
   };
   const aliases = new Map;
   const base = folder("baseUrl") ?? pathsDir ?? configDir;
@@ -1366,7 +1424,7 @@ var resolveTsconfigPaths = Effect4.fn("resolveTsconfigPaths")(function* (tsconfi
   const rootDir = folder("rootDir");
   const result = {
     aliases,
-    outDirs: [folder("outDir"), folder("declarationDir")].filter(Predicate3.isNotUndefined),
+    outDirs: [folder("outDir"), folder("declarationDir")].filter(Predicate4.isNotUndefined),
     rootDirs: rootDir === undefined ? [configDir, path3.join(configDir, "src")] : [rootDir]
   };
   return result;
@@ -1406,7 +1464,7 @@ function getStringMap(value) {
   if (!isRecord3(value))
     return result;
   for (const [key, entry] of Object.entries(value)) {
-    if (Predicate4.isString(entry)) {
+    if (Predicate5.isString(entry)) {
       result[key] = entry;
     }
   }
@@ -1539,15 +1597,15 @@ var readPackageJson = Effect5.fn("readPackageJson")(function* (filePath) {
     workspaces = getStringArray(raw.workspaces.packages);
   }
   let repositoryUrl;
-  if (Predicate4.isString(raw.repository)) {
+  if (Predicate5.isString(raw.repository)) {
     repositoryUrl = raw.repository;
-  } else if (isRecord3(raw.repository) && Predicate4.isString(raw.repository.url)) {
+  } else if (isRecord3(raw.repository) && Predicate5.isString(raw.repository.url)) {
     repositoryUrl = raw.repository.url;
   }
   const info = {
     filePath,
-    name: Predicate4.isString(raw.name) ? raw.name : path4.basename(path4.dirname(filePath)),
-    packageManager: Predicate4.isString(raw.packageManager) ? raw.packageManager : undefined,
+    name: Predicate5.isString(raw.name) ? raw.name : path4.basename(path4.dirname(filePath)),
+    packageManager: Predicate5.isString(raw.packageManager) ? raw.packageManager : undefined,
     repositoryUrl,
     dependencies: getStringMap(raw.dependencies),
     devDependencies: getStringMap(raw.devDependencies),
@@ -2256,7 +2314,7 @@ var inspectRepository = Effect5.fn("inspectRepository")(function* (rawDir, optio
         }
       }
       if (allDepsFlat["effect-config"] !== undefined) {
-        const extendsList = Predicate4.isString(cfg.extends) ? [cfg.extends] : getStringArray(cfg.extends);
+        const extendsList = Predicate5.isString(cfg.extends) ? [cfg.extends] : getStringArray(cfg.extends);
         if (!extendsList.some((entry) => entry.includes("effect-config/oxlint/"))) {
           pushFinding("oxlint-extends-effect-config", "warn", 'effect-config is installed, but .oxlintrc.json does not extend `"./node_modules/effect-config/oxlint/base.json"`.', ".oxlintrc.json");
         }
@@ -2336,7 +2394,7 @@ var inspectRepository = Effect5.fn("inspectRepository")(function* (rawDir, optio
           missingKeys.push('"js/ts.experimental.useTsgo": true');
         }
         const tsdkPath = settings["js/ts.tsdk.path"];
-        if (!Predicate4.isString(tsdkPath) || !tsdkPath.includes("typescript/bin")) {
+        if (!Predicate5.isString(tsdkPath) || !tsdkPath.includes("typescript/bin")) {
           missingKeys.push('"js/ts.tsdk.path": "./node_modules/typescript/bin"');
         }
         if (missingKeys.length > 0) {

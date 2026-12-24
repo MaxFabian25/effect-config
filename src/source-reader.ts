@@ -340,6 +340,11 @@ export function readTokens(src: string, file: string): ReadonlyArray<Token> {
       let valueFollows = VALUE_AFTER_PUNCT.has(ch);
       if (ch === "(") controls.push(opensControl());
       else if (ch === ")") valueFollows = controls.pop() ?? false;
+      // Three dots spread a value, and one is in front of a name.
+      else if (ch === ".") {
+        valueFollows =
+          isPunct(tokens.at(-1), ".") && isPunct(tokens.at(-2), ".");
+      }
       // `a!` says that `a` isn't null, and `!a` negates it.
       else if (ch === "!") valueFollows = valueNext || newLine;
       push({ kind: "punct", value: ch }, valueFollows);

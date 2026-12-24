@@ -3,10 +3,7 @@ import * as path from "node:path";
 import { Effect, Predicate, Result } from "effect";
 import { DoctorFileSystem, DoctorFsError } from "./fs.ts";
 import { parseJsonc } from "./jsonc.ts";
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return Predicate.isObject(value) && !Array.isArray(value);
-}
+import { exportEntries, isRecord, targetsOf } from "./package-names.ts";
 
 export function getStringArray(value: unknown): ReadonlyArray<string> {
   return Array.isArray(value) ? value.filter(Predicate.isString) : [];
@@ -35,6 +32,37 @@ const followLink = (filePath: string): Effect.Effect<string> =>
     catch: () => undefined,
   }).pipe(Effect.orElseSucceed(() => filePath));
 
+/**
+ * Where a config from `dir/node_modules` really lies, which a config in `fromDir` extends.
+ * A worktree can use the `node_modules` of another checkout through a link, or because it
+ * lies inside that checkout. The checkout's own packages then come from there, and the
+ * worktree's copy counts.
+ */
+const followInstalled = Effect.fnUntraced(function* (
+  fromDir: string,
+  dir: string,
+  config: string,
+) {
+  const fsSvc = yield* DoctorFileSystem;
+  const real = yield* followLink(config);
+  let checkout = fromDir;
+  while (
+    checkout !== dir &&
+    !(yield* fsSvc.exists(path.join(checkout, ".git")))
+  ) {
+    checkout = path.dirname(checkout);
+  }
+  let here = yield* followLink(checkout);
+  let there = path.dirname(yield* followLink(path.join(dir, "node_modules")));
+  while (here !== there && path.basename(here) === path.basename(there)) {
+    here = path.dirname(here);
+    there = path.dirname(there);
+  }
+  if (here === there || !real.startsWith(there + path.sep)) return real;
+  const own = path.join(here, path.relative(there, real));
+  return (yield* fsSvc.exists(own)) ? own : real;
+});
+
 const resolveTsconfigExtendsPath = Effect.fn("resolveTsconfigExtendsPath")(
   function* (fromDir: string, specifier: string) {
     const fsSvc = yield* DoctorFileSystem;
@@ -54,50 +82,50 @@ const resolveTsconfigExtendsPath = Effect.fn("resolveTsconfigExtendsPath")(
       return undefined;
     });
 
+    const firstConfig = Effect.fnUntraced(function* (
+      paths: ReadonlyArray<string>,
+    ) {
+      for (const candidate of paths) {
+        const config = yield* tryCandidates(candidate);
+        if (config !== undefined) return config;
+      }
+      return undefined;
+    });
+
     if (specifier.startsWith(".") || path.isAbsolute(specifier)) {
       return yield* tryCandidates(path.resolve(fromDir, specifier));
     }
 
     // Package specifier (e.g. "effect-config/tsconfig/ui.json", "astro/tsconfigs/strict").
     // An install links a package of the workspace, and its folders start from where it really lies.
+    const parts = specifier.split("/");
+    const nameLength = specifier.startsWith("@") ? 2 : 1;
+    const inner = parts.slice(nameLength).join("/");
     let searchDir = fromDir;
     for (let depth = 0; depth < 8; depth += 1) {
-      const direct = path.join(searchDir, "node_modules", specifier);
-      const resolvedDirect = yield* tryCandidates(direct);
-      if (resolvedDirect !== undefined) {
-        return yield* followLink(resolvedDirect);
-      }
-
-      // Check package.json exports map for package specifier
-      const parts = specifier.split("/");
-      const pkgName =
-        specifier.startsWith("@") && parts.length >= 2
-          ? `${parts[0] ?? ""}/${parts[1] ?? ""}`
-          : (parts[0] ?? "");
-      const subpath = specifier.startsWith("@")
-        ? `./${parts.slice(2).join("/")}`
-        : `./${parts.slice(1).join("/")}`;
-      const pkgJsonPath = path.join(
+      const pkgDir = path.join(
         searchDir,
         "node_modules",
-        pkgName,
-        "package.json",
+        ...parts.slice(0, nameLength),
       );
-      if (pkgName.length > 0 && (yield* fsSvc.exists(pkgJsonPath))) {
-        const pkgRaw = yield* readJsoncFile(pkgJsonPath).pipe(
-          Effect.orElseSucceed(() => undefined),
-        );
-        if (isRecord(pkgRaw) && isRecord(pkgRaw["exports"])) {
-          const mapped = pkgRaw["exports"][subpath];
-          if (Predicate.isString(mapped)) {
-            const resolvedExport = yield* tryCandidates(
-              path.resolve(path.dirname(pkgJsonPath), mapped),
-            );
-            if (resolvedExport !== undefined) {
-              return yield* followLink(resolvedExport);
-            }
-          }
-        }
+      const pkgRaw = yield* readJsoncFile(
+        path.join(pkgDir, "package.json"),
+      ).pipe(Effect.orElseSucceed(() => undefined));
+      const fields = isRecord(pkgRaw) ? pkgRaw : {};
+      const exported = targetsOf(
+        exportEntries(fields["exports"]),
+        inner === "" ? "." : `./${inner}`,
+        // The entry of the package itself mostly names a script.
+      ).filter((target) => /^\.\/.*(?<!\.[cm]?[jt]sx?)$/u.test(target));
+      const byFolder =
+        inner === ""
+          ? getStringArray([fields["tsconfig"], "tsconfig.json"])
+          : [inner];
+      const found = yield* firstConfig(
+        [...exported, ...byFolder].map((target) => path.join(pkgDir, target)),
+      );
+      if (found !== undefined) {
+        return yield* followInstalled(fromDir, searchDir, found);
       }
 
       const parent = path.dirname(searchDir);

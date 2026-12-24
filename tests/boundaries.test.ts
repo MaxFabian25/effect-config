@@ -352,7 +352,9 @@ describe("effect-config boundaries audit", () => {
     ["an apostrophe in a tag", "const a = <p>don't</p>;"],
     ["a tag over two lines", "const a = <p>\n  ` {b}\n</p>;"],
     ["a template over two lines", "const a = `\n${b}\n`;"],
-    ["a line for the shell", "#!/usr/bin/env bun"],
+    ["a line for the shell", "#!/bin/sh -c `x"],
+    ["a regular expression after three dots", "const a = [.../[`]/.exec(s)];"],
+    ["a slash in square brackets", "const a = /[/`]/;"],
   ])("finds code below %s", ([_name, code]) =>
     Effect.gen(function* () {
       const line = code.split("\n").length + 1;
@@ -366,6 +368,10 @@ describe("effect-config boundaries audit", () => {
     ["in a value of a tag", "const a = <p>{JSON.parse(raw)}</p>;"],
     ["in a template", "const a = `${JSON.parse(raw)}`;"],
     ["after three dots", "const a = { ...JSON.parse(raw) };"],
+    [
+      "after a type that looks like a tag",
+      "const a = function* <T>(b: T) { JSON.parse(raw); };",
+    ],
   ])("finds code %s", ([_name, code]) =>
     Effect.gen(function* () {
       expect(yield* scan("src/a.tsx", code)).toEqual([
@@ -374,10 +380,29 @@ describe("effect-config boundaries audit", () => {
     }),
   );
 
-  it.effect("takes text in a tag for no code", () =>
+  it.effect.each<[string, string]>([
+    ["text in a tag", "const a = <p>Call JSON.parse(raw) here</p>;"],
+    ["a member called JSON", "a.JSON.parse(raw);"],
+  ])("takes %s for no finding", ([_name, code]) =>
     Effect.gen(function* () {
-      const text = "const a = <p>Call JSON.parse(raw) here</p>;";
-      expect(yield* scan("src/a.tsx", text)).toEqual([]);
+      expect(yield* scan("src/a.tsx", code)).toEqual([]);
+    }),
+  );
+
+  it.effect.each<[string, string, string]>([
+    [
+      "with a template as its name",
+      'Effect.fn(`n.${b}`)(function* () { throw new Error("x"); });',
+      "raw-throw-native-error",
+    ],
+    [
+      "after three dots",
+      "const a = [...Effect.map(b, () => JSON.parse(raw))];",
+      "raw-json-parse",
+    ],
+  ])("knows an Effect %s", ([_name, code, category]) =>
+    Effect.gen(function* () {
+      expect(yield* scan("lib/a.ts", code)).toEqual([`${category}@lib/a.ts:1`]);
     }),
   );
 

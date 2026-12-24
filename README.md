@@ -167,7 +167,7 @@ Add `ignorePatterns = [...]` under `[fmt]` when a repository needs to skip gener
 On Bun 1.5+, Bun-only repositories (CLIs, services, libraries, scripts) run tests natively with `bun test` and zero `vite-plus` overhead:
 
 - Write plain tests with `"bun:test"` and Effect tests (`it.effect`, `it.layer`, `it.live`, `TestClock`) with `"@effect/vitest"` pinned to the exact `effect` version.
-- Use `bun test --timeout 30000` in the `test` script when integration tests need more than Bun's 5-second default. Bun 1.5.0 ignores `timeout` under `[test]` in `bunfig.toml`. A plain `bun test` doesn't use the script, so set `test-command: bun run test` in `effect-verify.yml` too.
+- Use `bun test --timeout 30000` in the `test` script when integration tests need more than Bun's 5-second default. Bun 1.5.0 ignores `timeout` under `[test]` in `bunfig.toml`. A plain `bun test` doesn't use the script, so pass `test-command: bun run test` to `effect-verify.yml` too.
 
 For Vite web apps (or repositories that keep Vitest), use `effect-config/vitest` (`bunVitest` and `BUN_TEST_PATTERN`) together with `effect-test` (`node_modules/.bin/effect-test`) instead of copying custom Vitest pool workers and `scripts/run-tests.ts` across repositories. Write Effect tests with `it.effect` (and `it.live` for real time) from `@effect/vitest`, pinned to the same exact version as `effect`.
 
@@ -552,14 +552,14 @@ bunx --no-install effect-boundaries --baseline .module-boundaries-baseline.json 
 bunx --no-install effect-boundaries --update-baseline .module-boundaries-baseline.json .
 ```
 
-`effect-boundaries` supports both array- and object-form `package.json` `workspaces` with nested globs. Pass `--runtime-only` to ignore type-only import/export edges during cycle checks.
+`effect-boundaries` finds the packages through `workspaces` in `package.json`, as a list or an object with nested globs, and through `packages` in `pnpm-workspace.yaml`. With the latter, it also checks `src` and `lib` in the top folder, because pnpm counts that folder as a package. Pass `--runtime-only` to ignore type-only import/export edges during cycle checks.
 
 The checker looks up a name in this order, as TypeScript does:
 
-1. **An alias** from `compilerOptions.paths`, also one that `tsconfig.json` inherits through `extends`. The `tsconfig.json` nearest to the importing file comes first, then the one in the root.
+1. **An alias** from `compilerOptions.paths`, also one that `tsconfig.json` inherits through `extends`. The `tsconfig.json` nearest to the importing file comes first, then the one in the root. In a worktree that links the `node_modules` of another checkout, a config package of the workspace counts as the worktree's own copy.
 2. **A name of the package itself,** which is a `#name` from `imports` in the nearest `package.json`, or the package's own name with a path from its `exports`. When that path lies in `outDir`, the import leads to the source in `rootDir`.
-3. **Another package** of the workspace.
+3. **Another package** of the workspace. A name that a pattern in its `exports` matches is allowed, also before the package is built.
 
-Where an alias or an entry of `exports` names several files, the first source that exists counts. A declaration file or a file in a build output such as `dist` counts only without a source.
+Where an alias or an entry of `exports` names several files, the first source that exists counts. In the package's own `imports` and `exports`, the conditions `bun` and `source` come first, then `node`, `types`, `import` and `default` in the order of the entry, then all others. A declaration file or a file in a build output such as `dist` counts only without a source.
 
 An import of a folder leads to the file that the folder's `package.json` names in `main` or `module`, to its `index` file or to the file in `types`. When several of these exist, a TypeScript source comes before a script, a script before a declaration file, and a file in a build output such as `dist` comes last. The checker doesn't follow an import with a computed path, such as `import(file)`.
