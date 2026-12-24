@@ -47,6 +47,10 @@ on:
       run-faults:
         type: boolean
         default: false
+      run-ratchet:
+        description: "Fails a pull request that adds code outside Effect"
+        type: boolean
+        default: true
       test-command:
         description: "The full suite, with any cache of earlier results off"
         type: string
@@ -151,6 +155,11 @@ jobs:
           else
             bunx --bun effect-tsgo oxlint --type-aware
           fi
+
+      # On main there is nothing to compare with.
+      - name: Check that a pull request adds no code outside Effect
+        if: ${{ inputs.run-ratchet && github.event_name == 'pull_request' }}
+        run: bunx --no-install --bun effect-config ratchet
 
       - name: Check formatting with bun fmt
         if: ${{ inputs.run-format }}

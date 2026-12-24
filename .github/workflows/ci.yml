@@ -36,6 +36,10 @@ jobs:
       - name: Build, check types and lint
         run: bun run build && bun run check
 
+      - name: Check that a pull request adds no code outside Effect
+        if: ${{ github.event_name == 'pull_request' }}
+        run: bun run ratchet
+
       - name: Run test suite
         run: bun run test
 

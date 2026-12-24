@@ -1,8 +1,14 @@
 import { describe, expect, test, vi } from "vite-plus/test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import manifest from "../package.json" with { type: "json" };
 import { BIN, Sandbox } from "./sandbox.ts";
-import { evaluate, readStep, readWorkflow } from "./workflow.ts";
+import {
+  evaluate,
+  readStep,
+  readWorkflow,
+  WORKFLOWS as WORKFLOW_FOLDER,
+} from "./workflow.ts";
 
 // These start processes, which a busy computer slows down.
 vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
@@ -313,6 +319,70 @@ describe("the checks whose paths changed", () => {
 
   test("are none without a configuration", () => {
     expect(run(files)).toEqual({ exitCode: 0, output: "" });
+  });
+});
+
+describe("the check that a pull request adds no code outside Effect", () => {
+  const step = readStep(
+    "effect-verify.yml",
+    "effect-verify",
+    "Check that a pull request adds no code outside Effect",
+  );
+
+  test("runs on pull requests, unless the caller leaves it out", () => {
+    const { workflow_call } = readWorkflow("effect-verify.yml").on;
+    const input = workflow_call?.inputs?.["run-ratchet"]?.default;
+    const runs = (event_name: string, on: unknown) =>
+      evaluate(step.if ?? "", {
+        github: { event_name },
+        inputs: { "run-ratchet": on },
+      });
+    expect(runs("pull_request", input)).toBe("true");
+    expect(runs("pull_request", false)).toBe("false");
+    expect(runs("push", input)).toBe("false");
+    expect(runs("merge_group", input)).toBe("false");
+    expect(step["continue-on-error"]).toBeUndefined();
+  });
+
+  test("runs in this repository only where there is something to compare with", () => {
+    const scripts: Readonly<Record<string, string>> = manifest.scripts;
+    const reaches = (command: string): boolean =>
+      /\bratchet\b/u.test(command) ||
+      [...command.matchAll(/\bbun run ([\w:-]+)/gu)].some(([, name = ""]) =>
+        reaches(scripts[name] ?? ""),
+      );
+    expect(reaches("bun run verify")).toBe(true);
+    const events = ["push", "workflow_dispatch", "merge_group"];
+    const wrong = fs.readdirSync(WORKFLOW_FOLDER).flatMap((file) =>
+      Object.values(readWorkflow(file).jobs)
+        .flatMap(({ steps = [] }) => steps)
+        .filter(({ run = "" }) => reaches(run))
+        .filter((found) =>
+          events.some(
+            (event_name) =>
+              evaluate(found.if ?? "true", {
+                github: { event_name },
+                inputs: { "run-ratchet": true },
+              }) !== "false",
+          ),
+        )
+        .map(({ name }) => `${file}: ${name}`),
+    );
+    expect(wrong).toEqual([]);
+  });
+
+  test.each([
+    ["an async function", "export async function a() {}\n", 1],
+    ["a calculation", "export const a = (b: number) => b + 1;\n", 0],
+  ])("gives a pull request with %s the right exit code", (_, code, status) => {
+    using box = new Sandbox({ ".gitignore": "node_modules\n" });
+    box.commit();
+    fs.mkdirSync(`${box.root}/node_modules/.bin`, { recursive: true });
+    fs.symlinkSync(BIN, `${box.root}/node_modules/.bin/effect-config`);
+    const env = box.pullRequest({ "src/a.ts": code });
+    const ran = box.run(["bash", "-e", "-c", step.run ?? ""], env);
+    expect(ran.exitCode, ran.output).toBe(status);
+    expect(ran.output).toContain(`${status} place(s) in the changed files`);
   });
 });
 
