@@ -406,6 +406,12 @@ const COMMENTS = [
   "// @ts-nocheck",
 ];
 
+/** Mistakes for which Oxlint gives no place, whatever else the file holds. */
+const MISTAKES = [
+  "export const = 1;",
+  "export function a(b?: number = 1) { return b; }",
+];
+
 const ASYNC = OLD_STYLE["no-async-function"];
 const one = `${ASYNC}\n`;
 const two = `${one}export async function b() { return 2; }\n`;
@@ -508,7 +514,7 @@ export const b = Effect.gen(function* () {
     expect(more.exitCode).toBe(1);
     expect(fs.readdirSync(copies)).toEqual([]);
     expect(more.output).toContain(
-      "2 place(s) in the changed files are outside Effect, before 1.",
+      `2 place(s) in the changed files are outside Effect, before 1 (${box.git("rev-parse", "HEAD").slice(0, 9)}).`,
     );
     expect(more.output).toContain("  src/a.ts:3 This `async` function");
     expect(more.output).not.toContain("src/a.ts:2");
@@ -529,11 +535,12 @@ export const b = Effect.gen(function* () {
       "src/a.ts": "export async function c() { return 1; }\n",
       "src/deep/a.ts": one,
     });
-    expect(box.cli(["ratchet"])).toEqual({
-      exitCode: 0,
-      output:
-        "PASS effect-ratchet: 2 place(s) in the changed files are outside Effect, before 3.\n",
-    });
+    const passed = box.cli(["ratchet"]);
+    expect(passed.exitCode).toBe(0);
+    expect(passed.output).toContain(
+      "PASS effect-ratchet: 2 place(s) in the changed files are outside Effect, before 3 ",
+    );
+    expect(passed.output.match(/^ {2}\S+/gmu)).toEqual(["  src/a.ts:1"]);
   });
 
   test("compares a pull request with the main that GitHub merged it into", () => {
@@ -585,14 +592,28 @@ export const b = Effect.gen(function* () {
     expect(ran.output).toContain(message);
   });
 
-  test("fails for a file that the linter can't read, and lets a change repair it", () => {
-    using box = repository({ "src/a.ts": "export const = 1;\n" });
-    box.write({ "src/a.ts": "export const a = 1;\n" });
-    expect(box.cli(["ratchet"]).exitCode).toBe(0);
-    box.write({ "src/a.ts": "export const = 2;\n" });
-    const ran = box.cli(["ratchet"]);
+  test.each(MISTAKES)(
+    "fails for a file that the linter can't read, and lets a change repair it: %s",
+    (mistake) => {
+      using box = repository({ "src/a.ts": `${mistake}\n`, "src/b.ts": two });
+      box.write({ "src/a.ts": "export const a = 1;\n" });
+      expect(box.cli(["ratchet"]).exitCode).toBe(0);
+      box.write({ "src/b.ts": `${two}${mistake}\n` });
+      const ran = box.cli(["ratchet"]);
+      expect(ran.exitCode).toBe(2);
+      expect(ran.output).toContain("Oxlint couldn't check src/b.ts");
+    },
+  );
+
+  test("fails when the linter skips every file", () => {
+    using box = repository({ "src/a.ts": one });
+    box.write({ "src/a.ts": two });
+    const copies = path.join(box.root, "local", "copies");
+    fs.mkdirSync(copies, { recursive: true });
+    fs.writeFileSync(path.join(box.root, "local", ".eslintignore"), "*\n");
+    const ran = box.cli(["ratchet"], { TMPDIR: copies });
     expect(ran.exitCode).toBe(2);
-    expect(ran.output).toContain("Oxlint couldn't check src/a.ts");
+    expect(ran.output).toContain("Oxlint skipped every file");
   });
 
   test("reads a report of any size, with text in front of it", () => {

@@ -469,11 +469,11 @@ bunx --no-install effect-config ratchet        # before a push and in CI
 bunx --no-install effect-config ratchet --all  # how many places each file still has
 ```
 
-It checks the files that a change touches as they were and as they are, and fails when they have more places outside Effect than before. So new code is an Effect, and old code can wait until somebody converts it. Code can move to another file. Nothing is saved, so two pull requests can't disagree about a number, and an update of the rules needs no work.
+It checks the files that a change touches as they were and as they are, and fails when they have more places outside Effect than before. It names the new and changed places when it passes too. So new code is an Effect, and old code can wait until somebody converts it. Code can move to another file. Nothing is saved, so two pull requests can't disagree about a number, and an update of the rules needs no work.
 
-What "before" means: the point where the branch left `origin/HEAD` or `origin/main`, or, for a pull request in GitHub Actions, the base in its merge commit (`fetch-depth: 2`). Files that aren't committed yet count too. Tests, declaration files, `dist` and files that Git ignores don't.
+What "before" means: the point where the branch left `origin/HEAD` or `origin/main`, or, for a pull request in GitHub Actions, the base in its merge commit (`fetch-depth: 2`). The report names that commit. A run on `main` itself has nothing to compare, so it always passes. Files that aren't committed yet count too. Tests, declaration files, `dist` and files that Git ignores don't.
 
-`.effect-ratchet.json` is only for exceptions:
+`.effect-ratchet.json` in the top folder of the repository is only for exceptions:
 
 ```json
 {
@@ -482,8 +482,8 @@ What "before" means: the point where the branch left `origin/HEAD` or `origin/ma
 }
 ```
 
-- `ignore` lists globs of code that belongs to somebody else, and of files that Oxlint can't read, such as templates.
-- `exempt` names the files that stay outside Effect, each with the reason. A path that is gone or an empty reason is an error.
+- `ignore` lists globs of code that belongs to somebody else, of built files that are committed, and of files that Oxlint can't read, such as templates.
+- `exempt` names the files that stay outside Effect, each with the reason. A path that is gone or an empty reason is an error. When you must undo a conversion, name its files here until they are converted again.
 
 `oxlint/ratchet.json` holds the three rules:
 
@@ -512,6 +512,7 @@ Where another program asks for a plain function, such as a React handler or `exp
 
 The ratchet doesn't see:
 
+- a file with a name that Oxlint takes for a minified one, such as `page.min.js` or `per-min.ts`
 - a function that returns another function's promise without `async`, or that calls another function that can throw
 - a call into a library, or on a value that such a call returned, such as `socket.write`, `date.toISOString` or `formatter.format()` without a date
 - a function in an Effect that another function receives and keeps for later, such as `once(() => fs.readFileSync("a"))`

@@ -27,6 +27,10 @@ const NEVER_COUNTED = [
   "**/{dist,node_modules}/**",
 ];
 
+/** A file with one place, which has to be in every report. */
+const PROBE = "effect-ratchet-probe.ts";
+const PROBE_TEXT = "export async function probe() {}\n";
+
 export class RatchetError extends Schema.TaggedError<
   RatchetError,
   { readonly brand: unique symbol }
@@ -51,7 +55,7 @@ const decodeReport = Schema.decodeUnknownResult(
   Schema.Struct({
     diagnostics: Schema.Array(
       Schema.Struct({
-        // A file that Oxlint can't parse has a message without a code.
+        // The rule, or TypeScript's number for a mistake that keeps the rules from running, or nothing.
         code: Schema.optionalKey(Schema.String),
         message: Schema.String,
         filename: Schema.String,
@@ -124,7 +128,7 @@ const lint = Effect.fn("lint")(function* (
     ),
     (copies) =>
       attempt("run Oxlint", () => {
-        for (const [file, text] of files) {
+        for (const [file, text] of [...files, [PROBE, PROBE_TEXT] as const]) {
           const target = path.join(copies, file);
           fs.mkdirSync(path.dirname(target), { recursive: true });
           fs.writeFileSync(
@@ -174,9 +178,18 @@ const lint = Effect.fn("lint")(function* (
     const text = files.get(file)?.split("\n")[line - 1]?.trim() ?? "";
     return { code, found: { file, line, message, text } };
   });
+  if (!all.some(({ found }) => found.file === PROBE)) {
+    return yield* new RatchetError({
+      message: `Oxlint skipped every file. Look for a glob in ${RATCHET_FILE} that covers everything, or for an \`.eslintignore\` in a folder above ${os.tmpdir()}.`,
+    });
+  }
   const places = (isPlace: boolean): ReadonlyArray<Found> =>
     all
-      .filter(({ code }) => (code !== undefined) === isPlace)
+      .filter(
+        ({ code, found }) =>
+          found.file !== PROBE &&
+          (code?.startsWith("anti-slop(") ?? false) === isPlace,
+      )
       .map(({ found }) => found);
   return { found: places(true), unreadable: places(false) };
 });
@@ -328,20 +341,22 @@ export const runRatchet = Effect.fn("runRatchet")(function* (
   }
   const was = before.found;
   const is = now.found;
-  const state = `${String(is.length)} place(s) in the changed files are outside Effect, before ${String(was.length)}.`;
-  if (is.length <= was.length) {
-    yield* Console.log(`PASS effect-ratchet: ${state}`);
-    return 0;
-  }
+  const isPass = is.length <= was.length;
+  const added = newPlaces(was, is).map(
+    ({ file, line, message }) => `  ${file}:${String(line)} ${message}`,
+  );
   yield* Console.log(
     [
-      `FAIL effect-ratchet: ${state}`,
-      "Make the new code an Effect with a typed error. These places are new or changed:",
-      ...newPlaces(was, is).map(
-        ({ file, line, message }) => `  ${file}:${String(line)} ${message}`,
-      ),
-      `A file that can't use Effect belongs under \`exempt\` in ${RATCHET_FILE}, with the reason.`,
+      `${isPass ? "PASS" : "FAIL"} effect-ratchet: ${String(is.length)} place(s) in the changed files are outside Effect, before ${String(was.length)} (${base.slice(0, 9)}).`,
+      ...(added.length > 0
+        ? ["These places are new or changed:", ...added]
+        : []),
+      ...(isPass
+        ? []
+        : [
+            `Make the new code an Effect with a typed error. A file that can't use Effect belongs under \`exempt\` in ${RATCHET_FILE}, with the reason.`,
+          ]),
     ].join("\n"),
   );
-  return 1;
+  return isPass ? 0 : 1;
 });

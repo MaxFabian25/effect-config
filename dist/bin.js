@@ -6634,6 +6634,9 @@ var NEVER_COUNTED = [
   "**/{test,tests,__tests__,e2e}/**",
   "**/{dist,node_modules}/**"
 ];
+var PROBE = "effect-ratchet-probe.ts";
+var PROBE_TEXT = `export async function probe() {}
+`;
 
 class RatchetError extends Schema13.TaggedError()("RatchetError", { message: Schema13.String }) {
 }
@@ -6664,7 +6667,7 @@ var lint = Effect11.fn("lint")(function* (files, settings, env) {
   if (files.size === 0)
     return { found: [], unreadable: [] };
   const run = yield* Effect11.acquireUseRelease(attempt("make a folder for copies", () => fs8.mkdtempSync(path12.join(os.tmpdir(), "effect-ratchet-"))), (copies) => attempt("run Oxlint", () => {
-    for (const [file, text] of files) {
+    for (const [file, text] of [...files, [PROBE, PROBE_TEXT]]) {
       const target = path12.join(copies, file);
       fs8.mkdirSync(path12.dirname(target), { recursive: true });
       fs8.writeFileSync(target, text.replace(/(?<=\b(?:eslint|oxlint)-)disable/gu, "ignored"));
@@ -6698,7 +6701,12 @@ var lint = Effect11.fn("lint")(function* (files, settings, env) {
 `)[line - 1]?.trim() ?? "";
     return { code, found: { file, line, message, text } };
   });
-  const places = (isPlace) => all.filter(({ code }) => code !== undefined === isPlace).map(({ found }) => found);
+  if (!all.some(({ found }) => found.file === PROBE)) {
+    return yield* new RatchetError({
+      message: `Oxlint skipped every file. Look for a glob in ${RATCHET_FILE} that covers everything, or for an \`.eslintignore\` in a folder above ${os.tmpdir()}.`
+    });
+  }
+  const places = (isPlace) => all.filter(({ code, found }) => found.file !== PROBE && (code?.startsWith("anti-slop(") ?? false) === isPlace).map(({ found }) => found);
   return { found: places(true), unreadable: places(false) };
 });
 var readSettings = Effect11.fn("readSettings")(function* (root) {
@@ -6772,19 +6780,17 @@ var runRatchet = Effect11.fn("runRatchet")(function* ({ cwd, env }, { all }) {
   }
   const was = before.found;
   const is = now.found;
-  const state = `${String(is.length)} place(s) in the changed files are outside Effect, before ${String(was.length)}.`;
-  if (is.length <= was.length) {
-    yield* Console4.log(`PASS effect-ratchet: ${state}`);
-    return 0;
-  }
+  const isPass = is.length <= was.length;
+  const added = newPlaces(was, is).map(({ file, line, message }) => `  ${file}:${String(line)} ${message}`);
   yield* Console4.log([
-    `FAIL effect-ratchet: ${state}`,
-    "Make the new code an Effect with a typed error. These places are new or changed:",
-    ...newPlaces(was, is).map(({ file, line, message }) => `  ${file}:${String(line)} ${message}`),
-    `A file that can't use Effect belongs under \`exempt\` in ${RATCHET_FILE}, with the reason.`
+    `${isPass ? "PASS" : "FAIL"} effect-ratchet: ${String(is.length)} place(s) in the changed files are outside Effect, before ${String(was.length)} (${base.slice(0, 9)}).`,
+    ...added.length > 0 ? ["These places are new or changed:", ...added] : [],
+    ...isPass ? [] : [
+      `Make the new code an Effect with a typed error. A file that can't use Effect belongs under \`exempt\` in ${RATCHET_FILE}, with the reason.`
+    ]
   ].join(`
 `));
-  return 1;
+  return isPass ? 0 : 1;
 });
 
 // src/bin.ts
