@@ -242,7 +242,7 @@ describe("effect-boundaries / module-boundaries", () => {
     ["for", "for (const a of b) /`/.test(d);"],
     ["for await", "for await (const a of b) /`/.test(d);"],
     ["a block", "if (a) { b(); }\n/`/.test(d);"],
-    ["the start of a template value", "const a = `${/`/.test(d)}`;"],
+    ["the start of a template value", "const a = `${/[/*]/.test(d)}`;"],
     ["not", "const a = b\n!/`/.test(d);"],
   ])(
     "extractModuleImports reads an import after a regular expression that follows %s",
@@ -472,6 +472,139 @@ describe("effect-boundaries / module-boundaries", () => {
         );
       }
     }),
+  );
+
+  it.effect(
+    "follows an alias from a config package that an install links, also when the checkout is opened through a link",
+    () =>
+      Effect.gen(function* () {
+        const member = (name: string, other: string, preset: string) => ({
+          [`packages/${name}/package.json`]: JSON.stringify({
+            name: `@r/${name}`,
+            exports: "./dist/index.js",
+            dependencies: { [`@r/${other}`]: "workspace:*" },
+          }),
+          [`packages/${name}/tsconfig.json`]: JSON.stringify({
+            extends: `@r/tsconfig/${preset}`,
+          }),
+          [`packages/${name}/src/index.ts`]: `import "@r/${other}";\n`,
+        });
+        const dir = yield* Effect.promise(() =>
+          makeFixture({
+            "repo/package.json": JSON.stringify({ workspaces: ["packages/*"] }),
+            "repo/node_modules/@r/.keep": "",
+            ...Object.fromEntries(
+              Object.entries({
+                "packages/tsconfig/package.json": JSON.stringify({
+                  name: "@r/tsconfig",
+                  exports: { "./shared": "./base.json" },
+                }),
+                "packages/tsconfig/base.json": JSON.stringify({
+                  compilerOptions: {
+                    paths: {
+                      "@r/a": ["../a/src/index.ts"],
+                      "@r/b": ["../b/src/index.ts"],
+                    },
+                  },
+                }),
+                ...member("a", "b", "base.json"),
+                ...member("b", "a", "shared"),
+              }).map(([file, text]) => [`repo/${file}`, text]),
+            ),
+          }),
+        );
+        try {
+          const repo = path.join(dir, "repo");
+          const link = path.join(dir, "deeper", "link");
+          yield* Effect.promise(async () => {
+            for (const name of ["a", "b", "tsconfig"]) {
+              await fs.symlink(
+                `../../packages/${name}`,
+                path.join(repo, "node_modules", "@r", name),
+              );
+            }
+            await fs.mkdir(path.dirname(link));
+            await fs.symlink(repo, link);
+          });
+          for (const root of [repo, link]) {
+            const report = yield* checkModuleBoundaries(root);
+            expect(report.cycles.map((cycle) => cycle.key)).toEqual([
+              "packages/a/src/index.ts -> packages/b/src/index.ts -> packages/a/src/index.ts",
+            ]);
+            expect(report.violations).toEqual([]);
+          }
+        } finally {
+          yield* Effect.promise(() =>
+            fs.rm(dir, { recursive: true, force: true }),
+          );
+        }
+      }),
+  );
+
+  it.effect(
+    "takes the first source that an alias names, the import condition of exports and the longer of two patterns",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* Effect.promise(() =>
+          makeFixture({
+            "package.json": JSON.stringify({
+              name: "core",
+              imports: { "#*": "./src/*.ts", "#*.js": "./src/*.ts" },
+              exports: {
+                ".": { require: "./src/index.cts", import: "./src/index.js" },
+              },
+            }),
+            "tsconfig.json": JSON.stringify({
+              compilerOptions: {
+                paths: {
+                  "@/*": ["./dist/*", "./src/*", "./*"],
+                  "typed/*": ["./types/*.d.ts", "./src/*"],
+                },
+              },
+            }),
+            "config.ts": "export const a = 1;\n",
+            "dist/config.js": "export const a = 1;\n",
+            "src/config.js": 'import "./env.ts";\n',
+            "src/env.ts": 'import "@/config";\n',
+            "src/index.cts": "export const a = 1;\n",
+            "src/index.js": 'import "./own.js";\n',
+            "src/own.js": 'import "core";\n',
+            "src/a.ts": 'import "#b.js";\n',
+            "src/b.ts": 'import "#a";\n',
+            "types/declared.d.ts": "export const a: number;\n",
+            "shipped/package.json": JSON.stringify({
+              main: "./dist/index.js",
+              types: "./dist/index.d.ts",
+            }),
+            "shipped/dist/index.js": "export const a = 1;\n",
+            "shipped/dist/index.d.ts": "export const a: number;\n",
+            "src/shipped.ts": 'import "../shipped";\n',
+            "src/declared.js": 'import "./declared-back.ts";\n',
+            "src/declared-back.ts": 'import "typed/declared";\n',
+          }),
+        );
+        try {
+          const report = yield* checkModuleBoundaries(dir, {
+            config: {
+              zones: { src: "src", shipped: "shipped" },
+              forbidden: [{ from: "src", to: "shipped", rule: "shipped" }],
+            },
+          });
+          expect(report.violations.map((violation) => violation.key)).toEqual([
+            "[shipped] src/shipped.ts -> shipped/dist/index.js (../shipped)",
+          ]);
+          expect(report.cycles.map((cycle) => cycle.key)).toEqual([
+            "src/a.ts -> src/b.ts -> src/a.ts",
+            "src/config.js -> src/env.ts -> src/config.js",
+            "src/declared-back.ts -> src/declared.js -> src/declared-back.ts",
+            "src/index.js -> src/own.js -> src/index.js",
+          ]);
+        } finally {
+          yield* Effect.promise(() =>
+            fs.rm(dir, { recursive: true, force: true }),
+          );
+        }
+      }),
   );
 
   it.effect("reports the same before and after a build into any folder", () =>

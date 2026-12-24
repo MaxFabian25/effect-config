@@ -1,3 +1,4 @@
+import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { Effect, Predicate, Result } from "effect";
 import { DoctorFileSystem, DoctorFsError } from "./fs.ts";
@@ -26,6 +27,14 @@ export const readJsoncFile = Effect.fn("readJsoncFile")(function* (
   return parsed.success;
 });
 
+/** Where a link leads, or `filePath` itself where the disk has no such file. */
+const followLink = (filePath: string): Effect.Effect<string> =>
+  Effect.tryPromise({
+    // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- node:fs/promises fs.realpath has no AbortSignal parameter
+    try: () => fsp.realpath(filePath),
+    catch: () => undefined,
+  }).pipe(Effect.orElseSucceed(() => filePath));
+
 const resolveTsconfigExtendsPath = Effect.fn("resolveTsconfigExtendsPath")(
   function* (fromDir: string, specifier: string) {
     const fsSvc = yield* DoctorFileSystem;
@@ -49,13 +58,14 @@ const resolveTsconfigExtendsPath = Effect.fn("resolveTsconfigExtendsPath")(
       return yield* tryCandidates(path.resolve(fromDir, specifier));
     }
 
-    // Package specifier (e.g. "effect-config/tsconfig/ui.json", "astro/tsconfigs/strict")
+    // Package specifier (e.g. "effect-config/tsconfig/ui.json", "astro/tsconfigs/strict").
+    // An install links a package of the workspace, and its folders start from where it really lies.
     let searchDir = fromDir;
     for (let depth = 0; depth < 8; depth += 1) {
       const direct = path.join(searchDir, "node_modules", specifier);
       const resolvedDirect = yield* tryCandidates(direct);
       if (resolvedDirect !== undefined) {
-        return resolvedDirect;
+        return yield* followLink(resolvedDirect);
       }
 
       // Check package.json exports map for package specifier
@@ -84,7 +94,7 @@ const resolveTsconfigExtendsPath = Effect.fn("resolveTsconfigExtendsPath")(
               path.resolve(path.dirname(pkgJsonPath), mapped),
             );
             if (resolvedExport !== undefined) {
-              return resolvedExport;
+              return yield* followLink(resolvedExport);
             }
           }
         }

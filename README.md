@@ -544,4 +544,6 @@ The checker looks up a name in this order, as TypeScript does:
 2. **A name of the package itself,** which is a `#name` from `imports` in the nearest `package.json`, or the package's own name with a path from its `exports`. When that path lies in `outDir`, the import leads to the source in `rootDir`.
 3. **Another package** of the workspace.
 
+Where an alias or an entry of `exports` names several files, the first source that exists counts. A declaration file or a file in a build output such as `dist` counts only without a source.
+
 An import of a folder leads to the file that the folder's `package.json` names in `main` or `module`, to its `index` file or to the file in `types`. When several of these exist, a TypeScript source comes before a script, a script before a declaration file, and a file in a build output such as `dist` comes last. The checker doesn't follow an import with a computed path, such as `import(file)`.

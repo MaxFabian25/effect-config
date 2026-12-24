@@ -1209,6 +1209,7 @@ function inspectBunfig(input) {
 }
 
 // src/tsconfig.ts
+import * as fsp from "node:fs/promises";
 import * as path3 from "node:path";
 import { Effect as Effect4, Predicate as Predicate3, Result as Result5 } from "effect";
 function isRecord3(value) {
@@ -1229,6 +1230,12 @@ var readJsoncFile = Effect4.fn("readJsoncFile")(function* (filePath) {
   }
   return parsed.success;
 });
+var followLink = (filePath) => Effect4.tryPromise({
+  try: () => fsp.realpath(filePath),
+  catch: () => {
+    return;
+  }
+}).pipe(Effect4.orElseSucceed(() => filePath));
 var resolveTsconfigExtendsPath = Effect4.fn("resolveTsconfigExtendsPath")(function* (fromDir, specifier) {
   const fsSvc = yield* DoctorFileSystem;
   const tryCandidates = Effect4.fn("tryCandidates")(function* (basePath) {
@@ -1248,7 +1255,7 @@ var resolveTsconfigExtendsPath = Effect4.fn("resolveTsconfigExtendsPath")(functi
     const direct = path3.join(searchDir, "node_modules", specifier);
     const resolvedDirect = yield* tryCandidates(direct);
     if (resolvedDirect !== undefined) {
-      return resolvedDirect;
+      return yield* followLink(resolvedDirect);
     }
     const parts = specifier.split("/");
     const pkgName = specifier.startsWith("@") && parts.length >= 2 ? `${parts[0] ?? ""}/${parts[1] ?? ""}` : parts[0] ?? "";
@@ -1263,7 +1270,7 @@ var resolveTsconfigExtendsPath = Effect4.fn("resolveTsconfigExtendsPath")(functi
         if (Predicate3.isString(mapped)) {
           const resolvedExport = yield* tryCandidates(path3.resolve(path3.dirname(pkgJsonPath), mapped));
           if (resolvedExport !== undefined) {
-            return resolvedExport;
+            return yield* followLink(resolvedExport);
           }
         }
       }

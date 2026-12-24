@@ -5,7 +5,7 @@ import { Console as Console2, Effect as Effect4 } from "effect";
 
 // src/module-boundaries.ts
 import * as fs2 from "node:fs";
-import * as fsp from "node:fs/promises";
+import * as fsp2 from "node:fs/promises";
 import { builtinModules } from "node:module";
 import * as path3 from "node:path";
 import { Console, Effect as Effect3, Predicate as Predicate2, Result as Result3, Schema as Schema2 } from "effect";
@@ -670,6 +670,7 @@ function parseJsonc(input) {
 }
 
 // src/tsconfig.ts
+import * as fsp from "node:fs/promises";
 import * as path2 from "node:path";
 import { Effect as Effect2, Predicate, Result as Result2 } from "effect";
 function isRecord(value) {
@@ -690,6 +691,12 @@ var readJsoncFile = Effect2.fn("readJsoncFile")(function* (filePath) {
   }
   return parsed.success;
 });
+var followLink = (filePath) => Effect2.tryPromise({
+  try: () => fsp.realpath(filePath),
+  catch: () => {
+    return;
+  }
+}).pipe(Effect2.orElseSucceed(() => filePath));
 var resolveTsconfigExtendsPath = Effect2.fn("resolveTsconfigExtendsPath")(function* (fromDir, specifier) {
   const fsSvc = yield* DoctorFileSystem;
   const tryCandidates = Effect2.fn("tryCandidates")(function* (basePath) {
@@ -709,7 +716,7 @@ var resolveTsconfigExtendsPath = Effect2.fn("resolveTsconfigExtendsPath")(functi
     const direct = path2.join(searchDir, "node_modules", specifier);
     const resolvedDirect = yield* tryCandidates(direct);
     if (resolvedDirect !== undefined) {
-      return resolvedDirect;
+      return yield* followLink(resolvedDirect);
     }
     const parts = specifier.split("/");
     const pkgName = specifier.startsWith("@") && parts.length >= 2 ? `${parts[0] ?? ""}/${parts[1] ?? ""}` : parts[0] ?? "";
@@ -724,7 +731,7 @@ var resolveTsconfigExtendsPath = Effect2.fn("resolveTsconfigExtendsPath")(functi
         if (Predicate.isString(mapped)) {
           const resolvedExport = yield* tryCandidates(path2.resolve(path2.dirname(pkgJsonPath), mapped));
           if (resolvedExport !== undefined) {
-            return resolvedExport;
+            return yield* followLink(resolvedExport);
           }
         }
       }
@@ -926,10 +933,8 @@ function isBuildOutput(rel) {
 function preferSource(candidates) {
   const rank = (rel) => {
     if (isBuildOutput(rel))
-      return 3;
-    if (/\.d\.[cm]?ts$/u.test(rel))
       return 2;
-    return /\.(?:[cm]?ts|tsx)$/u.test(rel) ? 0 : 1;
+    return /\.d\.[cm]?ts$/u.test(rel) ? 1 : 0;
   };
   return candidates.filter(Predicate2.isNotUndefined).toSorted((a, b) => rank(a) - rank(b))[0];
 }
@@ -943,12 +948,16 @@ function resolveFolder(root, absDir) {
     const absEntry = path3.resolve(absDir, entry);
     return resolveFile(root, absEntry) ?? resolveFolderIndex(root, absEntry);
   };
-  return preferSource([
+  const found = [
     named("main"),
     named("module"),
     resolveFolderIndex(root, absDir),
     named("types"),
     named("typings")
+  ];
+  return preferSource([
+    ...found.filter((rel) => rel !== undefined && /(?<!\.d)\.(?:[cm]?ts|tsx)$/u.test(rel)),
+    ...found
   ]);
 }
 function resolveFolderIndex(root, absDir) {
@@ -1212,7 +1221,8 @@ function resolveOwnName(root, specifier, { manifest, tsconfigs }) {
     entries = hasSubpaths ? raw : { ".": raw };
     key = `.${specifier.slice(name.length)}`;
   }
-  const match = matchPattern(Object.keys(entries), key);
+  const patterns = Object.keys(entries).toSorted((a, b) => b.length - a.length);
+  const match = matchPattern(patterns, key);
   if (match === undefined)
     return {};
   const targets = allTargets(entries[match.pattern]).map((target) => target.replaceAll("*", () => match.matched));
@@ -1426,12 +1436,13 @@ function makeViolationKey(rule, from, to, specifier) {
   return `[${rule}] ${from} -> ${to} (${specifier})`;
 }
 var checkModuleBoundaries = Effect3.fn("checkModuleBoundaries")(function* (rootInput, options = {}) {
-  const root = path3.resolve(rootInput);
-  if (!fs2.existsSync(root)) {
+  const givenRoot = path3.resolve(rootInput);
+  if (!fs2.existsSync(givenRoot)) {
     return yield* new ModuleBoundaryError({
-      message: `Target directory does not exist: ${root}`
+      message: `Target directory does not exist: ${givenRoot}`
     });
   }
+  const root = fs2.realpathSync(givenRoot);
   const config = options.config ?? {};
   const runtimeOnly = options.runtimeOnly ?? config.runtimeOnly ?? false;
   const workspaces = discoverWorkspaces(root);
@@ -1545,7 +1556,7 @@ var checkModuleBoundaries = Effect3.fn("checkModuleBoundaries")(function* (rootI
     const fromWs = workspaceOfFile(fromRel);
     const fromZone = zoneOfFile(fromRel);
     const src = yield* Effect3.tryPromise({
-      try: (signal) => fsp.readFile(absPath, { encoding: "utf8", signal }),
+      try: (signal) => fsp2.readFile(absPath, { encoding: "utf8", signal }),
       catch: (error) => new ModuleBoundaryError({
         message: error instanceof Error ? error.message : String(error)
       })
@@ -1807,13 +1818,13 @@ ${MODULE_BOUNDARIES_USAGE}`);
     const target = path3.resolve(parsed.writeBaselinePath);
     const snapshot = makeBaselineSnapshot(report);
     yield* Effect3.tryPromise({
-      try: () => fsp.mkdir(path3.dirname(target), { recursive: true }),
+      try: () => fsp2.mkdir(path3.dirname(target), { recursive: true }),
       catch: (error) => new ModuleBoundaryError({
         message: error instanceof Error ? error.message : String(error)
       })
     });
     yield* Effect3.tryPromise({
-      try: (signal) => fsp.writeFile(target, `${JSON.stringify(snapshot, null, 2)}
+      try: (signal) => fsp2.writeFile(target, `${JSON.stringify(snapshot, null, 2)}
 `, {
         encoding: "utf8",
         signal
@@ -1841,13 +1852,13 @@ ${MODULE_BOUNDARIES_USAGE}`);
     }
     const snapshot = makeBaselineSnapshot(report);
     yield* Effect3.tryPromise({
-      try: () => fsp.mkdir(path3.dirname(target), { recursive: true }),
+      try: () => fsp2.mkdir(path3.dirname(target), { recursive: true }),
       catch: (error) => new ModuleBoundaryError({
         message: error instanceof Error ? error.message : String(error)
       })
     });
     yield* Effect3.tryPromise({
-      try: (signal) => fsp.writeFile(target, `${JSON.stringify(snapshot, null, 2)}
+      try: (signal) => fsp2.writeFile(target, `${JSON.stringify(snapshot, null, 2)}
 `, {
         encoding: "utf8",
         signal

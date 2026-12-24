@@ -247,17 +247,15 @@ function isBuildOutput(rel: string): boolean {
 }
 
 /**
- * The best of several files that one import can lead to. A TypeScript source comes before a
- * script, a script before its declarations, and all before a build output. So a build adds
- * a file without changing where the import leads.
+ * The first of several files that one import can lead to, where a source comes before a
+ * declaration file and both come before a build output.
  */
 function preferSource(
   candidates: ReadonlyArray<string | undefined>,
 ): string | undefined {
   const rank = (rel: string) => {
-    if (isBuildOutput(rel)) return 3;
-    if (/\.d\.[cm]?ts$/u.test(rel)) return 2;
-    return /\.(?:[cm]?ts|tsx)$/u.test(rel) ? 0 : 1;
+    if (isBuildOutput(rel)) return 2;
+    return /\.d\.[cm]?ts$/u.test(rel) ? 1 : 0;
   };
   return candidates
     .filter(Predicate.isNotUndefined)
@@ -266,7 +264,8 @@ function preferSource(
 
 /**
  * The file that an import of the folder `absDir` leads to. Bun reads `main` and `module`
- * before the `index` file, and TypeScript reads `types`.
+ * before the `index` file, and TypeScript reads `types`. A TypeScript source comes before a
+ * script, so that a build into any folder doesn't change where the import leads.
  */
 function resolveFolder(root: string, absDir: string): string | undefined {
   const parsed = readJsoncSync(path.join(absDir, "package.json"));
@@ -278,12 +277,18 @@ function resolveFolder(root: string, absDir: string): string | undefined {
     const absEntry = path.resolve(absDir, entry);
     return resolveFile(root, absEntry) ?? resolveFolderIndex(root, absEntry);
   };
-  return preferSource([
+  const found = [
     named("main"),
     named("module"),
     resolveFolderIndex(root, absDir),
     named("types"),
     named("typings"),
+  ];
+  return preferSource([
+    ...found.filter(
+      (rel) => rel !== undefined && /(?<!\.d)\.(?:[cm]?ts|tsx)$/u.test(rel),
+    ),
+    ...found,
   ]);
 }
 
@@ -612,7 +617,9 @@ function resolveOwnName(
     entries = hasSubpaths ? raw : { ".": raw };
     key = `.${specifier.slice(name.length)}`;
   }
-  const match = matchPattern(Object.keys(entries), key);
+  // Of two patterns with the same text before `*`, the longer one counts here, unlike in `paths`.
+  const patterns = Object.keys(entries).toSorted((a, b) => b.length - a.length);
+  const match = matchPattern(patterns, key);
   if (match === undefined) return {};
 
   const targets = allTargets(entries[match.pattern]).map((target) =>
@@ -890,12 +897,14 @@ function makeViolationKey(
 
 export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
   function* (rootInput: string, options: CheckModuleBoundariesOptions = {}) {
-    const root = path.resolve(rootInput);
-    if (!fs.existsSync(root)) {
+    const givenRoot = path.resolve(rootInput);
+    if (!fs.existsSync(givenRoot)) {
       return yield* new ModuleBoundaryError({
-        message: `Target directory does not exist: ${root}`,
+        message: `Target directory does not exist: ${givenRoot}`,
       });
     }
+    // A linked config package is read where it really lies, and its aliases must lead below `root`.
+    const root = fs.realpathSync(givenRoot);
 
     const config: ModuleBoundaryConfig = options.config ?? {};
     const runtimeOnly = options.runtimeOnly ?? config.runtimeOnly ?? false;
