@@ -27,6 +27,15 @@ const NEVER_COUNTED = [
   "**/{dist,node_modules}/**",
 ];
 
+/** A file with one place, which has to be in every report. */
+const PROBE = "effect-ratchet/probe.ts";
+/** An empty list of files to skip. Without it, Oxlint looks for one in the folders above. */
+const NOTHING_SKIPPED = "effect-ratchet/skip";
+const OWN_FILES = [
+  [PROBE, "export async function probe() {}\n"],
+  [NOTHING_SKIPPED, ""],
+] as const;
+
 export class RatchetError extends Schema.TaggedError<
   RatchetError,
   { readonly brand: unique symbol }
@@ -51,7 +60,7 @@ const decodeReport = Schema.decodeUnknownResult(
   Schema.Struct({
     diagnostics: Schema.Array(
       Schema.Struct({
-        // A file that Oxlint can't parse has a message without a code.
+        // The rule, or TypeScript's number for a mistake that keeps the rules from running, or nothing.
         code: Schema.optionalKey(Schema.String),
         message: Schema.String,
         filename: Schema.String,
@@ -124,7 +133,7 @@ const lint = Effect.fn("lint")(function* (
     ),
     (copies) =>
       attempt("run Oxlint", () => {
-        for (const [file, text] of files) {
+        for (const [file, text] of [...files, ...OWN_FILES]) {
           const target = path.join(copies, file);
           fs.mkdirSync(path.dirname(target), { recursive: true });
           fs.writeFileSync(
@@ -141,6 +150,7 @@ const lint = Effect.fn("lint")(function* (
             "--no-error-on-unmatched-pattern",
             // A temporary folder can lie in one that Git ignores.
             "--no-ignore=vcs",
+            `--ignore-path=${NOTHING_SKIPPED}`,
             ...[...NEVER_COUNTED, ...(settings.ignore ?? [])].map(
               (glob) => `--ignore-pattern=${glob}`,
             ),
@@ -168,15 +178,29 @@ const lint = Effect.fn("lint")(function* (
     ),
     "Oxlint gave no report",
   );
-  const all = report.diagnostics.map(({ code, message, filename, labels }) => {
-    const file = filename.replaceAll("\\", "/");
-    const line = labels[0]?.span.line ?? 1;
-    const text = files.get(file)?.split("\n")[line - 1]?.trim() ?? "";
-    return { code, found: { file, line, message, text } };
-  });
+  const all = report.diagnostics
+    .map(({ code, message, filename, labels }) => {
+      const file = filename.replaceAll("\\", "/");
+      const line = labels[0]?.span.line ?? 1;
+      const text = files.get(file)?.split("\n")[line - 1]?.trim() ?? "";
+      return { code, found: { file, line, message, text } };
+    })
+    // Oxlint reports the files in another order each time.
+    .sort(({ found: a }, { found: b }) =>
+      a.file === b.file ? a.line - b.line : a.file < b.file ? -1 : 1,
+    );
+  if (!all.some(({ found }) => found.file === PROBE)) {
+    return yield* new RatchetError({
+      message: `Oxlint skipped the file that shows whether it works. Look for a glob under \`ignore\` in ${RATCHET_FILE} that covers every file.`,
+    });
+  }
   const places = (isPlace: boolean): ReadonlyArray<Found> =>
     all
-      .filter(({ code }) => (code !== undefined) === isPlace)
+      .filter(
+        ({ code, found }) =>
+          found.file !== PROBE &&
+          (code?.startsWith("anti-slop(") ?? false) === isPlace,
+      )
       .map(({ found }) => found);
   return { found: places(true), unreadable: places(false) };
 });
@@ -233,21 +257,34 @@ const readBefore = (
       ),
   );
 
-/** The places in `now` that `before` doesn't have, wherever they stand. */
+/** Pairs each place in `now` with one in `before` that has the same key. Returns the places without a partner. */
+function unpaired(
+  before: ReadonlyArray<Found>,
+  now: ReadonlyArray<Found>,
+  key: (place: Found) => string,
+) {
+  const left = new Map<string, Found[]>();
+  for (const place of before) {
+    left.set(key(place), [...(left.get(key(place)) ?? []), place]);
+  }
+  const added = now.filter(
+    (place) => left.get(key(place))?.pop() === undefined,
+  );
+  return { before: [...left.values()].flat(), now: added };
+}
+
+/** The places in `now` that are new or changed, and didn't come from another file. */
 function newPlaces(
   before: ReadonlyArray<Found>,
   now: ReadonlyArray<Found>,
 ): ReadonlyArray<Found> {
-  const key = ({ message, text }: Found) => `${message}\n${text}`;
-  const left = new Map<string, number>();
-  for (const place of before) {
-    left.set(key(place), (left.get(key(place)) ?? 0) + 1);
-  }
-  return now.filter((place) => {
-    const times = left.get(key(place)) ?? 0;
-    left.set(key(place), times - 1);
-    return times <= 0;
-  });
+  const code = ({ message, text }: Found) => `${message}\n${text}`;
+  const inFile = unpaired(
+    before,
+    now,
+    (place) => `${place.file}\n${code(place)}`,
+  );
+  return unpaired(inFile.before, inFile.now, code).now;
 }
 
 /** Prints how many places each file has, the most first. */
@@ -328,20 +365,22 @@ export const runRatchet = Effect.fn("runRatchet")(function* (
   }
   const was = before.found;
   const is = now.found;
-  const state = `${String(is.length)} place(s) in the changed files are outside Effect, before ${String(was.length)}.`;
-  if (is.length <= was.length) {
-    yield* Console.log(`PASS effect-ratchet: ${state}`);
-    return 0;
-  }
+  const isPass = is.length <= was.length;
+  const added = newPlaces(was, is).map(
+    ({ file, line, message }) => `  ${file}:${String(line)} ${message}`,
+  );
   yield* Console.log(
     [
-      `FAIL effect-ratchet: ${state}`,
-      "Make the new code an Effect with a typed error. These places are new or changed:",
-      ...newPlaces(was, is).map(
-        ({ file, line, message }) => `  ${file}:${String(line)} ${message}`,
-      ),
-      `A file that can't use Effect belongs under \`exempt\` in ${RATCHET_FILE}, with the reason.`,
+      `${isPass ? "PASS" : "FAIL"} effect-ratchet: ${String(is.length)} place(s) in the changed files are outside Effect, before ${String(was.length)} (${base.slice(0, 9)}).`,
+      ...(added.length > 0
+        ? ["These places are new or changed:", ...added]
+        : []),
+      ...(isPass
+        ? []
+        : [
+            `Make the new code an Effect with a typed error. A file that can't use Effect belongs under \`exempt\` in ${RATCHET_FILE}, with the reason.`,
+          ]),
     ].join("\n"),
   );
-  return 1;
+  return isPass ? 0 : 1;
 });
