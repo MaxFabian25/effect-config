@@ -2,35 +2,15 @@ import { describe, expect, test, vi } from "vite-plus/test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Result } from "effect";
-import {
-  changes,
-  hidingComments,
-  RATCHET_FILE,
-  readReport,
-  totals,
-} from "../src/ratchet.ts";
+import { RATCHET_FILE, readReport } from "../src/ratchet.ts";
 import { Sandbox } from "./sandbox.ts";
 
-// Each run starts the type-aware linter, which a busy computer slows down.
+// Each run starts the linter, which a busy computer slows down.
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
-
-const MODULES = path.resolve(import.meta.dirname, "../node_modules");
-const TSCONFIG = JSON.stringify({
-  compilerOptions: {
-    allowImportingTsExtensions: true,
-    lib: ["ESNext"],
-    module: "Preserve",
-    noEmit: true,
-    strict: true,
-    target: "ESNext",
-    types: ["bun"],
-  },
-  include: ["src", "tests"],
-});
 
 /** One line for each kind of code that the ratchet counts, by the rule that reports it. */
 const OLD_STYLE = {
-  "async-function": "export async function a() { return 1; }",
+  "no-async-function": "export async function a() { return 1; }",
   "no-throw-outside-try":
     'export const a = (n: number) => { if (n < 0) throw new Error("a"); return n; };',
   "require-effect":
@@ -413,51 +393,43 @@ export const m = () => { const text: string = text; return new URL(text); };`,
   ],
 };
 
-const COMMENTS_THAT_HIDE = [
+/** Comments that turn rules off for the linter. None of them hides code from the ratchet. */
+const COMMENTS = [
   "/* oxlint-disable */",
-  "/*oxlint-disable*/",
-  "/** eslint-disable */",
+  "/* eslint-disable */",
   "// oxlint-disable-next-line",
-  "// oxlint-disable-line -- why",
-  "/* oxlint-disable\n no-console, effecttsgo/async-function */",
-  "/* oxlint-disable - generated */",
-  "// oxlint-disable-next-line --why",
-  "// oxlint-disable-next-line effecttsgo/async-function--why",
-  "// oxlint-disable-next-line effecttsgo/async-function: why",
-  "// eslint-disable-next-line anti-slop/no-throw-outside-try -- why",
-  String.raw`// oxlint-disable-next-line no-console\n, async-function`,
+  "// eslint-disable-next-line anti-slop/no-async-function -- why",
+  "/* oxlint-disable\n no-console, anti-slop/no-async-function */",
+  "/* oxlint anti-slop/no-async-function: off */",
+  "/* eslint anti-slop/no-async-function: 0 */",
   "// @effect-diagnostics asyncFunction:off",
-  "// @effect-diagnostics-next-line floatingEffect:off asyncFunction:off",
-  "/** why @effect-diagnostics *:off */",
-  "// @effect-diagnostics asyncfunction:skip-file",
-  "// @effect-diagnostics asyncFunction:OFF",
-];
-const OTHER_COMMENTS = [
-  "// oxlint-disable-next-line no-console",
-  "/* eslint-disable @typescript-eslint/no-explicit-any, react/jsx-key */",
-  "// oxlint-disable-next-line anti-slop/require-excess-property-error -- async-function",
-  String.raw`"// oxlint-disable-next-line no-console\nexport const a = 1;"`,
-  "// oxlint-disabled",
-  "// see oxlint-disable",
-  "// @effect-diagnostics missingEffectContext:off",
-  "// @effect-diagnostics asyncFunction:error",
+  "// @ts-nocheck",
 ];
 
-function repository(files: Readonly<Record<string, string>>): Sandbox {
-  const box = new Sandbox({
-    ".gitignore": "node_modules\n",
-    "package.json": '{ "name": "sample", "type": "module" }',
-    "tsconfig.json": TSCONFIG,
-    ...files,
-  });
-  fs.symlinkSync(MODULES, path.join(box.root, "node_modules"), "dir");
-  return box;
+const ASYNC = OLD_STYLE["no-async-function"];
+const one = `${ASYNC}\n`;
+const two = `${one}export async function b() { return 2; }\n`;
+
+/** The places per file that `--all` prints. */
+function counts(box: Sandbox): Readonly<Record<string, number>> {
+  const lines = box
+    .cli(["ratchet", "--all"])
+    .output.matchAll(/^ +(\d+) (.+)$/gmu);
+  return Object.fromEntries(
+    [...lines].map(([, times, file]) => [String(file), Number(times)]),
+  );
 }
 
-const saved = (box: Sandbox): unknown => JSON.parse(box.read(RATCHET_FILE));
-
-const one = `${OLD_STYLE["async-function"]}\n`;
-const two = `${one}export async function b() { return 2; }\n`;
+/** A repository whose files are on `origin/main` too. */
+function repository(files: Readonly<Record<string, string>>): Sandbox {
+  const box = new Sandbox({
+    ".gitignore": "node_modules\nlocal\n",
+    "package.json": '{ "name": "sample", "type": "module" }',
+    ...files,
+  });
+  box.git("update-ref", "refs/remotes/origin/main", box.commit());
+  return box;
+}
 
 describe("effect-config ratchet", () => {
   test("counts every kind of code that can fail outside Effect, and nothing that is converted", () => {
@@ -468,24 +440,24 @@ describe("effect-config ratchet", () => {
           `${line}\n`,
         ]),
       ),
+      "src/async.ts":
+        "export const a = async () => 1;\nexport const b = { async c() {} };\n",
       "src/converted.ts": CONVERTED,
-      "src/async.test.ts": `${OLD_STYLE["async-function"]}\n`,
-      "tests/helper.ts": `${OLD_STYLE["async-function"]}\n`,
+      "src/more.ts": two,
+      "src/a.test.ts": one,
+      "src/dist/a.js": one,
+      "tests/helper.ts": one,
+      "local/a.ts": one,
     });
-    expect(box.cli(["ratchet", "--write"]).output).toContain(
-      "Saved .effect-ratchet.json: 3 place(s) in 3 file(s)",
-    );
-    expect(saved(box)).toEqual({
-      files: Object.fromEntries(
-        Object.keys(OLD_STYLE)
-          .sort()
-          .map((rule) => [`src/${rule}.ts`, { [rule]: 1 }]),
-      ),
-    });
-    expect(box.cli(["ratchet"])).toEqual({
+    expect(box.cli(["ratchet", "--all"])).toEqual({
       exitCode: 0,
-      output:
-        "PASS effect-ratchet: 3 place(s) in 3 file(s) are outside Effect.\n",
+      output: `7 place(s) in 5 file(s) are outside Effect.
+     2 src/async.ts
+     2 src/more.ts
+     1 src/no-async-function.ts
+     1 src/no-throw-outside-try.ts
+     1 src/require-effect.ts
+`,
     });
   });
 
@@ -498,210 +470,129 @@ describe("effect-config ratchet", () => {
         ]),
       ),
     );
-    box.cli(["ratchet", "--write"]);
-    expect(saved(box)).toEqual({
-      files: Object.fromEntries(
-        Object.entries(NEEDS_EFFECT)
-          .sort(([a], [b]) => (a < b ? -1 : 1))
-          .map(([name, [places]]) => [
-            `src/${name}.ts`,
-            { "require-effect": places },
-          ]),
+    expect(counts(box)).toEqual(
+      Object.fromEntries(
+        Object.entries(NEEDS_EFFECT).map(([name, [places]]) => [
+          `src/${name}.ts`,
+          places,
+        ]),
       ),
-    });
+    );
   });
 
-  test("counts a `throw` in an Effect that doesn't catch it", () => {
+  test("counts a `throw` in an Effect that doesn't catch it, and code that a comment hides from the linter", () => {
     using box = repository({
-      "src/a.ts": `import { Effect } from "effect";
+      "src/throw.ts": `import { Effect } from "effect";
 export const a = Effect.sync(() => { throw new Error("a"); });
 export const b = Effect.gen(function* () {
   yield* Effect.void;
   throw new Error("b");
 });
 `,
+      ...Object.fromEntries(
+        COMMENTS.map((text, i) => [`src/${String(i)}.ts`, `${text}\n${one}`]),
+      ),
     });
-    box.cli(["ratchet", "--write"]);
-    expect(saved(box)).toEqual({
-      files: { "src/a.ts": { "no-throw-outside-try": 2 } },
+    expect(counts(box)).toEqual({
+      "src/throw.ts": 2,
+      ...Object.fromEntries(COMMENTS.map((_, i) => [`src/${String(i)}.ts`, 1])),
     });
   });
 
-  test("counts a comment that hides code, so it can't lower the count", () => {
-    expect(
-      COMMENTS_THAT_HIDE.filter((text) => hidingComments(text).length !== 1),
-    ).toEqual([]);
-    expect(
-      OTHER_COMMENTS.filter((text) => hidingComments(text).length !== 0),
-    ).toEqual([]);
-
-    const old = `${OLD_STYLE["async-function"]}\n${OLD_STYLE["no-throw-outside-try"].replace(" a ", " b ")}\n`;
-    using box = repository({ "src/a.ts": old });
-    expect(box.cli(["ratchet", "--write"]).exitCode).toBe(0);
-    box.write({ "src/a.ts": `\n/* oxlint-disable */\n${old}` });
-    const hidden = box.cli(["ratchet"]);
-    expect(hidden.exitCode).toBe(1);
-    expect(hidden.output).toContain("src/a.ts: rule-turned-off 0 -> 1");
-    expect(hidden.output).toContain("src/a.ts:2 `/* oxlint-disable`");
-    const refused = box.cli(["ratchet", "--write"]);
-    expect(refused.exitCode).toBe(1);
-    expect(refused.output).toContain("rule-turned-off 0 -> 1");
-  });
-
-  test("passes when two changes that met each lowered a count", () => {
-    const line = (name: string) => `export async function ${name}() {}\n`;
-    using box = repository({
-      "src/a.ts": ["a", "b", "c"].map(line).join(""),
-      "src/b.ts": "export const b = 1;\n",
-    });
-    expect(box.cli(["ratchet", "--write"]).exitCode).toBe(0);
-    box.commit();
-    // Both saved 3 -> 2, and Git merged them to one function.
-    box.write({
-      "src/a.ts": line("b"),
-      [RATCHET_FILE]: box.read(RATCHET_FILE).replace(": 3", ": 2"),
-    });
-    const main = box.commit();
-    box.git("update-ref", "refs/remotes/origin/main", main);
-    const merged = box.cli(["ratchet"]);
-    expect(merged.exitCode).toBe(0);
-    expect(merged.output).toContain("src/a.ts: async-function 2 -> 1");
-
-    // The next change fails when it touches that file.
-    box.git("switch", "-q", "-c", "next");
-    box.write({ "src/a.ts": `// Changed\n${line("b")}` });
-    expect(box.cli(["ratchet"]).exitCode).toBe(1);
-
-    // Another file passes, also as GitHub's merge of a pull request.
-    box.git("restore", "src/a.ts");
-    box.write({ "src/b.ts": "export const b = 2;\n" });
-    const head = box.commit();
-    box.git("switch", "-q", "--detach", "main");
-    box.git("merge", "-q", "--no-ff", "-m", "merge", head);
-    box.git("update-ref", "-d", "refs/remotes/origin/main");
-    box.write({
-      ".git/event.json": JSON.stringify({
-        pull_request: { head: { sha: head }, labels: [], body: "" },
-      }),
-    });
-    const other = box.cli(["ratchet"], {
-      GITHUB_EVENT_NAME: "pull_request",
-      GITHUB_EVENT_PATH: path.join(box.root, ".git/event.json"),
-    });
-    expect(other).toEqual(merged);
-  });
-
-  test("fails when somebody raises a saved count without new code", () => {
-    using box = repository({ "src/a.ts": one, "src/b.ts": two });
-    expect(box.cli(["ratchet", "--write"]).exitCode).toBe(0);
-    box.git("update-ref", "refs/remotes/origin/main", box.commit());
-    const start = box.read(RATCHET_FILE);
-    box.write({ [RATCHET_FILE]: start.replace(": 1", ": 9") });
-    const raised = box.cli(["ratchet"]);
-    expect(raised.exitCode).toBe(1);
-    expect(raised.output).toContain("src/a.ts: async-function 9 -> 1");
-  });
-
-  test("fails when a count rises, and doesn't save it", () => {
+  test("fails for new code, and names only the new places", () => {
     using box = repository({ "src/a.ts": one, "src/b.ts": one });
-    expect(box.cli(["ratchet"]).exitCode).toBe(2);
-    expect(box.cli(["ratchet", "--write"]).exitCode).toBe(0);
-    const start = box.read(RATCHET_FILE);
-
-    box.write({ "src/a.ts": two });
-    const more = box.cli(["ratchet"]);
+    box.write({ "src/a.ts": `// Moved down\n${two}` });
+    const copies = path.join(box.root, "local");
+    fs.mkdirSync(copies);
+    const more = box.cli(["ratchet"], { TMPDIR: copies });
     expect(more.exitCode).toBe(1);
-    expect(more.output).toContain("src/a.ts: async-function 1 -> 2");
-    expect(more.output).toContain("src/a.ts:2 ");
-    const refused = box.cli(["ratchet", "--write"]);
-    expect(refused.exitCode).toBe(1);
-    expect(refused.output).toContain("async-function 2 -> 3");
-    expect(box.read(RATCHET_FILE)).toBe(start);
-    expect(box.cli(["ratchet", "--raise"]).exitCode).toBe(0);
-    expect(box.cli(["ratchet"]).exitCode).toBe(0);
-  });
-
-  test("fails when a count falls, until the lower total is saved", () => {
-    using box = repository({
-      "src/a.ts": one,
-      "src/b.ts": one,
-      [RATCHET_FILE]: JSON.stringify({
-        files: {
-          "src/a.ts": { "async-function": 1 },
-          "src/b.ts": { "async-function": 1 },
-        },
-      }),
-    });
-    box.write({ "src/a.ts": two });
-    // Code that moves to another file leaves the total as it was.
-    box.write({ "src/b.ts": "export const b = 1;\n" });
-    expect(box.cli(["ratchet"]).exitCode).toBe(1);
-    expect(box.cli(["ratchet", "--write"]).exitCode).toBe(0);
-    expect(saved(box)).toEqual({
-      files: { "src/a.ts": { "async-function": 2 } },
-    });
-
-    box.write({ "src/a.ts": one });
-    const fewer = box.cli(["ratchet"]);
-    expect(fewer.exitCode).toBe(1);
-    expect(fewer.output).toContain("effect-config ratchet --write");
-    expect(box.cli(["ratchet", "--write"]).output).toContain(
-      "1 place(s) in 1 file(s) are outside Effect, before 2.",
+    expect(fs.readdirSync(copies)).toEqual([]);
+    expect(more.output).toContain(
+      "2 place(s) in the changed files are outside Effect, before 1.",
     );
+    expect(more.output).toContain("  src/a.ts:3 This `async` function");
+    expect(more.output).not.toContain("src/a.ts:2");
+    expect(box.run(["git", "status", "--short"]).output).toBe(" M src/a.ts\n");
+
+    box.write({ "src/a.ts": one, "src/new.ts": one });
+    const untracked = box.cli(["ratchet"]);
+    expect(untracked.exitCode).toBe(1);
+    expect(untracked.output).toContain("  src/new.ts:1 ");
+  });
+
+  test("passes when a change converts, deletes, moves or renames code", () => {
+    using box = repository({ "src/a.ts": two, "src/b.ts": one });
+    expect(box.cli(["ratchet"]).output).toContain("PASS effect-ratchet: 0 ");
+    // One function goes, one moves to a new file, and the third gets another name.
+    box.git("rm", "-q", "src/b.ts");
+    box.write({
+      "src/a.ts": "export async function c() { return 1; }\n",
+      "src/deep/a.ts": one,
+    });
+    expect(box.cli(["ratchet"])).toEqual({
+      exitCode: 0,
+      output:
+        "PASS effect-ratchet: 2 place(s) in the changed files are outside Effect, before 3.\n",
+    });
+  });
+
+  test("compares a pull request with the main that GitHub merged it into", () => {
+    using box = repository({ "src/a.ts": two });
+    const fewer = box.pullRequest({ "src/a.ts": one });
+    box.git("update-ref", "-d", "refs/remotes/origin/main");
+    expect(box.cli(["ratchet"], fewer).output).toContain("PASS");
+    box.git("branch", "-q", "-D", "topic");
+    const more = box.pullRequest({ "src/b.ts": one });
+    const failed = box.cli(["ratchet"], more);
+    expect(failed.exitCode).toBe(1);
+    expect(failed.output).toContain("  src/b.ts:1 ");
+  });
+
+  test("needs a commit to compare with", () => {
+    using box = repository({ "src/a.ts": one });
+    box.git("update-ref", "-d", "refs/remotes/origin/main");
+    const ran = box.cli(["ratchet"]);
+    expect(ran.exitCode).toBe(2);
+    expect(ran.output).toContain("There is no commit to compare with");
+  });
+
+  test("leaves out other people's code and files with a reason", () => {
+    using box = repository({
+      [RATCHET_FILE]: JSON.stringify({
+        ignore: ["vendor/**"],
+        exempt: { "src/preload.ts": "Runs before Effect can load." },
+      }),
+      "src/preload.ts": "export const a = 1;\n",
+    });
+    box.write({ "src/preload.ts": one, "vendor/a.ts": one });
     expect(box.cli(["ratchet"]).exitCode).toBe(0);
-  });
-
-  test("leaves out other people's code and files with a reason, and keeps both lists", () => {
-    const line = `${OLD_STYLE["async-function"]}\n`;
-    const lists = {
-      ignore: ["vendor/**"],
-      exempt: { "src/preload.ts": "Runs before Effect can load." },
-    };
-    using box = repository({
-      "src/a.ts": line,
-      "src/preload.ts": `/* oxlint-disable */\n${line}`,
-      "vendor/b.ts": line,
-      [RATCHET_FILE]: JSON.stringify({ ...lists, files: {} }),
-    });
-    expect(box.cli(["ratchet", "--raise"]).exitCode).toBe(0);
-    expect(saved(box)).toEqual({
-      ...lists,
-      files: { "src/a.ts": { "async-function": 1 } },
-    });
-  });
-
-  test("reads folders and files only where they count", () => {
-    const line = `${OLD_STYLE["async-function"]}\n`;
-    using box = repository({
-      ".gitignore": "node_modules\nlocal\n",
-      "src/a.ts": line,
-      "src/dist/b.ts": line,
-      "local/c.ts": line,
-    });
-    box.commit();
-    const ignored = box.cli(["ratchet", "--write", "local"]);
-    expect(ignored.exitCode).toBe(2);
-    expect(ignored.output).toContain("found no files");
-    expect(box.cli(["ratchet", "--write"]).exitCode).toBe(0);
-    expect(saved(box)).toEqual({
-      files: { "src/a.ts": { "async-function": 1 } },
-    });
-    const inner = box.cli(["ratchet", "--write", "src"]);
-    expect(inner.exitCode).toBe(2);
-    expect(inner.output).toContain(`are in ${box.root}. Run`);
+    expect(counts(box)).toEqual({});
   });
 
   test.each([
-    ["a path that is gone", { "src/gone.ts": "Runs first." }, "src/gone.ts"],
-    ["an empty reason", { "src/a.ts": " " }, "isn't valid"],
-  ])("refuses an exempt list with %s", (_, exempt, message) => {
-    using box = repository({
-      "src/a.ts": "export const a = 1;\n",
-      [RATCHET_FILE]: JSON.stringify({ exempt, files: {} }),
-    });
+    ["JSON that is wrong", "{", "isn't valid"],
+    ["an unknown field", '{ "files": {} }', "isn't valid"],
+    ["an empty reason", '{ "exempt": { "src/a.ts": " " } }', "isn't valid"],
+    [
+      "a path that is gone",
+      '{ "exempt": { "src/gone.ts": "Runs first." } }',
+      "src/gone.ts, which is gone",
+    ],
+  ])("refuses settings with %s", (_, text, message) => {
+    using box = repository({ [RATCHET_FILE]: text, "src/a.ts": one });
     const ran = box.cli(["ratchet"]);
     expect(ran.exitCode).toBe(2);
     expect(ran.output).toContain(message);
+  });
+
+  test("fails for a file that the linter can't read, and lets a change repair it", () => {
+    using box = repository({ "src/a.ts": "export const = 1;\n" });
+    box.write({ "src/a.ts": "export const a = 1;\n" });
+    expect(box.cli(["ratchet"]).exitCode).toBe(0);
+    box.write({ "src/a.ts": "export const = 2;\n" });
+    const ran = box.cli(["ratchet"]);
+    expect(ran.exitCode).toBe(2);
+    expect(ran.output).toContain("Oxlint couldn't check src/a.ts");
   });
 
   test("reads a report of any size, with text in front of it", () => {
@@ -711,52 +602,10 @@ export const b = Effect.gen(function* () {
         (_, i) => `export async function a${String(i)}() {}\n`,
       ).join(""),
     });
-    expect(box.cli(["ratchet", "--write"]).output).toContain("4000 place(s)");
+    expect(counts(box)).toEqual({ "src/a.ts": 4_000 });
     const report = readReport(
       'Update {1.2.3} is out\n{ "diagnostics": [], "number_of_files": 1 }',
     );
     expect(Result.isSuccess(report)).toBe(true);
-  });
-
-  test.each([
-    ["isn't JSON", "{"],
-    ["has an unknown field", '{ "files": {}, "extra": 1 }'],
-    ["counts below one", '{ "files": { "a.ts": { "async-function": 0 } } }'],
-  ])("refuses a saved file that %s", (_, text) => {
-    using box = repository({ [RATCHET_FILE]: text });
-    const ran = box.cli(["ratchet"]);
-    expect(ran.exitCode).toBe(2);
-    expect(ran.output).toContain("isn't valid");
-  });
-
-  test.each([
-    ["a file with a syntax error", "src/a.ts", "export const = 1;\n"],
-    ["an invalid tsconfig.json", "tsconfig.json", '{ "extends": "./no.json" }'],
-  ])("saves nothing when the project has %s", (_, file, text) => {
-    using box = repository({
-      "src/b.ts": `${OLD_STYLE["async-function"]}\n`,
-      [file]: text,
-    });
-    const ran = box.cli(["ratchet", "--write"]);
-    expect(ran.exitCode).toBe(2);
-    expect(ran.output).toContain(`Oxlint couldn't check ${file}`);
-    expect(box.read(RATCHET_FILE)).toBe("");
-  });
-
-  test("sorts changes and totals the same way everywhere", () => {
-    expect(
-      changes(
-        { "b.ts": { x: 1 }, "a.ts": { x: 2, y: 1 } },
-        { "a.ts": { x: 1, y: 1 }, "c.ts": { x: 1 } },
-      ),
-    ).toEqual([
-      { file: "a.ts", rule: "x", was: 2, now: 1 },
-      { file: "b.ts", rule: "x", was: 1, now: 0 },
-      { file: "c.ts", rule: "x", was: 0, now: 1 },
-    ]);
-    expect(totals({ "a.ts": { x: 1, y: 3 }, "b.ts": { x: 1 } })).toEqual({
-      y: 3,
-      x: 2,
-    });
   });
 });

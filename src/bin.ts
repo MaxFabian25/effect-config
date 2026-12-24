@@ -115,7 +115,7 @@ const USAGE = [
   "  effect-config docs [options] [dir...]",
   "  effect-config boundaries [--json] [--strict] [dir...]",
   "  effect-config module-boundaries [options] [dir]",
-  "  effect-config ratchet [--write] [--raise] [dir]",
+  "  effect-config ratchet [--all]",
   "  effect-config checks [--base <revision>] [--all] [--list]",
   "  effect-config tsgo <args...>",
   "",
@@ -125,7 +125,7 @@ const USAGE = [
   "  docs                     Audit AGENTS.md budgets, 4-class docs/ taxonomy, links, scripts, orphans, verify-* feature maps, repeated sentences, and pointers into temporary folders (works on any repo)",
   "  boundaries               Audit Effect boundary hygiene (raw JSON.parse, raw throws in Effect, manual Effect.run* in tests, Data.TaggedError, strict-boundaries preset)",
   "  module-boundaries        Check workspace entry-point encapsulation, package.json DAG seams, and circular dependencies with optional baseline ratchets",
-  "  ratchet                  Count the code that can fail without being an Effect, and fail when the count in .effect-ratchet.json changes (--write saves a lower count, --raise a higher one)",
+  "  ratchet                  Fail when a change adds code that can fail without being an Effect (--all counts it in every file)",
   "  checks                   Run the commands in .effect-checks.json whose paths a change touches",
   "  tsgo                     Run the bundled @effect/tsgo CLI with effect-config's bundled toolchain on NODE_PATH",
   "",
@@ -227,24 +227,14 @@ function ratchetCommand(
   if (args.includes("--help") || args.includes("-h")) return undefined;
   if (name !== "ratchet") return undefined;
   const parsed = Result.try(() =>
-    parseArgs({
-      args,
-      allowPositionals: true,
-      options: {
-        write: { type: "boolean", default: false },
-        raise: { type: "boolean", default: false },
-      },
-    }),
+    parseArgs({ args, options: { all: { type: "boolean", default: false } } }),
   );
-  if (Result.isFailure(parsed)) return usageError(String(parsed.failure));
-  const { positionals, values } = parsed.success;
-  if (positionals.length > 1) return usageError("ratchet takes one folder.");
-  return runRatchet({
-    dir: positionals[0] ?? ".",
-    env: process.env,
-    write: values.write || values.raise,
-    raise: values.raise,
-  });
+  return Result.isSuccess(parsed)
+    ? runRatchet(
+        { cwd: process.cwd(), env: process.env },
+        parsed.success.values,
+      )
+    : usageError(String(parsed.failure));
 }
 
 const argv = process.argv.slice(2);

@@ -895,6 +895,30 @@ var noThrowInEffectRule = defineRule({
   }
 });
 
+// oxlint/anti-slop/effect/rules/no-async-function.ts
+var noAsyncFunctionRule = defineRule({
+  meta: {
+    type: "problem",
+    docs: {
+      description: "Disallow `async` functions, so every failure has a typed error and every wait can be interrupted."
+    },
+    messages: {
+      asyncFunction: "This `async` function fails without a typed error. Make it an Effect, for example with `Effect.fn` or `Effect.gen`."
+    }
+  },
+  createOnce(context) {
+    const check = (node) => {
+      if (node.async)
+        context.report({ node, messageId: "asyncFunction" });
+    };
+    return {
+      ArrowFunctionExpression: check,
+      FunctionDeclaration: check,
+      FunctionExpression: check
+    };
+  }
+});
+
 // oxlint/anti-slop/effect/rules/no-throw-outside-try.ts
 var noThrowOutsideTryRule = defineRule({
   meta: {
@@ -1721,6 +1745,7 @@ var index_default = eslintCompatPlugin({
     "no-raw-json-parse": noRawJsonParseRule,
     "no-run-promise-in-effect-test": noRunPromiseInEffectTestRule,
     "no-throw-in-effect": noThrowInEffectRule,
+    "no-async-function": noAsyncFunctionRule,
     "no-throw-outside-try": noThrowOutsideTryRule,
     "prefer-effect-match": preferEffectMatchRule,
     "require-effect": requireEffectRule,

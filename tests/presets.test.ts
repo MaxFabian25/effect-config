@@ -163,9 +163,10 @@ describe("effect-config presets", () => {
     expect(rules["effecttsgo/prefer-schema-tagged-error"]).toBe("error");
   });
 
-  test("anti-slop plugin exports exactly the 14 curated rules without dropped rules", () => {
+  test("anti-slop plugin exports exactly the 15 curated rules without dropped rules", () => {
     const exportedRules = Object.keys(antiSlopPlugin.rules ?? {}).sort();
     expect(exportedRules).toEqual([
+      "no-async-function",
       "no-chained-type-assertions",
       "no-cloud-sdk-in-src",
       "no-manual-tag-comparison",

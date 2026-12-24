@@ -8,6 +8,7 @@ import { noManualTaggedConstructionRule } from "./effect/rules/no-manual-tagged-
 import { noRawJsonParseRule } from "./effect/rules/no-raw-json-parse.ts";
 import { noRunPromiseInEffectTestRule } from "./effect/rules/no-run-promise-in-effect-test.ts";
 import { noThrowInEffectRule } from "./effect/rules/no-throw-in-effect.ts";
+import { noAsyncFunctionRule } from "./effect/rules/no-async-function.ts";
 import { noThrowOutsideTryRule } from "./effect/rules/no-throw-outside-try.ts";
 import { preferEffectMatchRule } from "./effect/rules/prefer-effect-match.ts";
 import { requireEffectRule } from "./effect/rules/require-effect.ts";
@@ -29,6 +30,7 @@ export default eslintCompatPlugin({
     "no-raw-json-parse": noRawJsonParseRule,
     "no-run-promise-in-effect-test": noRunPromiseInEffectTestRule,
     "no-throw-in-effect": noThrowInEffectRule,
+    "no-async-function": noAsyncFunctionRule,
     "no-throw-outside-try": noThrowOutsideTryRule,
     "prefer-effect-match": preferEffectMatchRule,
     "require-effect": requireEffectRule,
