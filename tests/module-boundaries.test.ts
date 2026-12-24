@@ -537,20 +537,6 @@ describe("effect-boundaries / module-boundaries", () => {
               path.join(repo, "package.json"),
               path.join(tree, "package.json"),
             );
-            // The aliases lead into `repo` from here, so only the packages name the worktree's files.
-            for (const [name, other] of [
-              ["a", "b"],
-              ["b", "a"],
-            ]) {
-              await fs.writeFile(
-                path.join(tree, "packages", name ?? "", "package.json"),
-                JSON.stringify({
-                  name: `@r/${name}`,
-                  exports: "./src/index.ts",
-                  dependencies: { [`@r/${other}`]: "workspace:*" },
-                }),
-              );
-            }
             await fs.symlink(
               "../repo/node_modules",
               path.join(tree, "node_modules"),
@@ -641,6 +627,218 @@ describe("effect-boundaries / module-boundaries", () => {
           );
         }
       }),
+  );
+
+  const withFixture = <A, E>(
+    files: Readonly<Record<string, string>>,
+    use: (dir: string) => Effect.Effect<A, E>,
+  ) =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => makeFixture(files)),
+      use,
+      (dir) =>
+        Effect.promise(() => fs.rm(dir, { recursive: true, force: true })),
+    );
+  const keysOf = (report: ModuleBoundaryReport) => ({
+    violations: report.violations.map(({ key }) => key),
+    cycles: report.cycles.map(({ key }) => key),
+  });
+
+  it.effect(
+    "allows a name that a pattern of exports matches, before and after a build",
+    () =>
+      withFixture(
+        {
+          "package.json": JSON.stringify({ workspaces: ["packages/*"] }),
+          "tsconfig.json": JSON.stringify({
+            compilerOptions: { paths: { "core/*": ["./packages/core/src/*"] } },
+          }),
+          "packages/core/package.json": JSON.stringify({
+            name: "core",
+            exports: {
+              "./*": "./dist/*.js",
+              "./internal/*": null,
+              "./secret": null,
+            },
+          }),
+          "packages/core/src/a.ts": "export const a = 1;\n",
+          "packages/core/internal/a.ts": "export const a = 1;\n",
+          "packages/app/package.json": JSON.stringify({
+            name: "app",
+            dependencies: { core: "workspace:*" },
+          }),
+          "packages/app/src/i.ts": [
+            "core/a",
+            "core/generated",
+            "core/internal/a",
+            "core/secret",
+            "core/src/a",
+          ]
+            .map((name) => `import "${name}";\n`)
+            .join(""),
+        },
+        (dir) =>
+          Effect.gen(function* () {
+            const deep = (to: string, name: string) =>
+              `[no-deep-internal-import] packages/app/src/i.ts -> packages/core/${to} (${name})`;
+            const expected = {
+              violations: [
+                deep("internal/a.ts", "core/internal/a"),
+                deep("secret", "core/secret"),
+                deep("src/a.ts", "core/src/a"),
+              ],
+              cycles: [],
+            };
+            expect(keysOf(yield* checkModuleBoundaries(dir))).toEqual(expected);
+            const dist = path.join(dir, "packages", "core", "dist");
+            yield* Effect.promise(async () => {
+              await fs.mkdir(dist);
+              await fs.writeFile(path.join(dist, "a.js"), "");
+              await fs.writeFile(path.join(dist, "generated.js"), "");
+            });
+            expect(keysOf(yield* checkModuleBoundaries(dir))).toEqual(expected);
+          }),
+      ),
+  );
+
+  it.effect("finds the packages that only pnpm-workspace.yaml lists", () => {
+    const member = (name: string, other: string) => ({
+      [`packages/${name}/package.json`]: JSON.stringify({
+        name,
+        exports: "./src/index.ts",
+        dependencies: { [other]: "workspace:*" },
+      }),
+      [`packages/${name}/src/index.ts`]: `import "${other}";\nimport "${other}/src/inner";\n`,
+      [`packages/${name}/src/inner.ts`]: "",
+    });
+    return withFixture(
+      {
+        "package.json": JSON.stringify({ private: true }),
+        "pnpm-workspace.yaml":
+          "# Packages\npackages:\n  - 'packages/*' # all\n  - '!packages/old'\ncatalog:\n  effect: ^4.2.2\n",
+        ...member("a", "b"),
+        ...member("b", "a"),
+        ...member("old", "a"),
+      },
+      (dir) =>
+        Effect.gen(function* () {
+          const report = yield* checkModuleBoundaries(dir);
+          expect(report.workspacesDetected).toBe(2);
+          expect(keysOf(report)).toEqual({
+            violations: [
+              "[no-deep-internal-import] packages/a/src/index.ts -> packages/b/src/inner.ts (b/src/inner)",
+              "[no-deep-internal-import] packages/b/src/index.ts -> packages/a/src/inner.ts (a/src/inner)",
+            ],
+            cycles: [
+              "packages/a/src/index.ts -> packages/b/src/index.ts -> packages/a/src/index.ts",
+            ],
+          });
+
+          const list = path.join(dir, "pnpm-workspace.yaml");
+          yield* Effect.promise(() => fs.writeFile(list, "packages: [a\n"));
+          const error = yield* Effect.flip(checkModuleBoundaries(dir));
+          expect(error.message).toContain("pnpm-workspace.yaml: ");
+        }),
+    );
+  });
+
+  it.effect("follows the source and the node condition of a package", () =>
+    withFixture(
+      {
+        "package.json": JSON.stringify({
+          name: "core",
+          imports: {
+            "#db": { node: "./src/db-node.ts", default: "./src/db.ts" },
+          },
+          exports: {
+            types: "./lib/index.d.ts",
+            import: "./lib/index.js",
+            source: "./src/index.ts",
+          },
+        }),
+        "lib/index.js": "",
+        "lib/index.d.ts": "",
+        "src/index.ts": 'import "./own.ts";\n',
+        "src/own.ts": 'import "core";\n',
+        "src/db.ts": "",
+        "src/db-node.ts": 'import "./use.ts";\n',
+        "src/use.ts": 'import "#db";\n',
+      },
+      (dir) =>
+        Effect.gen(function* () {
+          expect(keysOf(yield* checkModuleBoundaries(dir)).cycles).toEqual([
+            "src/db-node.ts -> src/use.ts -> src/db-node.ts",
+            "src/index.ts -> src/own.ts -> src/index.ts",
+          ]);
+        }),
+    ),
+  );
+
+  it.effect.each<[string, string, Record<string, unknown>]>([
+    ["the tsconfig field", "preset", { tsconfig: "./configs/base.json" }],
+    [
+      "exports of the package",
+      "preset",
+      { exports: { ".": "./configs/base.json" } },
+    ],
+    [
+      "a pattern in exports",
+      "@org/preset/base",
+      { exports: { "./*": "./configs/*.json" } },
+    ],
+    [
+      "a condition in exports",
+      "@org/preset/base.json",
+      { exports: { "./base.json": { default: "./configs/base.json" } } },
+    ],
+    [
+      "tsconfig.json beside a script in exports",
+      "preset",
+      { exports: "./index.js" },
+    ],
+  ])("follows extends through %s", ([_name, specifier, fields]) => {
+    const folder = `node_modules/${specifier.replace(/\/base.*/u, "")}`;
+    const paths = { "@/*": ["${configDir}/src/*"] };
+    const config = JSON.stringify({ compilerOptions: { paths } });
+    const isPlain = fields["exports"] === "./index.js";
+    return withFixture(
+      {
+        "package.json": "{}",
+        "tsconfig.json": JSON.stringify({ extends: specifier }),
+        [`${folder}/package.json`]: JSON.stringify(fields),
+        [`${folder}/index.js`]: "",
+        [`${folder}/tsconfig.json`]: isPlain ? config : "{}",
+        [`${folder}/configs/base.json`]: isPlain ? "{}" : config,
+        "src/a.ts": 'import "./b.ts";\n',
+        "src/b.ts": 'import "@/a";\n',
+      },
+      (dir) =>
+        Effect.gen(function* () {
+          expect(keysOf(yield* checkModuleBoundaries(dir)).cycles).toEqual([
+            "src/a.ts -> src/b.ts -> src/a.ts",
+          ]);
+        }),
+    );
+  });
+
+  it.effect("lets an alias that leads out of the root win over a package", () =>
+    withFixture(
+      {
+        "web/package.json": JSON.stringify({ workspaces: ["packages/*"] }),
+        "web/packages/api/package.json": JSON.stringify({ name: "@r/api" }),
+        "web/packages/app/package.json": JSON.stringify({ name: "app" }),
+        "web/packages/app/tsconfig.json": JSON.stringify({
+          compilerOptions: { paths: { "@r/api/*": ["../../../backend/*"] } },
+        }),
+        "web/packages/app/src/index.ts": 'import "@r/api/types";\n',
+        "backend/types.ts": "",
+      },
+      (dir) =>
+        Effect.gen(function* () {
+          const report = yield* checkModuleBoundaries(path.join(dir, "web"));
+          expect(keysOf(report)).toEqual({ violations: [], cycles: [] });
+        }),
+    ),
   );
 
   it.effect("reports the same before and after a build into any folder", () =>
