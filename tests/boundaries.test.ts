@@ -330,4 +330,88 @@ describe("effect-config boundaries audit", () => {
         ),
       ),
   );
+
+  const scan = (file: string, source: string) =>
+    inspectBoundaryRepositories(["/repo"]).pipe(
+      Effect.map((report) =>
+        (report.repos[0]?.sites ?? [])
+          .filter((site) => site.category !== "strict-boundaries-preset")
+          .map((site) => `${site.category}@${site.location}`),
+      ),
+      Effect.provideService(
+        DoctorFileSystem,
+        makeMemoryFs({ "/repo/package.json": "{}", [`/repo/${file}`]: source }),
+      ),
+    );
+
+  it.effect.each<[string, string]>([
+    ["a backtick in a tag", "const a = <p>the ` key</p>;"],
+    ["the start of a comment in a tag", "const a = <p>src/*.ts files</p>;"],
+    ["a backtick in a nested tag", "const a = <p>{b && <i>it`s</i>}</p>;"],
+    ["a regular expression after if", "if (a.b(c)) /`/.test(d);"],
+    ["an apostrophe in a tag", "const a = <p>don't</p>;"],
+    ["a tag over two lines", "const a = <p>\n  ` {b}\n</p>;"],
+    ["a template over two lines", "const a = `\n${b}\n`;"],
+    ["a line for the shell", "#!/usr/bin/env bun"],
+  ])("finds code below %s", ([_name, code]) =>
+    Effect.gen(function* () {
+      const line = code.split("\n").length + 1;
+      expect(
+        yield* scan("src/a.tsx", `${code}\nconst z = JSON.parse(raw);\n`),
+      ).toEqual([`raw-json-parse@src/a.tsx:${String(line)}`]);
+    }),
+  );
+
+  it.effect.each<[string, string]>([
+    ["in a value of a tag", "const a = <p>{JSON.parse(raw)}</p>;"],
+    ["in a template", "const a = `${JSON.parse(raw)}`;"],
+    ["after three dots", "const a = { ...JSON.parse(raw) };"],
+  ])("finds code %s", ([_name, code]) =>
+    Effect.gen(function* () {
+      expect(yield* scan("src/a.tsx", code)).toEqual([
+        "raw-json-parse@src/a.tsx:1",
+      ]);
+    }),
+  );
+
+  it.effect("takes text in a tag for no code", () =>
+    Effect.gen(function* () {
+      const text = "const a = <p>Call JSON.parse(raw) here</p>;";
+      expect(yield* scan("src/a.tsx", text)).toEqual([]);
+    }),
+  );
+
+  it.effect(
+    "keeps the function that a throw belongs to around templates and tags",
+    () =>
+      Effect.gen(function* () {
+        const source = [
+          "export const a = Effect.gen(function* () {",
+          "  const b = `${c} ${d(e)}`;",
+          "  const f = <p on={() => { g(); }}>{h} text</p>;",
+          '  throw new Error("in the Effect");',
+          "});",
+          "export const i = Effect.gen(function* () {",
+          "  function j(k = `${l}`): { m: `n${string}` } {",
+          '    throw new Error("in a plain function");',
+          "  }",
+          "});",
+        ].join("\n");
+        expect(yield* scan("src/a.tsx", source)).toEqual([
+          "raw-throw-native-error@src/a.tsx:4",
+        ]);
+      }),
+  );
+
+  it.effect("finds a manual run in a test with a table", () =>
+    Effect.gen(function* () {
+      const source = [
+        'import { it } from "vitest";',
+        "it.each`a\n${1}\n${2}`('runs', () => Effect.runPromise(b));",
+      ].join("\n");
+      expect(yield* scan("tests/a.test.ts", source)).toEqual([
+        "manual-effect-run-in-test@tests/a.test.ts:4",
+      ]);
+    }),
+  );
 });
