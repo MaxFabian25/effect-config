@@ -1174,6 +1174,7 @@ var hasMinimumReleaseAge = Schema4.is(Schema4.Struct({
   minimumReleaseAge: Schema4.Finite.check(Schema4.isGreaterThanOrEqualTo(86400))
 }));
 var hasPrintWidth = Schema4.is(Schema4.Struct({ printWidth: Schema4.Literal(80) }));
+var hasTimeout = Schema4.is(Schema4.Struct({ timeout: Schema4.Unknown }));
 var hasInstallLinker = Schema4.is(Schema4.Struct({ linker: Schema4.String }));
 var TOML_LOCATION_RE = /\bat line (\d+), column (\d+)\b/u;
 function extractBunfigLinker(input) {
@@ -1195,7 +1196,7 @@ function inspectBunfig(input) {
     report("bunfig-invalid", `Invalid TOML${location}.`);
     return findings;
   }
-  const { run, install, fmt } = parsed.success;
+  const { run, install, fmt, test } = parsed.success;
   if (!runsWithBun(run)) {
     report("bunfig-run-bun", "bunfig.toml must set `bun = true` under `[run]`.");
   }
@@ -1204,6 +1205,14 @@ function inspectBunfig(input) {
   }
   if (!hasPrintWidth(fmt)) {
     report("bunfig-fmt-print-width", "bunfig.toml must set `printWidth = 80` under `[fmt]` for consistent `bun fmt` output.");
+  }
+  if (hasTimeout(test)) {
+    findings.push({
+      code: "bunfig-test-timeout",
+      severity: "warn",
+      message: "Bun 1.5.0 ignores `timeout` under `[test]`, so tests still stop after 5 seconds. Remove it and pass the limit in the `test` script, as in `bun test --timeout 30000`.",
+      file: "bunfig.toml"
+    });
   }
   return findings;
 }

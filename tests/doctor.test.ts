@@ -436,6 +436,23 @@ ${extra}
     }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files)));
   });
 
+  it.effect("warns about a test time limit that Bun ignores", () => {
+    const files = makeCleanRepoFiles("/repo");
+    files["/repo/bunfig.toml"] = withAge("86400", "[test]\ntimeout = 30000");
+
+    return Effect.gen(function* () {
+      const { findings } = yield* inspectRepository("/repo");
+      expect(findings).toMatchObject([
+        {
+          code: "bunfig-test-timeout",
+          severity: "warn",
+          file: "bunfig.toml",
+        },
+      ]);
+      expect(findings[0]?.message).toContain("bun test --timeout 30000");
+    }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files)));
+  });
+
   it.effect(
     "locates invalid TOML without printing configuration values",
     () => {

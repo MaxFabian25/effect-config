@@ -167,7 +167,7 @@ Add `ignorePatterns = [...]` under `[fmt]` when a repository needs to skip gener
 On Bun 1.5+, Bun-only repositories (CLIs, services, libraries, scripts) run tests natively with `bun test` and zero `vite-plus` overhead:
 
 - Write plain tests with `"bun:test"` and Effect tests (`it.effect`, `it.layer`, `it.live`, `TestClock`) with `"@effect/vitest"` pinned to the exact `effect` version.
-- Set `[test]` `timeout = 30000` in `bunfig.toml` when integration tests need more than Bun's 5-second default.
+- Use `bun test --timeout 30000` in the `test` script when integration tests need more than Bun's 5-second default. Bun 1.5.0 ignores `timeout` under `[test]` in `bunfig.toml`.
 
 For Vite web apps (or repositories that keep Vitest), use `effect-config/vitest` (`bunVitest` and `BUN_TEST_PATTERN`) together with `effect-test` (`node_modules/.bin/effect-test`) instead of copying custom Vitest pool workers and `scripts/run-tests.ts` across repositories. Write Effect tests with `it.effect` (and `it.live` for real time) from `@effect/vitest`, pinned to the same exact version as `effect`.
 
@@ -396,7 +396,7 @@ The package also installs the same command as `effect-doctor`, its earlier name.
 1. Exact pins and version parity across `effect` and co-released `@effect/*` packages.
 2. Exact pins (`@effect/tsgo`, `oxlint`, `oxlint-tsgolint`, `@oxlint/plugins`), `oxlint` / `@oxlint/plugins` parity, and `@effect/tsgo` / `oxlint-tsgolint` lockstep compatibility.
 3. Retired standalone `@effect/ui`, `@effect/ui-kit`, and `pkg.pr.new/Effect-TS/ui` tarball detection, plus `@effect/ui-devtools` exact-pin parity with `effect` (and cross-repo `effect` version drift when multiple directories are passed).
-4. Bun projects need a valid `bunfig.toml` with `bun = true` under `[run]` and `printWidth = 80` under `[fmt]`. Under `[install]`, `minimumReleaseAge` must be a finite number of at least 86,400 seconds (one day). The checker ignores examples inside strings and reports malformed TOML as `bunfig-invalid`. Bun projects also require an exact `"packageManager": "bun@X.Y.Z"` pin matching any declared `@types/bun` version and every `FROM oven/bun:` tag in Dockerfiles (`bun-package-manager-missing`, `bun-package-manager-range`, `bun-types-mismatch`, `bun-dockerfile-unpinned`, `bun-dockerfile-mismatch`).
+4. Bun projects need a valid `bunfig.toml` with `bun = true` under `[run]` and `printWidth = 80` under `[fmt]`. Under `[install]`, `minimumReleaseAge` must be a finite number of at least 86,400 seconds (one day). The checker ignores examples inside strings and reports malformed TOML as `bunfig-invalid`. It warns about `timeout` under `[test]`, which Bun 1.5.0 ignores (`bunfig-test-timeout`). Bun projects also require an exact `"packageManager": "bun@X.Y.Z"` pin matching any declared `@types/bun` version and every `FROM oven/bun:` tag in Dockerfiles (`bun-package-manager-missing`, `bun-package-manager-range`, `bun-types-mismatch`, `bun-dockerfile-unpinned`, `bun-dockerfile-mismatch`).
 5. Resolved `tsconfig.json` (`extends` followed) for `strict`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, and the `@effect/language-service` plugin.
 6. `.oxlintrc.json` absence of per-file grandfathering `overrides`, vendored `tools/oxlint/anti-slop/` copies, and global disables of `effecttsgo/experimental-api-usage` or `effecttsgo/unstable-api-usage`.
 7. `package.json` `prepare` (`effect-tsgo patch`), `typecheck`, `lint`, `check`, and `format:check` scripts, plus legacy `prettier` and `oxfmt` detection.
