@@ -316,6 +316,41 @@ describe("the checks whose paths changed", () => {
   });
 });
 
+describe("the check that a pull request adds no code outside Effect", () => {
+  const step = readStep(
+    "effect-verify.yml",
+    "effect-verify",
+    "Check that a pull request adds no code outside Effect",
+  );
+
+  test("runs on pull requests, unless the caller leaves it out", () => {
+    const { workflow_call } = readWorkflow("effect-verify.yml").on;
+    const input = workflow_call?.inputs?.["run-ratchet"]?.default;
+    const runs = (event_name: string, on: unknown) =>
+      evaluate(step.if ?? "", {
+        github: { event_name },
+        inputs: { "run-ratchet": on },
+      });
+    expect(runs("pull_request", input)).toBe("true");
+    expect(runs("pull_request", false)).toBe("false");
+    expect(runs("push", input)).toBe("false");
+  });
+
+  test.each([
+    ["an async function", "export async function a() {}\n", 1],
+    ["a calculation", "export const a = (b: number) => b + 1;\n", 0],
+  ])("gives a pull request with %s the right exit code", (_, code, status) => {
+    using box = new Sandbox({ ".gitignore": "node_modules\n" });
+    box.commit();
+    fs.mkdirSync(`${box.root}/node_modules/.bin`, { recursive: true });
+    fs.symlinkSync(BIN, `${box.root}/node_modules/.bin/effect-config`);
+    const env = box.pullRequest({ "src/a.ts": code });
+    const ran = box.run(["bash", "-e", "-c", step.run ?? ""], env);
+    expect(ran.exitCode, ran.output).toBe(status);
+    expect(ran.output).toContain(`${status} place(s) in the changed files`);
+  });
+});
+
 describe("the tools that run-tests.yml installs", () => {
   const steps = readWorkflow("run-tests.yml").jobs["test"]?.steps ?? [];
   const before = steps.findIndex(({ name }) => name === "Set up");
