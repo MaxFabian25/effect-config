@@ -465,7 +465,7 @@ bunx --no-install effect-config ratchet          # in CI
 
 `.effect-ratchet.json` holds the counts per file and rule. Commit it. The check fails when a count rises, and also when it falls, so that a lower number is saved and can't rise again. Pull requests that convert different files can usually be merged in any order.
 
-A lower count passes, with a note, in a file that the current change doesn't touch. This happens when two pull requests each convert a part of one file: Git merges both, and neither saved the final number. The next `--write` saves it. To see what a change touches, the check compares with the point where the branch left `origin/HEAD` or `origin/main`, or, for a pull request in GitHub Actions, with the base in its merge commit (`fetch-depth: 2`). If Git can't tell, every lower count fails.
+A lower count passes, with a note, in a file that the current change doesn't touch. This happens when two pull requests each convert a part of one file: Git merges both, and neither saved the final number. The next `--write` saves it. A saved number that the change itself raised fails. To see what a change touches, the check compares with the point where the branch left `origin/HEAD` or `origin/main`, or, for a pull request in GitHub Actions, with the base in its merge commit (`fetch-depth: 2`). If Git can't tell, every lower count fails.
 
 - `--write` saves the counts when no rule reports more often than before in all files together. Code can therefore move to another file.
 - `--raise` saves higher counts too. Use it when the rules changed, such as after an update of `effect-config`.
@@ -482,18 +482,42 @@ A lower count passes, with a note, in a file that the current change doesn't tou
 }
 ```
 
-`oxlint/ratchet.json` holds the rules. Eleven come from `@effect/tsgo`, which leaves them off by default: `async-function`, `crypto-random-uuid`, `global-console`, `global-date`, `global-fetch`, `global-json`, `global-random`, `global-timers`, `new-promise`, `process-env` and `schema-sync`. Two are `anti-slop` rules:
+`oxlint/ratchet.json` holds the three rules:
 
+- `effecttsgo/async-function`: reports every `async` function. It comes from `@effect/tsgo`, which leaves it off by default.
 - `anti-slop/no-throw-outside-try`: reports every `throw` outside the `try` callback of `Effect.try` or `Effect.tryPromise`.
-- `anti-slop/no-runtime-io-outside-effect`: reports each use of `Bun`, `process` or a built-in module, such as `fs.rmSync` or `execFile`, outside a function that a call into `Effect`, `Stream`, `Layer`, `Sink` or `Channel` receives. Imports, types and parts that only calculate, such as `node:path` and `createHash`, don't count.
+- `anti-slop/require-effect`: reports each use of something that can fail or that works on something outside the program, unless it's in a function that a call into `Effect`, `Stream` or another of Effect's modules runs. A use is a call, or passing the thing along, as in `(now = Date.now) => now()`.
 
-A comment that turns off one of these rules, or every rule, counts as `rule-turned-off`, for example `/* oxlint-disable */` or `// @effect-diagnostics asyncFunction:off`. Use `exempt` instead.
+`require-effect` counts what it doesn't know. [`runtime-parts.ts`](oxlint/anti-slop/effect/shared/runtime-parts.ts) lists what only calculates, such as `Map`, `Math.max`, `node:path` and `createHash`. Every other name that the runtime or a page gives without an import counts, and so does every other built-in module:
+
+| Counts                                                                                                                        | Doesn't count                                                                                 |
+| ----------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `fs.rmSync`, `Bun.file`, `process.env`, `fetch`, `Date.now`, `new Date()`, `console.log`, `setTimeout`                        | types, `typeof Bun`, `x instanceof Date`, imports of a built-in module                        |
+| `JSON.parse`, `JSON.stringify`, `new URL(text)`, `new RegExp(text)`, `decodeURIComponent(text)`                               | `new URL("https://example.com")` and other text that stands in the code, `URL.canParse(text)` |
+| `new Intl.DateTimeFormat("da")`, which uses the time zone of the computer                                                     | `new Intl.DateTimeFormat("da", { timeZone: "UTC" })`                                          |
+| `declare const Bun: …`, `process.title = "a"`                                                                                 | `process.title`, and `__VERSION__`, which a build fills in                                    |
+| `new Promise`, `Promise.all`, `import("./file.ts")`, `require("./file.cjs")`                                                  | `import("node:path")`                                                                         |
+| `Effect.runSync`, `runtime.runPromise` and `process.exitCode` in a function                                                   | the same at the top level of a file, where a program starts and ends                          |
+| `Schema.decodeUnknownSync`, `Option.getOrThrow`, `DateTime.nowUnsafe` and every other name that ends in `OrThrow` or `Unsafe` | `Schema.decodeUnknownEffect`, `Option.getOrElse`                                              |
+
+A plain function inside an Effect counts as plain code when it has a name, is returned or is handed on, such as `Effect.sync(() => ({ read: () => fs.readFileSync("a") }))` or `Files.of({ read: () => fs.readFileSync("a") })`, because somebody can call it later. `Layer.succeed`, `Effect.succeed` and `Effect.provideService` don't run a function, so code in there counts too.
+
+Where another program asks for a plain function, such as a React handler or `export default { fetch }`, that file runs its Effects itself and belongs in `exempt`. For JSON text that can't fail, `Formatter.formatJson` from `effect` replaces `JSON.stringify`.
+
+A comment that turns off one of these rules, or every rule, counts as `rule-turned-off`, for example `/* oxlint-disable */` or `// @effect-diagnostics asyncFunction:off`. Use `exempt` instead. A comment for another rule doesn't count when its reason comes after `--`.
 
 The ratchet doesn't see:
 
 - a function that returns another function's promise without `async`, or that calls another function that can throw
-- a call into a library, or on a value that such a call returned, such as `socket.write`
-- a failure inside `Effect.sync` or `Effect.promise`, which has no typed error.
+- a call into a library, or on a value that such a call returned, such as `socket.write`, `date.toISOString` or `formatter.format()` without a date
+- a function in an Effect that another function receives and keeps for later, such as `once(() => fs.readFileSync("a"))`
+- a function that is handed on by its name in an Effect, such as `Effect.sync(() => ({ now: Date.now }))`
+- `path.resolve` with a relative path, which starts from the current folder
+- a wrong value from the code itself, such as `new RegExp("(")`, `BigInt(0.5)`, `createHash("sha")`, `String.fromCodePoint(-1)` or a schema class made with a missing field
+- a failure in `Effect.sync`, `Effect.gen` or `Effect.promise`, or in a callback in there, which has no typed error
+- a program in a string, such as a script that another process runs.
+
+When the pull request that adds the file fails because `main` changed meanwhile, merge `main` and run `--raise` again.
 
 ## Enforce workspace module boundaries and cycle ratchets (`effect-boundaries`)
 

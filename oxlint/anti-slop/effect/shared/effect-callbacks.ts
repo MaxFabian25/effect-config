@@ -114,14 +114,16 @@ const EFFECT_MODULES: ReadonlySet<string> = new Set([
   "Channel",
   "Effect",
   "Layer",
+  "Ref",
+  "Schedule",
   "Sink",
   "Stream",
+  "SubscriptionRef",
+  "SynchronizedRef",
 ]);
 
 /** `Effect.sync(...)`, `Stream.callback(...)` or `Effect.fn("name")(...)` */
-function isEffectCall(node: ESTree.Node): boolean {
-  if (node.type !== "CallExpression") return false;
-  const { callee } = node;
+function isEffectCall({ callee }: ESTree.CallExpression): boolean {
   return callee.type === "CallExpression"
     ? isEffectCall(callee)
     : callee.type === "MemberExpression" &&
@@ -129,25 +131,84 @@ function isEffectCall(node: ESTree.Node): boolean {
         EFFECT_MODULES.has(callee.object.name);
 }
 
+const isFunction = (node: ESTree.Node): boolean =>
+  node.type === "ArrowFunctionExpression" ||
+  node.type === "FunctionDeclaration" ||
+  node.type === "FunctionExpression";
+
+/** Passes a function on without running it, such as `Layer.succeed`, `Stream.make` or `map.set`. */
+const HANDS_ON =
+  /^(?:add|as|getAndSet|make|mock|provideService|push|set|setAndGet|succeed\w*|unshift)$/u;
+
+/** Runs one of the functions in an object at once, such as `Option.match`. */
+const CHOOSES = /^(?:match|tags|tagsExhaustive|valueTags)$/u;
+
+/** The name of the function that a call is of, also in `Layer.mock(Files)({ ... })`. */
+function calledName(call: ESTree.CallExpression): string | undefined {
+  let { callee } = call;
+  while (callee.type === "CallExpression") ({ callee } = callee);
+  return callee.type === "MemberExpression" &&
+    callee.property.type === "Identifier"
+    ? callee.property.name
+    : undefined;
+}
+
 /**
- * Return true if `node` is in a function that a call into Effect receives,
- * directly or in an object, at any depth.
+ * What happens to a function in the code around it:
+ * - `effect`: a call into Effect runs it as a part of the Effect
+ * - `caught`: `Effect.try` or `Effect.tryPromise` runs it and catches its errors
+ * - `callback`: another call receives it, such as `forEach`, or it runs at once
+ * - `named`: a variable holds it, and the code around it can call it
+ * - `plain`: it's returned, kept in an object or passed on, for a later call
+ */
+function fateOf(
+  fn: ESTree.Node,
+): "effect" | "caught" | "callback" | "named" | "plain" {
+  if (fn.type === "FunctionDeclaration") return "named";
+  let node = fn;
+  let isInObject = false;
+  while (
+    node.parent?.type === "ConditionalExpression" ||
+    node.parent?.type === "LogicalExpression" ||
+    node.parent?.type === "ObjectExpression" ||
+    node.parent?.type === "Property" ||
+    node.parent?.type === "TSAsExpression" ||
+    node.parent?.type === "TSSatisfiesExpression"
+  ) {
+    node = node.parent;
+    isInObject ||= node.type === "ObjectExpression";
+  }
+  const { parent } = node;
+  if (parent?.type === "NewExpression") {
+    return isInObject ? "plain" : "callback";
+  }
+  if (parent?.type === "CallExpression") {
+    const name = calledName(parent) ?? "";
+    if (HANDS_ON.test(name)) return "plain";
+    if (isEffectCall(parent)) {
+      return EFFECT_TRY_METHODS.has(name) ? "caught" : "effect";
+    }
+    return isInObject && !CHOOSES.test(name) ? "plain" : "callback";
+  }
+  return parent?.type === "VariableDeclarator" && !isInObject
+    ? "named"
+    : "plain";
+}
+
+/**
+ * Return true if `node` runs as a part of an Effect. A function that has a name
+ * there is a plain one, unless `Effect.try` or `Effect.tryPromise` is around it
+ * and catches what fails in it.
  */
 export function isInsideEffectCall(node: ESTree.Node): boolean {
-  let inFunction = false;
+  let isNamed = false;
   let current: ESTree.Node | null | undefined = node;
   while (current !== null && current !== undefined) {
-    if (inFunction && isEffectCall(current)) return true;
-    if (
-      current.type === "FunctionExpression" ||
-      current.type === "ArrowFunctionExpression"
-    ) {
-      inFunction = true;
-    } else if (
-      current.type !== "ObjectExpression" &&
-      current.type !== "Property"
-    ) {
-      inFunction = false;
+    if (isFunction(current)) {
+      const fate = fateOf(current);
+      if (fate === "plain") return false;
+      if (fate === "caught" || (fate === "effect" && !isNamed)) return true;
+      isNamed ||= fate === "named";
     }
     current = current.parent;
   }

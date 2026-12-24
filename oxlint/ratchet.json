@@ -14,17 +14,7 @@
   },
   "rules": {
     "effecttsgo/async-function": "error",
-    "effecttsgo/crypto-random-uuid": "error",
-    "effecttsgo/global-console": "error",
-    "effecttsgo/global-date": "error",
-    "effecttsgo/global-fetch": "error",
-    "effecttsgo/global-json": "error",
-    "effecttsgo/global-random": "error",
-    "effecttsgo/global-timers": "error",
-    "effecttsgo/new-promise": "error",
-    "effecttsgo/process-env": "error",
-    "effecttsgo/schema-sync": "error",
-    "anti-slop/no-runtime-io-outside-effect": "error",
-    "anti-slop/no-throw-outside-try": "error"
+    "anti-slop/no-throw-outside-try": "error",
+    "anti-slop/require-effect": "error"
   }
 }
