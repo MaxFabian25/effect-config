@@ -471,7 +471,7 @@ bunx --no-install effect-config ratchet        # before a push and in CI
 bunx --no-install effect-config ratchet --all  # how many places each file still has
 ```
 
-It checks the files that a change touches as they were and as they are, and fails when they have more places outside Effect than before. It names the new and changed places when it passes too. So new code is an Effect, and old code can wait until somebody converts it. Code can move to another file. Nothing is saved, so two pull requests can't disagree about a number, and an update of the rules needs no work.
+It checks the files that a change touches as they were and as they are, and fails when they have more places outside Effect than before. It names the new and changed places when it passes too. So new code is an Effect, and old code can wait until somebody converts it. `throw` statements also count on their own: a change that leaves more of them than before fails, even when it converts something else. Code can move to another file. Nothing is saved, so two pull requests can't disagree about a number, and an update of the rules needs no work.
 
 What "before" means: the point where the branch left `origin/HEAD` or `origin/main`, or, for a pull request in GitHub Actions, the base in its merge commit (`fetch-depth: 2`). The report names that commit. A run on `main` itself has nothing to compare, so it always passes. Files that aren't committed yet count too. Tests, declaration files, `dist` and files that Git ignores don't.
 
@@ -495,6 +495,21 @@ What "before" means: the point where the branch left `origin/HEAD` or `origin/ma
 
 A comment that turns off one of these rules has no effect here.
 
+The presets leave these rules out, because they would report all the old code at once. When a folder has no `throw` left, let the linter keep it that way in `.oxlintrc.json`:
+
+```json
+{
+  "overrides": [
+    {
+      "files": ["packages/store/src/**"],
+      "rules": { "anti-slop/no-throw-outside-try": "error" }
+    }
+  ]
+}
+```
+
+Where a library expects a `throw` from a callback, run the Effect there with `Effect.runSync` or `Effect.runPromise`. Its failure then reaches the library as a `throw` or a rejection. A new file that does this counts as outside Effect, so name it in `exempt` with the reason. The entry in `.oxlintrc.json` above can list that file too, which keeps `throw` out of it.
+
 `require-effect` counts what it doesn't know. [`runtime-parts.ts`](oxlint/anti-slop/effect/shared/runtime-parts.ts) lists what only calculates, such as `Map`, `Math.max`, `node:path` and `createHash`. Every other name that the runtime or a page gives without an import counts, and so does every other built-in module:
 
 | Counts                                                                                                                        | Doesn't count                                                                                 |
@@ -514,6 +529,7 @@ Where another program asks for a plain function, such as a React handler or `exp
 
 The ratchet doesn't see:
 
+- a new `throw` when the same change removes another one, also in another package (the report still names it)
 - a file with a name that Oxlint takes for a minified one, such as `page.min.js` or `per-min.ts`
 - a function that returns another function's promise without `async`, or that calls another function that can throw
 - a call into a library, or on a value that such a call returned, such as `socket.write`, `date.toISOString` or `formatter.format()` without a date

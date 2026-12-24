@@ -558,6 +558,24 @@ export const b = Effect.gen(function* () {
     expect(passed.output.match(/^ {2}\S+/gmu)).toEqual(["  src/a.ts:1"]);
   });
 
+  test("refuses another `throw`, also when the change converts something else", () => {
+    const thrown = `${OLD_STYLE["no-throw-outside-try"]}\n`;
+    using box = repository({ "src/a.ts": two, "src/b.ts": thrown });
+    box.write({ "src/a.ts": thrown });
+    const { exitCode, output } = box.cli(["ratchet"]);
+    expect(exitCode).toBe(1);
+    expect(output).toContain(
+      "FAIL effect-ratchet: 1 place(s) in the changed files are outside Effect, before 2",
+    );
+    expect(output).toContain("`throw` statements: 1, before 0.");
+    expect(output).toContain(
+      "src/a.ts:1 This `throw` has no typed error. Make the function an Effect that fails with a `Schema.TaggedError`.",
+    );
+
+    box.git("rm", "-qf", "src/b.ts");
+    expect(box.cli(["ratchet"]).exitCode).toBe(0);
+  });
+
   test("compares a pull request with the main that GitHub merged it into", () => {
     using box = repository({ "src/a.ts": two });
     const fewer = box.pullRequest({ "src/a.ts": one });
