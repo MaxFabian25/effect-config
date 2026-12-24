@@ -8,7 +8,10 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Console, Effect, Match, Schema } from "effect";
+import basePreset from "../oxlint/base.json" with { type: "json" };
+import strictPreset from "../oxlint/strict-boundaries.json" with { type: "json" };
 import { dependencies } from "../package.json" with { type: "json" };
+import { LINT_PLANTS } from "./lint-plants.ts";
 
 class FaultHarnessError extends Schema.TaggedError<
   FaultHarnessError,
@@ -38,7 +41,6 @@ interface PlantCase {
     readonly path: string;
     readonly content: string;
   }>;
-  readonly oxlintTarget?: string;
   readonly expectedSubstring: string;
 }
 
@@ -213,73 +215,12 @@ function baseFixtureFiles(): Readonly<Record<string, string>> {
 
 const PLANTS: ReadonlyArray<PlantCase> = [
   {
-    id: "missing-abort-signal",
-    kind: "oxlint",
-    targetFile: "src/app.ts",
-    find: "try: (signal) => load(signal),",
-    replace: "try: () => load(new AbortController().signal),",
-    expectedSubstring: "require-try-promise-abort-signal",
-  },
-  {
-    id: "missing-on-excess-property",
-    kind: "oxlint",
-    targetFile: "src/app.ts",
-    find: 'Schema.decodeUnknownSync(Item, { onExcessProperty: "error" })(raw)',
-    replace: "Schema.decodeUnknownSync(Item)(raw)",
-    expectedSubstring: "require-excess-property-error",
-  },
-  {
-    id: "cloud-sdk-in-src",
-    kind: "oxlint",
-    targetFile: "src/app.ts",
-    find: 'import { Effect, Schema } from "effect";',
-    replace:
-      'import { Effect, Schema } from "effect";\nimport type { S3Client } from "@aws-sdk/client-s3";\nexport type Leaked = S3Client;',
-    expectedSubstring: "no-cloud-sdk-in-src",
-  },
-  {
-    id: "bare-disable-comment",
-    kind: "oxlint",
-    targetFile: "src/app.ts",
-    find: 'yield* Effect.log("ready");',
-    replace:
-      '// oxlint-disable-next-line eqeqeq\n  yield* Effect.log("ready");',
-    expectedSubstring: "require-disable-comment-reason",
-  },
-  {
     id: "floating-effect-in-oxlint",
     kind: "oxlint",
     targetFile: "src/app.ts",
     find: 'yield* Effect.log("ready");',
     replace: 'Effect.log("ready");',
     expectedSubstring: "floating-effect",
-  },
-  {
-    id: "global-fetch-in-effect",
-    kind: "oxlint",
-    targetFile: "src/app.ts",
-    find: "try: (signal) => load(signal),",
-    replace:
-      'try: (signal) => fetch("https://example.com", { signal }).then(() => "ok"),',
-    expectedSubstring: "global-fetch-in-effect",
-  },
-  {
-    id: "process-env-in-src",
-    kind: "oxlint",
-    targetFile: "src/app.ts",
-    find: 'yield* Effect.log("ready");',
-    replace:
-      "const leakedEnv = process.env.LEAKED_ENV;\n  yield* Effect.log(String(leakedEnv));",
-    expectedSubstring: "process-env",
-  },
-  {
-    id: "global-console-in-src",
-    kind: "oxlint",
-    targetFile: "src/app.ts",
-    find: "export const firstId = (items: ReadonlyArray<string>): string | undefined => {",
-    replace:
-      "export const firstId = (items: ReadonlyArray<string>): string | undefined => {\n  console.log(items.length);",
-    expectedSubstring: "global-console",
   },
   {
     id: "unchecked-indexed-access",
@@ -524,42 +465,6 @@ const PLANTS: ReadonlyArray<PlantCase> = [
     expectedSubstring: "docs-agents-size",
   },
   {
-    id: "strict-no-raw-json-parse",
-    kind: "oxlint",
-    targetFile: "src/app.ts",
-    find: '  yield* Effect.log("ready");',
-    replace:
-      '  const raw = JSON.parse("{}");\n  yield* Effect.log(String(raw));',
-    expectedSubstring: "no-raw-json-parse",
-  },
-  {
-    id: "strict-no-throw-in-effect",
-    kind: "oxlint",
-    targetFile: "src/app.ts",
-    find: '  yield* Effect.log("ready");',
-    replace:
-      '  if (Math.random() < 0) throw new Error("defect");\n  yield* Effect.log("ready");',
-    expectedSubstring: "no-throw-in-effect",
-  },
-  {
-    id: "strict-no-run-promise-in-effect-test",
-    kind: "oxlint",
-    targetFile: "AGENTS.md",
-    find: "Read `node_modules/effect/AGENTS.md`",
-    replace: "Read `node_modules/effect/AGENTS.md`",
-    addFile: {
-      path: "tests/planted.test.ts",
-      content: [
-        'import { Effect } from "effect";',
-        'import { test } from "vite-plus/test";',
-        'test("manual run", () => Effect.runPromise(Effect.succeed(1)));',
-        "",
-      ].join("\n"),
-    },
-    oxlintTarget: "tests/planted.test.ts",
-    expectedSubstring: "no-run-promise-in-effect-test",
-  },
-  {
     id: "boundaries-raw-json-parse",
     kind: "boundaries",
     targetFile: "src/app.ts",
@@ -604,6 +509,33 @@ const PLANTS: ReadonlyArray<PlantCase> = [
   },
 ];
 
+/** Every rule that a preset turns on by name. */
+const PRESET_RULES = [
+  basePreset.rules,
+  ...basePreset.overrides.map(({ rules }) => rules),
+  strictPreset.rules,
+].flatMap((rules) =>
+  Object.entries(rules)
+    .filter(([, level]) => level !== "off")
+    .map(([rule]) => rule),
+);
+
+// oxlint-disable-next-line anti-slop/require-excess-property-error -- the report holds more than the rule and the file
+const decodeLintReport = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      diagnostics: Schema.Array(
+        Schema.Struct({
+          code: Schema.optional(Schema.String),
+          filename: Schema.String,
+          severity: Schema.String,
+        }),
+      ),
+    }),
+  ),
+  { onExcessProperty: "ignore" },
+);
+
 const createTempFixture = Effect.fn("createTempFixture")(function* (
   files: Readonly<Record<string, string>>,
 ) {
@@ -640,6 +572,116 @@ const removeDir = (dir: string) =>
       catch: () => undefined,
     }),
   ).pipe(Effect.ignore);
+
+/** Lints one faulty file per preset rule and names each rule that doesn't report an error in its own file. */
+const missedLintPlants = Effect.gen(function* () {
+  const plants = Object.entries(LINT_PLANTS).map(([rule, plant]) => {
+    const folder = plant.folder ?? "src";
+    const name = rule.replaceAll("/", "-");
+    return {
+      rule,
+      path: `${folder}/${name}${folder === "tests" ? ".test" : ""}.ts`,
+      code: plant.code,
+    };
+  });
+  const dir = yield* createTempFixture({
+    ...baseFixtureFiles(),
+    ...Object.fromEntries(plants.map(({ path: file, code }) => [file, code])),
+  });
+  const { output } = yield* runCmd(
+    [
+      EFFECT_TSGO_BIN,
+      "oxlint",
+      "--type-aware",
+      "--format=json",
+      ...plants.map((plant) => plant.path),
+    ],
+    dir,
+  ).pipe(Effect.ensuring(removeDir(dir)));
+  const { diagnostics } = yield* decodeLintReport(output);
+  const reported = new Set(
+    diagnostics
+      .filter(({ severity }) => severity === "error")
+      .map(({ code, filename }) => `${filename} ${code}`),
+  );
+  return [
+    ...plants
+      .filter(({ rule, path: file }) => {
+        const [plugin, name] = rule.includes("/")
+          ? rule.split("/")
+          : ["eslint", rule];
+        return !reported.has(`${file} ${plugin}(${name})`);
+      })
+      .map(({ rule, path: file }) => `${rule}: MISSED in ${file}`),
+    ...PRESET_RULES.filter((rule) => !(rule in LINT_PLANTS)).map(
+      (rule) => `${rule}: NO PLANT in scripts/lint-plants.ts`,
+    ),
+  ];
+});
+
+/** Plants one fault in a fixture of its own. Says what went wrong unless the aimed check catches it. */
+const missedPlant = Effect.fn("missedPlant")(function* (plant: PlantCase) {
+  const files: Record<string, string> = { ...baseFixtureFiles() };
+  if (plant.addFiles !== undefined) {
+    for (const extra of plant.addFiles) {
+      files[extra.path] = extra.content;
+    }
+  } else if (plant.addFile !== undefined) {
+    files[plant.addFile.path] = plant.addFile.content;
+  } else {
+    const original = files[plant.targetFile];
+    if (original === undefined || !original.includes(plant.find)) {
+      return `${plant.id}: NOT APPLIED (target text missing in ${plant.targetFile})`;
+    }
+    const mutated = original.replace(plant.find, plant.replace);
+    if (mutated === original) {
+      return `${plant.id}: NO CHANGE`;
+    }
+    files[plant.targetFile] = mutated;
+  }
+
+  const plantDir = yield* createTempFixture(files);
+  try {
+    const cmd = Match.value(plant.kind).pipe(
+      Match.when("oxlint", () => [
+        EFFECT_TSGO_BIN,
+        "oxlint",
+        "--type-aware",
+        "src/app.ts",
+      ]),
+      Match.when("tsgo", () => [EFFECT_TSGO_BIN, "tsc", "--noEmit"]),
+      Match.when("doctor", () => ["bun", DOCTOR_BIN, "--strict", plantDir]),
+      Match.when("docs", () => [
+        "bun",
+        DOCTOR_BIN,
+        "docs",
+        "--strict",
+        plantDir,
+      ]),
+      Match.when("boundaries", () => [
+        "bun",
+        DOCTOR_BIN,
+        "boundaries",
+        "--strict",
+        plantDir,
+      ]),
+      Match.when("module-boundaries", () => [
+        "bun",
+        DOCTOR_BIN,
+        "module-boundaries",
+        "--strict",
+        plantDir,
+      ]),
+      Match.exhaustive,
+    );
+    const res = yield* runCmd(cmd, plantDir);
+    return res.exitCode !== 0 && res.output.includes(plant.expectedSubstring)
+      ? undefined
+      : `${plant.id}: MISSED (exit=${String(res.exitCode)}, expected "${plant.expectedSubstring}")\n${res.output.slice(0, 400)}`;
+  } finally {
+    yield* removeDir(plantDir);
+  }
+});
 
 const main = Effect.gen(function* () {
   const cleanDir = yield* createTempFixture(baseFixtureFiles());
@@ -700,89 +742,27 @@ const main = Effect.gen(function* () {
     yield* removeDir(cleanDir);
   }
 
-  let caught = 0;
-  const failures: Array<string> = [];
-
-  for (const plant of PLANTS) {
-    const files: Record<string, string> = { ...baseFixtureFiles() };
-    if (plant.addFiles !== undefined) {
-      for (const extra of plant.addFiles) {
-        files[extra.path] = extra.content;
-      }
-    } else if (plant.addFile !== undefined) {
-      files[plant.addFile.path] = plant.addFile.content;
-    } else {
-      const original = files[plant.targetFile];
-      if (original === undefined || !original.includes(plant.find)) {
-        failures.push(
-          `${plant.id}: NOT APPLIED (target text missing in ${plant.targetFile})`,
-        );
-        continue;
-      }
-      const mutated = original.replace(plant.find, plant.replace);
-      if (mutated === original) {
-        failures.push(`${plant.id}: NO CHANGE`);
-        continue;
-      }
-      files[plant.targetFile] = mutated;
-    }
-
-    const plantDir = yield* createTempFixture(files);
-    try {
-      const cmd = Match.value(plant.kind).pipe(
-        Match.when("oxlint", () => [
-          EFFECT_TSGO_BIN,
-          "oxlint",
-          "--type-aware",
-          plant.oxlintTarget ?? "src/app.ts",
-        ]),
-        Match.when("tsgo", () => [EFFECT_TSGO_BIN, "tsc", "--noEmit"]),
-        Match.when("doctor", () => ["bun", DOCTOR_BIN, "--strict", plantDir]),
-        Match.when("docs", () => [
-          "bun",
-          DOCTOR_BIN,
-          "docs",
-          "--strict",
-          plantDir,
-        ]),
-        Match.when("boundaries", () => [
-          "bun",
-          DOCTOR_BIN,
-          "boundaries",
-          "--strict",
-          plantDir,
-        ]),
-        Match.when("module-boundaries", () => [
-          "bun",
-          DOCTOR_BIN,
-          "module-boundaries",
-          "--strict",
-          plantDir,
-        ]),
-        Match.exhaustive,
-      );
-      const res = yield* runCmd(cmd, plantDir);
-      if (res.exitCode !== 0 && res.output.includes(plant.expectedSubstring)) {
-        caught += 1;
-      } else {
-        failures.push(
-          `${plant.id}: MISSED (exit=${String(res.exitCode)}, expected "${plant.expectedSubstring}")\n${res.output.slice(0, 400)}`,
-        );
-      }
-    } finally {
-      yield* removeDir(plantDir);
-    }
-  }
+  const missed = yield* Effect.forEach(PLANTS, missedPlant, {
+    concurrency: 4,
+  });
+  const failures = [
+    ...(yield* missedLintPlants),
+    ...missed.filter((failure) => failure !== undefined),
+  ];
+  const total =
+    PLANTS.length +
+    new Set([...PRESET_RULES, ...Object.keys(LINT_PLANTS)]).size;
+  const caught = total - failures.length;
 
   if (failures.length > 0) {
     yield* Console.error(
-      `Planted-fault verification failed (${String(caught)}/${String(PLANTS.length)} caught):\n${failures.join("\n")}`,
+      `Planted-fault verification failed (${String(caught)}/${String(total)} caught):\n${failures.join("\n")}`,
     );
     return 1;
   }
 
   yield* Console.log(
-    `PASS: clean fixture green across oxlint/tsgo/doctor; ${String(caught)}/${String(PLANTS.length)} planted faults caught by aimed checks.`,
+    `PASS: clean fixture green across oxlint/tsgo/doctor; ${String(caught)}/${String(total)} planted faults caught by aimed checks.`,
   );
   return 0;
 });

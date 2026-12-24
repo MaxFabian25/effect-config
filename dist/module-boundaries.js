@@ -145,6 +145,7 @@ var decodeBaselineFile = Schema2.decodeUnknownResult(BaselineFileSchema, {
 var NODE_BUILTINS = new Set(builtinModules.flatMap((m) => m.startsWith("node:") ? [m, m.slice("node:".length)] : [m]));
 var SOURCE_FILE_RE = /\.(?:[cm]?[tj]s|[tj]sx)$/u;
 var TEST_OR_DECL_RE = /(?:\.(?:test|spec)\.(?:[cm]?[tj]s|[tj]sx)|\.d\.[cm]?ts)$/u;
+var JSX_FILE_RE = /\.(?:[cm]?js|[tj]sx)$/u;
 var DEFAULT_EXCLUDED_DIRS = new Set([
   "node_modules",
   ".git",
@@ -175,8 +176,11 @@ var INDEX_CANDIDATES = [
   "index.ts",
   "index.tsx",
   "index.mts",
+  "index.cts",
   "index.js",
-  "index.mjs"
+  "index.jsx",
+  "index.mjs",
+  "index.cjs"
 ];
 var MAX_CYCLES_PER_SCC = 250;
 function isRecord(value) {
@@ -219,7 +223,34 @@ function stripShebang(src) {
 `);
   return nl === -1 ? "" : src.slice(nl + 1);
 }
+function resolveFolder(root, absDir) {
+  const parsed = readJsoncSync(path.join(absDir, "package.json"));
+  const manifest = Result2.isSuccess(parsed) && isRecord(parsed.success) ? parsed.success : {};
+  const named = (field) => {
+    const entry = manifest[field];
+    if (!Predicate.isString(entry))
+      return;
+    const absEntry = path.resolve(absDir, entry);
+    return resolveFile(root, absEntry) ?? resolveFolderIndex(root, absEntry);
+  };
+  const candidates = [
+    named("main"),
+    named("module"),
+    resolveFolderIndex(root, absDir),
+    named("types"),
+    named("typings")
+  ].filter(Predicate.isNotUndefined);
+  const isScanned = (rel) => !rel.split("/").some((name) => DEFAULT_EXCLUDED_DIRS.has(name));
+  return candidates.find(isScanned) ?? candidates[0];
+}
+function resolveFolderIndex(root, absDir) {
+  const found = INDEX_CANDIDATES.map((idx) => path.join(absDir, idx)).find(isFileSync);
+  return found && normPosix(path.relative(root, found));
+}
 function resolveFileCandidate(root, rawAbs) {
+  return resolveFile(root, rawAbs) ?? resolveFolder(root, rawAbs);
+}
+function resolveFile(root, rawAbs) {
   if (isFileSync(rawAbs))
     return normPosix(path.relative(root, rawAbs));
   for (const [jsExt, tsExts] of Object.entries(JS_TO_TS_EXTS)) {
@@ -236,12 +267,6 @@ function resolveFileCandidate(root, rawAbs) {
   }
   for (const ext of EXT_CANDIDATES) {
     const candidate = `${rawAbs}${ext}`;
-    if (isFileSync(candidate)) {
-      return normPosix(path.relative(root, candidate));
-    }
-  }
-  for (const idx of INDEX_CANDIDATES) {
-    const candidate = path.join(rawAbs, idx);
     if (isFileSync(candidate)) {
       return normPosix(path.relative(root, candidate));
     }
@@ -265,6 +290,7 @@ var REGEX_PRE_KW = new Set([
 ]);
 var REGEX_PRE_PUNCT = new Set([
   "(",
+  "${",
   "[",
   "{",
   ",",
@@ -300,7 +326,7 @@ function canStartRegex(prev, isTsx, src, slashIdx) {
 }
 function isIdentStart(ch) {
   const c = ch.charCodeAt(0);
-  return c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 36 || c > 127;
+  return c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 36 || c > 127 && !/\s/u.test(ch);
 }
 function isIdentPart(ch) {
   const c = ch.charCodeAt(0);
@@ -311,13 +337,20 @@ function tokenizeTs(src, isTsx) {
   const len = src.length;
   const tplDepths = [];
   let i = 0;
+  let startsLine = true;
+  const push = (token) => {
+    tokens.push({ ...token, startsLine });
+    startsLine = false;
+  };
   while (i < len) {
     const ch = src[i];
     if (ch === undefined)
       break;
     const next = src[i + 1];
-    if (ch === " " || ch === "\t" || ch === `
-` || ch === "\r") {
+    if (/\s/u.test(ch)) {
+      if (ch === `
+` || ch === "\r")
+        startsLine = true;
       i += 1;
       continue;
     }
@@ -330,8 +363,12 @@ function tokenizeTs(src, isTsx) {
     }
     if (ch === "/" && next === "*") {
       i += 2;
-      while (i < len && !(src[i] === "*" && src[i + 1] === "/"))
+      while (i < len && !(src[i] === "*" && src[i + 1] === "/")) {
+        if (src[i] === `
+`)
+          startsLine = true;
         i += 1;
+      }
       i += 2;
       continue;
     }
@@ -359,7 +396,7 @@ function tokenizeTs(src, isTsx) {
         }
         i += 1;
       }
-      tokens.push({ kind: "number" });
+      push({ kind: "number" });
       continue;
     }
     if (ch === "'" || ch === '"') {
@@ -397,7 +434,7 @@ function tokenizeTs(src, isTsx) {
         i += 1;
       }
       if (closed)
-        tokens.push({ kind: "string", value: val });
+        push({ kind: "string", value: val });
       continue;
     }
     if (ch === "`") {
@@ -426,7 +463,7 @@ function tokenizeTs(src, isTsx) {
         val += cur;
         i += 1;
       }
-      tokens.push(hasExpr ? { kind: "punct", value: "(" } : { kind: "string", value: val });
+      push(hasExpr ? { kind: "punct", value: "${" } : { kind: "string", value: val });
       continue;
     }
     if (tplDepths.length > 0) {
@@ -436,7 +473,7 @@ function tokenizeTs(src, isTsx) {
         const top = tplDepths.at(-1) ?? 0;
         if (top === 0) {
           tplDepths.pop();
-          tokens.push({ kind: "punct", value: ")" });
+          push({ kind: "punct", value: ")" });
           i += 1;
           while (i < len) {
             const cur = src[i];
@@ -448,7 +485,7 @@ function tokenizeTs(src, isTsx) {
             }
             if (cur === "$" && src[i + 1] === "{") {
               tplDepths.push(0);
-              tokens.push({ kind: "punct", value: "(" });
+              push({ kind: "punct", value: "${" });
               i += 2;
               break;
             }
@@ -468,22 +505,22 @@ function tokenizeTs(src, isTsx) {
       i += 1;
       while (i < len && isIdentPart(src[i] ?? ""))
         i += 1;
-      tokens.push({ kind: "ident", value: src.slice(start, i) });
+      push({ kind: "ident", value: src.slice(start, i) });
       continue;
     }
     if (ch >= "0" && ch <= "9") {
       i += 1;
       while (i < len && /[0-9A-Za-z_$.]/u.test(src[i] ?? ""))
         i += 1;
-      tokens.push({ kind: "number" });
+      push({ kind: "number" });
       continue;
     }
     if (ch === "+" && next === "+" || ch === "-" && next === "-") {
-      tokens.push({ kind: "punct", value: `${ch}${next}` });
+      push({ kind: "punct", value: `${ch}${next}` });
       i += 2;
       continue;
     }
-    tokens.push({ kind: "punct", value: ch });
+    push({ kind: "punct", value: ch });
     i += 1;
   }
   return tokens;
@@ -509,7 +546,7 @@ function parseNamedSpecifiers(tokens, openIdx) {
       continue;
     }
     let isInlineType = false;
-    if (isIdent(tok, "type") && (tokens[j + 1]?.kind === "ident" || tokens[j + 1]?.kind === "string") && !isIdent(tokens[j + 1], "as")) {
+    if (isIdent(tok, "type") && (tokens[j + 1]?.kind === "ident" || tokens[j + 1]?.kind === "string") && (!isIdent(tokens[j + 1], "as") || tokens[j + 2]?.kind === "punct" || isIdent(tokens[j + 2], "as") && tokens[j + 3]?.kind !== "punct")) {
       isInlineType = true;
       j += 1;
     }
@@ -534,9 +571,47 @@ function parseNamedSpecifiers(tokens, openIdx) {
 function isRuntimeKind(kind) {
   return kind !== "import-type" && kind !== "export-type";
 }
+function kindRank(kind) {
+  if (!isRuntimeKind(kind))
+    return 0;
+  return kind === "unknown-form" ? 1 : 2;
+}
+function fixedPath(tokens, openIdx) {
+  let j = openIdx;
+  while (isPunct(tokens[j], "("))
+    j += 1;
+  const arg = tokens[j];
+  if (j === openIdx || arg?.kind !== "string")
+    return;
+  const next = tokens[j + 1];
+  const ends = isPunct(next, ")") || isPunct(next, ",") || isIdent(next, "as") || isIdent(next, "satisfies");
+  return ends ? arg.value : undefined;
+}
+function unknownFormSpecifier(tokens, start, mayBeText) {
+  if (mayBeText && tokens[start]?.startsLine === false && !isPunct(tokens[start - 1], ";")) {
+    return;
+  }
+  for (let j = start + 1;j < tokens.length; j += 1) {
+    const tok = tokens[j];
+    const next = tokens[j + 1];
+    if (isIdent(tok, "from") && next?.kind === "string") {
+      const after = tokens[j + 2];
+      const ends = after === undefined || isPunct(after, ";") || isIdent(after, "with") || after.startsLine && !isPunct(after, "<");
+      return ends || !mayBeText ? next.value : undefined;
+    }
+    if (isIdent(tok, "import") || isIdent(tok, "export"))
+      return;
+    if (tok?.kind === "ident")
+      continue;
+    if (tok?.kind !== "punct" || !"{},*".includes(tok.value))
+      return;
+  }
+  return;
+}
 function extractModuleImports(src, relPath) {
   const clean = stripShebang(src);
   const tokens = tokenizeTs(clean, relPath.endsWith(".tsx"));
+  const mayHoldText = JSX_FILE_RE.test(relPath);
   const bySpecifier = new Map;
   const add = (specifier, kind) => {
     const prev = bySpecifier.get(specifier);
@@ -544,37 +619,46 @@ function extractModuleImports(src, relPath) {
       bySpecifier.set(specifier, kind);
       return;
     }
-    if (!isRuntimeKind(prev) && isRuntimeKind(kind)) {
+    if (kindRank(kind) > kindRank(prev)) {
       bySpecifier.set(specifier, kind);
     }
   };
   for (let i = 0;i < tokens.length; i += 1) {
     const tok = tokens[i];
-    if (isPunct(tokens[i - 1], "."))
+    if (isPunct(tokens[i - 1], ".") && !isPunct(tokens[i - 2], "."))
       continue;
-    if (isIdent(tok, "require") && isPunct(tokens[i + 1], "(")) {
-      const arg = tokens[i + 2];
-      if (arg?.kind === "string" && isPunct(tokens[i + 3], ")")) {
-        add(arg.value, "require-call");
-      }
+    if (isIdent(tok, "require")) {
+      const optional = isPunct(tokens[i + 1], "?") && isPunct(tokens[i + 2], ".");
+      const specifier = fixedPath(tokens, i + (optional ? 3 : 1));
+      if (specifier !== undefined)
+        add(specifier, "require-call");
       continue;
     }
     if (isIdent(tok, "import")) {
       const nxt = tokens[i + 1];
       if (isPunct(nxt, "(")) {
-        const arg = tokens[i + 2];
-        if (arg?.kind === "string") {
-          add(arg.value, "dynamic-import");
-        }
+        const specifier = fixedPath(tokens, i + 1);
+        if (specifier !== undefined)
+          add(specifier, "dynamic-import");
         continue;
       }
       if (nxt?.kind === "string") {
         add(nxt.value, "import-statement");
         continue;
       }
+      if (isPunct(nxt, ".")) {
+        const specifier = fixedPath(tokens, i + 3);
+        const known = isIdent(tokens[i + 2], "defer") || isIdent(tokens[i + 2], "source");
+        if (specifier !== undefined) {
+          add(specifier, known ? "dynamic-import" : "unknown-form");
+        }
+        continue;
+      }
       let j = i + 1;
       let statementTypeOnly = false;
-      if (isIdent(tokens[j], "type") && (isPunct(tokens[j + 1], "{") || isPunct(tokens[j + 1], "*") || isIdent(tokens[j + 1]) && !isIdent(tokens[j + 1], "from"))) {
+      if (isIdent(tokens[j], "defer") && isPunct(tokens[j + 1], "*") || isIdent(tokens[j], "source") && isIdent(tokens[j + 1]) && isIdent(tokens[j + 2], "from")) {
+        j += 1;
+      } else if (isIdent(tokens[j], "type") && (isPunct(tokens[j + 1], "{") || isPunct(tokens[j + 1], "*") || isIdent(tokens[j + 1]) && (!isIdent(tokens[j + 1], "from") || isIdent(tokens[j + 2], "from")))) {
         statementTypeOnly = true;
         j += 1;
       }
@@ -590,7 +674,7 @@ function extractModuleImports(src, relPath) {
           allTypeOnly = statementTypeOnly || parsed.allTypeOnly;
           ok = true;
         }
-      } else if (isIdent(tokens[j]) && !isIdent(tokens[j], "from")) {
+      } else if (isIdent(tokens[j])) {
         j += 1;
         ok = true;
         if (isPunct(tokens[j], ",")) {
@@ -612,7 +696,12 @@ function extractModuleImports(src, relPath) {
       const specTok = tokens[j + 1];
       if (ok && isIdent(tokens[j], "from") && specTok?.kind === "string") {
         add(specTok.value, allTypeOnly ? "import-type" : "import-statement");
+        i = j + 1;
+        continue;
       }
+      const unknown = unknownFormSpecifier(tokens, i, mayHoldText);
+      if (unknown !== undefined)
+        add(unknown, "unknown-form");
       continue;
     }
     if (isIdent(tok, "export")) {
@@ -641,7 +730,12 @@ function extractModuleImports(src, relPath) {
       const specTok = tokens[j + 1];
       if (ok && isIdent(tokens[j], "from") && specTok?.kind === "string") {
         add(specTok.value, allTypeOnly ? "export-type" : "export-from");
+        i = j + 1;
+        continue;
       }
+      const unknown = unknownFormSpecifier(tokens, i, mayHoldText);
+      if (unknown !== undefined)
+        add(unknown, "unknown-form");
     }
   }
   return [...bySpecifier.entries()].map(([specifier, kind]) => ({
@@ -792,8 +886,15 @@ function discoverWorkspaces(root) {
           addExportMapping(".", relTarget);
         }
       }
-    } else if (Predicate.isString(pkg["main"])) {
-      addExportMapping(".", pkg["main"]);
+    } else {
+      const entry = resolveFolder(root, path.join(root, dirRel));
+      if (Predicate.isString(pkg["main"])) {
+        addExportMapping(".", pkg["main"]);
+      } else if (entry !== undefined) {
+        addExportMapping(".", path.posix.relative(dirRel, entry));
+      }
+      if (entry !== undefined)
+        entryFilesRel.add(entry);
     }
     const allowedWorkspaceDeps = new Set;
     for (const depField of ["dependencies", "peerDependencies"]) {
@@ -1137,6 +1238,10 @@ var checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(function* (rootIn
     const cycleNeighbors = new Set;
     for (const { specifier, kind } of imports) {
       if (specifier.startsWith("node:") || specifier.startsWith("bun:") || NODE_BUILTINS.has(specifier)) {
+        continue;
+      }
+      if (kind === "unknown-form") {
+        pushViolation("unknown-import-form", fromRel, specifier, specifier, kind);
         continue;
       }
       let targetRel;

@@ -287,7 +287,7 @@ If you offer manual diagnostics, reserve a distinct `run-name` for them and skip
 The issue for a failing `main` says that the report left `tested` where it was. If a failure means something else in your repository, say so in `failure-note`, which replaces that sentence. For example, a job may check a commit after it was deployed:
 
 ```yaml
-failure-note: When only `deploy-check` failed, this commit may already be live.
+failure-note: "When only `deploy-check` failed, this commit may already be live."
 ```
 
 ### Choose the tests of a pull request
@@ -527,7 +527,7 @@ When the pull request that adds the file fails because `main` changed meanwhile,
 
 ## Enforce workspace module boundaries and cycle ratchets (`effect-boundaries`)
 
-Check entry-point encapsulation (`no-deep-internal-import`), workspace `package.json` dependency DAG seams (`no-cross-seam-leak`), explicit `boundaries.config.json` forbidden zone rules, and deterministic Tarjan SCC + canonicalized elementary circular dependencies (`no-circular-dependency`):
+Check entry-point encapsulation (`no-deep-internal-import`), workspace `package.json` dependency DAG seams (`no-cross-seam-leak`), explicit `boundaries.config.json` forbidden zone rules, and deterministic Tarjan SCC + canonicalized elementary circular dependencies (`no-circular-dependency`). An import whose form the checker doesn't know is an error too (`unknown-import-form`), because nothing checked where it leads:
 
 ```bash
 bunx --no-install effect-boundaries --strict .
@@ -537,4 +537,4 @@ bunx --no-install effect-boundaries --baseline .module-boundaries-baseline.json 
 bunx --no-install effect-boundaries --update-baseline .module-boundaries-baseline.json .
 ```
 
-`effect-boundaries` parses `tsconfig.json` `compilerOptions.paths` (including JSONC comments, trailing commas, and wildcard aliases such as `@app/*`) and supports both array- and object-form `package.json` `workspaces` with nested globs. Pass `--runtime-only` to ignore type-only import/export edges during cycle checks.
+`effect-boundaries` parses `tsconfig.json` `compilerOptions.paths` (including JSONC comments, trailing commas, and wildcard aliases such as `@app/*`) and supports both array- and object-form `package.json` `workspaces` with nested globs. An import of a folder leads to the file that the folder's `package.json` names in `main` or `module`, to its `index` file or to the file in `types`. The first of these that exists counts, and one in a build output such as `dist` only when there is no other. The checker doesn't follow an import with a computed path, such as `import(file)`, a `#name` from `imports` in `package.json`, a package's import of its own name in a repository without `workspaces`, or an alias that `tsconfig.json` inherits through `extends`. Pass `--runtime-only` to ignore type-only import/export edges during cycle checks.
