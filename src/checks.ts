@@ -132,6 +132,22 @@ export interface ChecksOptions {
   readonly list: boolean;
 }
 
+/** The commit where HEAD left `revision`. */
+const forkPoint = (
+  place: Place,
+  revision: string,
+): Result.Result<string, string> =>
+  Result.map(git(place, "merge-base", revision, "HEAD"), (commit) =>
+    commit.trim(),
+  );
+
+/** The commit where HEAD left the default branch. */
+export const branchBase = (place: Place): Result.Result<string, string> =>
+  // A clone without origin/HEAD is common in a worktree made by a tool.
+  Result.orElse(forkPoint(place, "origin/HEAD"), () =>
+    forkPoint(place, "origin/main"),
+  );
+
 /** The commit to compare with, or why there is none. */
 function findBase(
   place: Place,
@@ -145,14 +161,7 @@ function findBase(
       return Result.fail(`a ${event} run checks everything`);
     }
   }
-  // A clone without origin/HEAD is common in a worktree made by a tool.
-  const from = (revision: string) =>
-    Result.map(git(place, "merge-base", revision, "HEAD"), (commit) =>
-      commit.trim(),
-    );
-  return base === undefined
-    ? Result.orElse(from("origin/HEAD"), () => from("origin/main"))
-    : from(base);
+  return base === undefined ? branchBase(place) : forkPoint(place, base);
 }
 
 export const runChecks = Effect.fn("runChecks")(function* (

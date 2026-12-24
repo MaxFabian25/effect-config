@@ -166,13 +166,13 @@ describe("effect-config presets", () => {
   test("anti-slop plugin exports exactly the 14 curated rules without dropped rules", () => {
     const exportedRules = Object.keys(antiSlopPlugin.rules ?? {}).sort();
     expect(exportedRules).toEqual([
-      "no-bun-io-outside-effect",
       "no-chained-type-assertions",
       "no-cloud-sdk-in-src",
       "no-manual-tag-comparison",
       "no-manual-tagged-construction",
       "no-raw-json-parse",
       "no-run-promise-in-effect-test",
+      "no-runtime-io-outside-effect",
       "no-throw-in-effect",
       "no-throw-outside-try",
       "prefer-effect-match",

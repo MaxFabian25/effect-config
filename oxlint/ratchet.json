@@ -22,10 +22,9 @@
     "effecttsgo/global-random": "error",
     "effecttsgo/global-timers": "error",
     "effecttsgo/new-promise": "error",
-    "effecttsgo/node-builtin-import": "error",
     "effecttsgo/process-env": "error",
     "effecttsgo/schema-sync": "error",
-    "anti-slop/no-bun-io-outside-effect": "error",
+    "anti-slop/no-runtime-io-outside-effect": "error",
     "anti-slop/no-throw-outside-try": "error"
   }
 }
