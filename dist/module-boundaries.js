@@ -219,7 +219,33 @@ function stripShebang(src) {
 `);
   return nl === -1 ? "" : src.slice(nl + 1);
 }
+var ENTRY_FIELDS = ["main", "module", "types", "typings"];
+function resolveFolderEntry(root, absDir) {
+  const manifest = path.join(absDir, "package.json");
+  if (!isFileSync(manifest))
+    return;
+  const parsed = readJsoncSync(manifest);
+  if (Result2.isFailure(parsed) || !isRecord(parsed.success))
+    return;
+  for (const field of ENTRY_FIELDS) {
+    const entry = parsed.success[field];
+    if (!Predicate.isString(entry))
+      continue;
+    const absEntry = path.resolve(absDir, entry);
+    const resolved = resolveFile(root, absEntry) ?? resolveFolderIndex(root, absEntry);
+    if (resolved !== undefined)
+      return resolved;
+  }
+  return;
+}
+function resolveFolderIndex(root, absDir) {
+  const found = INDEX_CANDIDATES.map((idx) => path.join(absDir, idx)).find(isFileSync);
+  return found && normPosix(path.relative(root, found));
+}
 function resolveFileCandidate(root, rawAbs) {
+  return resolveFile(root, rawAbs) ?? resolveFolderEntry(root, rawAbs) ?? resolveFolderIndex(root, rawAbs);
+}
+function resolveFile(root, rawAbs) {
   if (isFileSync(rawAbs))
     return normPosix(path.relative(root, rawAbs));
   for (const [jsExt, tsExts] of Object.entries(JS_TO_TS_EXTS)) {
@@ -236,12 +262,6 @@ function resolveFileCandidate(root, rawAbs) {
   }
   for (const ext of EXT_CANDIDATES) {
     const candidate = `${rawAbs}${ext}`;
-    if (isFileSync(candidate)) {
-      return normPosix(path.relative(root, candidate));
-    }
-  }
-  for (const idx of INDEX_CANDIDATES) {
-    const candidate = path.join(rawAbs, idx);
     if (isFileSync(candidate)) {
       return normPosix(path.relative(root, candidate));
     }
@@ -300,7 +320,7 @@ function canStartRegex(prev, isTsx, src, slashIdx) {
 }
 function isIdentStart(ch) {
   const c = ch.charCodeAt(0);
-  return c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 36 || c > 127;
+  return c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 36 || c > 127 && !/\s/u.test(ch);
 }
 function isIdentPart(ch) {
   const c = ch.charCodeAt(0);
@@ -316,8 +336,7 @@ function tokenizeTs(src, isTsx) {
     if (ch === undefined)
       break;
     const next = src[i + 1];
-    if (ch === " " || ch === "\t" || ch === `
-` || ch === "\r") {
+    if (/\s/u.test(ch)) {
       i += 1;
       continue;
     }
@@ -534,6 +553,26 @@ function parseNamedSpecifiers(tokens, openIdx) {
 function isRuntimeKind(kind) {
   return kind !== "import-type" && kind !== "export-type";
 }
+function kindRank(kind) {
+  if (!isRuntimeKind(kind))
+    return 0;
+  return kind === "unknown-form" ? 1 : 2;
+}
+function unknownFormSpecifier(tokens, start) {
+  for (let j = start;j < tokens.length; j += 1) {
+    const tok = tokens[j];
+    const next = tokens[j + 1];
+    if (isIdent(tok, "from") && next?.kind === "string")
+      return next.value;
+    if (isIdent(tok, "import") || isIdent(tok, "export"))
+      return;
+    if (tok?.kind === "ident")
+      continue;
+    if (tok?.kind !== "punct" || !"{},*".includes(tok.value))
+      return;
+  }
+  return;
+}
 function extractModuleImports(src, relPath) {
   const clean = stripShebang(src);
   const tokens = tokenizeTs(clean, relPath.endsWith(".tsx"));
@@ -544,13 +583,13 @@ function extractModuleImports(src, relPath) {
       bySpecifier.set(specifier, kind);
       return;
     }
-    if (!isRuntimeKind(prev) && isRuntimeKind(kind)) {
+    if (kindRank(kind) > kindRank(prev)) {
       bySpecifier.set(specifier, kind);
     }
   };
   for (let i = 0;i < tokens.length; i += 1) {
     const tok = tokens[i];
-    if (isPunct(tokens[i - 1], "."))
+    if (isPunct(tokens[i - 1], ".") && !isPunct(tokens[i - 2], "."))
       continue;
     if (isIdent(tok, "require") && isPunct(tokens[i + 1], "(")) {
       const arg = tokens[i + 2];
@@ -572,9 +611,17 @@ function extractModuleImports(src, relPath) {
         add(nxt.value, "import-statement");
         continue;
       }
+      const arg = tokens[i + 4];
+      if (isPunct(nxt, ".") && isPunct(tokens[i + 3], "(") && arg?.kind === "string") {
+        const known = isIdent(tokens[i + 2], "defer") || isIdent(tokens[i + 2], "source");
+        add(arg.value, known ? "dynamic-import" : "unknown-form");
+        continue;
+      }
       let j = i + 1;
       let statementTypeOnly = false;
-      if (isIdent(tokens[j], "type") && (isPunct(tokens[j + 1], "{") || isPunct(tokens[j + 1], "*") || isIdent(tokens[j + 1]) && !isIdent(tokens[j + 1], "from"))) {
+      if (isIdent(tokens[j], "defer") && isPunct(tokens[j + 1], "*") || isIdent(tokens[j], "source") && isIdent(tokens[j + 1]) && isIdent(tokens[j + 2], "from")) {
+        j += 1;
+      } else if (isIdent(tokens[j], "type") && (isPunct(tokens[j + 1], "{") || isPunct(tokens[j + 1], "*") || isIdent(tokens[j + 1]) && !isIdent(tokens[j + 1], "from"))) {
         statementTypeOnly = true;
         j += 1;
       }
@@ -612,7 +659,12 @@ function extractModuleImports(src, relPath) {
       const specTok = tokens[j + 1];
       if (ok && isIdent(tokens[j], "from") && specTok?.kind === "string") {
         add(specTok.value, allTypeOnly ? "import-type" : "import-statement");
+        i = j + 1;
+        continue;
       }
+      const unknown = unknownFormSpecifier(tokens, i + 1);
+      if (unknown !== undefined)
+        add(unknown, "unknown-form");
       continue;
     }
     if (isIdent(tok, "export")) {
@@ -641,7 +693,12 @@ function extractModuleImports(src, relPath) {
       const specTok = tokens[j + 1];
       if (ok && isIdent(tokens[j], "from") && specTok?.kind === "string") {
         add(specTok.value, allTypeOnly ? "export-type" : "export-from");
+        i = j + 1;
+        continue;
       }
+      const unknown = unknownFormSpecifier(tokens, i + 1);
+      if (unknown !== undefined)
+        add(unknown, "unknown-form");
     }
   }
   return [...bySpecifier.entries()].map(([specifier, kind]) => ({
@@ -1137,6 +1194,10 @@ var checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(function* (rootIn
     const cycleNeighbors = new Set;
     for (const { specifier, kind } of imports) {
       if (specifier.startsWith("node:") || specifier.startsWith("bun:") || NODE_BUILTINS.has(specifier)) {
+        continue;
+      }
+      if (kind === "unknown-form") {
+        pushViolation("unknown-import-form", fromRel, specifier, specifier, kind);
         continue;
       }
       let targetRel;

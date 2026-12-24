@@ -14,6 +14,8 @@
  *  3. Acyclic module graph (`no-circular-dependency`): deterministic Tarjan SCC +
  *     canonicalized elementary cycle detection across scanned source files, with
  *     optional `--runtime-only` (ignoring type-only edges) and baseline ratcheting.
+ *  4. Nothing missed without a word (`unknown-import-form`): an import whose form this
+ *     file doesn't know is a violation, because its target went unchecked.
  */
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
@@ -127,7 +129,8 @@ type ImportKind =
   | "dynamic-import"
   | "export-from"
   | "export-type"
-  | "require-call";
+  | "require-call"
+  | "unknown-form";
 
 interface ExtractedImport {
   readonly specifier: string;
@@ -242,10 +245,45 @@ function stripShebang(src: string): string {
   return nl === -1 ? "" : src.slice(nl + 1);
 }
 
+/** The fields that name a folder's entry file. Bun reads the first two in this order, and TypeScript the others. */
+const ENTRY_FIELDS = ["main", "module", "types", "typings"] as const;
+
+/** The file that the `package.json` of the folder `absDir` names as its entry. */
+function resolveFolderEntry(root: string, absDir: string): string | undefined {
+  const manifest = path.join(absDir, "package.json");
+  if (!isFileSync(manifest)) return undefined;
+  const parsed = readJsoncSync(manifest);
+  if (Result.isFailure(parsed) || !isRecord(parsed.success)) return undefined;
+  for (const field of ENTRY_FIELDS) {
+    const entry = parsed.success[field];
+    if (!Predicate.isString(entry)) continue;
+    const absEntry = path.resolve(absDir, entry);
+    const resolved =
+      resolveFile(root, absEntry) ?? resolveFolderIndex(root, absEntry);
+    if (resolved !== undefined) return resolved;
+  }
+  return undefined;
+}
+
+function resolveFolderIndex(root: string, absDir: string): string | undefined {
+  const found = INDEX_CANDIDATES.map((idx) => path.join(absDir, idx)).find(
+    isFileSync,
+  );
+  return found && normPosix(path.relative(root, found));
+}
+
 function resolveFileCandidate(
   root: string,
   rawAbs: string,
 ): string | undefined {
+  return (
+    resolveFile(root, rawAbs) ??
+    resolveFolderEntry(root, rawAbs) ??
+    resolveFolderIndex(root, rawAbs)
+  );
+}
+
+function resolveFile(root: string, rawAbs: string): string | undefined {
   if (isFileSync(rawAbs)) return normPosix(path.relative(root, rawAbs));
   for (const [jsExt, tsExts] of Object.entries(JS_TO_TS_EXTS)) {
     if (rawAbs.endsWith(jsExt)) {
@@ -261,12 +299,6 @@ function resolveFileCandidate(
   }
   for (const ext of EXT_CANDIDATES) {
     const candidate = `${rawAbs}${ext}`;
-    if (isFileSync(candidate)) {
-      return normPosix(path.relative(root, candidate));
-    }
-  }
-  for (const idx of INDEX_CANDIDATES) {
-    const candidate = path.join(rawAbs, idx);
     if (isFileSync(candidate)) {
       return normPosix(path.relative(root, candidate));
     }
@@ -342,7 +374,7 @@ function isIdentStart(ch: string): boolean {
     (c >= 97 && c <= 122) ||
     c === 95 ||
     c === 36 ||
-    c > 127
+    (c > 127 && !/\s/u.test(ch))
   );
 }
 
@@ -360,7 +392,7 @@ function tokenizeTs(src: string, isTsx: boolean): Array<Token> {
     const ch = src[i];
     if (ch === undefined) break;
     const next = src[i + 1];
-    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+    if (/\s/u.test(ch)) {
       i += 1;
       continue;
     }
@@ -576,6 +608,31 @@ function isRuntimeKind(kind: ImportKind): boolean {
   return kind !== "import-type" && kind !== "export-type";
 }
 
+/** When one file imports a module twice, the kind that says more about it wins. */
+function kindRank(kind: ImportKind): number {
+  if (!isRuntimeKind(kind)) return 0;
+  return kind === "unknown-form" ? 1 : 2;
+}
+
+/**
+ * The module that the statement names whose words start at `start`. Only names,
+ * lists and `*` can stand between `import` or `export` and `from "module"`.
+ */
+function unknownFormSpecifier(
+  tokens: ReadonlyArray<Token>,
+  start: number,
+): string | undefined {
+  for (let j = start; j < tokens.length; j += 1) {
+    const tok = tokens[j];
+    const next = tokens[j + 1];
+    if (isIdent(tok, "from") && next?.kind === "string") return next.value;
+    if (isIdent(tok, "import") || isIdent(tok, "export")) return undefined;
+    if (tok?.kind === "ident") continue;
+    if (tok?.kind !== "punct" || !"{},*".includes(tok.value)) return undefined;
+  }
+  return undefined;
+}
+
 export function extractModuleImports(
   src: string,
   relPath: string,
@@ -590,15 +647,15 @@ export function extractModuleImports(
       bySpecifier.set(specifier, kind);
       return;
     }
-    // Promote type-only edge to runtime edge if the same specifier is also imported at runtime.
-    if (!isRuntimeKind(prev) && isRuntimeKind(kind)) {
+    if (kindRank(kind) > kindRank(prev)) {
       bySpecifier.set(specifier, kind);
     }
   };
 
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
-    if (isPunct(tokens[i - 1], ".")) continue;
+    // A name after one dot belongs to something else. Three dots spread a value.
+    if (isPunct(tokens[i - 1], ".") && !isPunct(tokens[i - 2], ".")) continue;
 
     if (isIdent(tok, "require") && isPunct(tokens[i + 1], "(")) {
       const arg = tokens[i + 2];
@@ -621,9 +678,28 @@ export function extractModuleImports(
         add(nxt.value, "import-statement");
         continue;
       }
+      // `import.defer("./a")`
+      const arg = tokens[i + 4];
+      if (
+        isPunct(nxt, ".") &&
+        isPunct(tokens[i + 3], "(") &&
+        arg?.kind === "string"
+      ) {
+        const known =
+          isIdent(tokens[i + 2], "defer") || isIdent(tokens[i + 2], "source");
+        add(arg.value, known ? "dynamic-import" : "unknown-form");
+        continue;
+      }
       let j = i + 1;
       let statementTypeOnly = false;
       if (
+        (isIdent(tokens[j], "defer") && isPunct(tokens[j + 1], "*")) ||
+        (isIdent(tokens[j], "source") &&
+          isIdent(tokens[j + 1]) &&
+          isIdent(tokens[j + 2], "from"))
+      ) {
+        j += 1;
+      } else if (
         isIdent(tokens[j], "type") &&
         (isPunct(tokens[j + 1], "{") ||
           isPunct(tokens[j + 1], "*") ||
@@ -674,7 +750,11 @@ export function extractModuleImports(
       const specTok = tokens[j + 1];
       if (ok && isIdent(tokens[j], "from") && specTok?.kind === "string") {
         add(specTok.value, allTypeOnly ? "import-type" : "import-statement");
+        i = j + 1;
+        continue;
       }
+      const unknown = unknownFormSpecifier(tokens, i + 1);
+      if (unknown !== undefined) add(unknown, "unknown-form");
       continue;
     }
 
@@ -710,7 +790,11 @@ export function extractModuleImports(
       const specTok = tokens[j + 1];
       if (ok && isIdent(tokens[j], "from") && specTok?.kind === "string") {
         add(specTok.value, allTypeOnly ? "export-type" : "export-from");
+        i = j + 1;
+        continue;
       }
+      const unknown = unknownFormSpecifier(tokens, i + 1);
+      if (unknown !== undefined) add(unknown, "unknown-form");
     }
   }
 
@@ -1335,6 +1419,17 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
           specifier.startsWith("bun:") ||
           NODE_BUILTINS.has(specifier)
         ) {
+          continue;
+        }
+
+        if (kind === "unknown-form") {
+          pushViolation(
+            "unknown-import-form",
+            fromRel,
+            specifier,
+            specifier,
+            kind,
+          );
           continue;
         }
 

@@ -55,6 +55,123 @@ describe("effect-boundaries / module-boundaries", () => {
     ]);
   });
 
+  test.each([
+    ["a byte order mark", '\uFEFFimport { a } from "./a";', "import-statement"],
+    [
+      "a no-break space",
+      'import\u00A0{ a }\u00A0from\u00A0"./a";',
+      "import-statement",
+    ],
+    ["import defer", 'import defer * as a from "./a";', "import-statement"],
+    ["import source", 'import source a from "./a";', "import-statement"],
+    ["import.defer()", 'const a = import.defer("./a");', "dynamic-import"],
+    ["import.source()", 'const a = import.source("./a");', "dynamic-import"],
+    ["a default named defer", 'import defer from "./a";', "import-statement"],
+    [
+      "a default named source beside names",
+      'import source, { a } from "./a";',
+      "import-statement",
+    ],
+    [
+      "a name called import",
+      'import { import as a } from "./a";',
+      "import-statement",
+    ],
+    [
+      "a type called import",
+      'import type { import as A } from "./a";',
+      "import-type",
+    ],
+    ["a spread require", 'const a = { ...require("./a") };', "require-call"],
+    [
+      "a spread import",
+      'const a = [...(await import("./a"))];',
+      "dynamic-import",
+    ],
+    ["an unknown phase", 'import later * as a from "./a";', "unknown-form"],
+    ["an unknown call", 'const a = import.later("./a");', "unknown-form"],
+    [
+      "an unknown form beside a type import",
+      'import type { A } from "./a"; import later * as a from "./a";',
+      "unknown-form",
+    ],
+    [
+      "a known form beside an unknown one",
+      'import later * as a from "./a"; import { b } from "./a";',
+      "import-statement",
+    ],
+    ["an unknown export", 'export a, { b } from "./a";', "unknown-form"],
+  ])("extractModuleImports reads %s", (_, source, kind) => {
+    expect(extractModuleImports(source, "src/example.ts")).toEqual([
+      { specifier: "./a", kind },
+    ]);
+  });
+
+  test.each([
+    ["import.meta", 'import.meta.resolve("./a"); const { url } = import.meta;'],
+    ["a method called import", 'files.import("./a"); files?.require("./a");'],
+    ["a key called import", "const rows = { import: 1, export: from };"],
+    [
+      "a local export before other code",
+      'export { a }\nconst from = "./a";\nexport const b = from',
+    ],
+    ["a computed path", "const a = import(path); const b = require(path);"],
+  ])("extractModuleImports finds no import in %s", (_, source) => {
+    expect(extractModuleImports(source, "src/example.ts")).toEqual([]);
+  });
+
+  it.effect(
+    "follows imports through a byte order mark, import defer and the package.json of a folder, and reports a form that it can't read",
+    () =>
+      Effect.gen(function* () {
+        const loop = (name: string, statement: string) => ({
+          [`src/${name}.ts`]: `${statement}\nexport const x = 1;\n`,
+          [`src/${name}-back.ts`]: `import { x } from "./${name}.ts";\nexport const y = x;\n`,
+        });
+        const folder = (name: string, manifest: object, entry: string) => ({
+          ...loop(name, `import { y } from "./${name}-folder";`),
+          [`src/${name}-folder/package.json`]: JSON.stringify(manifest),
+          [`src/${name}-folder/${entry}`]: `export { y } from "${"../".repeat(entry.split("/").length)}${name}-back.ts";\n`,
+        });
+        const dir = yield* Effect.promise(() =>
+          makeFixture({
+            "package.json": JSON.stringify({ name: "import-forms" }),
+            ...loop("bom", '\uFEFFimport { y } from "./bom-back.ts";'),
+            ...loop("defer", 'import defer * as y from "./defer-back.ts";'),
+            ...folder("main", { main: "./entry.ts" }, "entry.ts"),
+            ...folder("nested", { main: "lib" }, "lib/index.ts"),
+            ...folder("module", { module: "./entry.ts" }, "entry.ts"),
+            ...folder("types", { types: "./entry.ts" }, "entry.ts"),
+            ...folder("gone", { main: "./gone.ts" }, "index.ts"),
+            ...folder("both", { main: "./entry.ts" }, "entry.ts"),
+            "src/both-folder/index.ts": "export const y = 1;\n",
+            "src/later.ts": 'import later * as y from "./bom.ts";\n',
+          }),
+        );
+        try {
+          const report = yield* checkModuleBoundaries(dir);
+          expect(report.cycles.map((cycle) => cycle.key)).toEqual([
+            "src/bom-back.ts -> src/bom.ts -> src/bom-back.ts",
+            "src/both-back.ts -> src/both.ts -> src/both-folder/entry.ts -> src/both-back.ts",
+            "src/defer-back.ts -> src/defer.ts -> src/defer-back.ts",
+            "src/gone-back.ts -> src/gone.ts -> src/gone-folder/index.ts -> src/gone-back.ts",
+            "src/main-back.ts -> src/main.ts -> src/main-folder/entry.ts -> src/main-back.ts",
+            "src/module-back.ts -> src/module.ts -> src/module-folder/entry.ts -> src/module-back.ts",
+            "src/nested-back.ts -> src/nested.ts -> src/nested-folder/lib/index.ts -> src/nested-back.ts",
+            "src/types-back.ts -> src/types.ts -> src/types-folder/entry.ts -> src/types-back.ts",
+          ]);
+          expect(report.violations.map((violation) => violation.key)).toEqual([
+            "[unknown-import-form] src/later.ts -> ./bom.ts (./bom.ts)",
+          ]);
+          expect(report.exitCode).toBe(1);
+        } finally {
+          yield* Effect.promise(() =>
+            fs.rm(dir, { recursive: true, force: true }),
+          );
+        }
+      }),
+  );
+
   it.effect(
     "supports object-form workspaces, nested globs, and JSONC tsconfig.json wildcard paths, and leaves out nested checkouts",
     () =>
