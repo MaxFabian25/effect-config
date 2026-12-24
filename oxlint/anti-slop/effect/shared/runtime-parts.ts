@@ -175,7 +175,13 @@ const MODULES: Readonly<Record<string, Part>> = {
   querystring: calculatesExcept(readText("encode", "escape", "stringify")),
   string_decoder: CALCULATES,
   url: calculatesExcept({
-    ...readText("fileURLToPath", "parse"),
+    ...readText(
+      "fileURLToPath",
+      "fileURLToPathBuffer",
+      "format",
+      "parse",
+      "resolve",
+    ),
     URL: URL_CLASS,
   }),
   util: calculatesExcept({
@@ -302,7 +308,15 @@ const GLOBALS: Readonly<Record<string, Part>> = {
   Promise: parts({ onlyCalled: true }, calculate("prototype"), WORKS),
   RegExp: parts(READS_TEXT, {}, CALCULATES),
   Request: { use: READS_TEXT },
-  Response: calculatesExcept(work("json", "redirect")),
+  // A wrong status or header throws.
+  Response: parts(
+    {
+      onlyCalled: true,
+      harmless: (args) => args.length < 2 || args[1] !== undefined,
+    },
+    readText("json", "redirect"),
+    CALCULATES,
+  ),
   TextDecoder: TEXT_DECODER,
   URL: URL_CLASS,
   Uint8Array: calculatesExcept(readText("fromBase64", "fromHex")),

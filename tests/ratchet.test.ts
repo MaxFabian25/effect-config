@@ -318,8 +318,8 @@ export const i = (last: Ref.Ref<number>, isOn: boolean) => [
 ];`,
   ],
   "handed-on-in-an-effect": [
-    10,
-    `import { Context, Effect, Layer, Stream } from "effect";
+    12,
+    `import { Context, Effect, Layer, Option, Ref, Stream } from "effect";
 class Clock extends Context.Service<Clock, { readonly now: () => number }>()("Clock") {}
 class Timer { constructor(readonly parts: { readonly now: () => number }) {} }
 const now = () => Date.now();
@@ -336,7 +336,11 @@ export const h = Effect.try({
   try: () => Clock.of({ now: () => Date.now() }),
   catch: () => now,
 });
-export const i = Stream.make({ now: () => Date.now() });`,
+export const i = Stream.make({ now: () => Date.now() });
+export const j = (last: Ref.Ref<() => number>) => Ref.getAndSet(last, () => Date.now());
+export const k = Effect.void.pipe(Effect.as(() => Date.now()));
+export const l = (at: Option.Option<number>) =>
+  Effect.sync(() => Option.match(at, { onNone: () => Date.now(), onSome: (n) => n }));`,
   ],
   "only-declared": [
     6,
@@ -348,6 +352,8 @@ declare namespace page { const title: string }
 declare class Socket { close(): void }
 declare global { var isOn: boolean }
 export interface Named { readonly [brand]: "a" }
+export abstract class Kept { declare readonly [brand]: "a"; }
+export abstract class Open { abstract readonly [brand]: "a"; }
 export const a = () => [Bun.spawnSync(["ls"]), fetch("a"), __VERSION__];
 export const b = () => [page.title, new Socket(), isOn, globalThis.isOn];`,
   ],
@@ -357,6 +363,13 @@ export const b = () => [page.title, new Socket(), isOn, globalThis.isOn];`,
 export const b = () => { Error.stackTraceLimit = 0; Error.stackTraceLimit++; };
 export const c = () => { delete (Object.prototype as { a?: 1 }).a; };
 export const d = () => [process.title, Error.stackTraceLimit];
+export const e = (values: number[]) => {
+  let least = Infinity;
+  for (const value of values) least = Math.min(least, value);
+  let dir = import.meta.dir;
+  dir = dir.slice(1);
+  return [least++, dir];
+};
 module.exports = { a };`,
   ],
   "settings-of-the-computer": [
@@ -370,18 +383,24 @@ export const e = () => new Intl.DateTimeFormat("da", { timeZone: "UTC" });
 export const f = () => styleText("red", "a");`,
   ],
   "data-that-can-be-wrong": [
-    18,
+    22,
     `import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { parse, stringify } from "node:querystring";
 import { fileURLToPath } from "node:url";
 import { DateTime } from "effect";
 import nodeUrl = require("node:url");
+const changing = { a: "b" };
+const fixed = { status: 404, headers: { a: "b" } } as const satisfies ResponseInit;
 const options = { fatal: true } as const;
 export const a = (text: string) => [new RegExp(text), new RegExp(\`^\${text}\`), BigInt(text), ["1"].map(BigInt)];
 export const b = (text: string) => [encodeURIComponent(text), stringify({ text })];
-export const c = (text: string) => [fileURLToPath(text), nodeUrl.parse(text)];
+export const c = (text: string) => [fileURLToPath(text), nodeUrl.parse(text), nodeUrl.resolve("a", text)];
 export const d = (text: string) => [new Headers({ text }), new Headers([["a", text]]), Response.json(text)];
+export const n = (status: number) => [new Response("a", { status }), Response.json("a")];
+export const o = (text: string) => { changing.a = text; return new Headers(changing); };
+export const p = (text: string) => [new Response(text), new Response(text, fixed)];
+export const q = (text: string) => new Response("a", { headers: { a: text } });
 export const e = (value: unknown) => structuredClone(value);
 export const f = () => [new TextDecoder("utf-8", options), new TextDecoder("a", { "fatal": true })];
 export const g = (emitter: EventEmitter) => EventEmitter.once(emitter, "a");

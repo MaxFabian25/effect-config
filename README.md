@@ -511,6 +511,7 @@ The ratchet doesn't see:
 - a function that returns another function's promise without `async`, or that calls another function that can throw
 - a call into a library, or on a value that such a call returned, such as `socket.write`, `date.toISOString` or `formatter.format()` without a date
 - a function in an Effect that another function receives and keeps for later, such as `once(() => fs.readFileSync("a"))`
+- a function that is handed on by its name in an Effect, such as `Effect.sync(() => ({ now: Date.now }))`
 - `path.resolve` with a relative path, which starts from the current folder
 - a wrong value from the code itself, such as `new RegExp("(")`, `BigInt(0.5)`, `createHash("sha")`, `String.fromCodePoint(-1)` or a schema class made with a missing field
 - a failure in `Effect.sync`, `Effect.gen` or `Effect.promise`, or in a callback in there, which has no typed error

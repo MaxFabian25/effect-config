@@ -37,6 +37,8 @@ const isExported = (declarator: ESTree.VariableDeclarator): boolean =>
   declarator.parent.parent?.type === "ExportNamedDeclaration";
 
 const TYPE_PARENTS: ReadonlySet<string> = new Set([
+  "TSAbstractMethodDefinition",
+  "TSAbstractPropertyDefinition",
   "TSClassImplements",
   "TSInterfaceHeritage",
   "TSMethodSignature",
@@ -47,12 +49,30 @@ const TYPE_PARENTS: ReadonlySet<string> = new Set([
 ]);
 
 /** The name stands in a type, which is gone when the program runs. */
-const isType = ({ parent }: ESTree.Node): boolean =>
-  parent?.type === "ExportSpecifier"
-    ? parent.exportKind === "type" ||
+function isType({ parent }: ESTree.Node): boolean {
+  if (parent?.type === "ExportSpecifier") {
+    return (
+      parent.exportKind === "type" ||
       (parent.parent.type === "ExportNamedDeclaration" &&
         parent.parent.exportKind === "type")
-    : parent !== null && parent !== undefined && TYPE_PARENTS.has(parent.type);
+    );
+  }
+  return (
+    parent !== null &&
+    parent !== undefined &&
+    (TYPE_PARENTS.has(parent.type) ||
+      (parent.type === "PropertyDefinition" && parent.declare === true))
+  );
+}
+
+/** `{ a: "b" } as const` */
+const isAsConst = (node: ESTree.Node): boolean =>
+  node.type === "TSSatisfiesExpression"
+    ? isAsConst(node.expression)
+    : node.type === "TSAsExpression" &&
+      node.typeAnnotation.type === "TSTypeReference" &&
+      node.typeAnnotation.typeName.type === "Identifier" &&
+      node.typeAnnotation.typeName.name === "const";
 
 /** Skips what changes nothing about the value: `await`, `!` and `as`. */
 function outermost(node: ESTree.Node): ESTree.Node {
@@ -88,7 +108,7 @@ const isDeclaredOnly = ({ node }: Definition): boolean =>
     node.parent.type === "VariableDeclaration" &&
     node.parent.declare === true);
 
-/** `process.title = "a"` and `delete Error.prototype.cause` */
+/** `process.title = "a"` and `delete Error.prototype.cause`, but not `dir = "a"` for `let dir = import.meta.dir` */
 function isChanged(node: ESTree.Node): boolean {
   let current = outermost(node);
   while (
@@ -99,9 +119,10 @@ function isChanged(node: ESTree.Node): boolean {
   }
   const { parent } = current;
   return (
-    (parent?.type === "AssignmentExpression" && parent.left === current) ||
-    parent?.type === "UpdateExpression" ||
-    (parent?.type === "UnaryExpression" && parent.operator === "delete")
+    current.type === "MemberExpression" &&
+    ((parent?.type === "AssignmentExpression" && parent.left === current) ||
+      parent?.type === "UpdateExpression" ||
+      (parent?.type === "UnaryExpression" && parent.operator === "delete"))
   );
 }
 
@@ -253,13 +274,22 @@ export const requireEffectRule = defineRule({
             : undefined;
         case "Identifier": {
           const definition = findVariable(node)?.defs[0]?.node;
-          return definition?.type === "VariableDeclarator" &&
-            definition.parent.type === "VariableDeclaration" &&
-            definition.parent.kind === "const" &&
-            definition.id.type === "Identifier" &&
-            definition.init !== null
-            ? fixedValue(definition.init, inner)
-            : undefined;
+          if (
+            definition?.type !== "VariableDeclarator" ||
+            definition.parent.type !== "VariableDeclaration" ||
+            definition.parent.kind !== "const" ||
+            definition.id.type !== "Identifier" ||
+            definition.init === null
+          ) {
+            return undefined;
+          }
+          const value = fixedValue(definition.init, inner);
+          // An object or a list can get other values after its `const`.
+          const canChange =
+            (value?.type === "ObjectExpression" ||
+              value?.type === "ArrayExpression") &&
+            !isAsConst(definition.init);
+          return canChange ? undefined : value;
         }
         default:
           return undefined;

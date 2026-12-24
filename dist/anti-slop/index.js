@@ -639,7 +639,8 @@ function isEffectCall({ callee }) {
   return callee.type === "CallExpression" ? isEffectCall(callee) : callee.type === "MemberExpression" && callee.object.type === "Identifier" && EFFECT_MODULES.has(callee.object.name);
 }
 var isFunction = (node) => node.type === "ArrowFunctionExpression" || node.type === "FunctionDeclaration" || node.type === "FunctionExpression";
-var HANDS_ON = /^(?:add|make|mock|provideService|push|set|succeed\w*|unshift)$/u;
+var HANDS_ON = /^(?:add|as|getAndSet|make|mock|provideService|push|set|setAndGet|succeed\w*|unshift)$/u;
+var CHOOSES = /^(?:match|tags|tagsExhaustive|valueTags)$/u;
 function calledName(call) {
   let { callee } = call;
   while (callee.type === "CallExpression")
@@ -660,11 +661,13 @@ function fateOf(fn) {
     return isInObject ? "plain" : "callback";
   }
   if (parent?.type === "CallExpression") {
-    if (HANDS_ON.test(calledName(parent) ?? ""))
+    const name = calledName(parent) ?? "";
+    if (HANDS_ON.test(name))
       return "plain";
-    if (!isEffectCall(parent))
-      return isInObject ? "plain" : "callback";
-    return EFFECT_TRY_METHODS.has(calledName(parent) ?? "") ? "caught" : "effect";
+    if (isEffectCall(parent)) {
+      return EFFECT_TRY_METHODS.has(name) ? "caught" : "effect";
+    }
+    return isInObject && !CHOOSES.test(name) ? "plain" : "callback";
   }
   return parent?.type === "VariableDeclarator" && !isInObject ? "named" : "plain";
 }
@@ -1030,7 +1033,7 @@ var MODULES = {
   querystring: calculatesExcept(readText("encode", "escape", "stringify")),
   string_decoder: CALCULATES,
   url: calculatesExcept({
-    ...readText("fileURLToPath", "parse"),
+    ...readText("fileURLToPath", "fileURLToPathBuffer", "format", "parse", "resolve"),
     URL: URL_CLASS
   }),
   util: calculatesExcept({
@@ -1064,7 +1067,10 @@ var GLOBALS = {
   Promise: parts({ onlyCalled: true }, calculate("prototype"), WORKS),
   RegExp: parts(READS_TEXT, {}, CALCULATES),
   Request: { use: READS_TEXT },
-  Response: calculatesExcept(work("json", "redirect")),
+  Response: parts({
+    onlyCalled: true,
+    harmless: (args) => args.length < 2 || args[1] !== undefined
+  }, readText("json", "redirect"), CALCULATES),
   TextDecoder: TEXT_DECODER,
   URL: URL_CLASS,
   Uint8Array: calculatesExcept(readText("fromBase64", "fromHex")),
@@ -1105,6 +1111,8 @@ var memberName = (node) => keyName(node.property, node.computed);
 var exportedName = (name) => name.type === "Literal" ? name.value : name.name;
 var isExported = (declarator) => declarator.parent.parent?.type === "ExportNamedDeclaration";
 var TYPE_PARENTS = new Set([
+  "TSAbstractMethodDefinition",
+  "TSAbstractPropertyDefinition",
   "TSClassImplements",
   "TSInterfaceHeritage",
   "TSMethodSignature",
@@ -1113,7 +1121,13 @@ var TYPE_PARENTS = new Set([
   "TSTypeQuery",
   "TSTypeReference"
 ]);
-var isType = ({ parent }) => parent?.type === "ExportSpecifier" ? parent.exportKind === "type" || parent.parent.type === "ExportNamedDeclaration" && parent.parent.exportKind === "type" : parent !== null && parent !== undefined && TYPE_PARENTS.has(parent.type);
+function isType({ parent }) {
+  if (parent?.type === "ExportSpecifier") {
+    return parent.exportKind === "type" || parent.parent.type === "ExportNamedDeclaration" && parent.parent.exportKind === "type";
+  }
+  return parent !== null && parent !== undefined && (TYPE_PARENTS.has(parent.type) || parent.type === "PropertyDefinition" && parent.declare === true);
+}
+var isAsConst = (node) => node.type === "TSSatisfiesExpression" ? isAsConst(node.expression) : node.type === "TSAsExpression" && node.typeAnnotation.type === "TSTypeReference" && node.typeAnnotation.typeName.type === "Identifier" && node.typeAnnotation.typeName.name === "const";
 function outermost(node) {
   let current = node;
   while (current.parent?.type === "AwaitExpression" || current.parent?.type === "TSAsExpression" || current.parent?.type === "TSNonNullExpression" || current.parent?.type === "TSSatisfiesExpression") {
@@ -1133,7 +1147,7 @@ function isChanged(node) {
     current = outermost(current.parent);
   }
   const { parent } = current;
-  return parent?.type === "AssignmentExpression" && parent.left === current || parent?.type === "UpdateExpression" || parent?.type === "UnaryExpression" && parent.operator === "delete";
+  return current.type === "MemberExpression" && (parent?.type === "AssignmentExpression" && parent.left === current || parent?.type === "UpdateExpression" || parent?.type === "UnaryExpression" && parent.operator === "delete");
 }
 function callOf(node) {
   const value = outermost(node);
@@ -1221,7 +1235,12 @@ var requireEffectRule = defineRule({
           return node.object.type === "MetaProperty" && memberPart(IMPORT_META, memberName(node) ?? "").use === undefined ? node : undefined;
         case "Identifier": {
           const definition = findVariable(node)?.defs[0]?.node;
-          return definition?.type === "VariableDeclarator" && definition.parent.type === "VariableDeclaration" && definition.parent.kind === "const" && definition.id.type === "Identifier" && definition.init !== null ? fixedValue(definition.init, inner) : undefined;
+          if (definition?.type !== "VariableDeclarator" || definition.parent.type !== "VariableDeclaration" || definition.parent.kind !== "const" || definition.id.type !== "Identifier" || definition.init === null) {
+            return;
+          }
+          const value = fixedValue(definition.init, inner);
+          const canChange = (value?.type === "ObjectExpression" || value?.type === "ArrayExpression") && !isAsConst(definition.init);
+          return canChange ? undefined : value;
         }
         default:
           return;

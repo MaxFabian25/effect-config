@@ -138,7 +138,10 @@ const isFunction = (node: ESTree.Node): boolean =>
 
 /** Passes a function on without running it, such as `Layer.succeed`, `Stream.make` or `map.set`. */
 const HANDS_ON =
-  /^(?:add|make|mock|provideService|push|set|succeed\w*|unshift)$/u;
+  /^(?:add|as|getAndSet|make|mock|provideService|push|set|setAndGet|succeed\w*|unshift)$/u;
+
+/** Runs one of the functions in an object at once, such as `Option.match`. */
+const CHOOSES = /^(?:match|tags|tagsExhaustive|valueTags)$/u;
 
 /** The name of the function that a call is of, also in `Layer.mock(Files)({ ... })`. */
 function calledName(call: ESTree.CallExpression): string | undefined {
@@ -180,11 +183,12 @@ function fateOf(
     return isInObject ? "plain" : "callback";
   }
   if (parent?.type === "CallExpression") {
-    if (HANDS_ON.test(calledName(parent) ?? "")) return "plain";
-    if (!isEffectCall(parent)) return isInObject ? "plain" : "callback";
-    return EFFECT_TRY_METHODS.has(calledName(parent) ?? "")
-      ? "caught"
-      : "effect";
+    const name = calledName(parent) ?? "";
+    if (HANDS_ON.test(name)) return "plain";
+    if (isEffectCall(parent)) {
+      return EFFECT_TRY_METHODS.has(name) ? "caught" : "effect";
+    }
+    return isInObject && !CHOOSES.test(name) ? "plain" : "callback";
   }
   return parent?.type === "VariableDeclarator" && !isInObject
     ? "named"
