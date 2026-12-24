@@ -1,7 +1,8 @@
 /**
  * `effect-config ratchet`: finds the code that can fail, or that reads
  * something from outside itself, without being an Effect. It checks the files
- * of a change as they were and as they are, and fails when there is more of it.
+ * of a change as they were and as they are, and fails when there is more of it,
+ * or more `throw` statements alone.
  */
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -16,6 +17,9 @@ import { bundledEffectTsgo } from "./effect-tsgo-env.ts";
 import { parseJsonc } from "./jsonc.ts";
 
 export const RATCHET_FILE = ".effect-ratchet.json";
+
+/** A conversion can need another place for a while, but never another `throw`. */
+const THROW_RULE = "anti-slop(no-throw-outside-try)";
 
 const CODE = /\.[cm]?[jt]sx?$/u;
 
@@ -78,6 +82,7 @@ interface Found {
   readonly file: string;
   readonly line: number;
   readonly message: string;
+  readonly isThrow: boolean;
   /** The line itself, which tells an old place from a new one. */
   readonly text: string;
 }
@@ -183,7 +188,8 @@ const lint = Effect.fn("lint")(function* (
       const file = filename.replaceAll("\\", "/");
       const line = labels[0]?.span.line ?? 1;
       const text = files.get(file)?.split("\n")[line - 1]?.trim() ?? "";
-      return { code, found: { file, line, message, text } };
+      const isThrow = code === THROW_RULE;
+      return { code, found: { file, line, message, isThrow, text } };
     })
     // Oxlint reports the files in another order each time.
     .sort(({ found: a }, { found: b }) =>
@@ -365,13 +371,21 @@ export const runRatchet = Effect.fn("runRatchet")(function* (
   }
   const was = before.found;
   const is = now.found;
-  const isPass = is.length <= was.length;
+  const throws = (places: ReadonlyArray<Found>) =>
+    places.filter(({ isThrow }) => isThrow).length;
+  const hasNewThrow = throws(is) > throws(was);
+  const isPass = is.length <= was.length && !hasNewThrow;
   const added = newPlaces(was, is).map(
     ({ file, line, message }) => `  ${file}:${String(line)} ${message}`,
   );
   yield* Console.log(
     [
       `${isPass ? "PASS" : "FAIL"} effect-ratchet: ${String(is.length)} place(s) in the changed files are outside Effect, before ${String(was.length)} (${base.slice(0, 9)}).`,
+      ...(hasNewThrow
+        ? [
+            `\`throw\` statements: ${String(throws(is))}, before ${String(throws(was))}. This number can only fall, whatever else the change converts.`,
+          ]
+        : []),
       ...(added.length > 0
         ? ["These places are new or changed:", ...added]
         : []),

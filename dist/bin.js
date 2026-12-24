@@ -6388,6 +6388,7 @@ function bundledEffectTsgo2(options) {
 
 // src/ratchet.ts
 var RATCHET_FILE = ".effect-ratchet.json";
+var THROW_RULE = "anti-slop(no-throw-outside-try)";
 var CODE = /\.[cm]?[jt]sx?$/u;
 var NEVER_COUNTED = [
   "**/*.d.ts",
@@ -6465,7 +6466,8 @@ var lint = Effect12.fn("lint")(function* (files, settings, env) {
     const line = labels[0]?.span.line ?? 1;
     const text = files.get(file)?.split(`
 `)[line - 1]?.trim() ?? "";
-    return { code, found: { file, line, message, text } };
+    const isThrow = code === THROW_RULE;
+    return { code, found: { file, line, message, isThrow, text } };
   }).sort(({ found: a }, { found: b }) => a.file === b.file ? a.line - b.line : a.file < b.file ? -1 : 1);
   if (!all.some(({ found }) => found.file === PROBE)) {
     return yield* new RatchetError({
@@ -6548,10 +6550,15 @@ var runRatchet = Effect12.fn("runRatchet")(function* ({ cwd, env }, { all }) {
   }
   const was = before.found;
   const is = now.found;
-  const isPass = is.length <= was.length;
+  const throws = (places) => places.filter(({ isThrow }) => isThrow).length;
+  const hasNewThrow = throws(is) > throws(was);
+  const isPass = is.length <= was.length && !hasNewThrow;
   const added = newPlaces(was, is).map(({ file, line, message }) => `  ${file}:${String(line)} ${message}`);
   yield* Console4.log([
     `${isPass ? "PASS" : "FAIL"} effect-ratchet: ${String(is.length)} place(s) in the changed files are outside Effect, before ${String(was.length)} (${base.slice(0, 9)}).`,
+    ...hasNewThrow ? [
+      `\`throw\` statements: ${String(throws(is))}, before ${String(throws(was))}. This number can only fall, whatever else the change converts.`
+    ] : [],
     ...added.length > 0 ? ["These places are new or changed:", ...added] : [],
     ...isPass ? [] : [
       `Make the new code an Effect with a typed error. A file that can't use Effect belongs under \`exempt\` in ${RATCHET_FILE}, with the reason.`
