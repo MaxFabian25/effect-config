@@ -39,7 +39,9 @@ jobs:
 
       - name: Verify package before upload
         run: |
-          bun run verify
+          bun run build
+          bun run check
+          bun run test
           git diff --exit-code dist/
           bun run format:check
           bun run verify:faults
