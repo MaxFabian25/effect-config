@@ -22,7 +22,14 @@ import * as fsp from "node:fs/promises";
 import { builtinModules } from "node:module";
 import * as path from "node:path";
 import { Console, Effect, Predicate, Result, Schema } from "effect";
+import { DoctorFileSystem } from "./fs.ts";
+import { extractModuleImports, isRuntimeKind } from "./import-reader.ts";
+import type { ImportKind } from "./import-reader.ts";
 import { parseJsonc } from "./jsonc.ts";
+import { isRecord, resolveTsconfigPaths } from "./tsconfig.ts";
+import type { TsconfigPaths } from "./tsconfig.ts";
+
+export { extractModuleImports };
 
 export class ModuleBoundaryError extends Schema.TaggedError<
   ModuleBoundaryError,
@@ -123,24 +130,21 @@ export interface CheckModuleBoundariesOptions {
   readonly baselinePath?: string | undefined;
 }
 
-type ImportKind =
-  | "import-statement"
-  | "import-type"
-  | "dynamic-import"
-  | "export-from"
-  | "export-type"
-  | "require-call"
-  | "unknown-form";
-
-interface ExtractedImport {
-  readonly specifier: string;
-  readonly kind: ImportKind;
+/** What decides, for the files of one folder, where a name leads. */
+interface ImportScope {
+  /** The nearest `tsconfig.json`, then the one in the root. */
+  readonly tsconfigs: ReadonlyArray<TsconfigPaths>;
+  /** The nearest `package.json`. */
+  readonly manifest:
+    | { readonly dir: string; readonly fields: Record<string, unknown> }
+    | undefined;
 }
 
-interface TsconfigPathMapping {
-  readonly alias: string;
-  readonly targets: ReadonlyArray<string>;
-  readonly baseUrl: string;
+interface ImportTarget {
+  readonly fileRel: string;
+  readonly ws: WorkspacePackage | undefined;
+  /** Whether the import enters `ws` where that package lets others in. */
+  readonly isDeclared: boolean;
 }
 
 const decodeBoundaryConfig = Schema.decodeUnknownResult(BoundaryConfigSchema, {
@@ -159,8 +163,6 @@ const NODE_BUILTINS = new Set<string>(
 const SOURCE_FILE_RE = /\.(?:[cm]?[tj]s|[tj]sx)$/u;
 const TEST_OR_DECL_RE =
   /(?:\.(?:test|spec)\.(?:[cm]?[tj]s|[tj]sx)|\.d\.[cm]?ts)$/u;
-/** In these files, a tag can hold plain text. */
-const JSX_FILE_RE = /\.(?:[cm]?js|[tj]sx)$/u;
 const DEFAULT_EXCLUDED_DIRS = new Set<string>([
   "node_modules",
   ".git",
@@ -201,10 +203,6 @@ const INDEX_CANDIDATES = [
 
 const MAX_CYCLES_PER_SCC = 250;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Predicate.isObject(value) && !Array.isArray(value);
-}
-
 function normPosix(p: string): string {
   return p.replaceAll("\\", "/").replace(/^\.\//u, "").replace(/\/+$/u, "");
 }
@@ -244,16 +242,30 @@ function readJsoncSync(filePath: string): Result.Result<unknown, string> {
   }
 }
 
-function stripShebang(src: string): string {
-  if (!src.startsWith("#!")) return src;
-  const nl = src.indexOf("\n");
-  return nl === -1 ? "" : src.slice(nl + 1);
+function isBuildOutput(rel: string): boolean {
+  return rel.split("/").some((name) => DEFAULT_EXCLUDED_DIRS.has(name));
+}
+
+/**
+ * The first of several files that one import can lead to, where a source comes before a
+ * declaration file and both come before a build output.
+ */
+function preferSource(
+  candidates: ReadonlyArray<string | undefined>,
+): string | undefined {
+  const rank = (rel: string) => {
+    if (isBuildOutput(rel)) return 2;
+    return /\.d\.[cm]?ts$/u.test(rel) ? 1 : 0;
+  };
+  return candidates
+    .filter(Predicate.isNotUndefined)
+    .toSorted((a, b) => rank(a) - rank(b))[0];
 }
 
 /**
  * The file that an import of the folder `absDir` leads to. Bun reads `main` and `module`
- * before the `index` file, and TypeScript reads `types`. A file outside `dist` and the like
- * comes first, because only its imports are checked, and because `dist` exists only after a build.
+ * before the `index` file, and TypeScript reads `types`. A TypeScript source comes before a
+ * script, so that a build into any folder doesn't change where the import leads.
  */
 function resolveFolder(root: string, absDir: string): string | undefined {
   const parsed = readJsoncSync(path.join(absDir, "package.json"));
@@ -265,16 +277,19 @@ function resolveFolder(root: string, absDir: string): string | undefined {
     const absEntry = path.resolve(absDir, entry);
     return resolveFile(root, absEntry) ?? resolveFolderIndex(root, absEntry);
   };
-  const candidates = [
+  const found = [
     named("main"),
     named("module"),
     resolveFolderIndex(root, absDir),
     named("types"),
     named("typings"),
-  ].filter(Predicate.isNotUndefined);
-  const isScanned = (rel: string) =>
-    !rel.split("/").some((name) => DEFAULT_EXCLUDED_DIRS.has(name));
-  return candidates.find(isScanned) ?? candidates[0];
+  ];
+  return preferSource([
+    ...found.filter(
+      (rel) => rel !== undefined && /(?<!\.d)\.(?:[cm]?ts|tsx)$/u.test(rel),
+    ),
+    ...found,
+  ]);
 }
 
 function resolveFolderIndex(root: string, absDir: string): string | undefined {
@@ -314,555 +329,6 @@ function resolveFile(root: string, rawAbs: string): string | undefined {
   return undefined;
 }
 
-type TokenShape =
-  | { readonly kind: "ident"; readonly value: string }
-  | { readonly kind: "string"; readonly value: string }
-  | { readonly kind: "number" }
-  | { readonly kind: "punct"; readonly value: string };
-type Token = TokenShape & { readonly startsLine: boolean };
-
-const REGEX_PRE_KW = new Set<string>([
-  "return",
-  "throw",
-  "case",
-  "in",
-  "of",
-  "typeof",
-  "void",
-  "delete",
-  "new",
-  "yield",
-  "await",
-  "else",
-  "do",
-]);
-const REGEX_PRE_PUNCT = new Set<string>([
-  "(",
-  "${",
-  "[",
-  "{",
-  ",",
-  ";",
-  ":",
-  "=",
-  "?",
-  "!",
-  "&",
-  "|",
-  "^",
-  "~",
-  "+",
-  "-",
-  "*",
-  "/",
-  "%",
-  "<",
-  ">",
-]);
-
-function canStartRegex(
-  prev: Token | undefined,
-  isTsx: boolean,
-  src: string,
-  slashIdx: number,
-): boolean {
-  if (prev === undefined) return true;
-  if (prev.kind === "punct") {
-    if (isTsx && src[slashIdx - 1] === "<" && src[slashIdx - 2] !== "<") {
-      return false;
-    }
-    return REGEX_PRE_PUNCT.has(prev.value);
-  }
-  if (prev.kind === "ident") return REGEX_PRE_KW.has(prev.value);
-  return false;
-}
-
-function isIdentStart(ch: string): boolean {
-  const c = ch.charCodeAt(0);
-  return (
-    (c >= 65 && c <= 90) ||
-    (c >= 97 && c <= 122) ||
-    c === 95 ||
-    c === 36 ||
-    (c > 127 && !/\s/u.test(ch))
-  );
-}
-
-function isIdentPart(ch: string): boolean {
-  const c = ch.charCodeAt(0);
-  return isIdentStart(ch) || (c >= 48 && c <= 57);
-}
-
-function tokenizeTs(src: string, isTsx: boolean): Array<Token> {
-  const tokens: Array<Token> = [];
-  const len = src.length;
-  const tplDepths: Array<number> = [];
-  let i = 0;
-  let startsLine = true;
-  const push = (token: TokenShape) => {
-    tokens.push({ ...token, startsLine });
-    startsLine = false;
-  };
-  while (i < len) {
-    const ch = src[i];
-    if (ch === undefined) break;
-    const next = src[i + 1];
-    if (/\s/u.test(ch)) {
-      if (ch === "\n" || ch === "\r") startsLine = true;
-      i += 1;
-      continue;
-    }
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < len && src[i] !== "\n") i += 1;
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i < len && !(src[i] === "*" && src[i + 1] === "/")) {
-        if (src[i] === "\n") startsLine = true;
-        i += 1;
-      }
-      i += 2;
-      continue;
-    }
-    if (ch === "/" && canStartRegex(tokens.at(-1), isTsx, src, i)) {
-      i += 1;
-      let inClass = false;
-      while (i < len) {
-        const cur = src[i];
-        if (cur === undefined || cur === "\n" || cur === "\r") break;
-        if (cur === "\\" && i + 1 < len) {
-          i += 2;
-          continue;
-        }
-        if (cur === "[") inClass = true;
-        else if (cur === "]") inClass = false;
-        else if (cur === "/" && !inClass) {
-          i += 1;
-          while (i < len && /[A-Za-z]/u.test(src[i] ?? "")) i += 1;
-          break;
-        }
-        i += 1;
-      }
-      push({ kind: "number" });
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      const q = ch;
-      i += 1;
-      let val = "";
-      let closed = false;
-      while (i < len) {
-        const cur = src[i];
-        if (cur === undefined || cur === "\n" || cur === "\r") break;
-        if (cur === "\\" && i + 1 < len) {
-          const esc = src[i + 1];
-          if (esc === "\n") {
-            i += 2;
-            continue;
-          }
-          if (esc === "\r") {
-            i += src[i + 2] === "\n" ? 3 : 2;
-            continue;
-          }
-          val += esc ?? "";
-          i += 2;
-          continue;
-        }
-        if (cur === q) {
-          closed = true;
-          i += 1;
-          break;
-        }
-        val += cur;
-        i += 1;
-      }
-      if (closed) push({ kind: "string", value: val });
-      continue;
-    }
-    if (ch === "`") {
-      i += 1;
-      let val = "";
-      let hasExpr = false;
-      while (i < len) {
-        const cur = src[i];
-        if (cur === undefined) break;
-        if (cur === "\\" && i + 1 < len) {
-          val += src[i + 1] ?? "";
-          i += 2;
-          continue;
-        }
-        if (cur === "$" && src[i + 1] === "{") {
-          hasExpr = true;
-          tplDepths.push(0);
-          i += 2;
-          break;
-        }
-        if (cur === "`") {
-          i += 1;
-          break;
-        }
-        val += cur;
-        i += 1;
-      }
-      push(
-        hasExpr
-          ? { kind: "punct", value: "${" }
-          : { kind: "string", value: val },
-      );
-      continue;
-    }
-    if (tplDepths.length > 0) {
-      if (ch === "{") {
-        tplDepths[tplDepths.length - 1] = (tplDepths.at(-1) ?? 0) + 1;
-      } else if (ch === "}") {
-        const top = tplDepths.at(-1) ?? 0;
-        if (top === 0) {
-          tplDepths.pop();
-          push({ kind: "punct", value: ")" });
-          i += 1;
-          while (i < len) {
-            const cur = src[i];
-            if (cur === undefined) break;
-            if (cur === "\\" && i + 1 < len) {
-              i += 2;
-              continue;
-            }
-            if (cur === "$" && src[i + 1] === "{") {
-              tplDepths.push(0);
-              push({ kind: "punct", value: "${" });
-              i += 2;
-              break;
-            }
-            if (cur === "`") {
-              i += 1;
-              break;
-            }
-            i += 1;
-          }
-          continue;
-        }
-        tplDepths[tplDepths.length - 1] = top - 1;
-      }
-    }
-    if (isIdentStart(ch)) {
-      const start = i;
-      i += 1;
-      while (i < len && isIdentPart(src[i] ?? "")) i += 1;
-      push({ kind: "ident", value: src.slice(start, i) });
-      continue;
-    }
-    if (ch >= "0" && ch <= "9") {
-      i += 1;
-      while (i < len && /[0-9A-Za-z_$.]/u.test(src[i] ?? "")) i += 1;
-      push({ kind: "number" });
-      continue;
-    }
-    if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
-      push({ kind: "punct", value: `${ch}${next}` });
-      i += 2;
-      continue;
-    }
-    push({ kind: "punct", value: ch });
-    i += 1;
-  }
-  return tokens;
-}
-
-const isIdent = (t: Token | undefined, v?: string): boolean =>
-  t !== undefined && t.kind === "ident" && (v === undefined || t.value === v);
-const isPunct = (t: Token | undefined, v: string): boolean =>
-  t !== undefined && t.kind === "punct" && t.value === v;
-
-function parseNamedSpecifiers(
-  tokens: ReadonlyArray<Token>,
-  openIdx: number,
-): { readonly next: number; readonly allTypeOnly: boolean } | undefined {
-  if (!isPunct(tokens[openIdx], "{")) return undefined;
-  let j = openIdx + 1;
-  let specifierCount = 0;
-  let typeOnlyCount = 0;
-
-  while (j < tokens.length) {
-    const tok = tokens[j];
-    if (isPunct(tok, "}")) {
-      return {
-        next: j + 1,
-        allTypeOnly: specifierCount > 0 && specifierCount === typeOnlyCount,
-      };
-    }
-    if (isPunct(tok, ",")) {
-      j += 1;
-      continue;
-    }
-    let isInlineType = false;
-    // `type as a` renames a value called `type`. `type as` and `type as as a` import a type called `as`.
-    if (
-      isIdent(tok, "type") &&
-      (tokens[j + 1]?.kind === "ident" || tokens[j + 1]?.kind === "string") &&
-      (!isIdent(tokens[j + 1], "as") ||
-        tokens[j + 2]?.kind === "punct" ||
-        (isIdent(tokens[j + 2], "as") && tokens[j + 3]?.kind !== "punct"))
-    ) {
-      isInlineType = true;
-      j += 1;
-    }
-    const nameTok = tokens[j];
-    if (nameTok?.kind !== "ident" && nameTok?.kind !== "string") {
-      return undefined;
-    }
-    j += 1;
-    if (isIdent(tokens[j], "as")) {
-      const aliasTok = tokens[j + 1];
-      if (aliasTok?.kind !== "ident" && aliasTok?.kind !== "string") {
-        return undefined;
-      }
-      j += 2;
-    }
-    specifierCount += 1;
-    if (isInlineType) typeOnlyCount += 1;
-  }
-  return undefined;
-}
-
-function isRuntimeKind(kind: ImportKind): boolean {
-  return kind !== "import-type" && kind !== "export-type";
-}
-
-/** When one file imports a module twice, the kind that says more about it wins. */
-function kindRank(kind: ImportKind): number {
-  if (!isRuntimeKind(kind)) return 0;
-  return kind === "unknown-form" ? 1 : 2;
-}
-
-/**
- * The path that a call names whose `(` is at `openIdx`. A path that goes on after its
- * first string, such as `"./a/" + name`, is computed.
- */
-function fixedPath(
-  tokens: ReadonlyArray<Token>,
-  openIdx: number,
-): string | undefined {
-  let j = openIdx;
-  while (isPunct(tokens[j], "(")) j += 1;
-  const arg = tokens[j];
-  if (j === openIdx || arg?.kind !== "string") return undefined;
-  const next = tokens[j + 1];
-  const ends =
-    isPunct(next, ")") ||
-    isPunct(next, ",") ||
-    isIdent(next, "as") ||
-    isIdent(next, "satisfies");
-  return ends ? arg.value : undefined;
-}
-
-/**
- * The module that the statement names whose `import` or `export` is at `start`. Only
- * names, lists and `*` can stand between that word and `from "module"`. Where a tag can
- * hold plain text, the words also have to stand where a statement stands.
- */
-function unknownFormSpecifier(
-  tokens: ReadonlyArray<Token>,
-  start: number,
-  mayBeText: boolean,
-): string | undefined {
-  if (
-    mayBeText &&
-    tokens[start]?.startsLine === false &&
-    !isPunct(tokens[start - 1], ";")
-  ) {
-    return undefined;
-  }
-  for (let j = start + 1; j < tokens.length; j += 1) {
-    const tok = tokens[j];
-    const next = tokens[j + 1];
-    if (isIdent(tok, "from") && next?.kind === "string") {
-      const after = tokens[j + 2];
-      const ends =
-        after === undefined ||
-        isPunct(after, ";") ||
-        isIdent(after, "with") ||
-        (after.startsLine && !isPunct(after, "<"));
-      return ends || !mayBeText ? next.value : undefined;
-    }
-    if (isIdent(tok, "import") || isIdent(tok, "export")) return undefined;
-    if (tok?.kind === "ident") continue;
-    if (tok?.kind !== "punct" || !"{},*".includes(tok.value)) return undefined;
-  }
-  return undefined;
-}
-
-export function extractModuleImports(
-  src: string,
-  relPath: string,
-): ReadonlyArray<ExtractedImport> {
-  const clean = stripShebang(src);
-  const tokens = tokenizeTs(clean, relPath.endsWith(".tsx"));
-  const mayHoldText = JSX_FILE_RE.test(relPath);
-  const bySpecifier = new Map<string, ImportKind>();
-
-  const add = (specifier: string, kind: ImportKind) => {
-    const prev = bySpecifier.get(specifier);
-    if (prev === undefined) {
-      bySpecifier.set(specifier, kind);
-      return;
-    }
-    if (kindRank(kind) > kindRank(prev)) {
-      bySpecifier.set(specifier, kind);
-    }
-  };
-
-  for (let i = 0; i < tokens.length; i += 1) {
-    const tok = tokens[i];
-    // A name after one dot belongs to something else. Three dots spread a value.
-    if (isPunct(tokens[i - 1], ".") && !isPunct(tokens[i - 2], ".")) continue;
-
-    if (isIdent(tok, "require")) {
-      const optional =
-        isPunct(tokens[i + 1], "?") && isPunct(tokens[i + 2], ".");
-      const specifier = fixedPath(tokens, i + (optional ? 3 : 1));
-      if (specifier !== undefined) add(specifier, "require-call");
-      continue;
-    }
-
-    if (isIdent(tok, "import")) {
-      const nxt = tokens[i + 1];
-      if (isPunct(nxt, "(")) {
-        const specifier = fixedPath(tokens, i + 1);
-        if (specifier !== undefined) add(specifier, "dynamic-import");
-        continue;
-      }
-      if (nxt?.kind === "string") {
-        add(nxt.value, "import-statement");
-        continue;
-      }
-      // `import.defer("./a")`
-      if (isPunct(nxt, ".")) {
-        const specifier = fixedPath(tokens, i + 3);
-        const known =
-          isIdent(tokens[i + 2], "defer") || isIdent(tokens[i + 2], "source");
-        if (specifier !== undefined) {
-          add(specifier, known ? "dynamic-import" : "unknown-form");
-        }
-        continue;
-      }
-      let j = i + 1;
-      let statementTypeOnly = false;
-      if (
-        (isIdent(tokens[j], "defer") && isPunct(tokens[j + 1], "*")) ||
-        (isIdent(tokens[j], "source") &&
-          isIdent(tokens[j + 1]) &&
-          isIdent(tokens[j + 2], "from"))
-      ) {
-        j += 1;
-      } else if (
-        isIdent(tokens[j], "type") &&
-        (isPunct(tokens[j + 1], "{") ||
-          isPunct(tokens[j + 1], "*") ||
-          (isIdent(tokens[j + 1]) &&
-            (!isIdent(tokens[j + 1], "from") ||
-              isIdent(tokens[j + 2], "from"))))
-      ) {
-        statementTypeOnly = true;
-        j += 1;
-      }
-      let ok = false;
-      let allTypeOnly = statementTypeOnly;
-      if (
-        isPunct(tokens[j], "*") &&
-        isIdent(tokens[j + 1], "as") &&
-        isIdent(tokens[j + 2])
-      ) {
-        j += 3;
-        ok = true;
-      } else if (isPunct(tokens[j], "{")) {
-        const parsed = parseNamedSpecifiers(tokens, j);
-        if (parsed !== undefined) {
-          j = parsed.next;
-          allTypeOnly = statementTypeOnly || parsed.allTypeOnly;
-          ok = true;
-        }
-      } else if (isIdent(tokens[j])) {
-        j += 1;
-        ok = true;
-        if (isPunct(tokens[j], ",")) {
-          j += 1;
-          if (
-            isPunct(tokens[j], "*") &&
-            isIdent(tokens[j + 1], "as") &&
-            isIdent(tokens[j + 2])
-          ) {
-            j += 3;
-          } else if (isPunct(tokens[j], "{")) {
-            const parsed = parseNamedSpecifiers(tokens, j);
-            if (parsed !== undefined) {
-              j = parsed.next;
-            } else {
-              ok = false;
-            }
-          } else {
-            ok = false;
-          }
-        }
-      }
-      const specTok = tokens[j + 1];
-      if (ok && isIdent(tokens[j], "from") && specTok?.kind === "string") {
-        add(specTok.value, allTypeOnly ? "import-type" : "import-statement");
-        i = j + 1;
-        continue;
-      }
-      const unknown = unknownFormSpecifier(tokens, i, mayHoldText);
-      if (unknown !== undefined) add(unknown, "unknown-form");
-      continue;
-    }
-
-    if (isIdent(tok, "export")) {
-      let j = i + 1;
-      let statementTypeOnly = false;
-      if (
-        isIdent(tokens[j], "type") &&
-        (isPunct(tokens[j + 1], "*") || isPunct(tokens[j + 1], "{"))
-      ) {
-        statementTypeOnly = true;
-        j += 1;
-      }
-      let ok = false;
-      let allTypeOnly = statementTypeOnly;
-      if (isPunct(tokens[j], "*")) {
-        j += 1;
-        if (
-          isIdent(tokens[j], "as") &&
-          (tokens[j + 1]?.kind === "ident" || tokens[j + 1]?.kind === "string")
-        ) {
-          j += 2;
-        }
-        ok = true;
-      } else if (isPunct(tokens[j], "{")) {
-        const parsed = parseNamedSpecifiers(tokens, j);
-        if (parsed !== undefined) {
-          j = parsed.next;
-          allTypeOnly = statementTypeOnly || parsed.allTypeOnly;
-          ok = true;
-        }
-      }
-      const specTok = tokens[j + 1];
-      if (ok && isIdent(tokens[j], "from") && specTok?.kind === "string") {
-        add(specTok.value, allTypeOnly ? "export-type" : "export-from");
-        i = j + 1;
-        continue;
-      }
-      const unknown = unknownFormSpecifier(tokens, i, mayHoldText);
-      if (unknown !== undefined) add(unknown, "unknown-form");
-    }
-  }
-
-  return [...bySpecifier.entries()].map(([specifier, kind]) => ({
-    specifier,
-    kind,
-  }));
-}
-
 function extractExportTarget(val: unknown): string | undefined {
   if (Predicate.isString(val)) return val;
   if (isRecord(val)) {
@@ -872,6 +338,46 @@ function extractExportTarget(val: unknown): string | undefined {
     }
   }
   return undefined;
+}
+
+/** Every file that an entry of `exports` or `imports` can lead to, those for Bun first. */
+function allTargets(entry: unknown): ReadonlyArray<string> {
+  if (Predicate.isString(entry)) return [entry];
+  if (Array.isArray(entry)) return entry.flatMap(allTargets);
+  if (!isRecord(entry)) return [];
+  const conditions = new Set([
+    ...["bun", "types", "import", "default"].filter((key) => key in entry),
+    ...Object.keys(entry),
+  ]);
+  return [...conditions].flatMap((key) => allTargets(entry[key]));
+}
+
+/**
+ * The pattern that TypeScript and Bun pick for a name, and what its `*` stands for. A
+ * pattern without `*` comes first, then the one with the longest text before it.
+ */
+function matchPattern(
+  patterns: Iterable<string>,
+  specifier: string,
+): { readonly pattern: string; readonly matched: string } | undefined {
+  let best: { pattern: string; matched: string; star: number } | undefined;
+  for (const pattern of patterns) {
+    if (pattern === specifier) return { pattern, matched: "" };
+    const star = pattern.indexOf("*");
+    const suffix = pattern.slice(star + 1);
+    if (
+      star === -1 ||
+      star <= (best?.star ?? -1) ||
+      specifier.length < pattern.length - 1 ||
+      !specifier.startsWith(pattern.slice(0, star)) ||
+      !specifier.endsWith(suffix)
+    ) {
+      continue;
+    }
+    const matched = specifier.slice(star, specifier.length - suffix.length);
+    best = { pattern, matched, star };
+  }
+  return best;
 }
 
 function extractWorkspacePatterns(pkgJson: unknown): ReadonlyArray<string> {
@@ -1003,6 +509,10 @@ function discoverWorkspaces(root: string): ReadonlyArray<WorkspacePackage> {
       exportSubpaths.set(fullSpec, resolved);
     };
 
+    // An alias to the folder can lead to another entry than `exports` or `main`, such as `types`.
+    const entry = resolveFolder(root, path.join(root, dirRel));
+    if (entry !== undefined) entryFilesRel.add(entry);
+
     const rawExports = pkg["exports"];
     if (Predicate.isString(rawExports)) {
       addExportMapping(".", rawExports);
@@ -1024,14 +534,11 @@ function discoverWorkspaces(root: string): ReadonlyArray<WorkspacePackage> {
         }
       }
     } else {
-      const entry = resolveFolder(root, path.join(root, dirRel));
       if (Predicate.isString(pkg["main"])) {
         addExportMapping(".", pkg["main"]);
       } else if (entry !== undefined) {
         addExportMapping(".", path.posix.relative(dirRel, entry));
       }
-      // An alias to the folder can lead to another entry than `main`, such as `types`.
-      if (entry !== undefined) entryFilesRel.add(entry);
     }
 
     const allowedWorkspaceDeps = new Set<string>();
@@ -1063,74 +570,89 @@ function discoverWorkspaces(root: string): ReadonlyArray<WorkspacePackage> {
   return workspaces;
 }
 
-function loadTsconfigPaths(root: string): ReadonlyArray<TsconfigPathMapping> {
-  const tcPath = path.join(root, "tsconfig.json");
-  if (!isFileSync(tcPath)) return [];
-  const parsed = readJsoncSync(tcPath);
-  if (Result.isFailure(parsed) || !isRecord(parsed.success)) return [];
-
-  const compilerOptions = parsed.success["compilerOptions"];
-  if (!isRecord(compilerOptions)) return [];
-  const baseUrl = Predicate.isString(compilerOptions["baseUrl"])
-    ? compilerOptions["baseUrl"]
-    : ".";
-  const rawPaths = compilerOptions["paths"];
-  if (!isRecord(rawPaths)) return [];
-
-  const mappings: Array<TsconfigPathMapping> = [];
-  for (const [alias, rawTargets] of Object.entries(rawPaths)) {
-    if (!Array.isArray(rawTargets)) continue;
-    const targets = rawTargets.filter(Predicate.isString);
-    if (targets.length > 0) {
-      mappings.push({ alias, targets, baseUrl });
-    }
-  }
-
-  // Prefer exact aliases first, then longest prefix wildcards.
-  mappings.sort((a, b) => {
-    const aWild = a.alias.includes("*") ? 1 : 0;
-    const bWild = b.alias.includes("*") ? 1 : 0;
-    if (aWild !== bWild) return aWild - bWild;
-    return b.alias.length - a.alias.length || a.alias.localeCompare(b.alias);
-  });
-  return mappings;
-}
-
-function resolveViaTsconfigPaths(
+function resolveAlias(
   root: string,
   specifier: string,
-  mappings: ReadonlyArray<TsconfigPathMapping>,
+  tsconfigs: ImportScope["tsconfigs"],
 ): string | undefined {
-  for (const mapping of mappings) {
-    const starIdx = mapping.alias.indexOf("*");
-    if (starIdx === -1) {
-      if (specifier !== mapping.alias) continue;
-      for (const target of mapping.targets) {
-        const candidateAbs = path.resolve(root, mapping.baseUrl, target);
-        const resolved = resolveFileCandidate(root, candidateAbs);
-        if (resolved !== undefined) return resolved;
-      }
-      continue;
-    }
-
-    const prefix = mapping.alias.slice(0, starIdx);
-    const suffix = mapping.alias.slice(starIdx + 1);
-    if (
-      !specifier.startsWith(prefix) ||
-      !specifier.endsWith(suffix) ||
-      specifier.length < prefix.length + suffix.length
-    ) {
-      continue;
-    }
-    const matched = specifier.slice(
-      prefix.length,
-      suffix.length === 0 ? undefined : specifier.length - suffix.length,
+  for (const { aliases } of tsconfigs) {
+    const match = matchPattern(aliases.keys(), specifier);
+    if (match === undefined) continue;
+    const found = preferSource(
+      (aliases.get(match.pattern) ?? []).map((target) =>
+        resolveFileCandidate(
+          root,
+          target.replace("*", () => match.matched),
+        ),
+      ),
     );
-    for (const target of mapping.targets) {
-      const substituted = target.replace("*", matched);
-      const candidateAbs = path.resolve(root, mapping.baseUrl, substituted);
-      const resolved = resolveFileCandidate(root, candidateAbs);
-      if (resolved !== undefined) return resolved;
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+/**
+ * Where a name leads that the importing package gives itself, either a `#name` from
+ * `imports` or its own name through `exports`. `bare` is the package that a `#name` stands for.
+ */
+function resolveOwnName(
+  root: string,
+  specifier: string,
+  { manifest, tsconfigs }: ImportScope,
+): { readonly file?: string; readonly bare?: string } {
+  if (manifest === undefined) return {};
+  const { dir, fields } = manifest;
+  const name = fields["name"];
+  let entries: Record<string, unknown> = {};
+  let key = specifier;
+  if (specifier.startsWith("#")) {
+    if (isRecord(fields["imports"])) entries = fields["imports"];
+  } else if (
+    Predicate.isString(name) &&
+    `${specifier}/`.startsWith(`${name}/`)
+  ) {
+    const raw = fields["exports"];
+    const hasSubpaths =
+      isRecord(raw) && Object.keys(raw).some((sub) => sub.startsWith("."));
+    entries = hasSubpaths ? raw : { ".": raw };
+    key = `.${specifier.slice(name.length)}`;
+  }
+  // Of two patterns with the same text before `*`, the longer one counts here, unlike in `paths`.
+  const patterns = Object.keys(entries).toSorted((a, b) => b.length - a.length);
+  const match = matchPattern(patterns, key);
+  if (match === undefined) return {};
+
+  const targets = allTargets(entries[match.pattern]).map((target) =>
+    target.replaceAll("*", () => match.matched),
+  );
+  const file = preferSource(
+    targets
+      .filter((target) => target.startsWith("./"))
+      .map((target) => path.join(dir, target))
+      .filter((abs) => inDir(normPosix(abs), normPosix(dir)))
+      .flatMap((abs) => [
+        sourceOfOutput(root, abs, tsconfigs[0]),
+        resolveFileCandidate(root, abs),
+      ]),
+  );
+  if (file !== undefined) return { file };
+  const bare = targets.find((target) => !/^[.#/]/u.test(target));
+  return specifier.startsWith("#") && bare !== undefined ? { bare } : {};
+}
+
+/** The source that TypeScript builds the file `abs` from, going by `outDir` and `rootDir`. */
+function sourceOfOutput(
+  root: string,
+  abs: string,
+  tsconfig: TsconfigPaths | undefined,
+): string | undefined {
+  const script = abs.replace(/\.d\.([cm]?)ts$/u, ".$1js");
+  for (const outDir of tsconfig?.outDirs ?? []) {
+    if (!inDir(normPosix(abs), normPosix(outDir))) continue;
+    for (const rootDir of tsconfig?.rootDirs ?? []) {
+      const source = path.join(rootDir, path.relative(outDir, script));
+      const found = resolveFile(root, source);
+      if (found !== undefined) return found;
     }
   }
   return undefined;
@@ -1375,26 +897,25 @@ function makeViolationKey(
 
 export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
   function* (rootInput: string, options: CheckModuleBoundariesOptions = {}) {
-    const root = path.resolve(rootInput);
-    if (!fs.existsSync(root)) {
+    const givenRoot = path.resolve(rootInput);
+    if (!fs.existsSync(givenRoot)) {
       return yield* new ModuleBoundaryError({
-        message: `Target directory does not exist: ${root}`,
+        message: `Target directory does not exist: ${givenRoot}`,
       });
     }
+    // A linked config package is read where it really lies, and its aliases must lead below `root`.
+    // Under Node, only `native` also corrects the letter case of a root typed as `repo` for `Repo`.
+    const root = fs.realpathSync.native(givenRoot);
 
     const config: ModuleBoundaryConfig = options.config ?? {};
     const runtimeOnly = options.runtimeOnly ?? config.runtimeOnly ?? false;
     const workspaces = discoverWorkspaces(root);
-    const exportSpecToRel = new Map<
-      string,
-      { readonly ws: WorkspacePackage; readonly fileRel: string }
-    >();
+    const exportSpecToRel = new Map<string, ImportTarget>();
     for (const ws of workspaces) {
       for (const [spec, fileRel] of ws.exportSubpaths) {
-        exportSpecToRel.set(spec, { ws, fileRel });
+        exportSpecToRel.set(spec, { ws, fileRel, isDeclared: true });
       }
     }
-    const tsconfigPaths = loadTsconfigPaths(root);
 
     const scanRoots =
       config.scanRoots ??
@@ -1428,6 +949,105 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
 
     const workspaceOfFile = (rel: string): WorkspacePackage | undefined =>
       workspaces.find((w) => inDir(rel, w.dirRel));
+
+    const scopes = new Map<string, ImportScope>();
+    const scopeOf = (dir: string): Effect.Effect<ImportScope> =>
+      Effect.gen(function* () {
+        const known = scopes.get(dir);
+        if (known !== undefined) return known;
+        const isTop = dir === root || path.dirname(dir) === dir;
+        const outer: ImportScope = isTop
+          ? { tsconfigs: [], manifest: undefined }
+          : yield* scopeOf(path.dirname(dir));
+        const tsconfigPath = path.join(dir, "tsconfig.json");
+        const own = isFileSync(tsconfigPath)
+          ? yield* resolveTsconfigPaths(tsconfigPath).pipe(
+              // oxlint-disable-next-line effecttsgo/strict-effect-provide -- callers of this library function need no layer
+              Effect.provide(DoctorFileSystem.live),
+              Effect.orElseSucceed(() => undefined),
+            )
+          : undefined;
+        const manifest = readJsoncSync(path.join(dir, "package.json"));
+        const scope: ImportScope = {
+          tsconfigs:
+            own === undefined
+              ? outer.tsconfigs
+              : [own, ...(scopes.get(root)?.tsconfigs ?? [])],
+          manifest:
+            Result.isSuccess(manifest) && isRecord(manifest.success)
+              ? { dir, fields: manifest.success }
+              : outer.manifest,
+        };
+        scopes.set(dir, scope);
+        return scope;
+      });
+
+    /** Where a file that an alias or the like names belongs, and whether others may enter there. */
+    const enter = (fileRel: string): ImportTarget => {
+      const ws = workspaceOfFile(fileRel);
+      const isDeclared = ws === undefined || ws.entryFilesRel.has(fileRel);
+      return { fileRel, ws, isDeclared };
+    };
+
+    const resolvePackage = (specifier: string): ImportTarget | undefined => {
+      const declared = exportSpecToRel.get(specifier);
+      if (declared !== undefined) return declared;
+      for (const ws of workspaces) {
+        for (const { prefix, suffix, targetTemplate } of ws.wildcardExports) {
+          const match = matchPattern([`${prefix}*${suffix}`], specifier);
+          if (match === undefined) continue;
+          const fileRel = resolveFileCandidate(
+            root,
+            path.join(
+              root,
+              targetTemplate.replace("*", () => match.matched),
+            ),
+          );
+          if (fileRel !== undefined) return { fileRel, ws, isDeclared: true };
+        }
+      }
+      const ws = workspaces.find((w) => specifier.startsWith(`${w.name}/`));
+      if (ws === undefined) return undefined;
+      const inner = path.posix.join(
+        ws.dirRel,
+        specifier.slice(ws.name.length + 1),
+      );
+      const fileRel =
+        resolveFileCandidate(root, path.join(root, inner)) ?? normPosix(inner);
+      return { fileRel, ws, isDeclared: false };
+    };
+
+    /** Follows a name in TypeScript's order: an alias, a name of the package itself, another package. */
+    const resolveName = (
+      specifier: string,
+      scope: ImportScope,
+    ): ImportTarget | undefined => {
+      const viaPackage = resolvePackage(specifier);
+      const viaAlias = (fileRel: string): ImportTarget => {
+        const target = enter(fileRel);
+        const isExported =
+          viaPackage?.isDeclared === true &&
+          viaPackage.ws?.name === target.ws?.name;
+        return { ...target, isDeclared: target.isDeclared || isExported };
+      };
+      const alias = resolveAlias(root, specifier, scope.tsconfigs);
+      const isSource =
+        alias !== undefined &&
+        !isBuildOutput(alias) &&
+        !alias.startsWith("../");
+      if (isSource) return viaAlias(alias);
+
+      const own = resolveOwnName(root, specifier, scope);
+      const other =
+        own.file === undefined
+          ? own.bare === undefined
+            ? viaPackage
+            : resolveName(own.bare, scope)
+          : enter(own.file);
+      // An alias into `dist` or out of `root` counts last, because the others can name the source.
+      // It leads out of a worktree that links the `node_modules` of another checkout.
+      return other ?? (alias === undefined ? undefined : viaAlias(alias));
+    };
 
     const sortedZones =
       config.zones === undefined
@@ -1477,6 +1097,7 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
           }),
       });
       const imports = extractModuleImports(src, fromRel);
+      const scope = yield* scopeOf(path.dirname(absPath));
       const cycleNeighbors = new Set<string>();
 
       for (const { specifier, kind } of imports) {
@@ -1499,96 +1120,21 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
           continue;
         }
 
-        let targetRel: string | undefined;
-        let targetWs: WorkspacePackage | undefined;
-        let viaPackageSpecifier = false;
-        let isDeclaredExport = false;
-
+        let target: ImportTarget | undefined;
         if (specifier.startsWith(".")) {
-          targetRel = resolveFileCandidate(
+          const fileRel = resolveFileCandidate(
             root,
             path.resolve(absPath, "..", specifier),
           );
-          if (targetRel !== undefined) {
-            targetWs = workspaceOfFile(targetRel);
-          }
+          target =
+            fileRel === undefined
+              ? undefined
+              : { ...enter(fileRel), isDeclared: false };
         } else {
-          const expMatch = exportSpecToRel.get(specifier);
-          if (expMatch !== undefined) {
-            targetRel = expMatch.fileRel;
-            targetWs = expMatch.ws;
-            viaPackageSpecifier = true;
-            isDeclaredExport = true;
-          } else {
-            // Check wildcard declared exports on workspace packages
-            for (const ws of workspaces) {
-              for (const pat of ws.wildcardExports) {
-                if (
-                  specifier.startsWith(pat.prefix) &&
-                  specifier.endsWith(pat.suffix) &&
-                  specifier.length >= pat.prefix.length + pat.suffix.length
-                ) {
-                  const matched = specifier.slice(
-                    pat.prefix.length,
-                    pat.suffix.length === 0
-                      ? undefined
-                      : specifier.length - pat.suffix.length,
-                  );
-                  const relCand = pat.targetTemplate.replace("*", matched);
-                  const resolved = resolveFileCandidate(
-                    root,
-                    path.join(root, relCand),
-                  );
-                  if (resolved !== undefined) {
-                    targetRel = resolved;
-                    targetWs = ws;
-                    viaPackageSpecifier = true;
-                    isDeclaredExport = true;
-                    break;
-                  }
-                }
-              }
-              if (targetRel !== undefined) break;
-            }
-
-            // Check unexported subpath into a workspace package
-            if (targetRel === undefined) {
-              for (const ws of workspaces) {
-                if (specifier.startsWith(`${ws.name}/`)) {
-                  const sub = specifier.slice(ws.name.length + 1);
-                  targetWs = ws;
-                  viaPackageSpecifier = true;
-                  isDeclaredExport = false;
-                  targetRel =
-                    resolveFileCandidate(
-                      root,
-                      path.join(root, ws.dirRel, sub),
-                    ) ?? normPosix(path.posix.join(ws.dirRel, sub));
-                  break;
-                }
-              }
-            }
-
-            // Check JSONC tsconfig.json compilerOptions.paths (exact + wildcard)
-            if (targetRel === undefined) {
-              const aliasTarget = resolveViaTsconfigPaths(
-                root,
-                specifier,
-                tsconfigPaths,
-              );
-              if (aliasTarget !== undefined) {
-                targetRel = aliasTarget;
-                targetWs = workspaceOfFile(aliasTarget);
-                viaPackageSpecifier = true;
-                isDeclaredExport =
-                  targetWs === undefined ||
-                  targetWs.entryFilesRel.has(aliasTarget);
-              }
-            }
-          }
+          target = resolveName(specifier, scope);
         }
-
-        if (targetRel === undefined) continue;
+        if (target === undefined) continue;
+        const { fileRel: targetRel, ws: targetWs } = target;
 
         if (!runtimeOnly || isRuntimeKind(kind)) {
           cycleNeighbors.add(targetRel);
@@ -1600,7 +1146,7 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
           targetWs !== undefined &&
           fromWs?.name !== targetWs.name
         ) {
-          if (!viaPackageSpecifier || !isDeclaredExport) {
+          if (!target.isDeclared) {
             pushViolation(
               "no-deep-internal-import",
               fromRel,
