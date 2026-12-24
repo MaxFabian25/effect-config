@@ -635,7 +635,7 @@ function isEffectCall(node) {
   if (node.type !== "CallExpression")
     return false;
   const { callee } = node;
-  return callee.type === "CallExpression" ? isEffectCall(callee) : callee.type === "MemberExpression" && callee.object.type === "Identifier" && EFFECT_MODULES.has(callee.object.name);
+  return callee.type === "CallExpression" ? isEffectCall(callee) : callee.type === "MemberExpression" && callee.object.type === "Identifier" && EFFECT_MODULES.has(callee.object.name) && !(callee.property.type === "Identifier" && callee.property.name === "succeed");
 }
 function isInsideEffectCall(node) {
   let inFunction = false;
@@ -863,9 +863,24 @@ var MODULES = new Map([
   ["util", (member) => member !== "parseArgs"],
   ["util/types", true]
 ]);
+var SOCKET = only("CLOSED", "CLOSING", "CONNECTING", "OPEN");
+var GLOBALS = new Map([
+  ["Bun", BUN],
+  ["process", PROCESS],
+  ["performance", () => false],
+  ["crypto", only("randomUUID")],
+  ["BroadcastChannel", () => false],
+  ["EventSource", SOCKET],
+  ["WebSocket", SOCKET],
+  ["Worker", () => false],
+  ["XMLHttpRequest", () => false],
+  ["indexedDB", () => false],
+  ["localStorage", () => false],
+  ["sessionStorage", () => false]
+]);
 var BARE = /^(?:cluster|dgram|dns(?:\/promises)?|https?|http2|inspector|module|net|perf_hooks|readline(?:\/promises)?|repl|stream(?:\/.+)?|timers(?:\/promises)?|tls|tty|v8|vm|worker_threads|zlib)$/u;
 function runtimeModule(source) {
-  if (typeof source !== "string")
+  if (source === undefined)
     return;
   const name = source.replace(/^node:/u, "");
   const known = MODULES.get(name);
@@ -874,11 +889,16 @@ function runtimeModule(source) {
   return name !== source || source.startsWith("bun:") || BARE.test(source) ? () => false : undefined;
 }
 var calculates = (part, member) => part === true || part(member);
-function memberName(node) {
-  if (!node.computed) {
-    return node.property.type === "Identifier" ? node.property.name : undefined;
+function fixedText(node) {
+  if (node?.type === "TemplateLiteral" && node.expressions.length === 0) {
+    return node.quasis[0]?.value.cooked ?? undefined;
   }
-  return node.property.type === "Literal" && typeof node.property.value === "string" ? node.property.value : undefined;
+  return node?.type === "Literal" && typeof node.value === "string" ? node.value : undefined;
+}
+function memberName(node) {
+  if (node.computed)
+    return fixedText(node.property);
+  return node.property.type === "Identifier" ? node.property.name : undefined;
 }
 var isModuleAgain = (member) => member === "default" || member === "promises";
 var exportedName = (name) => name.type === "Literal" ? name.value : name.name;
@@ -898,6 +918,11 @@ function outermost(node) {
   }
   return current;
 }
+function isOnlyCompared(node) {
+  const value = outermost(node);
+  const { parent } = value;
+  return isType(value) || parent?.type === "UnaryExpression" && parent.operator === "typeof" || parent?.type === "BinaryExpression" && parent.operator === "instanceof" && parent.right === value;
+}
 var noRuntimeIoOutsideEffectRule = defineRule({
   meta: {
     type: "problem",
@@ -905,12 +930,12 @@ var noRuntimeIoOutsideEffectRule = defineRule({
       description: "Disallow the input and output of Bun, process and the built-in modules outside a callback of an Effect, where a failure has no typed error."
     },
     messages: {
-      runtimeIoOutsideEffect: "`{{name}}` works outside an Effect. Use the Effect service for it, such as `FileSystem`, `ChildProcess` or `Crypto`, or call it in `Effect.try` or `Effect.tryPromise`."
+      runtimeIoOutsideEffect: "`{{name}}` works outside an Effect. Use the Effect service for it, such as `FileSystem`, `ChildProcess` or `Clock`, or call it in `Effect.try` or `Effect.tryPromise`."
     }
   },
   createOnce(context) {
     const report = (node, name) => {
-      if (isInsideEffectCall(node))
+      if (isOnlyCompared(node) || isInsideEffectCall(node))
         return;
       context.report({
         node,
@@ -932,16 +957,13 @@ var noRuntimeIoOutsideEffectRule = defineRule({
     };
     const everyUse = (declared, visit) => {
       for (const { identifier, init } of findVariable(declared)?.references ?? []) {
-        if (!init && !isType(identifier))
+        if (!init)
           visit(identifier);
       }
     };
     const use = (node, part, name) => {
       const value = outermost(node);
       const { parent } = value;
-      if (parent?.type === "UnaryExpression" && parent.operator === "typeof") {
-        return;
-      }
       if (parent?.type === "MemberExpression" && parent.object === value) {
         const member = memberName(parent);
         if (member !== undefined) {
@@ -963,8 +985,9 @@ var noRuntimeIoOutsideEffectRule = defineRule({
         use(node, part, name);
         return;
       }
-      if (calculates(part, member))
+      if (calculates(part, member) || part === PROCESS && member === "env") {
         return;
+      }
       report(node, `${name}.${member}`);
       const value = outermost(node);
       const { parent } = value;
@@ -1009,17 +1032,15 @@ var noRuntimeIoOutsideEffectRule = defineRule({
         const scope = context.sourceCode.scopeManager.globalScope;
         if (scope === null)
           return;
-        for (const { identifier } of new Set([
-          ...scope.through,
-          ...scope.references
-        ])) {
-          const { name, parent } = identifier;
-          if (isType(identifier))
-            continue;
-          if (name === "Bun")
-            use(identifier, BUN, name);
-          if (name === "process" && !(parent?.type === "MemberExpression" && memberName(parent) === "env")) {
-            use(identifier, PROCESS, name);
+        const known = [...scope.set.values()].flatMap((variable) => variable.defs.length === 0 ? variable.references : []);
+        for (const { identifier } of new Set([...scope.through, ...known])) {
+          const { name } = identifier;
+          const { parent } = outermost(identifier);
+          const viaGlobalThis = name === "globalThis" && parent?.type === "MemberExpression";
+          const global = viaGlobalThis ? memberName(parent) : name;
+          const part = global === undefined ? undefined : GLOBALS.get(global);
+          if (global !== undefined && part !== undefined) {
+            use(viaGlobalThis ? parent : identifier, part, global);
           }
         }
       },
@@ -1055,20 +1076,19 @@ var noRuntimeIoOutsideEffectRule = defineRule({
         report(node, node.source.value);
       },
       ImportExpression(node) {
-        if (node.source.type !== "Literal")
-          return;
-        const part = runtimeModule(node.source.value);
-        if (part !== undefined)
-          use(node, part, String(node.source.value));
+        const source = fixedText(node.source);
+        const part = runtimeModule(source);
+        if (source !== undefined && part !== undefined)
+          use(node, part, source);
       },
       CallExpression(node) {
-        const [source] = node.arguments;
-        if (node.callee.type !== "Identifier" || node.callee.name !== "require" || source?.type !== "Literal") {
+        const source = fixedText(node.arguments[0]);
+        if (node.callee.type !== "Identifier" || node.callee.name !== "require" || source === undefined) {
           return;
         }
-        const part = runtimeModule(source.value);
+        const part = runtimeModule(source);
         if (part !== undefined)
-          use(node, part, String(source.value));
+          use(node, part, source);
       }
     };
   }

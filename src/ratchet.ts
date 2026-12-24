@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { Console, Effect, Result, Schema } from "effect";
 import ratchetRules from "../oxlint/ratchet.json" with { type: "json" };
 import { branchBase } from "./checks.ts";
-import { changedFiles, isPullRequest, pullRequestBase } from "./ci.ts";
+import { changedFiles, git, isPullRequest, pullRequestBase } from "./ci.ts";
 import { bundledEffectTsgo } from "./effect-tsgo-env.ts";
 import { parseJsonc } from "./jsonc.ts";
 
@@ -98,6 +98,14 @@ export interface Change {
 const ownText = (cause: unknown): string =>
   cause instanceof Error ? cause.message : String(cause);
 
+/** `no-console` or `typescript/no-explicit-any`, without a reason stuck to it. */
+const RULE_NAME = /^@?[a-z][\w-]*(?:\/[a-z][\w-]*)*$/iu;
+
+const isOtherRule = (word: string): boolean =>
+  RULE_NAME.test(word) &&
+  !word.includes("--") &&
+  !RULES.has(word.replace(/^.*\//u, ""));
+
 /** The comments that hide code from the ratchet, each with its line. */
 export function hidingComments(
   text: string,
@@ -115,18 +123,14 @@ export function hidingComments(
       .split(/\s--+(?:\s|$)/u, 1)
       .join("")
       .trim();
-    // Without a name, the comment turns off every rule.
-    const hides =
-      names === "" ||
-      names
-        .split(/[\s,]+/u)
-        .some((name) => RULES.has(name.replace(/^.*\//u, "")));
+    // Without the name of a rule, the comment turns off every rule.
+    const hides = !names.split(/[\s,]+/u).every(isOtherRule);
     return hides ? [{ index, comment }] : [];
   });
   const effect = /@effect-diagnostics(?:-next-line)?[ \t][^\n]*/gu;
   const diagnosed = [...text.matchAll(effect)].flatMap(
     ({ 0: comment, index }) =>
-      [...comment.matchAll(/([\w*]+):(?:off|skip-file)\b/gu)].some(
+      [...comment.matchAll(/([\w*]+):(?:off|skip-file)\b/giu)].some(
         ([, name = ""]) => name === "*" || DIAGNOSTICS.has(name.toLowerCase()),
       )
         ? [{ index, comment }]
@@ -190,15 +194,16 @@ export function totals(counts: Counts): Readonly<Record<string, number>> {
   );
 }
 
+const parseRatchetFile = (text: string): Result.Result<RatchetFile, string> =>
+  Result.flatMap(Result.mapError(parseJsonc(text), String), (value) =>
+    Result.mapError(decodeRatchetFile(value), String),
+  );
+
 const readRatchetFile = Effect.fn("readRatchetFile")(function* (
   target: string,
 ) {
   if (!(yield* Effect.sync(() => fs.existsSync(target)))) return undefined;
-  const text = yield* readText(target);
-  const decoded = Result.flatMap(
-    Result.mapError(parseJsonc(text), String),
-    (value) => Result.mapError(decodeRatchetFile(value), String),
-  );
+  const decoded = parseRatchetFile(yield* readText(target));
   if (Result.isFailure(decoded)) {
     return yield* new RatchetError({
       message: `${target} isn't valid: ${decoded.failure}`,
@@ -343,21 +348,35 @@ const findPlaces = Effect.fn("findPlaces")(function* (
 });
 
 /**
- * Tells whether the current change touches a file. Without a base to compare
- * with, every file counts as touched.
+ * Tells whether the current change touches a file, or only its saved counts.
+ * Without a base to compare with, every file counts as touched.
  */
 const findTouched = (
   dir: string,
   env: NodeJS.ProcessEnv,
+  saved: Counts,
 ): ((file: string) => boolean) => {
   const place = { cwd: dir, env };
-  const changed = Result.flatMap(
-    isPullRequest(place) ? pullRequestBase(place) : branchBase(place),
-    (base) => changedFiles(place, base),
-  );
-  if (Result.isFailure(changed)) return () => true;
-  const files = new Set(changed.success.map(unix));
-  return (file) => files.has(file);
+  const touched = Result.gen(function* () {
+    const base = yield* isPullRequest(place)
+      ? pullRequestBase(place)
+      : branchBase(place);
+    const files = (yield* changedFiles(place, base)).map(unix);
+    if (!files.includes(RATCHET_FILE)) return new Set(files);
+    // A count that somebody raised by hand would let new code in.
+    const before = Result.flatMap(
+      git(place, "show", `${base}:./${RATCHET_FILE}`),
+      parseRatchetFile,
+    );
+    const counts = Result.isSuccess(before) ? before.success.files : {};
+    return new Set([
+      ...files,
+      ...changes(counts, saved).map(({ file }) => file),
+    ]);
+  });
+  return Result.isFailure(touched)
+    ? () => true
+    : (file) => touched.success.has(file);
 };
 
 /** The folder above `dir` in the same repository that already has saved counts. */
@@ -451,7 +470,9 @@ export const runRatchet = Effect.fn("runRatchet")(function* (
     yield* Console.log(`PASS effect-ratchet: ${describeState(now)}.`);
     return 0;
   }
-  const touched = yield* Effect.sync(() => findTouched(dir, options.env));
+  const touched = yield* Effect.sync(() =>
+    findTouched(dir, options.env, before.files),
+  );
   const rose = different.filter((change) => change.now > change.was);
   const fell = different.filter((change) => change.now < change.was);
   const own = fell.filter(({ file }) => touched(file));

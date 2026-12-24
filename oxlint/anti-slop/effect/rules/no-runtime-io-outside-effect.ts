@@ -72,13 +72,32 @@ const MODULES: ReadonlyMap<string, Calculates> = new Map<string, Calculates>([
   ["util/types", true],
 ]);
 
+const SOCKET = only("CLOSED", "CLOSING", "CONNECTING", "OPEN");
+
+/** What works without an import. Effect's own rules report `fetch`, `Date` and timers. */
+const GLOBALS: ReadonlyMap<string, Calculates> = new Map<string, Calculates>([
+  ["Bun", BUN],
+  ["process", PROCESS],
+  ["performance", () => false],
+  // The `crypto-random-uuid` rule reports the global `randomUUID`.
+  ["crypto", only("randomUUID")],
+  ["BroadcastChannel", () => false],
+  ["EventSource", SOCKET],
+  ["WebSocket", SOCKET],
+  ["Worker", () => false],
+  ["XMLHttpRequest", () => false],
+  ["indexedDB", () => false],
+  ["localStorage", () => false],
+  ["sessionStorage", () => false],
+]);
+
 // Built-in modules that code also imports without `node:`.
 const BARE =
   /^(?:cluster|dgram|dns(?:\/promises)?|https?|http2|inspector|module|net|perf_hooks|readline(?:\/promises)?|repl|stream(?:\/.+)?|timers(?:\/promises)?|tls|tty|v8|vm|worker_threads|zlib)$/u;
 
 /** What only calculates in a module of the runtime, or undefined for another module. */
-function runtimeModule(source: unknown): Calculates | undefined {
-  if (typeof source !== "string") return undefined;
+function runtimeModule(source: string | undefined): Calculates | undefined {
+  if (source === undefined) return undefined;
   const name = source.replace(/^node:/u, "");
   const known = MODULES.get(name);
   if (known !== undefined) return known;
@@ -90,15 +109,20 @@ function runtimeModule(source: unknown): Calculates | undefined {
 const calculates = (part: Calculates, member: string): boolean =>
   part === true || part(member);
 
+/** The text of `"fs"` or a template without a variable. */
+function fixedText(node: ESTree.Node | undefined): string | undefined {
+  if (node?.type === "TemplateLiteral" && node.expressions.length === 0) {
+    return node.quasis[0]?.value.cooked ?? undefined;
+  }
+  return node?.type === "Literal" && typeof node.value === "string"
+    ? node.value
+    : undefined;
+}
+
 /** The name after the dot, or undefined when it's calculated. */
 function memberName(node: ESTree.MemberExpression): string | undefined {
-  if (!node.computed) {
-    return node.property.type === "Identifier" ? node.property.name : undefined;
-  }
-  return node.property.type === "Literal" &&
-    typeof node.property.value === "string"
-    ? node.property.value
-    : undefined;
+  if (node.computed) return fixedText(node.property);
+  return node.property.type === "Identifier" ? node.property.name : undefined;
 }
 
 /** `fs.promises` and the default export are the module again. */
@@ -142,10 +166,23 @@ function outermost(node: ESTree.Node): ESTree.Node {
   return current;
 }
 
+/** `typeof Bun`, `x instanceof http.Server` and `interface A extends fs.Stats` call nothing. */
+function isOnlyCompared(node: ESTree.Node): boolean {
+  const value = outermost(node);
+  const { parent } = value;
+  return (
+    isType(value) ||
+    (parent?.type === "UnaryExpression" && parent.operator === "typeof") ||
+    (parent?.type === "BinaryExpression" &&
+      parent.operator === "instanceof" &&
+      parent.right === value)
+  );
+}
+
 /**
  * Report each use of the runtime's own input and output that isn't in an
- * Effect: `Bun`, `process` and the built-in modules, also through an import, a
- * variable or `require`. The import itself reads nothing.
+ * Effect: globals such as `Bun` and `process`, and the built-in modules, also
+ * through an import, a variable or `require`. The import itself reads nothing.
  */
 export const noRuntimeIoOutsideEffectRule = defineRule({
   meta: {
@@ -156,12 +193,12 @@ export const noRuntimeIoOutsideEffectRule = defineRule({
     },
     messages: {
       runtimeIoOutsideEffect:
-        "`{{name}}` works outside an Effect. Use the Effect service for it, such as `FileSystem`, `ChildProcess` or `Crypto`, or call it in `Effect.try` or `Effect.tryPromise`.",
+        "`{{name}}` works outside an Effect. Use the Effect service for it, such as `FileSystem`, `ChildProcess` or `Clock`, or call it in `Effect.try` or `Effect.tryPromise`.",
     },
   },
   createOnce(context) {
     const report = (node: ESTree.Node, name: string) => {
-      if (isInsideEffectCall(node)) return;
+      if (isOnlyCompared(node) || isInsideEffectCall(node)) return;
       context.report({
         node,
         messageId: "runtimeIoOutsideEffect",
@@ -186,18 +223,14 @@ export const noRuntimeIoOutsideEffectRule = defineRule({
     ) => {
       for (const { identifier, init } of findVariable(declared)?.references ??
         []) {
-        if (!init && !isType(identifier)) visit(identifier);
+        if (!init) visit(identifier);
       }
     };
 
-    /** `node` is a whole module, or `Bun` or `process`. */
+    /** `node` is a whole module, or a global such as `Bun`. */
     const use = (node: ESTree.Node, part: Calculates, name: string) => {
       const value = outermost(node);
       const { parent } = value;
-      // `typeof Bun` only asks whether it exists.
-      if (parent?.type === "UnaryExpression" && parent.operator === "typeof") {
-        return;
-      }
       if (parent?.type === "MemberExpression" && parent.object === value) {
         const member = memberName(parent);
         if (member !== undefined) {
@@ -225,7 +258,10 @@ export const noRuntimeIoOutsideEffectRule = defineRule({
         use(node, part, name);
         return;
       }
-      if (calculates(part, member)) return;
+      // The `process-env` rule reports `process.env`.
+      if (calculates(part, member) || (part === PROCESS && member === "env")) {
+        return;
+      }
       report(node, `${name}.${member}`);
       const value = outermost(node);
       const { parent } = value;
@@ -287,22 +323,20 @@ export const noRuntimeIoOutsideEffectRule = defineRule({
       Program() {
         const scope = context.sourceCode.scopeManager.globalScope;
         if (scope === null) return;
-        for (const { identifier } of new Set([
-          ...scope.through,
-          ...scope.references,
-        ])) {
-          const { name, parent } = identifier;
-          if (isType(identifier)) continue;
-          if (name === "Bun") use(identifier, BUN, name);
-          // The `process-env` rule reports `process.env`.
-          if (
-            name === "process" &&
-            !(
-              parent?.type === "MemberExpression" &&
-              memberName(parent) === "env"
-            )
-          ) {
-            use(identifier, PROCESS, name);
+        // The linter knows `globalThis`, and what a `/* global */` comment names.
+        const known = [...scope.set.values()].flatMap((variable) =>
+          variable.defs.length === 0 ? variable.references : [],
+        );
+        for (const { identifier } of new Set([...scope.through, ...known])) {
+          const { name } = identifier;
+          const { parent } = outermost(identifier);
+          // `globalThis.Bun` is `Bun`.
+          const viaGlobalThis =
+            name === "globalThis" && parent?.type === "MemberExpression";
+          const global = viaGlobalThis ? memberName(parent) : name;
+          const part = global === undefined ? undefined : GLOBALS.get(global);
+          if (global !== undefined && part !== undefined) {
+            use(viaGlobalThis ? parent : identifier, part, global);
           }
         }
       },
@@ -341,21 +375,21 @@ export const noRuntimeIoOutsideEffectRule = defineRule({
         report(node, node.source.value);
       },
       ImportExpression(node) {
-        if (node.source.type !== "Literal") return;
-        const part = runtimeModule(node.source.value);
-        if (part !== undefined) use(node, part, String(node.source.value));
+        const source = fixedText(node.source);
+        const part = runtimeModule(source);
+        if (source !== undefined && part !== undefined) use(node, part, source);
       },
       CallExpression(node) {
-        const [source] = node.arguments;
+        const source = fixedText(node.arguments[0]);
         if (
           node.callee.type !== "Identifier" ||
           node.callee.name !== "require" ||
-          source?.type !== "Literal"
+          source === undefined
         ) {
           return;
         }
-        const part = runtimeModule(source.value);
-        if (part !== undefined) use(node, part, String(source.value));
+        const part = runtimeModule(source);
+        if (part !== undefined) use(node, part, source);
       },
     };
   },

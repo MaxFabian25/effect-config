@@ -118,7 +118,10 @@ const EFFECT_MODULES: ReadonlySet<string> = new Set([
   "Stream",
 ]);
 
-/** `Effect.sync(...)`, `Stream.callback(...)` or `Effect.fn("name")(...)` */
+/**
+ * `Effect.sync(...)`, `Stream.callback(...)` or `Effect.fn("name")(...)`, but
+ * not `Layer.succeed(...)`, which hands its functions on without running them.
+ */
 function isEffectCall(node: ESTree.Node): boolean {
   if (node.type !== "CallExpression") return false;
   const { callee } = node;
@@ -126,12 +129,16 @@ function isEffectCall(node: ESTree.Node): boolean {
     ? isEffectCall(callee)
     : callee.type === "MemberExpression" &&
         callee.object.type === "Identifier" &&
-        EFFECT_MODULES.has(callee.object.name);
+        EFFECT_MODULES.has(callee.object.name) &&
+        !(
+          callee.property.type === "Identifier" &&
+          callee.property.name === "succeed"
+        );
 }
 
 /**
- * Return true if `node` is in a function that a call into Effect receives,
- * directly or in an object, at any depth.
+ * Return true if `node` is in a function that a call into Effect receives and
+ * runs, directly or in an object, at any depth.
  */
 export function isInsideEffectCall(node: ESTree.Node): boolean {
   let inFunction = false;

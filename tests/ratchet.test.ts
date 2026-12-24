@@ -52,8 +52,10 @@ const OLD_STYLE = {
 
 /** The same work as Effects, and calculations that can't fail. */
 const CONVERTED = `import type { ChildProcess } from "node:child_process";
+import * as child from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import { ReadStream } from "node:fs";
 import * as path from "node:path";
 import { Clock, Effect, FileSystem, Random, Schema, Stream } from "effect";
 
@@ -63,6 +65,11 @@ class Failed extends Schema.TaggedError<Failed>()("Failed", {
 const failed = () => new Failed({ message: "failed" });
 
 export type Child = ChildProcess | fs.Stats | typeof fs.rmSync;
+export interface Entry extends fs.Stats {
+  readonly name: string;
+}
+export const isChild = (value: unknown) =>
+  value instanceof child.ChildProcess || value instanceof ReadStream;
 export const join = (name: string) => path.join("a", name);
 export const hash = (text: string) =>
   createHash("sha256").update(Bun.stripANSI(text)).digest("hex");
@@ -134,12 +141,13 @@ export const run = promisify(execFile);
 export const a = (files = fs) => files;`,
   ],
   "loaded-later": [
-    3,
+    4,
     `export const a = () => require("node:fs").rmSync("a");
 export const b = import("node:fs");
 export const c = import("node:path");
 const { rmSync } = require("fs");
-export const d = () => { rmSync("a"); };`,
+export const d = () => { rmSync("a"); };
+export const e = import(\`node:fs\`);`,
   ],
   "exported-again": [
     2,
@@ -165,6 +173,32 @@ export const type = FFIType.u8;
 export const e = () => heapStats();
 export const d = (text: string) => stripANSI(Bun.escapeHTML(text));`,
   ],
+  "bare-names": [
+    2,
+    `import * as net from "net";
+import { gzipSync } from "zlib";
+export const a = () => [net.connect(1), gzipSync("a")];`,
+  ],
+  globals: [
+    7,
+    `export const a = () => performance.now();
+export const b = () => globalThis.Bun.which("ls");
+export const c = () => (globalThis as typeof globalThis).process.cwd();
+export const d = () => [new WebSocket("ws://a"), new Worker("a")];
+export const e = (socket: WebSocket) => socket.readyState === WebSocket.OPEN;
+export const f = () => crypto.getRandomValues(new Uint8Array(1));
+export const g = () => crypto.subtle;
+export const h = (performance: { readonly now: number }) => performance.now;`,
+  ],
+  "named-globals": [
+    2,
+    `/* global Bun, process */
+export const a = () => [Bun.which("ls"), process.cwd()];`,
+  ],
+  script: [
+    1,
+    `const process = { cwd: () => "a" };\nconst a = [process.cwd(), Bun.argv];`,
+  ],
   "process-members": [
     4,
     `import { env, platform } from "node:process";
@@ -173,12 +207,14 @@ export const b = () => process.exit(1);
 export const c = (process: { readonly cwd: string }) => process.cwd;`,
   ],
   "inside-an-effect": [
-    2,
+    3,
     `import * as fs from "node:fs";
-import { Effect } from "effect";
+import { Context, Effect, Layer } from "effect";
+class Files extends Context.Service<Files, { readonly read: () => string }>()("Files") {}
 export const a = Effect.sync(() => { [1].forEach(() => { fs.rmSync("a"); }); });
 export const b = Effect.succeed(fs.readFileSync("a"));
-export const c = () => Array.from([1], () => fs.readFileSync("a"));`,
+export const c = () => Array.from([1], () => fs.readFileSync("a"));
+export const d = Layer.succeed(Files, { read: () => fs.readFileSync("a", "utf8") });`,
   ],
 };
 
@@ -189,14 +225,20 @@ const COMMENTS_THAT_HIDE = [
   "// oxlint-disable-next-line",
   "// oxlint-disable-line -- why",
   "/* oxlint-disable\n no-console, effecttsgo/async-function */",
+  "/* oxlint-disable - generated */",
+  "// oxlint-disable-next-line --why",
+  "// oxlint-disable-next-line effecttsgo/async-function--why",
+  "// oxlint-disable-next-line effecttsgo/async-function: why",
   "// eslint-disable-next-line anti-slop/no-throw-outside-try -- why",
   "// @effect-diagnostics asyncFunction:off",
   "// @effect-diagnostics-next-line globalDate:off asyncFunction:off",
   "/** why @effect-diagnostics *:off */",
   "// @effect-diagnostics asyncfunction:skip-file",
+  "// @effect-diagnostics asyncFunction:OFF",
 ];
 const OTHER_COMMENTS = [
   "// oxlint-disable-next-line no-console",
+  "/* eslint-disable @typescript-eslint/no-explicit-any, react/jsx-key */",
   "// oxlint-disable-next-line anti-slop/require-excess-property-error -- async-function",
   "// oxlint-disabled",
   "// see oxlint-disable",
@@ -216,6 +258,9 @@ function repository(files: Readonly<Record<string, string>>): Sandbox {
 }
 
 const saved = (box: Sandbox): unknown => JSON.parse(box.read(RATCHET_FILE));
+
+const one = `${OLD_STYLE["async-function"]}\n`;
+const two = `${one}export async function b() { return 2; }\n`;
 
 describe("effect-config ratchet", () => {
   test("counts every kind of code that can fail outside Effect, and nothing that is converted", () => {
@@ -349,8 +394,16 @@ export const b = Effect.gen(function* () {
     expect(other).toEqual(merged);
   });
 
-  const one = `${OLD_STYLE["async-function"]}\n`;
-  const two = `${one}export async function b() { return 2; }\n`;
+  test("fails when somebody raises a saved count without new code", () => {
+    using box = repository({ "src/a.ts": one, "src/b.ts": two });
+    expect(box.cli(["ratchet", "--write"]).exitCode).toBe(0);
+    box.git("update-ref", "refs/remotes/origin/main", box.commit());
+    const start = box.read(RATCHET_FILE);
+    box.write({ [RATCHET_FILE]: start.replace(": 1", ": 9") });
+    const raised = box.cli(["ratchet"]);
+    expect(raised.exitCode).toBe(1);
+    expect(raised.output).toContain("src/a.ts: async-function 9 -> 1");
+  });
 
   test("fails when a count rises, and doesn't save it", () => {
     using box = repository({ "src/a.ts": one, "src/b.ts": one });
@@ -409,7 +462,7 @@ export const b = Effect.gen(function* () {
     };
     using box = repository({
       "src/a.ts": line,
-      "src/preload.ts": line,
+      "src/preload.ts": `/* oxlint-disable */\n${line}`,
       "vendor/b.ts": line,
       [RATCHET_FILE]: JSON.stringify({ ...lists, files: {} }),
     });

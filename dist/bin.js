@@ -6583,6 +6583,8 @@ var decodeReport = Schema13.decodeUnknownResult(Schema13.Struct({
   }))
 }), { onExcessProperty: "ignore" });
 var ownText = (cause) => cause instanceof Error ? cause.message : String(cause);
+var RULE_NAME = /^@?[a-z][\w-]*(?:\/[a-z][\w-]*)*$/iu;
+var isOtherRule = (word) => RULE_NAME.test(word) && !word.includes("--") && !RULES.has(word.replace(/^.*\//u, ""));
 function hidingComments(text) {
   const lint = /(?:\/\/|\/\*)[\s*]*(?:oxlint|eslint)-disable(?:-next-line|-line)?(?![\w-])/gu;
   const linted = [...text.matchAll(lint)].flatMap(({ 0: start, index }) => {
@@ -6590,11 +6592,11 @@ function hidingComments(text) {
 ` : "*/", index + start.length);
     const comment = text.slice(index, end === -1 ? undefined : end);
     const names = comment.slice(start.length).split(/\s--+(?:\s|$)/u, 1).join("").trim();
-    const hides = names === "" || names.split(/[\s,]+/u).some((name) => RULES.has(name.replace(/^.*\//u, "")));
+    const hides = !names.split(/[\s,]+/u).every(isOtherRule);
     return hides ? [{ index, comment }] : [];
   });
   const effect = /@effect-diagnostics(?:-next-line)?[ \t][^\n]*/gu;
-  const diagnosed = [...text.matchAll(effect)].flatMap(({ 0: comment, index }) => [...comment.matchAll(/([\w*]+):(?:off|skip-file)\b/gu)].some(([, name = ""]) => name === "*" || DIAGNOSTICS.has(name.toLowerCase())) ? [{ index, comment }] : []);
+  const diagnosed = [...text.matchAll(effect)].flatMap(({ 0: comment, index }) => [...comment.matchAll(/([\w*]+):(?:off|skip-file)\b/giu)].some(([, name = ""]) => name === "*" || DIAGNOSTICS.has(name.toLowerCase())) ? [{ index, comment }] : []);
   return [...linted, ...diagnosed].sort((a, b) => a.index - b.index).map(({ index, comment }) => ({
     line: text.slice(0, index).split(`
 `).length,
@@ -6634,11 +6636,11 @@ function totals(counts) {
   }
   return Object.fromEntries(Object.entries(sums).sort(([a, x], [b, y]) => y - x || compareText(a, b)));
 }
+var parseRatchetFile = (text) => Result13.flatMap(Result13.mapError(parseJsonc(text), String), (value) => Result13.mapError(decodeRatchetFile(value), String));
 var readRatchetFile = Effect11.fn("readRatchetFile")(function* (target) {
   if (!(yield* Effect11.sync(() => fs8.existsSync(target))))
     return;
-  const text = yield* readText(target);
-  const decoded = Result13.flatMap(Result13.mapError(parseJsonc(text), String), (value) => Result13.mapError(decodeRatchetFile(value), String));
+  const decoded = parseRatchetFile(yield* readText(target));
   if (Result13.isFailure(decoded)) {
     return yield* new RatchetError({
       message: `${target} isn't valid: ${decoded.failure}`
@@ -6738,13 +6740,21 @@ var findPlaces = Effect11.fn("findPlaces")(function* (dir, env, saved) {
   }
   return places;
 });
-var findTouched = (dir, env) => {
+var findTouched = (dir, env, saved) => {
   const place = { cwd: dir, env };
-  const changed = Result13.flatMap(isPullRequest(place) ? pullRequestBase(place) : branchBase2(place), (base) => changedFiles(place, base));
-  if (Result13.isFailure(changed))
-    return () => true;
-  const files = new Set(changed.success.map(unix));
-  return (file) => files.has(file);
+  const touched = Result13.gen(function* () {
+    const base = yield* isPullRequest(place) ? pullRequestBase(place) : branchBase2(place);
+    const files = (yield* changedFiles(place, base)).map(unix);
+    if (!files.includes(RATCHET_FILE))
+      return new Set(files);
+    const before = Result13.flatMap(git(place, "show", `${base}:./${RATCHET_FILE}`), parseRatchetFile);
+    const counts = Result13.isSuccess(before) ? before.success.files : {};
+    return new Set([
+      ...files,
+      ...changes(counts, saved).map(({ file }) => file)
+    ]);
+  });
+  return Result13.isFailure(touched) ? () => true : (file) => touched.success.has(file);
 };
 var findParent = (dir) => {
   let current = dir;
@@ -6805,7 +6815,7 @@ var runRatchet = Effect11.fn("runRatchet")(function* (options) {
     yield* Console4.log(`PASS effect-ratchet: ${describeState(now)}.`);
     return 0;
   }
-  const touched = yield* Effect11.sync(() => findTouched(dir, options.env));
+  const touched = yield* Effect11.sync(() => findTouched(dir, options.env, before.files));
   const rose = different.filter((change) => change.now > change.was);
   const fell = different.filter((change) => change.now < change.was);
   const own = fell.filter(({ file }) => touched(file));

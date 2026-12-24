@@ -465,7 +465,7 @@ bunx --no-install effect-config ratchet          # in CI
 
 `.effect-ratchet.json` holds the counts per file and rule. Commit it. The check fails when a count rises, and also when it falls, so that a lower number is saved and can't rise again. Pull requests that convert different files can usually be merged in any order.
 
-A lower count passes, with a note, in a file that the current change doesn't touch. This happens when two pull requests each convert a part of one file: Git merges both, and neither saved the final number. The next `--write` saves it. To see what a change touches, the check compares with the point where the branch left `origin/HEAD` or `origin/main`, or, for a pull request in GitHub Actions, with the base in its merge commit (`fetch-depth: 2`). If Git can't tell, every lower count fails.
+A lower count passes, with a note, in a file that the current change doesn't touch. This happens when two pull requests each convert a part of one file: Git merges both, and neither saved the final number. The next `--write` saves it. A saved number that the change itself raised fails. To see what a change touches, the check compares with the point where the branch left `origin/HEAD` or `origin/main`, or, for a pull request in GitHub Actions, with the base in its merge commit (`fetch-depth: 2`). If Git can't tell, every lower count fails.
 
 - `--write` saves the counts when no rule reports more often than before in all files together. Code can therefore move to another file.
 - `--raise` saves higher counts too. Use it when the rules changed, such as after an update of `effect-config`.
@@ -485,15 +485,17 @@ A lower count passes, with a note, in a file that the current change doesn't tou
 `oxlint/ratchet.json` holds the rules. Eleven come from `@effect/tsgo`, which leaves them off by default: `async-function`, `crypto-random-uuid`, `global-console`, `global-date`, `global-fetch`, `global-json`, `global-random`, `global-timers`, `new-promise`, `process-env` and `schema-sync`. Two are `anti-slop` rules:
 
 - `anti-slop/no-throw-outside-try`: reports every `throw` outside the `try` callback of `Effect.try` or `Effect.tryPromise`.
-- `anti-slop/no-runtime-io-outside-effect`: reports each use of `Bun`, `process` or a built-in module, such as `fs.rmSync` or `execFile`, outside a function that a call into `Effect`, `Stream`, `Layer`, `Sink` or `Channel` receives. Imports, types and parts that only calculate, such as `node:path` and `createHash`, don't count.
+- `anti-slop/no-runtime-io-outside-effect`: reports each use of `Bun`, `process`, `performance`, `crypto`, a socket, a worker, the browser's storage or a built-in module, such as `fs.rmSync` or `execFile`, outside a function that a call into `Effect`, `Stream`, `Layer`, `Sink` or `Channel` receives. `Layer.succeed` and `Effect.succeed` don't run a function, so code in there counts. Imports, types and parts that only calculate, such as `node:path` and `createHash`, don't.
 
-A comment that turns off one of these rules, or every rule, counts as `rule-turned-off`, for example `/* oxlint-disable */` or `// @effect-diagnostics asyncFunction:off`. Use `exempt` instead.
+A comment that turns off one of these rules, or every rule, counts as `rule-turned-off`, for example `/* oxlint-disable */` or `// @effect-diagnostics asyncFunction:off`. Use `exempt` instead. A comment for another rule doesn't count when its reason comes after `--`.
 
 The ratchet doesn't see:
 
 - a function that returns another function's promise without `async`, or that calls another function that can throw
 - a call into a library, or on a value that such a call returned, such as `socket.write`
-- a failure inside `Effect.sync` or `Effect.promise`, which has no typed error.
+- a failure inside `Effect.sync` or `Effect.promise`, which has no typed error
+- a plain function that an Effect returns, such as `Effect.sync(() => ({ read: () => fs.readFileSync("a") }))`
+- a program in a string, such as a script that another process runs.
 
 ## Enforce workspace module boundaries and cycle ratchets (`effect-boundaries`)
 
