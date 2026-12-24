@@ -482,7 +482,7 @@ What "before" means: the point where the branch left `origin/HEAD` or `origin/ma
 }
 ```
 
-- `ignore` lists globs of code that belongs to somebody else, of built files that are committed, and of files that Oxlint can't read, such as templates.
+- `ignore` lists globs of code that belongs to somebody else, of built files that are committed, and of files that Oxlint can't read, such as templates. A `!` in front of a glob does nothing here.
 - `exempt` names the files that stay outside Effect, each with the reason. A path that is gone or an empty reason is an error. When you must undo a conversion, name its files here until they are converted again.
 
 `oxlint/ratchet.json` holds the three rules:

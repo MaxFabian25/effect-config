@@ -526,6 +526,21 @@ export const b = Effect.gen(function* () {
     expect(untracked.output).toContain("  src/new.ts:1 ");
   });
 
+  test("names the new code when old code in the change has the same line", () => {
+    const old = ["a", "b", "c", "d", "e", "f"].map((name) => `src/${name}.ts`);
+    const each = (text: string) =>
+      Object.fromEntries(old.map((file) => [file, text]));
+    using box = repository(each(one));
+    const added = ["src/0.ts", "src/1.ts", "src/y.ts", "src/z.ts"];
+    box.write({
+      ...each(`// Moved down\n${one}`),
+      ...Object.fromEntries(added.map((file) => [file, one])),
+    });
+    expect(box.cli(["ratchet"]).output.match(/^ {2}\S+/gmu)).toEqual(
+      added.map((file) => `  ${file}:1`),
+    );
+  });
+
   test("passes when a change converts, deletes, moves or renames code", () => {
     using box = repository({ "src/a.ts": two, "src/b.ts": one });
     expect(box.cli(["ratchet"]).output).toContain("PASS effect-ratchet: 0 ");
@@ -566,12 +581,12 @@ export const b = Effect.gen(function* () {
   test("leaves out other people's code and files with a reason", () => {
     using box = repository({
       [RATCHET_FILE]: JSON.stringify({
-        ignore: ["vendor/**"],
+        ignore: ["vendor/**", "/*.ts"],
         exempt: { "src/preload.ts": "Runs before Effect can load." },
       }),
       "src/preload.ts": "export const a = 1;\n",
     });
-    box.write({ "src/preload.ts": one, "vendor/a.ts": one });
+    box.write({ "src/preload.ts": one, "vendor/a.ts": one, "a.ts": one });
     expect(box.cli(["ratchet"]).exitCode).toBe(0);
     expect(counts(box)).toEqual({});
   });
@@ -605,15 +620,23 @@ export const b = Effect.gen(function* () {
     },
   );
 
-  test("fails when the linter skips every file", () => {
-    using box = repository({ "src/a.ts": one });
-    box.write({ "src/a.ts": two });
+  test("fails when a glob leaves out every file", () => {
+    using box = repository({ [RATCHET_FILE]: '{ "ignore": ["**/*.ts"] }' });
+    box.write({ "src/a.ts": one });
+    const ran = box.cli(["ratchet"]);
+    expect(ran.exitCode).toBe(2);
+    expect(ran.output).toContain("a glob under `ignore`");
+  });
+
+  test("checks the files whatever the linter should skip in a folder above its copies", () => {
+    using box = repository({});
+    box.write({ "src/a.ts": one });
     const copies = path.join(box.root, "local", "copies");
     fs.mkdirSync(copies, { recursive: true });
-    fs.writeFileSync(path.join(box.root, "local", ".eslintignore"), "*\n");
+    fs.writeFileSync(path.join(box.root, "local", ".eslintignore"), "src\n");
     const ran = box.cli(["ratchet"], { TMPDIR: copies });
-    expect(ran.exitCode).toBe(2);
-    expect(ran.output).toContain("Oxlint skipped every file");
+    expect(ran.exitCode).toBe(1);
+    expect(ran.output).toContain("  src/a.ts:1 ");
   });
 
   test("reads a report of any size, with text in front of it", () => {

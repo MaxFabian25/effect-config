@@ -28,8 +28,13 @@ const NEVER_COUNTED = [
 ];
 
 /** A file with one place, which has to be in every report. */
-const PROBE = "effect-ratchet-probe.ts";
-const PROBE_TEXT = "export async function probe() {}\n";
+const PROBE = "effect-ratchet/probe.ts";
+/** An empty list of files to skip. Without it, Oxlint looks for one in the folders above. */
+const NOTHING_SKIPPED = "effect-ratchet/skip";
+const OWN_FILES = [
+  [PROBE, "export async function probe() {}\n"],
+  [NOTHING_SKIPPED, ""],
+] as const;
 
 export class RatchetError extends Schema.TaggedError<
   RatchetError,
@@ -128,7 +133,7 @@ const lint = Effect.fn("lint")(function* (
     ),
     (copies) =>
       attempt("run Oxlint", () => {
-        for (const [file, text] of [...files, [PROBE, PROBE_TEXT] as const]) {
+        for (const [file, text] of [...files, ...OWN_FILES]) {
           const target = path.join(copies, file);
           fs.mkdirSync(path.dirname(target), { recursive: true });
           fs.writeFileSync(
@@ -145,6 +150,7 @@ const lint = Effect.fn("lint")(function* (
             "--no-error-on-unmatched-pattern",
             // A temporary folder can lie in one that Git ignores.
             "--no-ignore=vcs",
+            `--ignore-path=${NOTHING_SKIPPED}`,
             ...[...NEVER_COUNTED, ...(settings.ignore ?? [])].map(
               (glob) => `--ignore-pattern=${glob}`,
             ),
@@ -172,15 +178,20 @@ const lint = Effect.fn("lint")(function* (
     ),
     "Oxlint gave no report",
   );
-  const all = report.diagnostics.map(({ code, message, filename, labels }) => {
-    const file = filename.replaceAll("\\", "/");
-    const line = labels[0]?.span.line ?? 1;
-    const text = files.get(file)?.split("\n")[line - 1]?.trim() ?? "";
-    return { code, found: { file, line, message, text } };
-  });
+  const all = report.diagnostics
+    .map(({ code, message, filename, labels }) => {
+      const file = filename.replaceAll("\\", "/");
+      const line = labels[0]?.span.line ?? 1;
+      const text = files.get(file)?.split("\n")[line - 1]?.trim() ?? "";
+      return { code, found: { file, line, message, text } };
+    })
+    // Oxlint reports the files in another order each time.
+    .sort(({ found: a }, { found: b }) =>
+      a.file === b.file ? a.line - b.line : a.file < b.file ? -1 : 1,
+    );
   if (!all.some(({ found }) => found.file === PROBE)) {
     return yield* new RatchetError({
-      message: `Oxlint skipped every file. Look for a glob in ${RATCHET_FILE} that covers everything, or for an \`.eslintignore\` in a folder above ${os.tmpdir()}.`,
+      message: `Oxlint skipped the file that shows whether it works. Look for a glob under \`ignore\` in ${RATCHET_FILE} that covers every file.`,
     });
   }
   const places = (isPlace: boolean): ReadonlyArray<Found> =>
@@ -246,21 +257,34 @@ const readBefore = (
       ),
   );
 
-/** The places in `now` that `before` doesn't have, wherever they stand. */
+/** Pairs each place in `now` with one in `before` that has the same key. Returns the places without a partner. */
+function unpaired(
+  before: ReadonlyArray<Found>,
+  now: ReadonlyArray<Found>,
+  key: (place: Found) => string,
+) {
+  const left = new Map<string, Found[]>();
+  for (const place of before) {
+    left.set(key(place), [...(left.get(key(place)) ?? []), place]);
+  }
+  const added = now.filter(
+    (place) => left.get(key(place))?.pop() === undefined,
+  );
+  return { before: [...left.values()].flat(), now: added };
+}
+
+/** The places in `now` that are new or changed, and didn't come from another file. */
 function newPlaces(
   before: ReadonlyArray<Found>,
   now: ReadonlyArray<Found>,
 ): ReadonlyArray<Found> {
-  const key = ({ message, text }: Found) => `${message}\n${text}`;
-  const left = new Map<string, number>();
-  for (const place of before) {
-    left.set(key(place), (left.get(key(place)) ?? 0) + 1);
-  }
-  return now.filter((place) => {
-    const times = left.get(key(place)) ?? 0;
-    left.set(key(place), times - 1);
-    return times <= 0;
-  });
+  const code = ({ message, text }: Found) => `${message}\n${text}`;
+  const inFile = unpaired(
+    before,
+    now,
+    (place) => `${place.file}\n${code(place)}`,
+  );
+  return unpaired(inFile.before, inFile.now, code).now;
 }
 
 /** Prints how many places each file has, the most first. */
