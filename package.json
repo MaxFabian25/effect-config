@@ -72,6 +72,7 @@
     "./oxlint/base.json": "./oxlint/base.json",
     "./oxlint/react.json": "./oxlint/react.json",
     "./oxlint/strict-boundaries.json": "./oxlint/strict-boundaries.json",
+    "./oxlint/ratchet.json": "./oxlint/ratchet.json",
     "./oxlint/recommended.json": "./dist/effect-tsgo/recommended.json",
     "./oxlint/schema.json": "./dist/effect-tsgo/oxlint-schema.json",
     "./oxlint/anti-slop": "./dist/anti-slop/index.js",

@@ -439,6 +439,162 @@ var requireSafetyCommentForTypeAssertionRule = defineRule({
   }
 });
 
+// oxlint/anti-slop/effect/shared/effect-callbacks.ts
+var EFFECT_BODY_METHODS = new Set([
+  "gen",
+  "fn",
+  "fnUntraced",
+  "sync",
+  "suspend",
+  "map",
+  "flatMap",
+  "andThen",
+  "tap"
+]);
+var EFFECT_TRY_METHODS = new Set([
+  "try",
+  "tryPromise"
+]);
+function getEffectMemberName(node) {
+  if (node.type === "MemberExpression" && !node.computed && node.object.type === "Identifier" && node.object.name === "Effect" && node.property.type === "Identifier") {
+    return node.property.name;
+  }
+  return;
+}
+function getPropertyKeyName(prop) {
+  if (prop.computed)
+    return;
+  if (prop.key.type === "Identifier")
+    return prop.key.name;
+  if (prop.key.type === "Literal" && typeof prop.key.value === "string") {
+    return prop.key.value;
+  }
+  return;
+}
+function getEffectCallbackInfo(fn) {
+  const parent = fn.parent;
+  if (parent === null || parent === undefined)
+    return;
+  if (parent.type === "CallExpression" && parent.arguments.includes(fn)) {
+    const directName = getEffectMemberName(parent.callee);
+    if (directName !== undefined) {
+      if (EFFECT_BODY_METHODS.has(directName)) {
+        return { method: directName, role: "body" };
+      }
+      if (directName === "try" || directName === "tryPromise") {
+        return { method: directName, role: "try" };
+      }
+    }
+    if (parent.callee.type === "CallExpression") {
+      const curriedName = getEffectMemberName(parent.callee.callee);
+      if (curriedName === "fn") {
+        return { method: "fn", role: "body" };
+      }
+    }
+    return;
+  }
+  if (parent.type === "Property" && parent.value === fn && parent.parent?.type === "ObjectExpression" && parent.parent.parent?.type === "CallExpression") {
+    const call = parent.parent.parent;
+    const method = getEffectMemberName(call.callee);
+    if (method === "try" || method === "tryPromise") {
+      const key = getPropertyKeyName(parent);
+      if (key === "try")
+        return { method, role: "try" };
+      if (key === "catch")
+        return { method, role: "catch" };
+    }
+  }
+  return;
+}
+function isInsideAnyEffectCallback(node) {
+  let current = node.parent;
+  while (current !== null && current !== undefined) {
+    if (current.type === "FunctionExpression" || current.type === "ArrowFunctionExpression") {
+      if (getEffectCallbackInfo(current) !== undefined) {
+        return true;
+      }
+    }
+    current = current.parent;
+  }
+  return false;
+}
+function isInsideEffectTry(node) {
+  let current = node.parent;
+  while (current !== null && current !== undefined) {
+    if ((current.type === "FunctionExpression" || current.type === "ArrowFunctionExpression") && getEffectCallbackInfo(current)?.role === "try") {
+      return true;
+    }
+    current = current.parent;
+  }
+  return false;
+}
+function getEnclosingEffectBodyForThrow(node) {
+  let current = node.parent;
+  while (current !== null && current !== undefined) {
+    if (current.type === "FunctionDeclaration") {
+      return;
+    }
+    if (current.type === "FunctionExpression" || current.type === "ArrowFunctionExpression") {
+      const info = getEffectCallbackInfo(current);
+      if (info !== undefined && (info.role === "body" || info.role === "catch")) {
+        return info.method;
+      }
+      return;
+    }
+    current = current.parent;
+  }
+  return;
+}
+
+// oxlint/anti-slop/effect/rules/no-bun-io-outside-effect.ts
+var BUN_IO = new Set([
+  "$",
+  "build",
+  "connect",
+  "file",
+  "listen",
+  "serve",
+  "sleep",
+  "sleepSync",
+  "spawn",
+  "spawnSync",
+  "write"
+]);
+function bunIo(node) {
+  return node.type === "MemberExpression" && !node.computed && node.object.type === "Identifier" && node.object.name === "Bun" && node.property.type === "Identifier" && BUN_IO.has(node.property.name) ? node.property.name : undefined;
+}
+var noBunIoOutsideEffectRule = defineRule({
+  meta: {
+    type: "problem",
+    docs: {
+      description: "Disallow Bun.file, Bun.spawn and similar calls outside an Effect callback, where their failures have no typed error."
+    },
+    messages: {
+      bunIoOutsideEffect: "`Bun.{{member}}` can fail outside an Effect. Use the Effect service for it, such as `FileSystem` or `ChildProcess`, or call it in `Effect.try` or `Effect.tryPromise`."
+    }
+  },
+  createOnce(context) {
+    const check = (node, callee) => {
+      const member = bunIo(callee);
+      if (member === undefined || isInsideAnyEffectCallback(node))
+        return;
+      context.report({
+        node,
+        messageId: "bunIoOutsideEffect",
+        data: { member }
+      });
+    };
+    return {
+      CallExpression(node) {
+        check(node, node.callee);
+      },
+      TaggedTemplateExpression(node) {
+        check(node, node.tag);
+      }
+    };
+  }
+});
+
 // oxlint/anti-slop/effect/shared/tagged-values.ts
 var equalityOperators = new Set(["==", "===", "!=", "!=="]);
 var broadEffectCatchMethods = new Set([
@@ -544,105 +700,6 @@ var noManualTaggedConstructionRule = defineRule({
 
 // oxlint/anti-slop/effect/rules/no-raw-json-parse.ts
 import * as path2 from "node:path";
-
-// oxlint/anti-slop/effect/shared/effect-callbacks.ts
-var EFFECT_BODY_METHODS = new Set([
-  "gen",
-  "fn",
-  "fnUntraced",
-  "sync",
-  "suspend",
-  "map",
-  "flatMap",
-  "andThen",
-  "tap"
-]);
-var EFFECT_TRY_METHODS = new Set([
-  "try",
-  "tryPromise"
-]);
-function getEffectMemberName(node) {
-  if (node.type === "MemberExpression" && !node.computed && node.object.type === "Identifier" && node.object.name === "Effect" && node.property.type === "Identifier") {
-    return node.property.name;
-  }
-  return;
-}
-function getPropertyKeyName(prop) {
-  if (prop.computed)
-    return;
-  if (prop.key.type === "Identifier")
-    return prop.key.name;
-  if (prop.key.type === "Literal" && typeof prop.key.value === "string") {
-    return prop.key.value;
-  }
-  return;
-}
-function getEffectCallbackInfo(fn) {
-  const parent = fn.parent;
-  if (parent === null || parent === undefined)
-    return;
-  if (parent.type === "CallExpression" && parent.arguments.includes(fn)) {
-    const directName = getEffectMemberName(parent.callee);
-    if (directName !== undefined) {
-      if (EFFECT_BODY_METHODS.has(directName)) {
-        return { method: directName, role: "body" };
-      }
-      if (directName === "try" || directName === "tryPromise") {
-        return { method: directName, role: "try" };
-      }
-    }
-    if (parent.callee.type === "CallExpression") {
-      const curriedName = getEffectMemberName(parent.callee.callee);
-      if (curriedName === "fn") {
-        return { method: "fn", role: "body" };
-      }
-    }
-    return;
-  }
-  if (parent.type === "Property" && parent.value === fn && parent.parent?.type === "ObjectExpression" && parent.parent.parent?.type === "CallExpression") {
-    const call = parent.parent.parent;
-    const method = getEffectMemberName(call.callee);
-    if (method === "try" || method === "tryPromise") {
-      const key = getPropertyKeyName(parent);
-      if (key === "try")
-        return { method, role: "try" };
-      if (key === "catch")
-        return { method, role: "catch" };
-    }
-  }
-  return;
-}
-function isInsideAnyEffectCallback(node) {
-  let current = node.parent;
-  while (current !== null && current !== undefined) {
-    if (current.type === "FunctionExpression" || current.type === "ArrowFunctionExpression") {
-      if (getEffectCallbackInfo(current) !== undefined) {
-        return true;
-      }
-    }
-    current = current.parent;
-  }
-  return false;
-}
-function getEnclosingEffectBodyForThrow(node) {
-  let current = node.parent;
-  while (current !== null && current !== undefined) {
-    if (current.type === "FunctionDeclaration") {
-      return;
-    }
-    if (current.type === "FunctionExpression" || current.type === "ArrowFunctionExpression") {
-      const info = getEffectCallbackInfo(current);
-      if (info !== undefined && (info.role === "body" || info.role === "catch")) {
-        return info.method;
-      }
-      return;
-    }
-    current = current.parent;
-  }
-  return;
-}
-
-// oxlint/anti-slop/effect/rules/no-raw-json-parse.ts
 var DEFAULT_SCOPED_DIRS2 = ["src"];
 function toRepoRelativePath2(cwd, filename) {
   const rel = cwd.length > 0 && path2.isAbsolute(filename) ? path2.relative(cwd, filename) : filename;
@@ -817,6 +874,28 @@ var noThrowInEffectRule = defineRule({
           messageId: "throwInEffect",
           data: { method }
         });
+      }
+    };
+  }
+});
+
+// oxlint/anti-slop/effect/rules/no-throw-outside-try.ts
+var noThrowOutsideTryRule = defineRule({
+  meta: {
+    type: "problem",
+    docs: {
+      description: "Disallow ThrowStatement outside the `try` callback of Effect.try or Effect.tryPromise, so every failure has a typed error."
+    },
+    messages: {
+      throwOutsideTry: "This `throw` has no typed error. Make the function an Effect that fails with a `Schema.TaggedError`."
+    }
+  },
+  createOnce(context) {
+    return {
+      ThrowStatement(node) {
+        if (isInsideEffectTry(node))
+          return;
+        context.report({ node, messageId: "throwOutsideTry" });
       }
     };
   }
@@ -1159,11 +1238,13 @@ var index_default = eslintCompatPlugin({
     "no-cloud-sdk-in-src": noCloudSdkInSrcRule,
     "require-disable-comment-reason": requireDisableCommentReasonRule,
     "require-safety-comment-for-type-assertion": requireSafetyCommentForTypeAssertionRule,
+    "no-bun-io-outside-effect": noBunIoOutsideEffectRule,
     "no-manual-tag-comparison": noManualTagComparisonRule,
     "no-manual-tagged-construction": noManualTaggedConstructionRule,
     "no-raw-json-parse": noRawJsonParseRule,
     "no-run-promise-in-effect-test": noRunPromiseInEffectTestRule,
     "no-throw-in-effect": noThrowInEffectRule,
+    "no-throw-outside-try": noThrowOutsideTryRule,
     "prefer-effect-match": preferEffectMatchRule,
     "require-excess-property-error": requireExcessPropertyErrorRule,
     "require-try-promise-abort-signal": requireTryPromiseAbortSignalRule

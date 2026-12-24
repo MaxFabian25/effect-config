@@ -110,6 +110,22 @@ export function isInsideAnyEffectCallback(node: ESTree.Node): boolean {
   return false;
 }
 
+/** Return true if `node` is in the `try` callback of `Effect.try` or `Effect.tryPromise`, at any depth. */
+export function isInsideEffectTry(node: ESTree.Node): boolean {
+  let current: ESTree.Node | null | undefined = node.parent;
+  while (current !== null && current !== undefined) {
+    if (
+      (current.type === "FunctionExpression" ||
+        current.type === "ArrowFunctionExpression") &&
+      getEffectCallbackInfo(current)?.role === "try"
+    ) {
+      return true;
+    }
+    current = current.parent;
+  }
+  return false;
+}
+
 /**
  * Find the nearest enclosing function boundary around `node` and return its Effect
  * method name if it is a direct Effect body callback (where `throw` becomes an

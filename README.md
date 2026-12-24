@@ -454,6 +454,39 @@ bunx --no-install --bun effect-config boundaries --strict .
 bunx --no-install --bun effect-config boundaries --json ../app-a ../app-b
 ```
 
+## Move existing code to Effect with a count that only falls (`effect-config ratchet`)
+
+The presets above check code that already uses Effect. The ratchet finds the rest: functions that can fail, or that read the clock, a setting or another outside value, without being an Effect.
+
+```bash
+bunx --no-install effect-config ratchet --write  # save the counts, and later the lower ones
+bunx --no-install effect-config ratchet          # in CI
+```
+
+`.effect-ratchet.json` holds the counts per file and rule. Commit it. The check fails when a count rises, and also when it falls, so that a lower number is saved and can't rise again. Pull requests that change different files change different lines of it.
+
+- `--write` saves the counts when no rule reports more often than before in all files together. Code can therefore move to another file.
+- `--raise` saves higher counts too. Use it when the rules changed, such as after an update of `effect-config`.
+- `ignore` in the file lists globs of code that belongs to somebody else, and of folders that Oxlint can't read, such as templates. To start with such a list, write the file with it and an empty `files`, and run `--raise`. Tests, declaration files, `dist` and files that Git ignores never count.
+- `exempt` names the files that stay outside Effect, each with the reason:
+
+```json
+{
+  "ignore": ["vendor/**"],
+  "exempt": { "src/preload.ts": "Runs before Effect can load." },
+  "files": {
+    "src/report.ts": { "async-function": 2, "no-throw-outside-try": 1 }
+  }
+}
+```
+
+`oxlint/ratchet.json` holds the rules. Twelve come from `@effect/tsgo`, which leaves them off by default: `async-function`, `crypto-random-uuid`, `global-console`, `global-date`, `global-fetch`, `global-json`, `global-random`, `global-timers`, `new-promise`, `node-builtin-import` (without `node:path`, which only calculates), `process-env` and `schema-sync`. Two are `anti-slop` rules:
+
+- `anti-slop/no-throw-outside-try`: reports every `throw` outside the `try` callback of `Effect.try` or `Effect.tryPromise`.
+- `anti-slop/no-bun-io-outside-effect`: reports `Bun.file`, `Bun.spawn`, `Bun.write` and similar calls outside an Effect callback.
+
+The ratchet doesn't see a function that returns another function's promise without `async`, or a call into a library that can throw.
+
 ## Enforce workspace module boundaries and cycle ratchets (`effect-boundaries`)
 
 Check entry-point encapsulation (`no-deep-internal-import`), workspace `package.json` dependency DAG seams (`no-cross-seam-leak`), explicit `boundaries.config.json` forbidden zone rules, and deterministic Tarjan SCC + canonicalized elementary circular dependencies (`no-circular-dependency`):

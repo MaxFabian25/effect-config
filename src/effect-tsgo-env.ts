@@ -134,12 +134,20 @@ export function extractEffectTsgoBin(pkgJson: unknown): string {
   );
 }
 
-export function runBundledEffectTsgo(options: {
+export interface BundledRun {
   readonly entryUrl: string;
   readonly args: ReadonlyArray<string>;
   readonly env: NodeJS.ProcessEnv;
   readonly cwd?: string;
-}): number {
+}
+
+/** The command that runs the bundled effect-tsgo with its own toolchain. */
+export function bundledEffectTsgo(options: BundledRun): {
+  readonly command: string;
+  readonly args: ReadonlyArray<string>;
+  readonly cwd: string;
+  readonly env: NodeJS.ProcessEnv;
+} {
   const here = path.dirname(fileURLToPath(options.entryUrl));
   const pkgRoot = path.resolve(here, "..");
   const cwd = options.cwd ?? process.cwd();
@@ -190,10 +198,15 @@ export function runBundledEffectTsgo(options: {
     }
   }
 
-  const result = spawnSync(process.execPath, [tsgoBin, ...options.args], {
+  return {
+    command: process.execPath,
+    args: [tsgoBin, ...options.args],
     cwd,
     env: nextEnv,
-    stdio: "inherit",
-  });
-  return exitStatus(result);
+  };
+}
+
+export function runBundledEffectTsgo(options: BundledRun): number {
+  const { command, args, cwd, env } = bundledEffectTsgo(options);
+  return exitStatus(spawnSync(command, args, { cwd, env, stdio: "inherit" }));
 }
