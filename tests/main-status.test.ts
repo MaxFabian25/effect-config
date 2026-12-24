@@ -527,16 +527,20 @@ describe("the issue about a failing main", () => {
     ["the default", "", LEFT_TESTED],
     ["the default for a blank note", " \n", LEFT_TESTED],
     ["the note of the repository", LIVE, LIVE],
+    ["a note with blank space around it", ` ${LIVE}\n`, LIVE],
     ["a note with quotes and placeholders", '`${sha}` "$&"', '`${sha}` "$&"'],
   ])("says what a failure means with %s", async (_, note, sentence) => {
     const github = new GitHub();
     github.failureNote = note;
-    const run = github.addRun();
-    run.verdict = "failure";
-    await github.settle(github.execute("issue", run));
-    expect(github.open()[0]?.body.split("\n").at(-1)).toBe(
-      `${sentence} Repair \`main\` before other work. If the code is not at fault, run the failed jobs again. The next run that passes closes this issue.`,
-    );
+    for (const _step of ["opens the issue", "updates it"]) {
+      const run = github.addRun();
+      run.verdict = "failure";
+      await github.settle(github.execute("issue", run));
+      expect(github.open()).toHaveLength(1);
+      expect(github.open()[0]?.body.split("\n").at(-1)).toBe(
+        `${sentence} Repair \`main\` before other work. If the code is not at fault, run the failed jobs again. The next run that passes closes this issue.`,
+      );
+    }
   });
 
   test.each([
