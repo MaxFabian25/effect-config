@@ -1286,10 +1286,14 @@ var followLink = (filePath) => Effect4.tryPromise({
     return;
   }
 }).pipe(Effect4.orElseSucceed(() => filePath));
-var followInstalled = Effect4.fnUntraced(function* (dir, config) {
+var followInstalled = Effect4.fnUntraced(function* (fromDir, dir, config) {
   const fsSvc = yield* DoctorFileSystem;
   const real = yield* followLink(config);
-  let here = yield* followLink(dir);
+  let checkout = fromDir;
+  while (checkout !== dir && !(yield* fsSvc.exists(path3.join(checkout, ".git")))) {
+    checkout = path3.dirname(checkout);
+  }
+  let here = yield* followLink(checkout);
   let there = path3.dirname(yield* followLink(path3.join(dir, "node_modules")));
   while (here !== there && path3.basename(here) === path3.basename(there)) {
     here = path3.dirname(here);
@@ -1334,11 +1338,12 @@ var resolveTsconfigExtendsPath = Effect4.fn("resolveTsconfigExtendsPath")(functi
       return;
     }));
     const fields = isRecord3(pkgRaw) ? pkgRaw : {};
-    const exported = targetsOf(exportEntries(fields["exports"]), inner === "" ? "." : `./${inner}`).filter((target) => /^\.\/.*(?<!\.[cm]?[jt]s)$/u.test(target));
+    const exported = targetsOf(exportEntries(fields["exports"]), inner === "" ? "." : `./${inner}`).filter((target) => /^\.\/.*(?<!\.[cm]?[jt]sx?)$/u.test(target));
     const byFolder = inner === "" ? getStringArray([fields["tsconfig"], "tsconfig.json"]) : [inner];
     const found = yield* firstConfig([...exported, ...byFolder].map((target) => path3.join(pkgDir, target)));
-    if (found !== undefined)
-      return yield* followInstalled(searchDir, found);
+    if (found !== undefined) {
+      return yield* followInstalled(fromDir, searchDir, found);
+    }
     const parent = path3.dirname(searchDir);
     if (parent === searchDir)
       break;

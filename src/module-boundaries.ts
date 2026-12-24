@@ -28,6 +28,7 @@ import { extractModuleImports, isRuntimeKind } from "./import-reader.ts";
 import type { ImportKind } from "./import-reader.ts";
 import { parseJsonc } from "./jsonc.ts";
 import {
+  allTargets,
   exportEntries,
   isRecord,
   matchPattern,
@@ -82,7 +83,7 @@ export interface WorkspacePackage {
   readonly entryFilesRel: ReadonlySet<string>;
   readonly exportSubpaths: ReadonlyMap<string, string>;
   /** Each name with a `*` that the package exports, and each name that leads nowhere, such as to `null`. */
-  readonly wildcardExports: ReadonlyMap<string, string | undefined>;
+  readonly wildcardExports: ReadonlyMap<string, ReadonlyArray<string>>;
   readonly allowedWorkspaceDeps: ReadonlySet<string>;
 }
 
@@ -220,6 +221,18 @@ function isFileSync(absPath: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** The first of these files that exists, each named from `root` and with or without its ending. */
+function firstFile(
+  root: string,
+  files: ReadonlyArray<string>,
+): string | undefined {
+  for (const file of files) {
+    const found = resolveFileCandidate(root, path.join(root, file));
+    if (found !== undefined) return found;
+  }
+  return undefined;
 }
 
 /** A nested `.git` marks another checkout, such as a worktree or a submodule. */
@@ -471,25 +484,23 @@ function discoverWorkspaces(
 
     const entryFilesRel = new Set<string>();
     const exportSubpaths = new Map<string, string>();
-    const wildcardExports = new Map<string, string | undefined>();
+    const wildcardExports = new Map<string, ReadonlyArray<string>>();
 
     const addExportMapping = (
       subpath: string,
-      relTarget: string | undefined,
+      relTargets: ReadonlyArray<string>,
     ) => {
       const fullSpec =
         subpath === "." ? name : `${name}/${subpath.replace(/^\.\//u, "")}`;
-      if (fullSpec.includes("*") || relTarget === undefined) {
-        wildcardExports.set(
-          fullSpec,
-          relTarget && normPosix(path.posix.join(dirRel, relTarget)),
-        );
+      const targets = relTargets.map((target) =>
+        normPosix(path.posix.join(dirRel, target)),
+      );
+      const [first] = targets;
+      if (fullSpec.includes("*") || first === undefined) {
+        wildcardExports.set(fullSpec, targets);
         return;
       }
-      const absTarget = path.join(root, dirRel, relTarget);
-      const resolved =
-        resolveFileCandidate(root, absTarget) ??
-        normPosix(path.posix.join(dirRel, relTarget));
+      const resolved = firstFile(root, targets) ?? first;
       entryFilesRel.add(resolved);
       exportSubpaths.set(fullSpec, resolved);
     };
@@ -500,23 +511,23 @@ function discoverWorkspaces(
 
     const rawExports = pkg["exports"];
     if (Predicate.isString(rawExports)) {
-      addExportMapping(".", rawExports);
+      addExportMapping(".", [rawExports]);
     } else if (isRecord(rawExports)) {
       const entries = Object.entries(rawExports);
       const hasSubpathKeys = entries.some(([key]) => key.startsWith("."));
       if (hasSubpathKeys) {
         for (const [sub, target] of entries) {
           if (!sub.startsWith(".")) continue;
-          addExportMapping(sub, extractExportTarget(target));
+          addExportMapping(sub, entryTargets(target));
         }
       } else {
-        addExportMapping(".", extractExportTarget(rawExports));
+        addExportMapping(".", entryTargets(rawExports));
       }
     } else {
       if (Predicate.isString(pkg["main"])) {
-        addExportMapping(".", pkg["main"]);
+        addExportMapping(".", [pkg["main"]]);
       } else if (entry !== undefined) {
-        addExportMapping(".", path.posix.relative(dirRel, entry));
+        addExportMapping(".", [path.posix.relative(dirRel, entry)]);
       }
     }
 
@@ -568,6 +579,12 @@ function resolveAlias(
     if (found !== undefined) return found;
   }
   return undefined;
+}
+
+/** The files that an entry of `exports` names, where a list or another condition can stand too. */
+function entryTargets(entry: unknown): ReadonlyArray<string> {
+  const target = extractExportTarget(entry);
+  return target === undefined ? allTargets(entry) : [target];
 }
 
 /**
@@ -879,7 +896,10 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
 
     const config: ModuleBoundaryConfig = options.config ?? {};
     const runtimeOnly = options.runtimeOnly ?? config.runtimeOnly ?? false;
-    const workspaces = discoverWorkspaces(root, yield* readPnpmPatterns(root));
+    const pnpmPatterns = yield* readPnpmPatterns(root);
+    const workspaces = discoverWorkspaces(root, pnpmPatterns);
+    // For pnpm, the root is always a package too, and its code mostly lies in these folders.
+    const ownRoots = pnpmPatterns.length > 0 ? ["src", "lib"] : [];
     const exportSpecToRel = new Map<string, ImportTarget>();
     for (const ws of workspaces) {
       for (const [spec, fileRel] of ws.exportSubpaths) {
@@ -890,10 +910,13 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
     const scanRoots =
       config.scanRoots ??
       (workspaces.length > 0
-        ? workspaces
-            .map((w) => w.dirRel)
-            // A submodule's packages bind their importers here; their own files are the submodule's to check.
-            .filter((dirRel) => !isInNestedCheckout(root, dirRel))
+        ? [
+            ...ownRoots,
+            ...workspaces
+              .map((w) => w.dirRel)
+              // A submodule's packages bind their importers here; their own files are the submodule's to check.
+              .filter((dirRel) => !isInNestedCheckout(root, dirRel)),
+          ]
         : ["src", "packages", "apps", "lib"]);
     const excludeDirs = new Set<string>([
       ...DEFAULT_EXCLUDED_DIRS,
@@ -969,15 +992,15 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
         specifier.slice(ws.name.length + 1),
       );
       const inside = resolveFileCandidate(root, path.join(root, inner));
-      const [exported] = targetsOf(
+      const exported = targetsOf(
         Object.fromEntries(ws.wildcardExports),
         specifier,
       );
-      if (exported !== undefined) {
-        const file = resolveFileCandidate(root, path.join(root, exported));
+      if (exported[0] !== undefined) {
+        const file = firstFile(root, exported);
         // Before a build, nothing is there yet. A name that leads to a file by its folders goes deep.
         if (file !== undefined || inside === undefined) {
-          return { fileRel: file ?? exported, ws, isDeclared: true };
+          return { fileRel: file ?? exported[0], ws, isDeclared: true };
         }
       }
       return { fileRel: inside ?? normPosix(inner), ws, isDeclared: false };

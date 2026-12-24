@@ -33,16 +33,26 @@ const followLink = (filePath: string): Effect.Effect<string> =>
   }).pipe(Effect.orElseSucceed(() => filePath));
 
 /**
- * Where a config from `dir/node_modules` really lies. A worktree can link the `node_modules`
- * of another checkout, whose own packages then come from there. The worktree's copy counts.
+ * Where a config from `dir/node_modules` really lies, which a config in `fromDir` extends.
+ * A worktree can use the `node_modules` of another checkout through a link, or because it
+ * lies inside that checkout. The checkout's own packages then come from there, and the
+ * worktree's copy counts.
  */
 const followInstalled = Effect.fnUntraced(function* (
+  fromDir: string,
   dir: string,
   config: string,
 ) {
   const fsSvc = yield* DoctorFileSystem;
   const real = yield* followLink(config);
-  let here = yield* followLink(dir);
+  let checkout = fromDir;
+  while (
+    checkout !== dir &&
+    !(yield* fsSvc.exists(path.join(checkout, ".git")))
+  ) {
+    checkout = path.dirname(checkout);
+  }
+  let here = yield* followLink(checkout);
   let there = path.dirname(yield* followLink(path.join(dir, "node_modules")));
   while (here !== there && path.basename(here) === path.basename(there)) {
     here = path.dirname(here);
@@ -109,7 +119,7 @@ const resolveTsconfigExtendsPath = Effect.fn("resolveTsconfigExtendsPath")(
         exportEntries(fields["exports"]),
         inner === "" ? "." : `./${inner}`,
         // The entry of the package itself mostly names a script.
-      ).filter((target) => /^\.\/.*(?<!\.[cm]?[jt]s)$/u.test(target));
+      ).filter((target) => /^\.\/.*(?<!\.[cm]?[jt]sx?)$/u.test(target));
       const byFolder =
         inner === ""
           ? getStringArray([fields["tsconfig"], "tsconfig.json"])
@@ -117,7 +127,9 @@ const resolveTsconfigExtendsPath = Effect.fn("resolveTsconfigExtendsPath")(
       const found = yield* firstConfig(
         [...exported, ...byFolder].map((target) => path.join(pkgDir, target)),
       );
-      if (found !== undefined) return yield* followInstalled(searchDir, found);
+      if (found !== undefined) {
+        return yield* followInstalled(fromDir, searchDir, found);
+      }
 
       const parent = path.dirname(searchDir);
       if (parent === searchDir) break;

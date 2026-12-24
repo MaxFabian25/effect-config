@@ -11,7 +11,7 @@ const CONDITIONS = new Set<string>(["node", "types", "import", "default"]);
 const SOURCE_CONDITIONS = new Set<string>(["bun", "source"]);
 
 /** Every file that an entry of `exports` or `imports` can lead to, the likeliest first. */
-function allTargets(entry: unknown): ReadonlyArray<string> {
+export function allTargets(entry: unknown): ReadonlyArray<string> {
   if (Predicate.isString(entry)) return [entry];
   if (Array.isArray(entry)) return entry.flatMap(allTargets);
   if (!isRecord(entry)) return [];

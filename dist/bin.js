@@ -3166,10 +3166,14 @@ var followLink = (filePath) => Effect7.tryPromise({
     return;
   }
 }).pipe(Effect7.orElseSucceed(() => filePath));
-var followInstalled = Effect7.fnUntraced(function* (dir, config) {
+var followInstalled = Effect7.fnUntraced(function* (fromDir, dir, config) {
   const fsSvc = yield* DoctorFileSystem;
   const real = yield* followLink(config);
-  let here = yield* followLink(dir);
+  let checkout = fromDir;
+  while (checkout !== dir && !(yield* fsSvc.exists(path7.join(checkout, ".git")))) {
+    checkout = path7.dirname(checkout);
+  }
+  let here = yield* followLink(checkout);
   let there = path7.dirname(yield* followLink(path7.join(dir, "node_modules")));
   while (here !== there && path7.basename(here) === path7.basename(there)) {
     here = path7.dirname(here);
@@ -3214,11 +3218,12 @@ var resolveTsconfigExtendsPath = Effect7.fn("resolveTsconfigExtendsPath")(functi
       return;
     }));
     const fields = isRecord5(pkgRaw) ? pkgRaw : {};
-    const exported = targetsOf(exportEntries(fields["exports"]), inner === "" ? "." : `./${inner}`).filter((target) => /^\.\/.*(?<!\.[cm]?[jt]s)$/u.test(target));
+    const exported = targetsOf(exportEntries(fields["exports"]), inner === "" ? "." : `./${inner}`).filter((target) => /^\.\/.*(?<!\.[cm]?[jt]sx?)$/u.test(target));
     const byFolder = inner === "" ? getStringArray([fields["tsconfig"], "tsconfig.json"]) : [inner];
     const found = yield* firstConfig([...exported, ...byFolder].map((target) => path7.join(pkgDir, target)));
-    if (found !== undefined)
-      return yield* followInstalled(searchDir, found);
+    if (found !== undefined) {
+      return yield* followInstalled(fromDir, searchDir, found);
+    }
     const parent = path7.dirname(searchDir);
     if (parent === searchDir)
       break;
@@ -5206,6 +5211,14 @@ function isFileSync(absPath) {
     return false;
   }
 }
+function firstFile(root, files) {
+  for (const file of files) {
+    const found = resolveFileCandidate(root, path10.join(root, file));
+    if (found !== undefined)
+      return found;
+  }
+  return;
+}
 function isNestedCheckout(absDir) {
   return fs5.existsSync(path10.join(absDir, ".git"));
 }
@@ -5402,14 +5415,15 @@ function discoverWorkspaces(root, pnpmPatterns) {
     const entryFilesRel = new Set;
     const exportSubpaths = new Map;
     const wildcardExports = new Map;
-    const addExportMapping = (subpath, relTarget) => {
+    const addExportMapping = (subpath, relTargets) => {
       const fullSpec = subpath === "." ? name : `${name}/${subpath.replace(/^\.\//u, "")}`;
-      if (fullSpec.includes("*") || relTarget === undefined) {
-        wildcardExports.set(fullSpec, relTarget && normPosix(path10.posix.join(dirRel, relTarget)));
+      const targets = relTargets.map((target) => normPosix(path10.posix.join(dirRel, target)));
+      const [first] = targets;
+      if (fullSpec.includes("*") || first === undefined) {
+        wildcardExports.set(fullSpec, targets);
         return;
       }
-      const absTarget = path10.join(root, dirRel, relTarget);
-      const resolved = resolveFileCandidate(root, absTarget) ?? normPosix(path10.posix.join(dirRel, relTarget));
+      const resolved = firstFile(root, targets) ?? first;
       entryFilesRel.add(resolved);
       exportSubpaths.set(fullSpec, resolved);
     };
@@ -5418,7 +5432,7 @@ function discoverWorkspaces(root, pnpmPatterns) {
       entryFilesRel.add(entry);
     const rawExports = pkg["exports"];
     if (Predicate9.isString(rawExports)) {
-      addExportMapping(".", rawExports);
+      addExportMapping(".", [rawExports]);
     } else if (isRecord5(rawExports)) {
       const entries = Object.entries(rawExports);
       const hasSubpathKeys = entries.some(([key]) => key.startsWith("."));
@@ -5426,16 +5440,16 @@ function discoverWorkspaces(root, pnpmPatterns) {
         for (const [sub, target] of entries) {
           if (!sub.startsWith("."))
             continue;
-          addExportMapping(sub, extractExportTarget(target));
+          addExportMapping(sub, entryTargets(target));
         }
       } else {
-        addExportMapping(".", extractExportTarget(rawExports));
+        addExportMapping(".", entryTargets(rawExports));
       }
     } else {
       if (Predicate9.isString(pkg["main"])) {
-        addExportMapping(".", pkg["main"]);
+        addExportMapping(".", [pkg["main"]]);
       } else if (entry !== undefined) {
-        addExportMapping(".", path10.posix.relative(dirRel, entry));
+        addExportMapping(".", [path10.posix.relative(dirRel, entry)]);
       }
     }
     const allowedWorkspaceDeps = new Set;
@@ -5471,6 +5485,10 @@ function resolveAlias(root, specifier, tsconfigs) {
       return found;
   }
   return;
+}
+function entryTargets(entry) {
+  const target = extractExportTarget(entry);
+  return target === undefined ? allTargets(entry) : [target];
 }
 function resolveOwnName(root, specifier, { manifest, tsconfigs }) {
   if (manifest === undefined)
@@ -5704,14 +5722,19 @@ var checkModuleBoundaries = Effect10.fn("checkModuleBoundaries")(function* (root
   const root = fs5.realpathSync.native(givenRoot);
   const config = options.config ?? {};
   const runtimeOnly = options.runtimeOnly ?? config.runtimeOnly ?? false;
-  const workspaces = discoverWorkspaces(root, yield* readPnpmPatterns(root));
+  const pnpmPatterns = yield* readPnpmPatterns(root);
+  const workspaces = discoverWorkspaces(root, pnpmPatterns);
+  const ownRoots = pnpmPatterns.length > 0 ? ["src", "lib"] : [];
   const exportSpecToRel = new Map;
   for (const ws of workspaces) {
     for (const [spec, fileRel] of ws.exportSubpaths) {
       exportSpecToRel.set(spec, { ws, fileRel, isDeclared: true });
     }
   }
-  const scanRoots = config.scanRoots ?? (workspaces.length > 0 ? workspaces.map((w) => w.dirRel).filter((dirRel) => !isInNestedCheckout(root, dirRel)) : ["src", "packages", "apps", "lib"]);
+  const scanRoots = config.scanRoots ?? (workspaces.length > 0 ? [
+    ...ownRoots,
+    ...workspaces.map((w) => w.dirRel).filter((dirRel) => !isInNestedCheckout(root, dirRel))
+  ] : ["src", "packages", "apps", "lib"]);
   const excludeDirs = new Set([
     ...DEFAULT_EXCLUDED_DIRS,
     ...config.excludeDirs ?? []
@@ -5763,11 +5786,11 @@ var checkModuleBoundaries = Effect10.fn("checkModuleBoundaries")(function* (root
       return;
     const inner = path10.posix.join(ws.dirRel, specifier.slice(ws.name.length + 1));
     const inside = resolveFileCandidate(root, path10.join(root, inner));
-    const [exported] = targetsOf(Object.fromEntries(ws.wildcardExports), specifier);
-    if (exported !== undefined) {
-      const file = resolveFileCandidate(root, path10.join(root, exported));
+    const exported = targetsOf(Object.fromEntries(ws.wildcardExports), specifier);
+    if (exported[0] !== undefined) {
+      const file = firstFile(root, exported);
       if (file !== undefined || inside === undefined) {
-        return { fileRel: file ?? exported, ws, isDeclared: true };
+        return { fileRel: file ?? exported[0], ws, isDeclared: true };
       }
     }
     return { fileRel: inside ?? normPosix(inner), ws, isDeclared: false };

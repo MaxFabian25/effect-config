@@ -536,7 +536,7 @@ bunx --no-install effect-boundaries --baseline .module-boundaries-baseline.json 
 bunx --no-install effect-boundaries --update-baseline .module-boundaries-baseline.json .
 ```
 
-`effect-boundaries` finds the packages through `workspaces` in `package.json`, as a list or an object with nested globs, and through `packages` in `pnpm-workspace.yaml`. Pass `--runtime-only` to ignore type-only import/export edges during cycle checks.
+`effect-boundaries` finds the packages through `workspaces` in `package.json`, as a list or an object with nested globs, and through `packages` in `pnpm-workspace.yaml`. With the latter, it also checks `src` and `lib` in the top folder, because pnpm counts that folder as a package. Pass `--runtime-only` to ignore type-only import/export edges during cycle checks.
 
 The checker looks up a name in this order, as TypeScript does:
 
