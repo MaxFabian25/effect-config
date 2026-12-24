@@ -904,7 +904,8 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
       });
     }
     // A linked config package is read where it really lies, and its aliases must lead below `root`.
-    const root = fs.realpathSync(givenRoot);
+    // Under Node, only `native` also corrects the letter case of a root typed as `repo` for `Repo`.
+    const root = fs.realpathSync.native(givenRoot);
 
     const config: ModuleBoundaryConfig = options.config ?? {};
     const runtimeOnly = options.runtimeOnly ?? config.runtimeOnly ?? false;
@@ -1030,7 +1031,11 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
         return { ...target, isDeclared: target.isDeclared || isExported };
       };
       const alias = resolveAlias(root, specifier, scope.tsconfigs);
-      if (alias !== undefined && !isBuildOutput(alias)) return viaAlias(alias);
+      const isSource =
+        alias !== undefined &&
+        !isBuildOutput(alias) &&
+        !alias.startsWith("../");
+      if (isSource) return viaAlias(alias);
 
       const own = resolveOwnName(root, specifier, scope);
       const other =
@@ -1039,7 +1044,8 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
             ? viaPackage
             : resolveName(own.bare, scope)
           : enter(own.file);
-      // An alias into `dist` or `node_modules` counts last, because the others can name the source.
+      // An alias into `dist` or out of `root` counts last, because the others can name the source.
+      // It leads out of a worktree that links the `node_modules` of another checkout.
       return other ?? (alias === undefined ? undefined : viaAlias(alias));
     };
 

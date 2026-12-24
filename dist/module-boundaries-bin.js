@@ -1442,7 +1442,7 @@ var checkModuleBoundaries = Effect3.fn("checkModuleBoundaries")(function* (rootI
       message: `Target directory does not exist: ${givenRoot}`
     });
   }
-  const root = fs2.realpathSync(givenRoot);
+  const root = fs2.realpathSync.native(givenRoot);
   const config = options.config ?? {};
   const runtimeOnly = options.runtimeOnly ?? config.runtimeOnly ?? false;
   const workspaces = discoverWorkspaces(root);
@@ -1524,7 +1524,8 @@ var checkModuleBoundaries = Effect3.fn("checkModuleBoundaries")(function* (rootI
       return { ...target, isDeclared: target.isDeclared || isExported };
     };
     const alias = resolveAlias(root, specifier, scope.tsconfigs);
-    if (alias !== undefined && !isBuildOutput(alias))
+    const isSource = alias !== undefined && !isBuildOutput(alias) && !alias.startsWith("../");
+    if (isSource)
       return viaAlias(alias);
     const own = resolveOwnName(root, specifier, scope);
     const other = own.file === undefined ? own.bare === undefined ? viaPackage : resolveName(own.bare, scope) : enter(own.file);

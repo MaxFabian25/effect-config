@@ -475,7 +475,7 @@ describe("effect-boundaries / module-boundaries", () => {
   );
 
   it.effect(
-    "follows an alias from a config package that an install links, also when the checkout is opened through a link",
+    "follows an alias from a config package that an install links, also in a linked checkout and in a worktree that links node_modules",
     () =>
       Effect.gen(function* () {
         const member = (name: string, other: string, preset: string) => ({
@@ -516,6 +516,7 @@ describe("effect-boundaries / module-boundaries", () => {
         try {
           const repo = path.join(dir, "repo");
           const link = path.join(dir, "deeper", "link");
+          const tree = path.join(dir, "tree");
           yield* Effect.promise(async () => {
             for (const name of ["a", "b", "tsconfig"]) {
               await fs.symlink(
@@ -525,8 +526,37 @@ describe("effect-boundaries / module-boundaries", () => {
             }
             await fs.mkdir(path.dirname(link));
             await fs.symlink(repo, link);
+            await fs.cp(
+              path.join(repo, "packages"),
+              path.join(tree, "packages"),
+              {
+                recursive: true,
+              },
+            );
+            await fs.copyFile(
+              path.join(repo, "package.json"),
+              path.join(tree, "package.json"),
+            );
+            // The aliases lead into `repo` from here, so only the packages name the worktree's files.
+            for (const [name, other] of [
+              ["a", "b"],
+              ["b", "a"],
+            ]) {
+              await fs.writeFile(
+                path.join(tree, "packages", name ?? "", "package.json"),
+                JSON.stringify({
+                  name: `@r/${name}`,
+                  exports: "./src/index.ts",
+                  dependencies: { [`@r/${other}`]: "workspace:*" },
+                }),
+              );
+            }
+            await fs.symlink(
+              "../repo/node_modules",
+              path.join(tree, "node_modules"),
+            );
           });
-          for (const root of [repo, link]) {
+          for (const root of [repo, link, tree]) {
             const report = yield* checkModuleBoundaries(root);
             expect(report.cycles.map((cycle) => cycle.key)).toEqual([
               "packages/a/src/index.ts -> packages/b/src/index.ts -> packages/a/src/index.ts",
@@ -559,6 +589,7 @@ describe("effect-boundaries / module-boundaries", () => {
                 paths: {
                   "@/*": ["./dist/*", "./src/*", "./*"],
                   "typed/*": ["./types/*.d.ts", "./src/*"],
+                  "built/*": ["./dist/*", "./types/*.d.ts"],
                 },
               },
             }),
@@ -578,7 +609,8 @@ describe("effect-boundaries / module-boundaries", () => {
             }),
             "shipped/dist/index.js": "export const a = 1;\n",
             "shipped/dist/index.d.ts": "export const a: number;\n",
-            "src/shipped.ts": 'import "../shipped";\n',
+            "src/shipped.ts": 'import "../shipped";\nimport "built/config";\n',
+            "types/config.d.ts": "export const a: number;\n",
             "src/declared.js": 'import "./declared-back.ts";\n',
             "src/declared-back.ts": 'import "typed/declared";\n',
           }),
@@ -586,11 +618,15 @@ describe("effect-boundaries / module-boundaries", () => {
         try {
           const report = yield* checkModuleBoundaries(dir, {
             config: {
-              zones: { src: "src", shipped: "shipped" },
-              forbidden: [{ from: "src", to: "shipped", rule: "shipped" }],
+              zones: { src: "src", shipped: "shipped", types: "types" },
+              forbidden: [
+                { from: "src", to: "shipped", rule: "shipped" },
+                { from: "src", to: "types", rule: "declared" },
+              ],
             },
           });
           expect(report.violations.map((violation) => violation.key)).toEqual([
+            "[declared] src/shipped.ts -> types/config.d.ts (built/config)",
             "[shipped] src/shipped.ts -> shipped/dist/index.js (../shipped)",
           ]);
           expect(report.cycles.map((cycle) => cycle.key)).toEqual([
