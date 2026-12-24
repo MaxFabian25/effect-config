@@ -518,6 +518,7 @@ describe("effect-boundaries / module-boundaries", () => {
           const link = path.join(dir, "deeper", "link");
           const tree = path.join(dir, "tree");
           const inner = path.join(repo, ".worktrees", "inner");
+          const each = path.join(dir, "each");
           yield* Effect.promise(async () => {
             for (const name of ["a", "b", "tsconfig"]) {
               await fs.symlink(
@@ -527,7 +528,7 @@ describe("effect-boundaries / module-boundaries", () => {
             }
             await fs.mkdir(path.dirname(link));
             await fs.symlink(repo, link);
-            for (const copy of [tree, inner]) {
+            for (const copy of [tree, inner, each]) {
               await fs.cp(
                 path.join(repo, "packages"),
                 path.join(copy, "packages"),
@@ -543,8 +544,22 @@ describe("effect-boundaries / module-boundaries", () => {
               "../repo/node_modules",
               path.join(tree, "node_modules"),
             );
+            for (const name of ["a", "b"]) {
+              const modules = path.join("packages", name, "node_modules");
+              await fs.mkdir(path.join(repo, modules, "@r"), {
+                recursive: true,
+              });
+              await fs.symlink(
+                "../../../tsconfig",
+                path.join(repo, modules, "@r", "tsconfig"),
+              );
+              await fs.symlink(
+                path.join(repo, modules),
+                path.join(each, modules),
+              );
+            }
           });
-          for (const root of [repo, link, tree, inner]) {
+          for (const root of [repo, link, tree, inner, each]) {
             const report = yield* checkModuleBoundaries(root);
             expect(report.cycles.map((cycle) => cycle.key)).toEqual([
               "packages/a/src/index.ts -> packages/b/src/index.ts -> packages/a/src/index.ts",

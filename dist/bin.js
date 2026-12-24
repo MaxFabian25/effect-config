@@ -3179,10 +3179,8 @@ var followInstalled = Effect7.fnUntraced(function* (fromDir, dir, config) {
     here = path7.dirname(here);
     there = path7.dirname(there);
   }
-  const isHere = real.startsWith(here + path7.sep);
-  if (here === there || isHere || !real.startsWith(there + path7.sep)) {
+  if (here === there || !real.startsWith(there + path7.sep))
     return real;
-  }
   const own = path7.join(here, path7.relative(there, real));
   return (yield* fsSvc.exists(own)) ? own : real;
 });
