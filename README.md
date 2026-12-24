@@ -26,7 +26,12 @@ When upgrading `effect-config`, remove all five direct pins from `devDependencie
 
 Version 0.3.0 asks for two more changes when you come from 0.2.0. Take the line that extends `node_modules/@effect/tsgo/oxlint-presets/recommended.json` out of `.oxlintrc.json`, because `effect-config/oxlint/base.json` already brings that preset. Remove unused local variables and private class members as well, because `tsconfig/base.json` now sets `noUnusedLocals`. Lint can also report code that passed before, because the preset has three new rules.
 
-From the version after 0.3.0, move `effect` to 4.2.2 or later in the same step. Bun doesn't warn when an installed version is below a peer range, and with an older `effect` the doctor calls a `tsconfig.json` with trailing commas invalid.
+Version 0.4.0 asks for these changes when you come from 0.3.0:
+
+- Move `effect` to 4.2.2 or later in the same step. Bun doesn't warn when an installed version is below a peer range, and with an older `effect` the doctor calls a `tsconfig.json` with trailing commas invalid.
+- Take `timeout` under `[test]` out of `bunfig.toml`, because the doctor warns about it.
+- Run `effect-boundaries` and `effect-config docs` once and look at what they newly report. Both find more than before, and a workspace that only `pnpm-workspace.yaml` lists is checked for the first time.
+- If you call `effect-verify.yml`, move its commit and the package in the same step. The workflow now runs `effect-config ratchet` on every pull request, and 0.3.0 doesn't have that command.
 
 For repositories that also install `vite-plus` (hosted web apps), keep `overrides` for `oxlint` and `@oxlint/plugins` matching `effect-config` when `vite-plus` pins a newer `oxlint` than `@effect/tsgo` supports.
 
@@ -418,7 +423,7 @@ bunx --no-install --bun effect-config --docs --strict .
 bunx --no-install --bun effect-config docs --json ../app-a ../app-b
 ```
 
-In a repository without `effect-config` in `node_modules`, name an exact version, such as `bunx --bun effect-config@0.3.0 docs --strict .`.
+In a repository without `effect-config` in `node_modules`, name an exact version, such as `bunx --bun effect-config@0.4.0 docs --strict .`.
 
 In a Git repository, the checks read the files that Git tracks and new files that it does not ignore. Elsewhere, they read every file in the folder.
 
@@ -556,7 +561,7 @@ bunx --no-install effect-boundaries --update-baseline .module-boundaries-baselin
 
 The checker looks up a name in this order, as TypeScript does:
 
-1. **An alias** from `compilerOptions.paths`, also one that `tsconfig.json` inherits through `extends`. The `tsconfig.json` nearest to the importing file comes first, then the one in the root. In a worktree that links the `node_modules` of another checkout, a config package of the workspace counts as the worktree's own copy.
+1. **An alias** from `compilerOptions.paths`, also one that `tsconfig.json` inherits through `extends`. The `tsconfig.json` nearest to the importing file comes first, then the one in the root. In a worktree that uses the `node_modules` of another checkout, through a link or because it lies inside that checkout, a config package of the workspace counts as the worktree's own copy.
 2. **A name of the package itself,** which is a `#name` from `imports` in the nearest `package.json`, or the package's own name with a path from its `exports`. When that path lies in `outDir`, the import leads to the source in `rootDir`.
 3. **Another package** of the workspace. A name that a pattern in its `exports` matches is allowed, also before the package is built.
 
