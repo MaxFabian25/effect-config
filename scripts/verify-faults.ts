@@ -528,6 +528,7 @@ const decodeLintReport = Schema.decodeUnknownEffect(
         Schema.Struct({
           code: Schema.optional(Schema.String),
           filename: Schema.String,
+          severity: Schema.String,
         }),
       ),
     }),
@@ -572,7 +573,7 @@ const removeDir = (dir: string) =>
     }),
   ).pipe(Effect.ignore);
 
-/** Lints one faulty file per preset rule and names each rule that doesn't report its own file. */
+/** Lints one faulty file per preset rule and names each rule that doesn't report an error in its own file. */
 const missedLintPlants = Effect.gen(function* () {
   const plants = Object.entries(LINT_PLANTS).map(([rule, plant]) => {
     const folder = plant.folder ?? "src";
@@ -599,7 +600,9 @@ const missedLintPlants = Effect.gen(function* () {
   ).pipe(Effect.ensuring(removeDir(dir)));
   const { diagnostics } = yield* decodeLintReport(output);
   const reported = new Set(
-    diagnostics.map(({ code, filename }) => `${filename} ${code}`),
+    diagnostics
+      .filter(({ severity }) => severity === "error")
+      .map(({ code, filename }) => `${filename} ${code}`),
   );
   return [
     ...plants
