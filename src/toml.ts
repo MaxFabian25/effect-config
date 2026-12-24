@@ -68,7 +68,7 @@ export function inspectBunfig(input: string): ReadonlyArray<Finding> {
       code: "bunfig-test-timeout",
       severity: "warn",
       message:
-        "Bun 1.5.0 ignores `timeout` under `[test]`, so tests still stop after 5 seconds. Remove it and pass the limit in the `test` script, as in `bun test --timeout 30000`.",
+        "Bun 1.5.0 ignores `timeout` under `[test]`. Remove it. If `bun test` needs more than 5 seconds per test, run `bun test --timeout 30000`.",
       file: "bunfig.toml",
     });
   }
