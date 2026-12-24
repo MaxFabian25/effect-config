@@ -8,141 +8,46 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import { builtinModules } from "node:module";
 import * as path from "node:path";
-import { Console, Effect, Predicate, Result as Result2, Schema as Schema2 } from "effect";
+import { Console, Effect, Predicate, Result as Result2, Schema } from "effect";
 
 // src/jsonc.ts
-import { Result, Schema } from "effect";
-var decodeJsonUnknown = Schema.decodeUnknownResult(Schema.fromJsonString(Schema.Unknown), { onExcessProperty: "error" });
-function stripJsonCommentsAndTrailingCommasResult(input) {
-  const source = input.startsWith("\uFEFF") ? input.slice(1) : input;
-  let out = "";
-  let inString = false;
-  let escaping = false;
-  let i = 0;
-  while (i < source.length) {
-    const ch = source[i];
-    const next = source[i + 1];
-    if (inString) {
-      out += ch ?? "";
-      if (escaping) {
-        escaping = false;
-      } else if (ch === "\\") {
-        escaping = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      i += 1;
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      out += ch;
-      i += 1;
-      continue;
-    }
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < source.length && source[i] !== `
-` && source[i] !== "\r") {
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      i += 2;
-      let closed = false;
-      while (i < source.length) {
-        if (source[i] === "*" && source[i + 1] === "/") {
-          i += 2;
-          closed = true;
-          break;
-        }
-        i += 1;
-      }
-      if (!closed) {
-        return Result.fail("Unterminated block comment");
-      }
-      continue;
-    }
-    out += ch ?? "";
-    i += 1;
-  }
-  let cleaned = "";
-  inString = false;
-  escaping = false;
-  for (let j = 0;j < out.length; j += 1) {
-    const ch = out[j];
-    if (inString) {
-      cleaned += ch ?? "";
-      if (escaping) {
-        escaping = false;
-      } else if (ch === "\\") {
-        escaping = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      cleaned += ch;
-      continue;
-    }
-    if (ch === ",") {
-      let k = j + 1;
-      while (k < out.length) {
-        const look = out[k];
-        if (look === " " || look === "\t" || look === `
-` || look === "\r") {
-          k += 1;
-          continue;
-        }
-        break;
-      }
-      const nextToken = out[k];
-      if (nextToken === "}" || nextToken === "]") {
-        continue;
-      }
-    }
-    cleaned += ch ?? "";
-  }
-  return Result.succeed(cleaned);
-}
+import { Result } from "effect";
+import { Jsonc } from "effect/encoding";
 function parseJsonc(input) {
-  return Result.flatMap(stripJsonCommentsAndTrailingCommasResult(input), (sanitized) => Result.mapError(decodeJsonUnknown(sanitized), (error) => error.message));
+  return Result.mapError(Jsonc.parse(input, { allowTrailingComma: true }), (error) => error.message);
 }
 
 // src/module-boundaries.ts
-class ModuleBoundaryError extends Schema2.TaggedError()("ModuleBoundaryError", {
-  message: Schema2.String
+class ModuleBoundaryError extends Schema.TaggedError()("ModuleBoundaryError", {
+  message: Schema.String
 }) {
 }
-var ZoneRuleSchema = Schema2.Struct({
-  from: Schema2.NonEmptyString,
-  to: Schema2.NonEmptyString,
-  rule: Schema2.NonEmptyString
+var ZoneRuleSchema = Schema.Struct({
+  from: Schema.NonEmptyString,
+  to: Schema.NonEmptyString,
+  rule: Schema.NonEmptyString
 });
-var BoundaryConfigSchema = Schema2.Struct({
-  scanRoots: Schema2.optional(Schema2.Array(Schema2.NonEmptyString)),
-  excludeDirs: Schema2.optional(Schema2.Array(Schema2.NonEmptyString)),
-  includeTests: Schema2.optional(Schema2.Boolean),
-  enforcePackageJsonDag: Schema2.optional(Schema2.Boolean),
-  enforceEntrypointEncapsulation: Schema2.optional(Schema2.Boolean),
-  enforceAcyclic: Schema2.optional(Schema2.Boolean),
-  runtimeOnly: Schema2.optional(Schema2.Boolean),
-  zones: Schema2.optional(Schema2.Record(Schema2.NonEmptyString, Schema2.NonEmptyString)),
-  forbidden: Schema2.optional(Schema2.Array(ZoneRuleSchema))
+var BoundaryConfigSchema = Schema.Struct({
+  scanRoots: Schema.optional(Schema.Array(Schema.NonEmptyString)),
+  excludeDirs: Schema.optional(Schema.Array(Schema.NonEmptyString)),
+  includeTests: Schema.optional(Schema.Boolean),
+  enforcePackageJsonDag: Schema.optional(Schema.Boolean),
+  enforceEntrypointEncapsulation: Schema.optional(Schema.Boolean),
+  enforceAcyclic: Schema.optional(Schema.Boolean),
+  runtimeOnly: Schema.optional(Schema.Boolean),
+  zones: Schema.optional(Schema.Record(Schema.NonEmptyString, Schema.NonEmptyString)),
+  forbidden: Schema.optional(Schema.Array(ZoneRuleSchema))
 });
-var BaselineFileSchema = Schema2.Struct({
-  version: Schema2.optional(Schema2.Finite),
-  violations: Schema2.Array(Schema2.String),
-  cycles: Schema2.Array(Schema2.String),
-  sccs: Schema2.optional(Schema2.Array(Schema2.String))
+var BaselineFileSchema = Schema.Struct({
+  version: Schema.optional(Schema.Finite),
+  violations: Schema.Array(Schema.String),
+  cycles: Schema.Array(Schema.String),
+  sccs: Schema.optional(Schema.Array(Schema.String))
 });
-var decodeBoundaryConfig = Schema2.decodeUnknownResult(BoundaryConfigSchema, {
+var decodeBoundaryConfig = Schema.decodeUnknownResult(BoundaryConfigSchema, {
   onExcessProperty: "error"
 });
-var decodeBaselineFile = Schema2.decodeUnknownResult(BaselineFileSchema, {
+var decodeBaselineFile = Schema.decodeUnknownResult(BaselineFileSchema, {
   onExcessProperty: "error"
 });
 var NODE_BUILTINS = new Set(builtinModules.flatMap((m) => m.startsWith("node:") ? [m, m.slice("node:".length)] : [m]));

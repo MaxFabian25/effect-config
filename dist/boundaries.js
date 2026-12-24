@@ -1,6 +1,6 @@
 // src/boundaries.ts
 import * as path2 from "node:path";
-import { Effect as Effect2, Predicate, Result as Result2, Schema as Schema3 } from "effect";
+import { Effect as Effect2, Predicate, Result as Result2, Schema as Schema2 } from "effect";
 
 // src/fs.ts
 import { spawn } from "node:child_process";
@@ -94,105 +94,10 @@ class DoctorFileSystem extends Context.Service()("effect-config/fs/DoctorFileSys
 }
 
 // src/jsonc.ts
-import { Result, Schema as Schema2 } from "effect";
-var decodeJsonUnknown = Schema2.decodeUnknownResult(Schema2.fromJsonString(Schema2.Unknown), { onExcessProperty: "error" });
-function stripJsonCommentsAndTrailingCommasResult(input) {
-  const source = input.startsWith("\uFEFF") ? input.slice(1) : input;
-  let out = "";
-  let inString = false;
-  let escaping = false;
-  let i = 0;
-  while (i < source.length) {
-    const ch = source[i];
-    const next = source[i + 1];
-    if (inString) {
-      out += ch ?? "";
-      if (escaping) {
-        escaping = false;
-      } else if (ch === "\\") {
-        escaping = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      i += 1;
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      out += ch;
-      i += 1;
-      continue;
-    }
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < source.length && source[i] !== `
-` && source[i] !== "\r") {
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      i += 2;
-      let closed = false;
-      while (i < source.length) {
-        if (source[i] === "*" && source[i + 1] === "/") {
-          i += 2;
-          closed = true;
-          break;
-        }
-        i += 1;
-      }
-      if (!closed) {
-        return Result.fail("Unterminated block comment");
-      }
-      continue;
-    }
-    out += ch ?? "";
-    i += 1;
-  }
-  let cleaned = "";
-  inString = false;
-  escaping = false;
-  for (let j = 0;j < out.length; j += 1) {
-    const ch = out[j];
-    if (inString) {
-      cleaned += ch ?? "";
-      if (escaping) {
-        escaping = false;
-      } else if (ch === "\\") {
-        escaping = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      cleaned += ch;
-      continue;
-    }
-    if (ch === ",") {
-      let k = j + 1;
-      while (k < out.length) {
-        const look = out[k];
-        if (look === " " || look === "\t" || look === `
-` || look === "\r") {
-          k += 1;
-          continue;
-        }
-        break;
-      }
-      const nextToken = out[k];
-      if (nextToken === "}" || nextToken === "]") {
-        continue;
-      }
-    }
-    cleaned += ch ?? "";
-  }
-  return Result.succeed(cleaned);
-}
+import { Result } from "effect";
+import { Jsonc } from "effect/encoding";
 function parseJsonc(input) {
-  return Result.flatMap(stripJsonCommentsAndTrailingCommasResult(input), (sanitized) => Result.mapError(decodeJsonUnknown(sanitized), (error) => error.message));
+  return Result.mapError(Jsonc.parse(input, { allowTrailingComma: true }), (error) => error.message);
 }
 
 // src/boundaries.ts
@@ -204,9 +109,9 @@ var BOUNDARY_CATEGORIES = [
   "strict-boundaries-preset"
 ];
 
-class BoundaryAuditError extends Schema3.TaggedError()("BoundaryAuditError", {
-  path: Schema3.String,
-  message: Schema3.String
+class BoundaryAuditError extends Schema2.TaggedError()("BoundaryAuditError", {
+  path: Schema2.String,
+  message: Schema2.String
 }) {
 }
 var SKIP_DIRS = new Set([

@@ -6,7 +6,7 @@ import { Console as Console5, Effect as Effect12, Layer as Layer4, Result as Res
 
 // src/boundaries.ts
 import * as path2 from "node:path";
-import { Effect as Effect2, Predicate, Result as Result2, Schema as Schema3 } from "effect";
+import { Effect as Effect2, Predicate, Result as Result2, Schema as Schema2 } from "effect";
 
 // src/fs.ts
 import { spawn } from "node:child_process";
@@ -134,105 +134,10 @@ function formatReport(report) {
 }
 
 // src/jsonc.ts
-import { Result, Schema as Schema2 } from "effect";
-var decodeJsonUnknown = Schema2.decodeUnknownResult(Schema2.fromJsonString(Schema2.Unknown), { onExcessProperty: "error" });
-function stripJsonCommentsAndTrailingCommasResult(input) {
-  const source = input.startsWith("\uFEFF") ? input.slice(1) : input;
-  let out = "";
-  let inString = false;
-  let escaping = false;
-  let i = 0;
-  while (i < source.length) {
-    const ch = source[i];
-    const next = source[i + 1];
-    if (inString) {
-      out += ch ?? "";
-      if (escaping) {
-        escaping = false;
-      } else if (ch === "\\") {
-        escaping = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      i += 1;
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      out += ch;
-      i += 1;
-      continue;
-    }
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < source.length && source[i] !== `
-` && source[i] !== "\r") {
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      i += 2;
-      let closed = false;
-      while (i < source.length) {
-        if (source[i] === "*" && source[i + 1] === "/") {
-          i += 2;
-          closed = true;
-          break;
-        }
-        i += 1;
-      }
-      if (!closed) {
-        return Result.fail("Unterminated block comment");
-      }
-      continue;
-    }
-    out += ch ?? "";
-    i += 1;
-  }
-  let cleaned = "";
-  inString = false;
-  escaping = false;
-  for (let j = 0;j < out.length; j += 1) {
-    const ch = out[j];
-    if (inString) {
-      cleaned += ch ?? "";
-      if (escaping) {
-        escaping = false;
-      } else if (ch === "\\") {
-        escaping = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      cleaned += ch;
-      continue;
-    }
-    if (ch === ",") {
-      let k = j + 1;
-      while (k < out.length) {
-        const look = out[k];
-        if (look === " " || look === "\t" || look === `
-` || look === "\r") {
-          k += 1;
-          continue;
-        }
-        break;
-      }
-      const nextToken = out[k];
-      if (nextToken === "}" || nextToken === "]") {
-        continue;
-      }
-    }
-    cleaned += ch ?? "";
-  }
-  return Result.succeed(cleaned);
-}
+import { Result } from "effect";
+import { Jsonc } from "effect/encoding";
 function parseJsonc(input) {
-  return Result.flatMap(stripJsonCommentsAndTrailingCommasResult(input), (sanitized) => Result.mapError(decodeJsonUnknown(sanitized), (error) => error.message));
+  return Result.mapError(Jsonc.parse(input, { allowTrailingComma: true }), (error) => error.message);
 }
 
 // src/boundaries.ts
@@ -244,9 +149,9 @@ var BOUNDARY_CATEGORIES = [
   "strict-boundaries-preset"
 ];
 
-class BoundaryAuditError extends Schema3.TaggedError()("BoundaryAuditError", {
-  path: Schema3.String,
-  message: Schema3.String
+class BoundaryAuditError extends Schema2.TaggedError()("BoundaryAuditError", {
+  path: Schema2.String,
+  message: Schema2.String
 }) {
 }
 var SKIP_DIRS = new Set([
@@ -1184,14 +1089,14 @@ function formatBoundaryAuditReport(report) {
 // src/checks.ts
 import * as fs3 from "node:fs";
 import * as path4 from "node:path";
-import { Console, Effect as Effect3, Result as Result4, Schema as Schema5 } from "effect";
+import { Console, Effect as Effect3, Result as Result4, Schema as Schema4 } from "effect";
 
 // src/ci.ts
 import { spawnSync } from "node:child_process";
 import * as fs2 from "node:fs";
 import * as path3 from "node:path";
-import { Option, Result as Result3, Schema as Schema4 } from "effect";
-class CiError extends Schema4.TaggedError()("CiError", { message: Schema4.String }) {
+import { Option, Result as Result3, Schema as Schema3 } from "effect";
+class CiError extends Schema3.TaggedError()("CiError", { message: Schema3.String }) {
 }
 function runShell(place, command) {
   const ran = spawnSync("bash", ["-euo", "pipefail", "-c", command], {
@@ -1209,9 +1114,9 @@ function git(place, ...args) {
   });
   return run.status === 0 ? Result3.succeed(run.stdout) : Result3.fail(`git ${args.join(" ")}: ${run.error?.message ?? run.stderr.trim()}`);
 }
-var decodePullRequest = Schema4.decodeUnknownResult(Schema4.Struct({
-  pull_request: Schema4.Struct({
-    head: Schema4.Struct({ sha: Schema4.String })
+var decodePullRequest = Schema3.decodeUnknownResult(Schema3.Struct({
+  pull_request: Schema3.Struct({
+    head: Schema3.Struct({ sha: Schema3.String })
   })
 }), { onExcessProperty: "ignore" });
 function isPullRequest(place) {
@@ -1251,21 +1156,21 @@ function appendToActions(place, name, text) {
 
 // src/checks.ts
 var CHECKS_FILE = ".effect-checks.json";
-var Globs = Schema5.Array(Schema5.NonEmptyString.check(Schema5.makeFilter((glob) => /^!(?!\()/u.test(glob) ? "a pattern can't start with !" : undefined)));
-var ChecksConfig = Schema5.Struct({
-  $schema: Schema5.optional(Schema5.String),
-  checks: Schema5.Array(Schema5.Struct({
-    name: Schema5.NonEmptyString,
+var Globs = Schema4.Array(Schema4.NonEmptyString.check(Schema4.makeFilter((glob) => /^!(?!\()/u.test(glob) ? "a pattern can't start with !" : undefined)));
+var ChecksConfig = Schema4.Struct({
+  $schema: Schema4.optional(Schema4.String),
+  checks: Schema4.Array(Schema4.Struct({
+    name: Schema4.NonEmptyString,
     paths: Globs,
-    run: Schema5.optional(Schema5.NonEmptyString)
+    run: Schema4.optional(Schema4.NonEmptyString)
   })),
-  ignore: Schema5.optional(Globs)
+  ignore: Schema4.optional(Globs)
 });
 var GLOBAL = /(?:^|\/)(?:\.github\/(?:workflows|actions)\/.+|\.cargo\/[^/]+|package\.json|bunfig\.toml|bun\.lockb?|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|\.npmrc|[jt]sconfig[^/]*\.json|vite\.config\.\w+|Cargo\.(?:toml|lock)|rust-toolchain(?:\.toml)?|pyproject\.toml|uv\.lock|poetry\.lock|requirements[^/]*\.txt|setup\.(?:py|cfg)|Package\.(?:swift|resolved)|go\.(?:mod|sum)|\.?mise\.toml|\.tool-versions|\.gitattributes|\.gitmodules|\.effect-checks\.json)$/u;
 function matches(globs) {
   return (file) => globs.some((glob) => path4.posix.matchesGlob(file, glob));
 }
-var decodeConfig = Schema5.decodeUnknownResult(ChecksConfig, {
+var decodeConfig = Schema4.decodeUnknownResult(ChecksConfig, {
   onExcessProperty: "error"
 });
 function parseChecks(text) {
@@ -1369,7 +1274,7 @@ ${name}: ${run}`);
 
 // src/docs.ts
 import * as path5 from "node:path";
-import { Effect as Effect4, Predicate as Predicate2, Result as Result5, Schema as Schema6 } from "effect";
+import { Effect as Effect4, Predicate as Predicate2, Result as Result5, Schema as Schema5 } from "effect";
 
 // src/repeated-sentences.ts
 var MIN_REPEATED_SENTENCE_WORDS = 14;
@@ -1476,16 +1381,16 @@ function findRepeatedSentences(texts) {
 var DEFAULT_MAX_AGENTS_BYTES = 6144;
 var DEFAULT_MAX_SKILL_BYTES = 15000;
 var DOCS_CONFIG_FILENAME = ".effect-docs.json";
-var PositiveInt = Schema6.Int.pipe(Schema6.check(Schema6.isGreaterThan(0)));
-var DocsConfigSchema = Schema6.Struct({
-  maxAgentsBytes: Schema6.optional(PositiveInt),
-  maxSkillBytes: Schema6.optional(PositiveInt),
-  allowPublicGuides: Schema6.optional(Schema6.Boolean),
-  allowedDocsSubdirs: Schema6.optional(Schema6.Array(Schema6.String)),
-  ignorePaths: Schema6.optional(Schema6.Array(Schema6.String)),
-  requireReferenceMetadata: Schema6.optional(Schema6.Boolean),
-  allowedCopyPaths: Schema6.optional(Schema6.Array(Schema6.String)),
-  temporaryPaths: Schema6.optional(Schema6.Array(Schema6.String))
+var PositiveInt = Schema5.Int.pipe(Schema5.check(Schema5.isGreaterThan(0)));
+var DocsConfigSchema = Schema5.Struct({
+  maxAgentsBytes: Schema5.optional(PositiveInt),
+  maxSkillBytes: Schema5.optional(PositiveInt),
+  allowPublicGuides: Schema5.optional(Schema5.Boolean),
+  allowedDocsSubdirs: Schema5.optional(Schema5.Array(Schema5.String)),
+  ignorePaths: Schema5.optional(Schema5.Array(Schema5.String)),
+  requireReferenceMetadata: Schema5.optional(Schema5.Boolean),
+  allowedCopyPaths: Schema5.optional(Schema5.Array(Schema5.String)),
+  temporaryPaths: Schema5.optional(Schema5.Array(Schema5.String))
 });
 var ALWAYS_IGNORED_DIRS = new Set([
   ".git",
@@ -1741,9 +1646,9 @@ function decodeURIComponentSafe(value) {
     return value;
   }
 }
-var decodeJsonUnknown2 = Schema6.decodeUnknownResult(Schema6.fromJsonString(Schema6.Unknown), { onExcessProperty: "error" });
+var decodeJsonUnknown = Schema5.decodeUnknownResult(Schema5.fromJsonString(Schema5.Unknown), { onExcessProperty: "error" });
 function parseJsonSafe(text) {
-  const parsed = decodeJsonUnknown2(text);
+  const parsed = decodeJsonUnknown(text);
   return Result5.isSuccess(parsed) ? { ok: true, value: parsed.success } : { ok: false, message: parsed.failure.message };
 }
 var loadPackageScripts = Effect4.fn("loadPackageScripts")(function* (pkgJsonPath) {
@@ -1794,7 +1699,7 @@ var inspectRepoDocs = Effect4.fn("inspectRepoDocs")(function* (rawDir, options) 
       if (!parsed.ok) {
         pushFinding("docs-config-invalid", "error", `${DOCS_CONFIG_FILENAME} is not valid JSON: ${parsed.message}`, DOCS_CONFIG_FILENAME);
       } else {
-        const decoded = Schema6.decodeUnknownResult(DocsConfigSchema, {
+        const decoded = Schema5.decodeUnknownResult(DocsConfigSchema, {
           onExcessProperty: "error"
         })(parsed.value);
         if (Result5.isFailure(decoded)) {
@@ -2208,20 +2113,20 @@ import { Effect as Effect7, Option as Option2, Predicate as Predicate5, Result a
 
 // src/docs.ts
 import * as path6 from "node:path";
-import { Effect as Effect5, Predicate as Predicate3, Result as Result6, Schema as Schema7 } from "effect";
+import { Effect as Effect5, Predicate as Predicate3, Result as Result6, Schema as Schema6 } from "effect";
 var DEFAULT_MAX_AGENTS_BYTES2 = 6144;
 var DEFAULT_MAX_SKILL_BYTES2 = 15000;
 var DOCS_CONFIG_FILENAME2 = ".effect-docs.json";
-var PositiveInt2 = Schema7.Int.pipe(Schema7.check(Schema7.isGreaterThan(0)));
-var DocsConfigSchema2 = Schema7.Struct({
-  maxAgentsBytes: Schema7.optional(PositiveInt2),
-  maxSkillBytes: Schema7.optional(PositiveInt2),
-  allowPublicGuides: Schema7.optional(Schema7.Boolean),
-  allowedDocsSubdirs: Schema7.optional(Schema7.Array(Schema7.String)),
-  ignorePaths: Schema7.optional(Schema7.Array(Schema7.String)),
-  requireReferenceMetadata: Schema7.optional(Schema7.Boolean),
-  allowedCopyPaths: Schema7.optional(Schema7.Array(Schema7.String)),
-  temporaryPaths: Schema7.optional(Schema7.Array(Schema7.String))
+var PositiveInt2 = Schema6.Int.pipe(Schema6.check(Schema6.isGreaterThan(0)));
+var DocsConfigSchema2 = Schema6.Struct({
+  maxAgentsBytes: Schema6.optional(PositiveInt2),
+  maxSkillBytes: Schema6.optional(PositiveInt2),
+  allowPublicGuides: Schema6.optional(Schema6.Boolean),
+  allowedDocsSubdirs: Schema6.optional(Schema6.Array(Schema6.String)),
+  ignorePaths: Schema6.optional(Schema6.Array(Schema6.String)),
+  requireReferenceMetadata: Schema6.optional(Schema6.Boolean),
+  allowedCopyPaths: Schema6.optional(Schema6.Array(Schema6.String)),
+  temporaryPaths: Schema6.optional(Schema6.Array(Schema6.String))
 });
 var ALWAYS_IGNORED_DIRS2 = new Set([
   ".git",
@@ -2477,9 +2382,9 @@ function decodeURIComponentSafe2(value) {
     return value;
   }
 }
-var decodeJsonUnknown3 = Schema7.decodeUnknownResult(Schema7.fromJsonString(Schema7.Unknown), { onExcessProperty: "error" });
+var decodeJsonUnknown2 = Schema6.decodeUnknownResult(Schema6.fromJsonString(Schema6.Unknown), { onExcessProperty: "error" });
 function parseJsonSafe2(text) {
-  const parsed = decodeJsonUnknown3(text);
+  const parsed = decodeJsonUnknown2(text);
   return Result6.isSuccess(parsed) ? { ok: true, value: parsed.success } : { ok: false, message: parsed.failure.message };
 }
 var loadPackageScripts2 = Effect5.fn("loadPackageScripts")(function* (pkgJsonPath) {
@@ -2530,7 +2435,7 @@ var inspectRepoDocs2 = Effect5.fn("inspectRepoDocs")(function* (rawDir, options)
       if (!parsed.ok) {
         pushFinding("docs-config-invalid", "error", `${DOCS_CONFIG_FILENAME2} is not valid JSON: ${parsed.message}`, DOCS_CONFIG_FILENAME2);
       } else {
-        const decoded = Schema7.decodeUnknownResult(DocsConfigSchema2, {
+        const decoded = Schema6.decodeUnknownResult(DocsConfigSchema2, {
           onExcessProperty: "error"
         })(parsed.value);
         if (Result6.isFailure(decoded)) {
@@ -2940,10 +2845,10 @@ var inspectDocsRepositories2 = Effect5.fn("inspectDocsRepositories")(function* (
 
 // src/github.ts
 import { spawn as spawn2 } from "node:child_process";
-import { Context as Context2, Effect as Effect6, Layer as Layer2, Predicate as Predicate4, Result as Result7, Schema as Schema8 } from "effect";
-class DoctorGitHubError extends Schema8.TaggedError()("DoctorGitHubError", {
-  repo: Schema8.String,
-  message: Schema8.String
+import { Context as Context2, Effect as Effect6, Layer as Layer2, Predicate as Predicate4, Result as Result7, Schema as Schema7 } from "effect";
+class DoctorGitHubError extends Schema7.TaggedError()("DoctorGitHubError", {
+  repo: Schema7.String,
+  message: Schema7.String
 }) {
 }
 
@@ -3134,14 +3039,14 @@ function findMissingTypeScriptStatusChecks(state, workflowJobNames) {
 }
 
 // src/toml.ts
-import { Result as Result8, Schema as Schema9 } from "effect";
+import { Result as Result8, Schema as Schema8 } from "effect";
 import * as Toml from "effect/encoding/Toml";
-var runsWithBun = Schema9.is(Schema9.Struct({ bun: Schema9.Literal(true) }));
-var hasMinimumReleaseAge = Schema9.is(Schema9.Struct({
-  minimumReleaseAge: Schema9.Finite.check(Schema9.isGreaterThanOrEqualTo(86400))
+var runsWithBun = Schema8.is(Schema8.Struct({ bun: Schema8.Literal(true) }));
+var hasMinimumReleaseAge = Schema8.is(Schema8.Struct({
+  minimumReleaseAge: Schema8.Finite.check(Schema8.isGreaterThanOrEqualTo(86400))
 }));
-var hasPrintWidth = Schema9.is(Schema9.Struct({ printWidth: Schema9.Literal(80) }));
-var hasInstallLinker = Schema9.is(Schema9.Struct({ linker: Schema9.String }));
+var hasPrintWidth = Schema8.is(Schema8.Struct({ printWidth: Schema8.Literal(80) }));
+var hasInstallLinker = Schema8.is(Schema8.Struct({ linker: Schema8.String }));
 var TOML_LOCATION_RE = /\bat line (\d+), column (\d+)\b/u;
 function extractBunfigLinker(input) {
   const parsed = Toml.parse(input);
@@ -4703,10 +4608,10 @@ function runBundledEffectTsgo(options) {
 
 // src/github.ts
 import { spawn as spawn3 } from "node:child_process";
-import { Context as Context3, Effect as Effect8, Layer as Layer3, Predicate as Predicate6, Result as Result10, Schema as Schema10 } from "effect";
-class DoctorGitHubError2 extends Schema10.TaggedError()("DoctorGitHubError", {
-  repo: Schema10.String,
-  message: Schema10.String
+import { Context as Context3, Effect as Effect8, Layer as Layer3, Predicate as Predicate6, Result as Result10, Schema as Schema9 } from "effect";
+class DoctorGitHubError2 extends Schema9.TaggedError()("DoctorGitHubError", {
+  repo: Schema9.String,
+  message: Schema9.String
 }) {
 }
 
@@ -4863,37 +4768,37 @@ import * as fs5 from "node:fs";
 import * as fsp from "node:fs/promises";
 import { builtinModules } from "node:module";
 import * as path9 from "node:path";
-import { Console as Console2, Effect as Effect9, Predicate as Predicate7, Result as Result11, Schema as Schema11 } from "effect";
-class ModuleBoundaryError extends Schema11.TaggedError()("ModuleBoundaryError", {
-  message: Schema11.String
+import { Console as Console2, Effect as Effect9, Predicate as Predicate7, Result as Result11, Schema as Schema10 } from "effect";
+class ModuleBoundaryError extends Schema10.TaggedError()("ModuleBoundaryError", {
+  message: Schema10.String
 }) {
 }
-var ZoneRuleSchema = Schema11.Struct({
-  from: Schema11.NonEmptyString,
-  to: Schema11.NonEmptyString,
-  rule: Schema11.NonEmptyString
+var ZoneRuleSchema = Schema10.Struct({
+  from: Schema10.NonEmptyString,
+  to: Schema10.NonEmptyString,
+  rule: Schema10.NonEmptyString
 });
-var BoundaryConfigSchema = Schema11.Struct({
-  scanRoots: Schema11.optional(Schema11.Array(Schema11.NonEmptyString)),
-  excludeDirs: Schema11.optional(Schema11.Array(Schema11.NonEmptyString)),
-  includeTests: Schema11.optional(Schema11.Boolean),
-  enforcePackageJsonDag: Schema11.optional(Schema11.Boolean),
-  enforceEntrypointEncapsulation: Schema11.optional(Schema11.Boolean),
-  enforceAcyclic: Schema11.optional(Schema11.Boolean),
-  runtimeOnly: Schema11.optional(Schema11.Boolean),
-  zones: Schema11.optional(Schema11.Record(Schema11.NonEmptyString, Schema11.NonEmptyString)),
-  forbidden: Schema11.optional(Schema11.Array(ZoneRuleSchema))
+var BoundaryConfigSchema = Schema10.Struct({
+  scanRoots: Schema10.optional(Schema10.Array(Schema10.NonEmptyString)),
+  excludeDirs: Schema10.optional(Schema10.Array(Schema10.NonEmptyString)),
+  includeTests: Schema10.optional(Schema10.Boolean),
+  enforcePackageJsonDag: Schema10.optional(Schema10.Boolean),
+  enforceEntrypointEncapsulation: Schema10.optional(Schema10.Boolean),
+  enforceAcyclic: Schema10.optional(Schema10.Boolean),
+  runtimeOnly: Schema10.optional(Schema10.Boolean),
+  zones: Schema10.optional(Schema10.Record(Schema10.NonEmptyString, Schema10.NonEmptyString)),
+  forbidden: Schema10.optional(Schema10.Array(ZoneRuleSchema))
 });
-var BaselineFileSchema = Schema11.Struct({
-  version: Schema11.optional(Schema11.Finite),
-  violations: Schema11.Array(Schema11.String),
-  cycles: Schema11.Array(Schema11.String),
-  sccs: Schema11.optional(Schema11.Array(Schema11.String))
+var BaselineFileSchema = Schema10.Struct({
+  version: Schema10.optional(Schema10.Finite),
+  violations: Schema10.Array(Schema10.String),
+  cycles: Schema10.Array(Schema10.String),
+  sccs: Schema10.optional(Schema10.Array(Schema10.String))
 });
-var decodeBoundaryConfig = Schema11.decodeUnknownResult(BoundaryConfigSchema, {
+var decodeBoundaryConfig = Schema10.decodeUnknownResult(BoundaryConfigSchema, {
   onExcessProperty: "error"
 });
-var decodeBaselineFile = Schema11.decodeUnknownResult(BaselineFileSchema, {
+var decodeBaselineFile = Schema10.decodeUnknownResult(BaselineFileSchema, {
   onExcessProperty: "error"
 });
 var NODE_BUILTINS = new Set(builtinModules.flatMap((m) => m.startsWith("node:") ? [m, m.slice("node:".length)] : [m]));
@@ -6366,28 +6271,28 @@ import * as fs8 from "node:fs";
 import * as os from "node:os";
 import * as path12 from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
-import { Console as Console4, Effect as Effect11, Result as Result13, Schema as Schema13 } from "effect";
+import { Console as Console4, Effect as Effect11, Result as Result13, Schema as Schema12 } from "effect";
 
 // src/checks.ts
 import * as fs6 from "node:fs";
 import * as path10 from "node:path";
-import { Console as Console3, Effect as Effect10, Result as Result12, Schema as Schema12 } from "effect";
+import { Console as Console3, Effect as Effect10, Result as Result12, Schema as Schema11 } from "effect";
 var CHECKS_FILE2 = ".effect-checks.json";
-var Globs2 = Schema12.Array(Schema12.NonEmptyString.check(Schema12.makeFilter((glob) => /^!(?!\()/u.test(glob) ? "a pattern can't start with !" : undefined)));
-var ChecksConfig2 = Schema12.Struct({
-  $schema: Schema12.optional(Schema12.String),
-  checks: Schema12.Array(Schema12.Struct({
-    name: Schema12.NonEmptyString,
+var Globs2 = Schema11.Array(Schema11.NonEmptyString.check(Schema11.makeFilter((glob) => /^!(?!\()/u.test(glob) ? "a pattern can't start with !" : undefined)));
+var ChecksConfig2 = Schema11.Struct({
+  $schema: Schema11.optional(Schema11.String),
+  checks: Schema11.Array(Schema11.Struct({
+    name: Schema11.NonEmptyString,
     paths: Globs2,
-    run: Schema12.optional(Schema12.NonEmptyString)
+    run: Schema11.optional(Schema11.NonEmptyString)
   })),
-  ignore: Schema12.optional(Globs2)
+  ignore: Schema11.optional(Globs2)
 });
 var GLOBAL2 = /(?:^|\/)(?:\.github\/(?:workflows|actions)\/.+|\.cargo\/[^/]+|package\.json|bunfig\.toml|bun\.lockb?|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|\.npmrc|[jt]sconfig[^/]*\.json|vite\.config\.\w+|Cargo\.(?:toml|lock)|rust-toolchain(?:\.toml)?|pyproject\.toml|uv\.lock|poetry\.lock|requirements[^/]*\.txt|setup\.(?:py|cfg)|Package\.(?:swift|resolved)|go\.(?:mod|sum)|\.?mise\.toml|\.tool-versions|\.gitattributes|\.gitmodules|\.effect-checks\.json)$/u;
 function matches2(globs) {
   return (file) => globs.some((glob) => path10.posix.matchesGlob(file, glob));
 }
-var decodeConfig2 = Schema12.decodeUnknownResult(ChecksConfig2, {
+var decodeConfig2 = Schema11.decodeUnknownResult(ChecksConfig2, {
   onExcessProperty: "error"
 });
 function parseChecks2(text) {
@@ -6642,21 +6547,21 @@ var OWN_FILES = [
   [NOTHING_SKIPPED, ""]
 ];
 
-class RatchetError extends Schema13.TaggedError()("RatchetError", { message: Schema13.String }) {
+class RatchetError extends Schema12.TaggedError()("RatchetError", { message: Schema12.String }) {
 }
-var Settings = Schema13.Struct({
-  ignore: Schema13.optionalKey(Schema13.Array(Schema13.String)),
-  exempt: Schema13.optionalKey(Schema13.Record(Schema13.String, Schema13.String.check(Schema13.isPattern(/\S/u))))
+var Settings = Schema12.Struct({
+  ignore: Schema12.optionalKey(Schema12.Array(Schema12.String)),
+  exempt: Schema12.optionalKey(Schema12.Record(Schema12.String, Schema12.String.check(Schema12.isPattern(/\S/u))))
 });
-var decodeSettings = Schema13.decodeUnknownResult(Settings, {
+var decodeSettings = Schema12.decodeUnknownResult(Settings, {
   onExcessProperty: "error"
 });
-var decodeReport = Schema13.decodeUnknownResult(Schema13.Struct({
-  diagnostics: Schema13.Array(Schema13.Struct({
-    code: Schema13.optionalKey(Schema13.String),
-    message: Schema13.String,
-    filename: Schema13.String,
-    labels: Schema13.Array(Schema13.Struct({ span: Schema13.Struct({ line: Schema13.Int }) }))
+var decodeReport = Schema12.decodeUnknownResult(Schema12.Struct({
+  diagnostics: Schema12.Array(Schema12.Struct({
+    code: Schema12.optionalKey(Schema12.String),
+    message: Schema12.String,
+    filename: Schema12.String,
+    labels: Schema12.Array(Schema12.Struct({ span: Schema12.Struct({ line: Schema12.Int }) }))
   }))
 }), { onExcessProperty: "ignore" });
 var ownText = (cause) => cause instanceof Error ? cause.message : String(cause);
