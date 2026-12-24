@@ -26,6 +26,10 @@ on:
         description: "When the named job has a runner, count a skip as a failure."
         type: boolean
         default: false
+      failure-note:
+        description: "What a failure means in this repository, as the first sentence of the issue's advice. Empty says that `tested` stayed where it was."
+        type: string
+        default: ""
       runs-on:
         description: "Empty takes the repository variable CI_RUNNER, then ubuntu-latest"
         type: string
@@ -85,9 +89,10 @@ jobs:
           BRANCH: ${{ inputs.branch }}
           DIAGNOSTIC_TITLE: ${{ inputs.diagnostic-title }}
           UNAVAILABLE_JOB: ${{ inputs.unavailable-job }}
+          FAILURE_NOTE: ${{ inputs.failure-note }}
         with:
           script: |
-            const { RESULTS, BRANCH, DIAGNOSTIC_TITLE, UNAVAILABLE_JOB } = process.env;
+            const { RESULTS, BRANCH, DIAGNOSTIC_TITLE, UNAVAILABLE_JOB, FAILURE_NOTE } = process.env;
             // Actions expressions compare branch names without regard to case.
             if (context.ref !== `refs/heads/${BRANCH}`) return;
             const jobs = Object.entries(JSON.parse(RESULTS));
@@ -147,13 +152,14 @@ jobs:
                 for (const issue of issues) await close(issue, `${sha} passed: ${url}`);
                 return core.info(`${BRANCH} passes.`);
               }
+              const meaning = FAILURE_NOTE.trim() || "This report left `tested` where it was.";
               const body = [
                 marker,
                 `The full run on \`${BRANCH}\` did not pass at ${sha}: ${url}`,
                 "",
                 ...bad.map(([name, job]) => `- ${name}: ${job.result}`),
                 "",
-                `Nothing installs or deploys this commit. Repair \`${BRANCH}\` before other work. If the code is not at fault, run the failed jobs again. The next run that passes closes this issue.`,
+                `${meaning} Repair \`${BRANCH}\` before other work. If the code is not at fault, run the failed jobs again. The next run that passes closes this issue.`,
               ].join("\n");
               const [first, ...extra] = issues;
               if (first) await github.rest.issues.update({ ...repo, issue_number: first.number, body });

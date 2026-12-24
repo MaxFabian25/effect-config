@@ -284,6 +284,12 @@ If runs overlap, the latest failure or full pass decides whether the issue stays
 
 If you offer manual diagnostics, reserve a distinct `run-name` for them and skip the `main` job on those runs. On full runs, pass that name as `diagnostic-title` to `main-status.yml`. A newer `workflow_dispatch` run with that exact title then leaves the full run in charge of the issue. Pushes still count even with the same title. By default, all manual runs count.
 
+The issue for a failing `main` says that the report left `tested` where it was. If a failure means something else in your repository, say so in `failure-note`, which replaces that sentence. For example, a job may check a commit after it was deployed:
+
+```yaml
+failure-note: When only `deploy-check` failed, this commit may already be live.
+```
+
 ### Choose the tests of a pull request
 
 By default a pull request runs the full `test-command`. To select tests yourself, compare with `$BASE_SHA`, the commit that GitHub merged the pull request into:
