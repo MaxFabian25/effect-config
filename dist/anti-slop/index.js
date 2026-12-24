@@ -890,7 +890,7 @@ var TYPE_PARENTS = new Set([
   "TSTypeQuery",
   "TSTypeReference"
 ]);
-var isType = ({ parent }) => parent !== null && parent !== undefined && TYPE_PARENTS.has(parent.type);
+var isType = ({ parent }) => parent?.type === "ExportSpecifier" ? parent.exportKind === "type" || parent.parent.type === "ExportNamedDeclaration" && parent.parent.exportKind === "type" : parent !== null && parent !== undefined && TYPE_PARENTS.has(parent.type);
 function outermost(node) {
   let current = node;
   while (current.parent?.type === "AwaitExpression" || current.parent?.type === "ParenthesizedExpression" || current.parent?.type === "TSAsExpression" || current.parent?.type === "TSNonNullExpression" || current.parent?.type === "TSSatisfiesExpression") {

@@ -121,7 +121,11 @@ const TYPE_PARENTS: ReadonlySet<string> = new Set([
 
 /** The name stands in a type, which is gone when the program runs. */
 const isType = ({ parent }: ESTree.Node): boolean =>
-  parent !== null && parent !== undefined && TYPE_PARENTS.has(parent.type);
+  parent?.type === "ExportSpecifier"
+    ? parent.exportKind === "type" ||
+      (parent.parent.type === "ExportNamedDeclaration" &&
+        parent.parent.exportKind === "type")
+    : parent !== null && parent !== undefined && TYPE_PARENTS.has(parent.type);
 
 /** Skips what changes nothing about the value: `await`, `!`, `as` and brackets. */
 function outermost(node: ESTree.Node): ESTree.Node {

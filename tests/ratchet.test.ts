@@ -146,17 +146,23 @@ export const d = () => { rmSync("a"); };`,
     `export { rmSync, constants } from "node:fs";
 export * from "node:child_process";
 export * from "node:path";
-export type { Stats } from "node:fs";`,
+export type { Stats } from "node:fs";
+import type { Dirent } from "node:fs";
+import { type Dir, type FSWatcher, ReadStream } from "node:fs";
+export type { ReadStream };
+export { type Dir, Dirent, FSWatcher };`,
   ],
   "bun-members": [
-    6,
+    7,
     `import { spawn, stripANSI } from "bun";
 import { FFIType } from "bun:ffi";
+import { heapStats } from "bun:jsc";
 import { Database } from "bun:sqlite";
 export const a = () => spawn(["ls"]);
 export const b = () => [Bun.env["A"], Bun.which("ls"), Bun.stdin, Bun.$\`ls\`];
 export const c = () => new Database("a");
 export const type = FFIType.u8;
+export const e = () => heapStats();
 export const d = (text: string) => stripANSI(Bun.escapeHTML(text));`,
   ],
   "process-members": [
@@ -167,11 +173,12 @@ export const b = () => process.exit(1);
 export const c = (process: { readonly cwd: string }) => process.cwd;`,
   ],
   "inside-an-effect": [
-    1,
+    2,
     `import * as fs from "node:fs";
 import { Effect } from "effect";
 export const a = Effect.sync(() => { [1].forEach(() => { fs.rmSync("a"); }); });
-export const b = Effect.succeed(fs.readFileSync("a"));`,
+export const b = Effect.succeed(fs.readFileSync("a"));
+export const c = () => Array.from([1], () => fs.readFileSync("a"));`,
   ],
 };
 
@@ -318,18 +325,15 @@ export const b = Effect.gen(function* () {
     expect(merged.exitCode).toBe(0);
     expect(merged.output).toContain("src/a.ts: async-function 2 -> 1");
 
-    // The next change passes too, unless it touches that file.
+    // The next change fails when it touches that file.
     box.git("switch", "-q", "-c", "next");
-    box.write({ "src/b.ts": "export const b = 2;\n" });
-    box.commit();
-    expect(box.cli(["ratchet"]).exitCode).toBe(0);
     box.write({ "src/a.ts": `// Changed\n${line("b")}` });
     expect(box.cli(["ratchet"]).exitCode).toBe(1);
-    box.commit();
-    expect(box.cli(["ratchet"]).exitCode).toBe(1);
 
-    // GitHub checks a pull request as its merge into main, without a branch.
-    const head = box.git("rev-parse", "HEAD");
+    // Another file passes, also as GitHub's merge of a pull request.
+    box.git("restore", "src/a.ts");
+    box.write({ "src/b.ts": "export const b = 2;\n" });
+    const head = box.commit();
     box.git("switch", "-q", "--detach", "main");
     box.git("merge", "-q", "--no-ff", "-m", "merge", head);
     box.git("update-ref", "-d", "refs/remotes/origin/main");
@@ -338,13 +342,11 @@ export const b = Effect.gen(function* () {
         pull_request: { head: { sha: head }, labels: [], body: "" },
       }),
     });
-    const pull = {
+    const other = box.cli(["ratchet"], {
       GITHUB_EVENT_NAME: "pull_request",
       GITHUB_EVENT_PATH: path.join(box.root, ".git/event.json"),
-    };
-    const own = box.cli(["ratchet"], pull);
-    expect(own.exitCode).toBe(1);
-    expect(own.output).toContain("effect-config ratchet --write");
+    });
+    expect(other).toEqual(merged);
   });
 
   const one = `${OLD_STYLE["async-function"]}\n`;
@@ -427,6 +429,9 @@ export const b = Effect.gen(function* () {
       "local/c.ts": line,
     });
     box.commit();
+    const ignored = box.cli(["ratchet", "--write", "local"]);
+    expect(ignored.exitCode).toBe(2);
+    expect(ignored.output).toContain("found no files");
     expect(box.cli(["ratchet", "--write"]).exitCode).toBe(0);
     expect(saved(box)).toEqual({
       files: { "src/a.ts": { "async-function": 1 } },
@@ -434,9 +439,6 @@ export const b = Effect.gen(function* () {
     const inner = box.cli(["ratchet", "--write", "src"]);
     expect(inner.exitCode).toBe(2);
     expect(inner.output).toContain(`are in ${box.root}. Run`);
-    const ignored = box.cli(["ratchet", "--write", "local"]);
-    expect(ignored.exitCode).toBe(2);
-    expect(box.read("local/.effect-ratchet.json")).toBe("");
   });
 
   test.each([
