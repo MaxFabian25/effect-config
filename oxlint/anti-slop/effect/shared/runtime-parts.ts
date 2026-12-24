@@ -1,12 +1,40 @@
+import type { ESTree } from "@oxlint/plugins";
+
+/** An argument whose value stands in the code, or undefined for any other. */
+export type FixedArgument = ESTree.Node | undefined;
+
 /** When a use of something needs an Effect. Without any of these, always. */
 interface Use {
   /** The name alone does nothing, as in `Schema.instanceOf(Date)`. */
   readonly onlyCalled?: true;
-  /** A call with a text that stands in the code always gives the same. */
-  readonly unlessFixedText?: true;
+  /** A call with these arguments gives the same each time. */
+  readonly harmless?: (args: ReadonlyArray<FixedArgument>) => boolean;
   /** At the top level of a file it starts or ends the program. */
   readonly onlyInFunctions?: true;
 }
+
+const allFixed = (args: ReadonlyArray<FixedArgument>): boolean =>
+  args.every((arg) => arg !== undefined);
+const firstFixed = ([first]: ReadonlyArray<FixedArgument>): boolean =>
+  first !== undefined;
+const isKey = (key: ESTree.Node, name: string): boolean =>
+  key.type === "Literal"
+    ? key.value === name
+    : key.type === "Identifier" && key.name === name;
+/** The options turn `name` on. */
+const hasOption = (args: ReadonlyArray<FixedArgument>, name: string): boolean =>
+  args.some(
+    (arg) =>
+      arg?.type === "ObjectExpression" &&
+      arg.properties.some(
+        (property) =>
+          property.type === "Property" &&
+          isKey(property.key, name) &&
+          !(
+            property.value.type === "Literal" && property.value.value === false
+          ),
+      ),
+  );
 
 /** Something that the runtime gives to every program, such as `fs` or `Date`. */
 export interface Part {
@@ -49,27 +77,50 @@ function worksExcept(
 const calculatesExcept = (members: Readonly<Record<string, Part>>): Part =>
   parts(undefined, members, CALCULATES);
 
+/** A function that throws on wrong text, and a class that does. */
+const readText = all({ use: { harmless: allFixed } });
+const READS_TEXT: Use = { onlyCalled: true, harmless: allFixed };
+const makeHash = all({ use: { onlyCalled: true, harmless: firstFixed } });
+
 const URL_CLASS = parts(
-  { onlyCalled: true, unlessFixedText: true },
+  READS_TEXT,
   work("createObjectURL", "revokeObjectURL"),
   CALCULATES,
 );
-const READS_TEXT = all({ use: { unlessFixedText: true } });
+
+/** Without a language or a time zone these use the ones of the computer. */
+const INTL = parts(
+  undefined,
+  {
+    DateTimeFormat: {
+      use: {
+        onlyCalled: true,
+        harmless: (args) => allFixed(args) && hasOption(args, "timeZone"),
+      },
+    },
+  },
+  {
+    use: {
+      onlyCalled: true,
+      harmless: (args) => args.length > 0 && allFixed(args),
+    },
+  },
+);
 
 const BUN = worksExcept(
-  "CryptoHasher",
+  makeHash("CryptoHasher"),
   "color",
   "concatArrayBuffers",
   "deepEquals",
   "deepMatch",
   "escapeHTML",
-  "fileURLToPath",
+  readText("fileURLToPath"),
   "hash",
   "indexOfLine",
   "inspect",
   "pathToFileURL",
   "revision",
-  "semver",
+  { semver: calculatesExcept(readText("order")) },
   "stringWidth",
   "stripANSI",
   "version",
@@ -91,19 +142,28 @@ const PROCESS = worksExcept(
   { exitCode: { use: { onlyInFunctions: true } } },
 );
 
+const TEXT_DECODER: Part = {
+  use: {
+    onlyCalled: true,
+    // With `fatal` it throws on bytes that aren't valid.
+    harmless: (args) => allFixed(args) && !hasOption(args, "fatal"),
+  },
+};
+
 const MODULES: Readonly<Record<string, Part>> = {
   async_hooks: CALCULATES,
-  buffer: calculatesExcept(READS_TEXT("atob", "btoa")),
+  buffer: calculatesExcept({
+    ...readText("atob", "btoa"),
+    ...work("transcode"),
+  }),
   bun: BUN,
   "bun:ffi": worksExcept("FFIType", "suffix"),
   "bun:sqlite": worksExcept("SQLiteError", "constants"),
-  crypto: worksExcept(
-    "constants",
-    "createHash",
-    "createHmac",
-    "timingSafeEqual",
-  ),
-  events: calculatesExcept(work("on", "once")),
+  crypto: worksExcept("constants", makeHash("createHash", "createHmac")),
+  events: calculatesExcept({
+    ...work("on", "once"),
+    EventEmitter: calculatesExcept(work("on", "once")),
+  }),
   fs: worksExcept("constants"),
   "fs/promises": worksExcept("constants"),
   http: worksExcept("METHODS", "STATUS_CODES"),
@@ -112,11 +172,18 @@ const MODULES: Readonly<Record<string, Part>> = {
   "path/posix": CALCULATES,
   "path/win32": CALCULATES,
   process: PROCESS,
-  punycode: CALCULATES,
-  querystring: CALCULATES,
+  querystring: calculatesExcept(readText("encode", "escape", "stringify")),
   string_decoder: CALCULATES,
-  url: calculatesExcept({ URL: URL_CLASS }),
-  util: calculatesExcept(work("parseArgs")),
+  url: calculatesExcept({
+    ...readText("fileURLToPath", "parse"),
+    URL: URL_CLASS,
+  }),
+  util: calculatesExcept({
+    // `styleText` reads the settings of the terminal.
+    ...work("debug", "debuglog", "parseArgs", "styleText"),
+    MIMEType: { use: READS_TEXT },
+    TextDecoder: TEXT_DECODER,
+  }),
   "util/types": CALCULATES,
 };
 
@@ -141,7 +208,6 @@ const GLOBALS: Readonly<Record<string, Part>> = {
     "AggregateError",
     "ArrayBuffer",
     "AsyncDisposableStack",
-    "BigInt",
     "BigInt64Array",
     "BigUint64Array",
     "Blob",
@@ -162,12 +228,10 @@ const GLOBALS: Readonly<Record<string, Part>> = {
     "Float32Array",
     "Float64Array",
     "FormData",
-    "Headers",
     "Infinity",
     "Int16Array",
     "Int32Array",
     "Int8Array",
-    "Intl",
     "Iterator",
     "Map",
     "NaN",
@@ -177,22 +241,18 @@ const GLOBALS: Readonly<Record<string, Part>> = {
     "RangeError",
     "ReferenceError",
     "Reflect",
-    "RegExp",
-    "Response",
     "Set",
     "SharedArrayBuffer",
     "String",
     "SuppressedError",
     "Symbol",
     "SyntaxError",
-    "TextDecoder",
     "TextEncoder",
     "TypeError",
     "URIError",
     "URLSearchParams",
     "Uint16Array",
     "Uint32Array",
-    "Uint8Array",
     "Uint8ClampedArray",
     "WeakMap",
     "WeakRef",
@@ -200,8 +260,6 @@ const GLOBALS: Readonly<Record<string, Part>> = {
     "__dirname",
     "__filename",
     "arguments",
-    "encodeURI",
-    "encodeURIComponent",
     "escape",
     "exports",
     "isFinite",
@@ -209,7 +267,6 @@ const GLOBALS: Readonly<Record<string, Part>> = {
     "module",
     "parseFloat",
     "parseInt",
-    "structuredClone",
     "undefined",
     "unescape",
     // T3 Code gives these to its workflows.
@@ -225,27 +282,45 @@ const GLOBALS: Readonly<Record<string, Part>> = {
     "clearInterval",
     "clearTimeout",
   ),
-  ...READS_TEXT("atob", "btoa", "decodeURI", "decodeURIComponent"),
+  ...readText(
+    "atob",
+    "btoa",
+    "decodeURI",
+    "decodeURIComponent",
+    "encodeURI",
+    "encodeURIComponent",
+  ),
   AbortSignal: calculatesExcept(work("timeout")),
   Array: calculatesExcept(work("fromAsync")),
+  BigInt: parts({ harmless: allFixed }, {}, CALCULATES),
   Bun: BUN,
   Date: parts({ onlyCalled: true }, work("now"), CALCULATES),
   Function: { use: { onlyCalled: true } },
+  Headers: { use: READS_TEXT },
+  Intl: INTL,
   Math: calculatesExcept(work("random")),
   Promise: parts({ onlyCalled: true }, calculate("prototype"), WORKS),
-  Request: { use: { onlyCalled: true, unlessFixedText: true } },
+  RegExp: parts(READS_TEXT, {}, CALCULATES),
+  Request: { use: READS_TEXT },
+  Response: calculatesExcept(work("json", "redirect")),
+  TextDecoder: TEXT_DECODER,
   URL: URL_CLASS,
+  Uint8Array: calculatesExcept(readText("fromBase64", "fromHex")),
   process: PROCESS,
   // The rule reports a call of it with the module that it loads.
   require: calculatesExcept(work("resolve")),
 };
 
-/** `Node.TEXT_NODE` and `WebSocket.OPEN` */
+/** `Node.TEXT_NODE` and `WebSocket.OPEN`, but not `document.URL` */
+const CLASS = /^[A-Z]/u;
 const CONSTANT = /^[A-Z][A-Z\d_]*$/u;
-const UNKNOWN: Part = {
+const unknownPart = (global: string): Part => ({
   use: {},
-  member: (name) => (CONSTANT.test(name) ? CALCULATES : WORKS),
-};
+  member: (name) =>
+    CLASS.test(global) && CONSTANT.test(name) ? CALCULATES : WORKS,
+});
+/** `__VERSION__`, which a build replaces by its value. */
+const BUILD_CONSTANT = /^(?=.*_)[A-Z\d_]+$/u;
 
 const THIS = new Set(["global", "globalThis", "self", "window"]);
 const GLOBAL_THIS: Part = { use: {}, member: globalPart };
@@ -253,7 +328,8 @@ const GLOBAL_THIS: Part = { use: {}, member: globalPart };
 /** A name that no import and no variable declares. */
 export function globalPart(name: string): Part {
   if (THIS.has(name)) return GLOBAL_THIS;
-  return Object.hasOwn(GLOBALS, name) ? GLOBALS[name]! : UNKNOWN;
+  if (Object.hasOwn(GLOBALS, name)) return GLOBALS[name]!;
+  return BUILD_CONSTANT.test(name) ? CALCULATES : unknownPart(name);
 }
 
 /** `import.meta`. Its other members read a setting or another file. */

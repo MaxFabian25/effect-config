@@ -486,27 +486,33 @@ A lower count passes, with a note, in a file that the current change doesn't tou
 
 - `effecttsgo/async-function`: reports every `async` function. It comes from `@effect/tsgo`, which leaves it off by default.
 - `anti-slop/no-throw-outside-try`: reports every `throw` outside the `try` callback of `Effect.try` or `Effect.tryPromise`.
-- `anti-slop/require-effect`: reports each use of something that can fail or that works on something outside the program, unless it's in a function that a call into `Effect`, `Stream`, `Layer`, `Sink` or `Channel` receives. A use is a call, or passing the thing along, as in `(now = Date.now) => now()`.
+- `anti-slop/require-effect`: reports each use of something that can fail or that works on something outside the program, unless it's in a function that a call into `Effect`, `Stream` or another of Effect's modules runs. A use is a call, or passing the thing along, as in `(now = Date.now) => now()`.
 
 `require-effect` counts what it doesn't know. [`runtime-parts.ts`](oxlint/anti-slop/effect/shared/runtime-parts.ts) lists what only calculates, such as `Map`, `Math.max`, `node:path` and `createHash`. Every other name that the runtime or a page gives without an import counts, and so does every other built-in module:
 
 | Counts                                                                                                                        | Doesn't count                                                                                 |
 | ----------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
 | `fs.rmSync`, `Bun.file`, `process.env`, `fetch`, `Date.now`, `new Date()`, `console.log`, `setTimeout`                        | types, `typeof Bun`, `x instanceof Date`, imports of a built-in module                        |
-| `JSON.parse`, `JSON.stringify`, `new URL(text)`, `decodeURIComponent(text)`                                                   | `new URL("https://example.com")` and other text that stands in the code, `URL.canParse(text)` |
+| `JSON.parse`, `JSON.stringify`, `new URL(text)`, `new RegExp(text)`, `decodeURIComponent(text)`                               | `new URL("https://example.com")` and other text that stands in the code, `URL.canParse(text)` |
+| `new Intl.DateTimeFormat("da")`, which uses the time zone of the computer                                                     | `new Intl.DateTimeFormat("da", { timeZone: "UTC" })`                                          |
+| `declare const Bun: …`, `process.title = "a"`                                                                                 | `process.title`, and `__VERSION__`, which a build fills in                                    |
 | `new Promise`, `Promise.all`, `import("./file.ts")`, `require("./file.cjs")`                                                  | `import("node:path")`                                                                         |
 | `Effect.runSync`, `runtime.runPromise` and `process.exitCode` in a function                                                   | the same at the top level of a file, where a program starts and ends                          |
 | `Schema.decodeUnknownSync`, `Option.getOrThrow`, `DateTime.nowUnsafe` and every other name that ends in `OrThrow` or `Unsafe` | `Schema.decodeUnknownEffect`, `Option.getOrElse`                                              |
 
-A plain function inside an Effect counts as plain code when it has a name or is returned, such as `Effect.sync(() => ({ read: () => fs.readFileSync("a") }))`, because somebody can call it later. `Layer.succeed` and `Effect.succeed` don't run a function, so code in there counts too.
+A plain function inside an Effect counts as plain code when it has a name, is returned or is handed on, such as `Effect.sync(() => ({ read: () => fs.readFileSync("a") }))` or `Files.of({ read: () => fs.readFileSync("a") })`, because somebody can call it later. `Layer.succeed`, `Effect.succeed` and `Effect.provideService` don't run a function, so code in there counts too.
+
+Where another program asks for a plain function, such as a React handler or `export default { fetch }`, that file runs its Effects itself and belongs in `exempt`. For JSON text that can't fail, `Formatter.formatJson` from `effect` replaces `JSON.stringify`.
 
 A comment that turns off one of these rules, or every rule, counts as `rule-turned-off`, for example `/* oxlint-disable */` or `// @effect-diagnostics asyncFunction:off`. Use `exempt` instead. A comment for another rule doesn't count when its reason comes after `--`.
 
 The ratchet doesn't see:
 
 - a function that returns another function's promise without `async`, or that calls another function that can throw
-- a call into a library, or on a value that such a call returned, such as `socket.write` or `date.toISOString`
-- a wrong value from the code itself, such as `new RegExp("(")`, `BigInt(0.5)` or a schema class made with a missing field
+- a call into a library, or on a value that such a call returned, such as `socket.write`, `date.toISOString` or `formatter.format()` without a date
+- a function in an Effect that another function receives and keeps for later, such as `once(() => fs.readFileSync("a"))`
+- `path.resolve` with a relative path, which starts from the current folder
+- a wrong value from the code itself, such as `new RegExp("(")`, `BigInt(0.5)`, `createHash("sha")`, `String.fromCodePoint(-1)` or a schema class made with a missing field
 - a failure in `Effect.sync`, `Effect.gen` or `Effect.promise`, or in a callback in there, which has no typed error
 - a program in a string, such as a script that another process runs.
 

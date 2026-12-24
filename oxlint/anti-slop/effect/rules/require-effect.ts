@@ -1,4 +1,4 @@
-import type { ESTree, Scope, Variable } from "@oxlint/plugins";
+import type { Definition, ESTree, Scope, Variable } from "@oxlint/plugins";
 import { defineRule } from "@oxlint/plugins";
 import { isInsideEffectCall } from "../shared/effect-callbacks.ts";
 import {
@@ -8,7 +8,7 @@ import {
   runsEffect,
   runtimeModule,
 } from "../shared/runtime-parts.ts";
-import type { Part } from "../shared/runtime-parts.ts";
+import type { FixedArgument, Part } from "../shared/runtime-parts.ts";
 
 /** The text of `"fs"` or a template without a variable. */
 function fixedText(node: ESTree.Node | undefined): string | undefined {
@@ -39,6 +39,8 @@ const isExported = (declarator: ESTree.VariableDeclarator): boolean =>
 const TYPE_PARENTS: ReadonlySet<string> = new Set([
   "TSClassImplements",
   "TSInterfaceHeritage",
+  "TSMethodSignature",
+  "TSPropertySignature",
   "TSQualifiedName",
   "TSTypeQuery",
   "TSTypeReference",
@@ -76,6 +78,30 @@ function isOnlyCompared(node: ESTree.Node): boolean {
     (parent?.type === "BinaryExpression" &&
       parent.operator === "instanceof" &&
       parent.right === value)
+  );
+}
+
+/** `declare const Bun: …` gives a type to something that the runtime has. */
+const isDeclaredOnly = ({ node }: Definition): boolean =>
+  ("declare" in node && node.declare === true) ||
+  (node.type === "VariableDeclarator" &&
+    node.parent.type === "VariableDeclaration" &&
+    node.parent.declare === true);
+
+/** `process.title = "a"` and `delete Error.prototype.cause` */
+function isChanged(node: ESTree.Node): boolean {
+  let current = outermost(node);
+  while (
+    current.parent?.type === "MemberExpression" &&
+    current.parent.object === current
+  ) {
+    current = outermost(current.parent);
+  }
+  const { parent } = current;
+  return (
+    (parent?.type === "AssignmentExpression" && parent.left === current) ||
+    parent?.type === "UpdateExpression" ||
+    (parent?.type === "UnaryExpression" && parent.operator === "delete")
   );
 }
 
@@ -126,6 +152,9 @@ function isInFunction(node: ESTree.Node): boolean {
   }
   return false;
 }
+
+/** A CommonJS file exports by changing these. */
+const MODULE_NAMES: ReadonlySet<string> = new Set(["exports", "module"]);
 
 /** `fs.promises` and the default export are the module again. */
 const memberPart = (part: Part, member: string): Part =>
@@ -185,34 +214,69 @@ export const requireEffectRule = defineRule({
       }
     };
 
-    /** `"https://example.com"`, also through a `const`, and `import.meta.url` */
-    const isFixed = (node: ESTree.Node): boolean => {
-      if (node.type === "Identifier") {
-        const definition = findVariable(node)?.defs[0]?.node;
-        return (
-          definition?.type === "VariableDeclarator" &&
-          definition.parent.type === "VariableDeclaration" &&
-          definition.parent.kind === "const" &&
-          definition.id.type === "Identifier" &&
-          definition.init !== null &&
-          definition.init !== undefined &&
-          isFixed(definition.init)
-        );
+    /** The value of `"https://example.com"`, also through a `const`, or undefined when it can differ. */
+    const fixedValue = (
+      node: ESTree.Node,
+      seen: ReadonlySet<ESTree.Node> = new Set(),
+    ): FixedArgument => {
+      if (seen.has(node)) return undefined;
+      const inner = new Set(seen).add(node);
+      const isFixed = (part: ESTree.Node | null | undefined): boolean =>
+        part !== null &&
+        part !== undefined &&
+        fixedValue(part, inner) !== undefined;
+      switch (node.type) {
+        case "Literal":
+          return node;
+        case "TSAsExpression":
+        case "TSSatisfiesExpression":
+          return fixedValue(node.expression, inner);
+        case "UnaryExpression":
+          return isFixed(node.argument) ? node : undefined;
+        case "TemplateLiteral":
+          return node.expressions.every(isFixed) ? node : undefined;
+        case "ArrayExpression":
+          return node.elements.every(isFixed) ? node : undefined;
+        case "ObjectExpression":
+          return node.properties.every(
+            (property) =>
+              property.type === "Property" &&
+              !property.computed &&
+              isFixed(property.value),
+          )
+            ? node
+            : undefined;
+        case "MemberExpression":
+          return node.object.type === "MetaProperty" &&
+            memberPart(IMPORT_META, memberName(node) ?? "").use === undefined
+            ? node
+            : undefined;
+        case "Identifier": {
+          const definition = findVariable(node)?.defs[0]?.node;
+          return definition?.type === "VariableDeclarator" &&
+            definition.parent.type === "VariableDeclaration" &&
+            definition.parent.kind === "const" &&
+            definition.id.type === "Identifier" &&
+            definition.init !== null
+            ? fixedValue(definition.init, inner)
+            : undefined;
+        }
+        default:
+          return undefined;
       }
-      return (
-        node.type === "Literal" ||
-        (node.type === "TemplateLiteral" && node.expressions.every(isFixed)) ||
-        (node.type === "MemberExpression" &&
-          node.object.type === "MetaProperty" &&
-          IMPORT_META.member?.(memberName(node) ?? "").use === undefined)
-      );
     };
 
+    const fixedArguments = (call: Call): ReadonlyArray<FixedArgument> =>
+      call.arguments.map((argument) => fixedValue(argument));
+
     const check = (node: ESTree.Node, { use }: Part, name: string) => {
-      if (use === undefined) return;
+      if (use === undefined) {
+        if (isChanged(node) && !MODULE_NAMES.has(name)) report(node, name);
+        return;
+      }
       const call = callOf(node);
       if (use.onlyCalled && call === undefined) return;
-      if (use.unlessFixedText && call?.arguments.every(isFixed)) return;
+      if (call !== undefined && use.harmless?.(fixedArguments(call))) return;
       if (use.onlyInFunctions && !isInFunction(node)) return;
       report(node, name);
     };
@@ -274,11 +338,13 @@ export const requireEffectRule = defineRule({
 
     /** `node` is one of Effect's functions that throw or run an Effect. */
     const visitLeaving = (node: ESTree.Node, name: string) => {
-      const starts =
-        runsEffect(name) &&
-        !isInFunction(node) &&
-        (callOf(node) !== undefined || isPiped(node));
-      if (!starts) {
+      const call = callOf(node);
+      const isHarmless = runsEffect(name)
+        ? !isInFunction(node) && (call !== undefined || isPiped(node))
+        : call !== undefined &&
+          call.arguments.length > 0 &&
+          !fixedArguments(call).includes(undefined);
+      if (!isHarmless) {
         report(node, name, runsEffect(name) ? "runsEffect" : "outsideEffect");
       }
       const declarator = declaratorOf(node);
@@ -297,13 +363,23 @@ export const requireEffectRule = defineRule({
 
     return {
       Program() {
-        const scope = context.sourceCode.scopeManager.globalScope;
+        const { scopeManager } = context.sourceCode;
+        const scope = scopeManager.globalScope;
         if (scope === null) return;
         // The linter knows some names itself, and what a `/* global */` comment names.
         const known = [...scope.set.values()].flatMap((variable) =>
           variable.defs.length === 0 ? variable.references : [],
         );
-        for (const { identifier } of new Set([...scope.through, ...known])) {
+        const declared = scopeManager.scopes.flatMap(({ set }) =>
+          [...set.values()].flatMap(({ defs, references }) =>
+            defs.length > 0 && defs.every(isDeclaredOnly) ? references : [],
+          ),
+        );
+        for (const { identifier } of new Set([
+          ...scope.through,
+          ...known,
+          ...declared,
+        ])) {
           visit(identifier, globalPart(identifier.name), identifier.name);
         }
       },
@@ -332,6 +408,12 @@ export const requireEffectRule = defineRule({
             });
           }
         }
+      },
+      TSImportEqualsDeclaration({ id, moduleReference }) {
+        if (moduleReference.type !== "TSExternalModuleReference") return;
+        const source = moduleReference.expression.value;
+        const part = runtimeModule(source);
+        if (part !== undefined) follow(id, part, source.replace(/^node:/u, ""));
       },
       ExportNamedDeclaration(node) {
         const part = runtimeModule(node.source?.value);

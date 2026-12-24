@@ -164,7 +164,7 @@ export const e = Schema.decodeUnknownPromise(Schema.String);
 export const f = (policy: { readonly isUnsafe: boolean }) => policy.isUnsafe;`,
   ],
   "in-a-page": [
-    6,
+    7,
     `export const a = () => document.title;
 export const b = () => [window.location.href, globalThis.window.fetch];
 export const c = () => { requestAnimationFrame(() => undefined); };
@@ -172,7 +172,8 @@ export const d = (key: string) => (globalThis as Record<string, unknown>)[key];
 export const e = () => { localStorage.setItem("a", "b"); };
 export const f = (node: Node) => node.nodeType === Node.TEXT_NODE;
 export const g = (node: Node) => node instanceof HTMLElement;
-export const h = () => window.Math.max(1, 2);`,
+export const h = () => window.Math.max(1, 2);
+export const i = () => document.URL;`,
   ],
   "t3-workflow": [
     1,
@@ -293,7 +294,7 @@ export const c = (process: { readonly cwd: string }) => process.cwd;`,
   "inside-an-effect": [
     6,
     `import * as fs from "node:fs";
-import { Context, Effect, Layer } from "effect";
+import { Context, Effect, Layer, Ref } from "effect";
 class Files extends Context.Service<Files, { readonly read: () => string }>()("Files") {}
 export const a = Effect.sync(() => { [1].forEach(() => { fs.rmSync("a"); }); });
 export const h = Effect.sync((() => (() => fs.readFileSync("a"))()) as () => Buffer);
@@ -309,7 +310,87 @@ export const f = Effect.gen(function* () {
 export const g = Effect.try({
   try: () => { const read = () => fs.readFileSync("a"); return read(); },
   catch: () => "failed" as const,
-});`,
+});
+export const i = (last: Ref.Ref<number>, isOn: boolean) => [
+  Ref.update(last, () => Date.now()),
+  Effect.sync(isOn ? () => Date.now() : () => 0),
+  Effect.sync(() => [1].some(() => fs.existsSync("a"))),
+];`,
+  ],
+  "handed-on-in-an-effect": [
+    10,
+    `import { Context, Effect, Layer, Stream } from "effect";
+class Clock extends Context.Service<Clock, { readonly now: () => number }>()("Clock") {}
+class Timer { constructor(readonly parts: { readonly now: () => number }) {} }
+const now = () => Date.now();
+export const a = Effect.sync(() => Clock.of({ now: () => Date.now() }));
+export const b = Effect.gen(function* () {
+  return yield* Effect.succeed({ now: () => Date.now() });
+});
+export const c = Effect.sync(() => Object.freeze({ now: () => Date.now() }));
+export const d = Effect.void.pipe(Effect.provideService(Clock, { now: () => Date.now() }));
+export const e = Layer.mock(Clock)({ now: () => Date.now() });
+export const f = Effect.sync(() => new Map<string, () => number>().set("a", () => Date.now()));
+export const g = Effect.sync(() => new Timer({ now: () => Date.now() }));
+export const h = Effect.try({
+  try: () => Clock.of({ now: () => Date.now() }),
+  catch: () => now,
+});
+export const i = Stream.make({ now: () => Date.now() });`,
+  ],
+  "only-declared": [
+    6,
+    `declare const Bun: { readonly spawnSync: (command: string[]) => void };
+declare function fetch(url: string): Promise<string>;
+declare let brand: unique symbol;
+declare const __VERSION__: string;
+declare namespace page { const title: string }
+declare class Socket { close(): void }
+declare global { var isOn: boolean }
+export interface Named { readonly [brand]: "a" }
+export const a = () => [Bun.spawnSync(["ls"]), fetch("a"), __VERSION__];
+export const b = () => [page.title, new Socket(), isOn, globalThis.isOn];`,
+  ],
+  "changes-the-runtime": [
+    4,
+    `export const a = () => { process.title = "a"; };
+export const b = () => { Error.stackTraceLimit = 0; Error.stackTraceLimit++; };
+export const c = () => { delete (Object.prototype as { a?: 1 }).a; };
+export const d = () => [process.title, Error.stackTraceLimit];
+module.exports = { a };`,
+  ],
+  "settings-of-the-computer": [
+    5,
+    `import { styleText } from "node:util";
+export const a = () => new Intl.DateTimeFormat("da").format(0);
+export const b = () => [new Intl.NumberFormat(), new Intl.Collator("da")];
+export const c = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+export const d = (timeZone: string) => new Intl.DateTimeFormat("da", { timeZone });
+export const e = () => new Intl.DateTimeFormat("da", { timeZone: "UTC" });
+export const f = () => styleText("red", "a");`,
+  ],
+  "data-that-can-be-wrong": [
+    18,
+    `import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { parse, stringify } from "node:querystring";
+import { fileURLToPath } from "node:url";
+import { DateTime } from "effect";
+import nodeUrl = require("node:url");
+const options = { fatal: true } as const;
+export const a = (text: string) => [new RegExp(text), new RegExp(\`^\${text}\`), BigInt(text), ["1"].map(BigInt)];
+export const b = (text: string) => [encodeURIComponent(text), stringify({ text })];
+export const c = (text: string) => [fileURLToPath(text), nodeUrl.parse(text)];
+export const d = (text: string) => [new Headers({ text }), new Headers([["a", text]]), Response.json(text)];
+export const e = (value: unknown) => structuredClone(value);
+export const f = () => [new TextDecoder("utf-8", options), new TextDecoder("a", { "fatal": true })];
+export const g = (emitter: EventEmitter) => EventEmitter.once(emitter, "a");
+export const h = (name: string) => [createHash(name), DateTime.makeUnsafe(name)];
+export const i = [new RegExp(\`^\${"a"}$\`, "u"), BigInt(-1), BigInt.asIntN(8, 1n), /a/u instanceof RegExp];
+export const j = [new TextDecoder(), new TextDecoder("utf-8", { fatal: false } as const), parse("a")];
+export const k = [encodeURIComponent("a b"), fileURLToPath(import.meta.url), createHash("sha256"), new Response("a")];
+export const l = [new Headers({ a: "b" }), new Headers([["a", "b"]]), DateTime.makeUnsafe("2026-01-01")];
+export const m = () => { const text: string = text; return new URL(text); };`,
   ],
 };
 

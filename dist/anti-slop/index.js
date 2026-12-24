@@ -628,36 +628,57 @@ var EFFECT_MODULES = new Set([
   "Channel",
   "Effect",
   "Layer",
+  "Ref",
+  "Schedule",
   "Sink",
-  "Stream"
+  "Stream",
+  "SubscriptionRef",
+  "SynchronizedRef"
 ]);
-function isEffectCall(node) {
-  if (node.type !== "CallExpression")
-    return false;
-  const { callee } = node;
-  return callee.type === "CallExpression" ? isEffectCall(callee) : callee.type === "MemberExpression" && callee.object.type === "Identifier" && EFFECT_MODULES.has(callee.object.name) && !(callee.property.type === "Identifier" && callee.property.name === "succeed");
+function isEffectCall({ callee }) {
+  return callee.type === "CallExpression" ? isEffectCall(callee) : callee.type === "MemberExpression" && callee.object.type === "Identifier" && EFFECT_MODULES.has(callee.object.name);
 }
 var isFunction = (node) => node.type === "ArrowFunctionExpression" || node.type === "FunctionDeclaration" || node.type === "FunctionExpression";
-function receiverOf(fn) {
+var HANDS_ON = /^(?:add|make|mock|provideService|push|set|succeed\w*|unshift)$/u;
+function calledName(call) {
+  let { callee } = call;
+  while (callee.type === "CallExpression")
+    ({ callee } = callee);
+  return callee.type === "MemberExpression" && callee.property.type === "Identifier" ? callee.property.name : undefined;
+}
+function fateOf(fn) {
+  if (fn.type === "FunctionDeclaration")
+    return "named";
   let node = fn;
-  while (node.parent?.type === "ObjectExpression" || node.parent?.type === "Property" || node.parent?.type === "TSAsExpression" || node.parent?.type === "TSSatisfiesExpression") {
+  let isInObject = false;
+  while (node.parent?.type === "ConditionalExpression" || node.parent?.type === "LogicalExpression" || node.parent?.type === "ObjectExpression" || node.parent?.type === "Property" || node.parent?.type === "TSAsExpression" || node.parent?.type === "TSSatisfiesExpression") {
     node = node.parent;
+    isInObject ||= node.type === "ObjectExpression";
   }
   const { parent } = node;
-  return parent?.type === "CallExpression" || parent?.type === "NewExpression" ? parent : undefined;
+  if (parent?.type === "NewExpression") {
+    return isInObject ? "plain" : "callback";
+  }
+  if (parent?.type === "CallExpression") {
+    if (HANDS_ON.test(calledName(parent) ?? ""))
+      return "plain";
+    if (!isEffectCall(parent))
+      return isInObject ? "plain" : "callback";
+    return EFFECT_TRY_METHODS.has(calledName(parent) ?? "") ? "caught" : "effect";
+  }
+  return parent?.type === "VariableDeclarator" && !isInObject ? "named" : "plain";
 }
-var catchesErrors = (call) => call.type === "CallExpression" && EFFECT_TRY_METHODS.has(getEffectMemberName(call.callee) ?? "");
 function isInsideEffectCall(node) {
-  let inPlainFunction = false;
+  let isNamed = false;
   let current = node;
   while (current !== null && current !== undefined) {
     if (isFunction(current)) {
-      const receiver = receiverOf(current);
-      if (receiver !== undefined && isEffectCall(receiver) && (!inPlainFunction || catchesErrors(receiver))) {
+      const fate = fateOf(current);
+      if (fate === "plain")
+        return false;
+      if (fate === "caught" || fate === "effect" && !isNamed)
         return true;
-      }
-      if (receiver === undefined)
-        inPlainFunction = true;
+      isNamed ||= fate === "named";
     }
     current = current.parent;
   }
@@ -941,6 +962,10 @@ var preferEffectMatchRule = defineRule({
 });
 
 // oxlint/anti-slop/effect/shared/runtime-parts.ts
+var allFixed = (args) => args.every((arg) => arg !== undefined);
+var firstFixed = ([first]) => first !== undefined;
+var isKey = (key, name) => key.type === "Literal" ? key.value === name : key.type === "Identifier" && key.name === name;
+var hasOption = (args, name) => args.some((arg) => arg?.type === "ObjectExpression" && arg.properties.some((property) => property.type === "Property" && isKey(property.key, name) && !(property.value.type === "Literal" && property.value.value === false)));
 var CALCULATES = {};
 var WORKS = { use: {} };
 var all = (part) => (...names) => Object.fromEntries(names.map((name) => [name, part]));
@@ -955,18 +980,45 @@ function worksExcept(...names) {
   return parts({}, members, WORKS);
 }
 var calculatesExcept = (members) => parts(undefined, members, CALCULATES);
-var URL_CLASS = parts({ onlyCalled: true, unlessFixedText: true }, work("createObjectURL", "revokeObjectURL"), CALCULATES);
-var READS_TEXT = all({ use: { unlessFixedText: true } });
-var BUN = worksExcept("CryptoHasher", "color", "concatArrayBuffers", "deepEquals", "deepMatch", "escapeHTML", "fileURLToPath", "hash", "indexOfLine", "inspect", "pathToFileURL", "revision", "semver", "stringWidth", "stripANSI", "version", "wrapAnsi");
+var readText = all({ use: { harmless: allFixed } });
+var READS_TEXT = { onlyCalled: true, harmless: allFixed };
+var makeHash = all({ use: { onlyCalled: true, harmless: firstFixed } });
+var URL_CLASS = parts(READS_TEXT, work("createObjectURL", "revokeObjectURL"), CALCULATES);
+var INTL = parts(undefined, {
+  DateTimeFormat: {
+    use: {
+      onlyCalled: true,
+      harmless: (args) => allFixed(args) && hasOption(args, "timeZone")
+    }
+  }
+}, {
+  use: {
+    onlyCalled: true,
+    harmless: (args) => args.length > 0 && allFixed(args)
+  }
+});
+var BUN = worksExcept(makeHash("CryptoHasher"), "color", "concatArrayBuffers", "deepEquals", "deepMatch", "escapeHTML", readText("fileURLToPath"), "hash", "indexOfLine", "inspect", "pathToFileURL", "revision", { semver: calculatesExcept(readText("order")) }, "stringWidth", "stripANSI", "version", "wrapAnsi");
 var PROCESS = worksExcept("arch", "config", "execPath", "features", "pid", "platform", "ppid", "release", "title", "version", "versions", { exitCode: { use: { onlyInFunctions: true } } });
+var TEXT_DECODER = {
+  use: {
+    onlyCalled: true,
+    harmless: (args) => allFixed(args) && !hasOption(args, "fatal")
+  }
+};
 var MODULES = {
   async_hooks: CALCULATES,
-  buffer: calculatesExcept(READS_TEXT("atob", "btoa")),
+  buffer: calculatesExcept({
+    ...readText("atob", "btoa"),
+    ...work("transcode")
+  }),
   bun: BUN,
   "bun:ffi": worksExcept("FFIType", "suffix"),
   "bun:sqlite": worksExcept("SQLiteError", "constants"),
-  crypto: worksExcept("constants", "createHash", "createHmac", "timingSafeEqual"),
-  events: calculatesExcept(work("on", "once")),
+  crypto: worksExcept("constants", makeHash("createHash", "createHmac")),
+  events: calculatesExcept({
+    ...work("on", "once"),
+    EventEmitter: calculatesExcept(work("on", "once"))
+  }),
   fs: worksExcept("constants"),
   "fs/promises": worksExcept("constants"),
   http: worksExcept("METHODS", "STATUS_CODES"),
@@ -975,11 +1027,17 @@ var MODULES = {
   "path/posix": CALCULATES,
   "path/win32": CALCULATES,
   process: PROCESS,
-  punycode: CALCULATES,
-  querystring: CALCULATES,
+  querystring: calculatesExcept(readText("encode", "escape", "stringify")),
   string_decoder: CALCULATES,
-  url: calculatesExcept({ URL: URL_CLASS }),
-  util: calculatesExcept(work("parseArgs")),
+  url: calculatesExcept({
+    ...readText("fileURLToPath", "parse"),
+    URL: URL_CLASS
+  }),
+  util: calculatesExcept({
+    ...work("debug", "debuglog", "parseArgs", "styleText"),
+    MIMEType: { use: READS_TEXT },
+    TextDecoder: TEXT_DECODER
+  }),
   "util/types": CALCULATES
 };
 var BARE = /^(?:assert(?:\/strict)?|child_process|cluster|dgram|dns(?:\/promises)?|https|http2|inspector|module|net|perf_hooks|readline(?:\/promises)?|repl|stream(?:\/.+)?|timers(?:\/promises)?|tls|tty|v8|vm|worker_threads|zlib)$/u;
@@ -992,31 +1050,42 @@ function runtimeModule(source) {
   return name !== source || source.startsWith("bun:") || BARE.test(source) ? worksExcept() : undefined;
 }
 var GLOBALS = {
-  ...calculate("AbortController", "AggregateError", "ArrayBuffer", "AsyncDisposableStack", "BigInt", "BigInt64Array", "BigUint64Array", "Blob", "Boolean", "Buffer", "CSS", "CustomEvent", "DOMException", "DataView", "DisposableStack", "Error", "EvalError", "Event", "EventTarget", "File", "FinalizationRegistry", "Float16Array", "Float32Array", "Float64Array", "FormData", "Headers", "Infinity", "Int16Array", "Int32Array", "Int8Array", "Intl", "Iterator", "Map", "NaN", "Number", "Object", "Proxy", "RangeError", "ReferenceError", "Reflect", "RegExp", "Response", "Set", "SharedArrayBuffer", "String", "SuppressedError", "Symbol", "SyntaxError", "TextDecoder", "TextEncoder", "TypeError", "URIError", "URLSearchParams", "Uint16Array", "Uint32Array", "Uint8Array", "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet", "__dirname", "__filename", "arguments", "encodeURI", "encodeURIComponent", "escape", "exports", "isFinite", "isNaN", "module", "parseFloat", "parseInt", "structuredClone", "undefined", "unescape", "Duration", "Effect", "Option", "Schedule", "Schema", "T3", "cancelAnimationFrame", "clearImmediate", "clearInterval", "clearTimeout"),
-  ...READS_TEXT("atob", "btoa", "decodeURI", "decodeURIComponent"),
+  ...calculate("AbortController", "AggregateError", "ArrayBuffer", "AsyncDisposableStack", "BigInt64Array", "BigUint64Array", "Blob", "Boolean", "Buffer", "CSS", "CustomEvent", "DOMException", "DataView", "DisposableStack", "Error", "EvalError", "Event", "EventTarget", "File", "FinalizationRegistry", "Float16Array", "Float32Array", "Float64Array", "FormData", "Infinity", "Int16Array", "Int32Array", "Int8Array", "Iterator", "Map", "NaN", "Number", "Object", "Proxy", "RangeError", "ReferenceError", "Reflect", "Set", "SharedArrayBuffer", "String", "SuppressedError", "Symbol", "SyntaxError", "TextEncoder", "TypeError", "URIError", "URLSearchParams", "Uint16Array", "Uint32Array", "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet", "__dirname", "__filename", "arguments", "escape", "exports", "isFinite", "isNaN", "module", "parseFloat", "parseInt", "undefined", "unescape", "Duration", "Effect", "Option", "Schedule", "Schema", "T3", "cancelAnimationFrame", "clearImmediate", "clearInterval", "clearTimeout"),
+  ...readText("atob", "btoa", "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent"),
   AbortSignal: calculatesExcept(work("timeout")),
   Array: calculatesExcept(work("fromAsync")),
+  BigInt: parts({ harmless: allFixed }, {}, CALCULATES),
   Bun: BUN,
   Date: parts({ onlyCalled: true }, work("now"), CALCULATES),
   Function: { use: { onlyCalled: true } },
+  Headers: { use: READS_TEXT },
+  Intl: INTL,
   Math: calculatesExcept(work("random")),
   Promise: parts({ onlyCalled: true }, calculate("prototype"), WORKS),
-  Request: { use: { onlyCalled: true, unlessFixedText: true } },
+  RegExp: parts(READS_TEXT, {}, CALCULATES),
+  Request: { use: READS_TEXT },
+  Response: calculatesExcept(work("json", "redirect")),
+  TextDecoder: TEXT_DECODER,
   URL: URL_CLASS,
+  Uint8Array: calculatesExcept(readText("fromBase64", "fromHex")),
   process: PROCESS,
   require: calculatesExcept(work("resolve"))
 };
+var CLASS = /^[A-Z]/u;
 var CONSTANT = /^[A-Z][A-Z\d_]*$/u;
-var UNKNOWN = {
+var unknownPart = (global) => ({
   use: {},
-  member: (name) => CONSTANT.test(name) ? CALCULATES : WORKS
-};
+  member: (name) => CLASS.test(global) && CONSTANT.test(name) ? CALCULATES : WORKS
+});
+var BUILD_CONSTANT = /^(?=.*_)[A-Z\d_]+$/u;
 var THIS = new Set(["global", "globalThis", "self", "window"]);
 var GLOBAL_THIS = { use: {}, member: globalPart };
 function globalPart(name) {
   if (THIS.has(name))
     return GLOBAL_THIS;
-  return Object.hasOwn(GLOBALS, name) ? GLOBALS[name] : UNKNOWN;
+  if (Object.hasOwn(GLOBALS, name))
+    return GLOBALS[name];
+  return BUILD_CONSTANT.test(name) ? CALCULATES : unknownPart(name);
 }
 var IMPORT_META = worksExcept("dir", "dirname", "file", "filename", "main", "path", "url");
 var RUNS = /^run(?:Callback|Fork|Promise|Sync)(?:Exit)?(?:With)?$/u;
@@ -1038,6 +1107,8 @@ var isExported = (declarator) => declarator.parent.parent?.type === "ExportNamed
 var TYPE_PARENTS = new Set([
   "TSClassImplements",
   "TSInterfaceHeritage",
+  "TSMethodSignature",
+  "TSPropertySignature",
   "TSQualifiedName",
   "TSTypeQuery",
   "TSTypeReference"
@@ -1054,6 +1125,15 @@ function isOnlyCompared(node) {
   const value = outermost(node);
   const { parent } = value;
   return isType(value) || parent?.type === "UnaryExpression" && parent.operator === "typeof" || parent?.type === "BinaryExpression" && parent.operator === "instanceof" && parent.right === value;
+}
+var isDeclaredOnly = ({ node }) => "declare" in node && node.declare === true || node.type === "VariableDeclarator" && node.parent.type === "VariableDeclaration" && node.parent.declare === true;
+function isChanged(node) {
+  let current = outermost(node);
+  while (current.parent?.type === "MemberExpression" && current.parent.object === current) {
+    current = outermost(current.parent);
+  }
+  const { parent } = current;
+  return parent?.type === "AssignmentExpression" && parent.left === current || parent?.type === "UpdateExpression" || parent?.type === "UnaryExpression" && parent.operator === "delete";
 }
 function callOf(node) {
   const value = outermost(node);
@@ -1081,6 +1161,7 @@ function isInFunction(node) {
   }
   return false;
 }
+var MODULE_NAMES = new Set(["exports", "module"]);
 var memberPart = (part, member) => member === "default" || member === "promises" ? part : part.member?.(member) ?? {};
 var requireEffectRule = defineRule({
   meta: {
@@ -1117,20 +1198,46 @@ var requireEffectRule = defineRule({
           visit(identifier);
       }
     };
-    const isFixed = (node) => {
-      if (node.type === "Identifier") {
-        const definition = findVariable(node)?.defs[0]?.node;
-        return definition?.type === "VariableDeclarator" && definition.parent.type === "VariableDeclaration" && definition.parent.kind === "const" && definition.id.type === "Identifier" && definition.init !== null && definition.init !== undefined && isFixed(definition.init);
-      }
-      return node.type === "Literal" || node.type === "TemplateLiteral" && node.expressions.every(isFixed) || node.type === "MemberExpression" && node.object.type === "MetaProperty" && IMPORT_META.member?.(memberName(node) ?? "").use === undefined;
-    };
-    const check = (node, { use }, name) => {
-      if (use === undefined)
+    const fixedValue = (node, seen = new Set) => {
+      if (seen.has(node))
         return;
+      const inner = new Set(seen).add(node);
+      const isFixed = (part) => part !== null && part !== undefined && fixedValue(part, inner) !== undefined;
+      switch (node.type) {
+        case "Literal":
+          return node;
+        case "TSAsExpression":
+        case "TSSatisfiesExpression":
+          return fixedValue(node.expression, inner);
+        case "UnaryExpression":
+          return isFixed(node.argument) ? node : undefined;
+        case "TemplateLiteral":
+          return node.expressions.every(isFixed) ? node : undefined;
+        case "ArrayExpression":
+          return node.elements.every(isFixed) ? node : undefined;
+        case "ObjectExpression":
+          return node.properties.every((property) => property.type === "Property" && !property.computed && isFixed(property.value)) ? node : undefined;
+        case "MemberExpression":
+          return node.object.type === "MetaProperty" && memberPart(IMPORT_META, memberName(node) ?? "").use === undefined ? node : undefined;
+        case "Identifier": {
+          const definition = findVariable(node)?.defs[0]?.node;
+          return definition?.type === "VariableDeclarator" && definition.parent.type === "VariableDeclaration" && definition.parent.kind === "const" && definition.id.type === "Identifier" && definition.init !== null ? fixedValue(definition.init, inner) : undefined;
+        }
+        default:
+          return;
+      }
+    };
+    const fixedArguments = (call) => call.arguments.map((argument) => fixedValue(argument));
+    const check = (node, { use }, name) => {
+      if (use === undefined) {
+        if (isChanged(node) && !MODULE_NAMES.has(name))
+          report(node, name);
+        return;
+      }
       const call = callOf(node);
       if (use.onlyCalled && call === undefined)
         return;
-      if (use.unlessFixedText && call?.arguments.every(isFixed))
+      if (call !== undefined && use.harmless?.(fixedArguments(call)))
         return;
       if (use.onlyInFunctions && !isInFunction(node))
         return;
@@ -1180,8 +1287,9 @@ var requireEffectRule = defineRule({
       }
     };
     const visitLeaving = (node, name) => {
-      const starts = runsEffect(name) && !isInFunction(node) && (callOf(node) !== undefined || isPiped(node));
-      if (!starts) {
+      const call = callOf(node);
+      const isHarmless = runsEffect(name) ? !isInFunction(node) && (call !== undefined || isPiped(node)) : call !== undefined && call.arguments.length > 0 && !fixedArguments(call).includes(undefined);
+      if (!isHarmless) {
         report(node, name, runsEffect(name) ? "runsEffect" : "outsideEffect");
       }
       const declarator = declaratorOf(node);
@@ -1200,11 +1308,17 @@ var requireEffectRule = defineRule({
     };
     return {
       Program() {
-        const scope = context.sourceCode.scopeManager.globalScope;
+        const { scopeManager } = context.sourceCode;
+        const scope = scopeManager.globalScope;
         if (scope === null)
           return;
         const known = [...scope.set.values()].flatMap((variable) => variable.defs.length === 0 ? variable.references : []);
-        for (const { identifier } of new Set([...scope.through, ...known])) {
+        const declared = scopeManager.scopes.flatMap(({ set }) => [...set.values()].flatMap(({ defs, references }) => defs.length > 0 && defs.every(isDeclaredOnly) ? references : []));
+        for (const { identifier } of new Set([
+          ...scope.through,
+          ...known,
+          ...declared
+        ])) {
           visit(identifier, globalPart(identifier.name), identifier.name);
         }
       },
@@ -1232,6 +1346,14 @@ var requireEffectRule = defineRule({
             });
           }
         }
+      },
+      TSImportEqualsDeclaration({ id, moduleReference }) {
+        if (moduleReference.type !== "TSExternalModuleReference")
+          return;
+        const source = moduleReference.expression.value;
+        const part = runtimeModule(source);
+        if (part !== undefined)
+          follow(id, part, source.replace(/^node:/u, ""));
       },
       ExportNamedDeclaration(node) {
         const part = runtimeModule(node.source?.value);

@@ -114,26 +114,21 @@ const EFFECT_MODULES: ReadonlySet<string> = new Set([
   "Channel",
   "Effect",
   "Layer",
+  "Ref",
+  "Schedule",
   "Sink",
   "Stream",
+  "SubscriptionRef",
+  "SynchronizedRef",
 ]);
 
-/**
- * `Effect.sync(...)`, `Stream.callback(...)` or `Effect.fn("name")(...)`, but
- * not `Layer.succeed(...)`, which hands its functions on without running them.
- */
-function isEffectCall(node: ESTree.Node): boolean {
-  if (node.type !== "CallExpression") return false;
-  const { callee } = node;
+/** `Effect.sync(...)`, `Stream.callback(...)` or `Effect.fn("name")(...)` */
+function isEffectCall({ callee }: ESTree.CallExpression): boolean {
   return callee.type === "CallExpression"
     ? isEffectCall(callee)
     : callee.type === "MemberExpression" &&
         callee.object.type === "Identifier" &&
-        EFFECT_MODULES.has(callee.object.name) &&
-        !(
-          callee.property.type === "Identifier" &&
-          callee.property.name === "succeed"
-        );
+        EFFECT_MODULES.has(callee.object.name);
 }
 
 const isFunction = (node: ESTree.Node): boolean =>
@@ -141,48 +136,75 @@ const isFunction = (node: ESTree.Node): boolean =>
   node.type === "FunctionDeclaration" ||
   node.type === "FunctionExpression";
 
-/** The call that receives `fn`, directly or in an object. */
-function receiverOf(fn: ESTree.Node): ESTree.Node | undefined {
+/** Passes a function on without running it, such as `Layer.succeed`, `Stream.make` or `map.set`. */
+const HANDS_ON =
+  /^(?:add|make|mock|provideService|push|set|succeed\w*|unshift)$/u;
+
+/** The name of the function that a call is of, also in `Layer.mock(Files)({ ... })`. */
+function calledName(call: ESTree.CallExpression): string | undefined {
+  let { callee } = call;
+  while (callee.type === "CallExpression") ({ callee } = callee);
+  return callee.type === "MemberExpression" &&
+    callee.property.type === "Identifier"
+    ? callee.property.name
+    : undefined;
+}
+
+/**
+ * What happens to a function in the code around it:
+ * - `effect`: a call into Effect runs it as a part of the Effect
+ * - `caught`: `Effect.try` or `Effect.tryPromise` runs it and catches its errors
+ * - `callback`: another call receives it, such as `forEach`, or it runs at once
+ * - `named`: a variable holds it, and the code around it can call it
+ * - `plain`: it's returned, kept in an object or passed on, for a later call
+ */
+function fateOf(
+  fn: ESTree.Node,
+): "effect" | "caught" | "callback" | "named" | "plain" {
+  if (fn.type === "FunctionDeclaration") return "named";
   let node = fn;
+  let isInObject = false;
   while (
+    node.parent?.type === "ConditionalExpression" ||
+    node.parent?.type === "LogicalExpression" ||
     node.parent?.type === "ObjectExpression" ||
     node.parent?.type === "Property" ||
     node.parent?.type === "TSAsExpression" ||
     node.parent?.type === "TSSatisfiesExpression"
   ) {
     node = node.parent;
+    isInObject ||= node.type === "ObjectExpression";
   }
   const { parent } = node;
-  return parent?.type === "CallExpression" || parent?.type === "NewExpression"
-    ? parent
-    : undefined;
+  if (parent?.type === "NewExpression") {
+    return isInObject ? "plain" : "callback";
+  }
+  if (parent?.type === "CallExpression") {
+    if (HANDS_ON.test(calledName(parent) ?? "")) return "plain";
+    if (!isEffectCall(parent)) return isInObject ? "plain" : "callback";
+    return EFFECT_TRY_METHODS.has(calledName(parent) ?? "")
+      ? "caught"
+      : "effect";
+  }
+  return parent?.type === "VariableDeclarator" && !isInObject
+    ? "named"
+    : "plain";
 }
 
-const catchesErrors = (call: ESTree.Node): boolean =>
-  call.type === "CallExpression" &&
-  EFFECT_TRY_METHODS.has(getEffectMemberName(call.callee) ?? "");
-
 /**
- * Return true if `node` runs as a part of an Effect: in a function that a call
- * into Effect receives, or in a callback in there, such as `forEach`'s. A
- * function that has a name or is returned there is a plain one, and somebody
- * can call it later. Only `Effect.try` and `Effect.tryPromise` catch what
- * fails in it.
+ * Return true if `node` runs as a part of an Effect. A function that has a name
+ * there is a plain one, unless `Effect.try` or `Effect.tryPromise` is around it
+ * and catches what fails in it.
  */
 export function isInsideEffectCall(node: ESTree.Node): boolean {
-  let inPlainFunction = false;
+  let isNamed = false;
   let current: ESTree.Node | null | undefined = node;
   while (current !== null && current !== undefined) {
     if (isFunction(current)) {
-      const receiver = receiverOf(current);
-      if (
-        receiver !== undefined &&
-        isEffectCall(receiver) &&
-        (!inPlainFunction || catchesErrors(receiver))
-      ) {
-        return true;
-      }
-      if (receiver === undefined) inPlainFunction = true;
+      const fate = fateOf(current);
+      if (fate === "plain") return false;
+      if (fate === "caught" || (fate === "effect" && !isNamed)) return true;
+      isNamed ||= fate === "named";
     }
     current = current.parent;
   }
