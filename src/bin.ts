@@ -16,6 +16,8 @@ import {
 import { runBundledEffectTsgo } from "./effect-tsgo-env.ts";
 import { DoctorGitHub } from "./github.ts";
 import { runModuleBoundariesCli } from "./module-boundaries.ts";
+import type { RatchetError } from "./ratchet.ts";
+import { runRatchet } from "./ratchet.ts";
 
 interface CliArgs {
   readonly command: "doctor" | "docs" | "boundaries";
@@ -113,6 +115,7 @@ const USAGE = [
   "  effect-config docs [options] [dir...]",
   "  effect-config boundaries [--json] [--strict] [dir...]",
   "  effect-config module-boundaries [options] [dir]",
+  "  effect-config ratchet [--write] [--raise] [dir]",
   "  effect-config checks [--base <revision>] [--all] [--list]",
   "  effect-config tsgo <args...>",
   "",
@@ -122,6 +125,7 @@ const USAGE = [
   "  docs                     Audit AGENTS.md budgets, 4-class docs/ taxonomy, links, scripts, orphans, verify-* feature maps, repeated sentences, and pointers into temporary folders (works on any repo)",
   "  boundaries               Audit Effect boundary hygiene (raw JSON.parse, raw throws in Effect, manual Effect.run* in tests, Data.TaggedError, strict-boundaries preset)",
   "  module-boundaries        Check workspace entry-point encapsulation, package.json DAG seams, and circular dependencies with optional baseline ratchets",
+  "  ratchet                  Count the code that can fail without being an Effect, and fail when the count in .effect-ratchet.json changes (--write saves a lower count, --raise a higher one)",
   "  checks                   Run the commands in .effect-checks.json whose paths a change touches",
   "  tsgo                     Run the bundled @effect/tsgo CLI with effect-config's bundled toolchain on NODE_PATH",
   "",
@@ -215,6 +219,34 @@ function checksCommand(
     : usageError(String(parsed.failure));
 }
 
+/** `effect-config ratchet`, or undefined for another command. */
+function ratchetCommand(
+  argv: ReadonlyArray<string>,
+): Effect.Effect<number, RatchetError> | undefined {
+  const [name, ...args] = argv;
+  if (args.includes("--help") || args.includes("-h")) return undefined;
+  if (name !== "ratchet") return undefined;
+  const parsed = Result.try(() =>
+    parseArgs({
+      args,
+      allowPositionals: true,
+      options: {
+        write: { type: "boolean", default: false },
+        raise: { type: "boolean", default: false },
+      },
+    }),
+  );
+  if (Result.isFailure(parsed)) return usageError(String(parsed.failure));
+  const { positionals, values } = parsed.success;
+  if (positionals.length > 1) return usageError("ratchet takes one folder.");
+  return runRatchet({
+    dir: positionals[0] ?? ".",
+    env: process.env,
+    write: values.write || values.raise,
+    raise: values.raise,
+  });
+}
+
 const argv = process.argv.slice(2);
 if (argv[0] === "tsgo") {
   const currentEnv = process.env;
@@ -232,7 +264,9 @@ if (argv[0] === "tsgo") {
     ),
   );
 } else {
-  const checks = checksCommand(argv)?.pipe(
+  const command: Effect.Effect<number, CiError | RatchetError> | undefined =
+    checksCommand(argv) ?? ratchetCommand(argv);
+  const checks = command?.pipe(
     Effect.catch((error) =>
       Effect.as(Console.error(`Error: ${error.message}`), 2),
     ),

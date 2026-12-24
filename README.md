@@ -454,6 +454,47 @@ bunx --no-install --bun effect-config boundaries --strict .
 bunx --no-install --bun effect-config boundaries --json ../app-a ../app-b
 ```
 
+## Move existing code to Effect with a count that only falls (`effect-config ratchet`)
+
+The presets above check code that already uses Effect. The ratchet finds the rest: functions that can fail, or that read the clock, a setting or another outside value, without being an Effect.
+
+```bash
+bunx --no-install effect-config ratchet --write  # save the counts, and later the lower ones
+bunx --no-install effect-config ratchet          # in CI
+```
+
+`.effect-ratchet.json` holds the counts per file and rule. Commit it. The check fails when a count rises, and also when it falls, so that a lower number is saved and can't rise again. Pull requests that convert different files can usually be merged in any order.
+
+A lower count passes, with a note, in a file that the current change doesn't touch. This happens when two pull requests each convert a part of one file: Git merges both, and neither saved the final number. The next `--write` saves it. To see what a change touches, the check compares with the point where the branch left `origin/HEAD` or `origin/main`, or, for a pull request in GitHub Actions, with the base in its merge commit (`fetch-depth: 2`). If Git can't tell, every lower count fails.
+
+- `--write` saves the counts when no rule reports more often than before in all files together. Code can therefore move to another file.
+- `--raise` saves higher counts too. Use it when the rules changed, such as after an update of `effect-config`.
+- `ignore` in the file lists globs of code that belongs to somebody else, and of folders that Oxlint can't read, such as templates. To start with such a list, write the file with it and an empty `files`, and run `--raise`. Tests, declaration files, `dist` and files that Git or `.eslintignore` ignores never count.
+- `exempt` names the files that stay outside Effect, each with the reason. A path that is gone or an empty reason is an error:
+
+```json
+{
+  "ignore": ["vendor/**"],
+  "exempt": { "src/preload.ts": "Runs before Effect can load." },
+  "files": {
+    "src/report.ts": { "async-function": 2, "no-throw-outside-try": 1 }
+  }
+}
+```
+
+`oxlint/ratchet.json` holds the rules. Eleven come from `@effect/tsgo`, which leaves them off by default: `async-function`, `crypto-random-uuid`, `global-console`, `global-date`, `global-fetch`, `global-json`, `global-random`, `global-timers`, `new-promise`, `process-env` and `schema-sync`. Two are `anti-slop` rules:
+
+- `anti-slop/no-throw-outside-try`: reports every `throw` outside the `try` callback of `Effect.try` or `Effect.tryPromise`.
+- `anti-slop/no-runtime-io-outside-effect`: reports each use of `Bun`, `process` or a built-in module, such as `fs.rmSync` or `execFile`, outside a function that a call into `Effect`, `Stream`, `Layer`, `Sink` or `Channel` receives. Imports, types and parts that only calculate, such as `node:path` and `createHash`, don't count.
+
+A comment that turns off one of these rules, or every rule, counts as `rule-turned-off`, for example `/* oxlint-disable */` or `// @effect-diagnostics asyncFunction:off`. Use `exempt` instead.
+
+The ratchet doesn't see:
+
+- a function that returns another function's promise without `async`, or that calls another function that can throw
+- a call into a library, or on a value that such a call returned, such as `socket.write`
+- a failure inside `Effect.sync` or `Effect.promise`, which has no typed error.
+
 ## Enforce workspace module boundaries and cycle ratchets (`effect-boundaries`)
 
 Check entry-point encapsulation (`no-deep-internal-import`), workspace `package.json` dependency DAG seams (`no-cross-seam-leak`), explicit `boundaries.config.json` forbidden zone rules, and deterministic Tarjan SCC + canonicalized elementary circular dependencies (`no-circular-dependency`):

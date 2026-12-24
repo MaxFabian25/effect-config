@@ -110,6 +110,66 @@ export function isInsideAnyEffectCallback(node: ESTree.Node): boolean {
   return false;
 }
 
+const EFFECT_MODULES: ReadonlySet<string> = new Set([
+  "Channel",
+  "Effect",
+  "Layer",
+  "Sink",
+  "Stream",
+]);
+
+/** `Effect.sync(...)`, `Stream.callback(...)` or `Effect.fn("name")(...)` */
+function isEffectCall(node: ESTree.Node): boolean {
+  if (node.type !== "CallExpression") return false;
+  const { callee } = node;
+  return callee.type === "CallExpression"
+    ? isEffectCall(callee)
+    : callee.type === "MemberExpression" &&
+        callee.object.type === "Identifier" &&
+        EFFECT_MODULES.has(callee.object.name);
+}
+
+/**
+ * Return true if `node` is in a function that a call into Effect receives,
+ * directly or in an object, at any depth.
+ */
+export function isInsideEffectCall(node: ESTree.Node): boolean {
+  let inFunction = false;
+  let current: ESTree.Node | null | undefined = node;
+  while (current !== null && current !== undefined) {
+    if (inFunction && isEffectCall(current)) return true;
+    if (
+      current.type === "FunctionExpression" ||
+      current.type === "ArrowFunctionExpression"
+    ) {
+      inFunction = true;
+    } else if (
+      current.type !== "ObjectExpression" &&
+      current.type !== "Property"
+    ) {
+      inFunction = false;
+    }
+    current = current.parent;
+  }
+  return false;
+}
+
+/** Return true if `node` is in the `try` callback of `Effect.try` or `Effect.tryPromise`, at any depth. */
+export function isInsideEffectTry(node: ESTree.Node): boolean {
+  let current: ESTree.Node | null | undefined = node.parent;
+  while (current !== null && current !== undefined) {
+    if (
+      (current.type === "FunctionExpression" ||
+        current.type === "ArrowFunctionExpression") &&
+      getEffectCallbackInfo(current)?.role === "try"
+    ) {
+      return true;
+    }
+    current = current.parent;
+  }
+  return false;
+}
+
 /**
  * Find the nearest enclosing function boundary around `node` and return its Effect
  * method name if it is a direct Effect body callback (where `throw` becomes an

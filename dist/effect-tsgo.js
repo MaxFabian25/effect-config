@@ -124,7 +124,7 @@ function extractEffectTsgoBin(pkgJson) {
   }
   throw new Error("@effect/tsgo/package.json does not declare an effect-tsgo bin entry.");
 }
-function runBundledEffectTsgo(options) {
+function bundledEffectTsgo(options) {
   const here = path.dirname(fileURLToPath(options.entryUrl));
   const pkgRoot = path.resolve(here, "..");
   const cwd = options.cwd ?? process.cwd();
@@ -153,12 +153,16 @@ function runBundledEffectTsgo(options) {
       nextEnv["BUN_OPTIONS"] = prependRuntimeOption(nextEnv["BUN_OPTIONS"], `"--preload=${normalizedGuard}"`, normalizedGuard);
     }
   }
-  const result = spawnSync(process.execPath, [tsgoBin, ...options.args], {
+  return {
+    command: process.execPath,
+    args: [tsgoBin, ...options.args],
     cwd,
-    env: nextEnv,
-    stdio: "inherit"
-  });
-  return exitStatus(result);
+    env: nextEnv
+  };
+}
+function runBundledEffectTsgo(options) {
+  const { command, args, cwd, env } = bundledEffectTsgo(options);
+  return exitStatus(spawnSync(command, args, { cwd, env, stdio: "inherit" }));
 }
 
 // src/effect-tsgo-hand-off.ts

@@ -624,6 +624,44 @@ function isInsideAnyEffectCallback(node) {
   }
   return false;
 }
+var EFFECT_MODULES = new Set([
+  "Channel",
+  "Effect",
+  "Layer",
+  "Sink",
+  "Stream"
+]);
+function isEffectCall(node) {
+  if (node.type !== "CallExpression")
+    return false;
+  const { callee } = node;
+  return callee.type === "CallExpression" ? isEffectCall(callee) : callee.type === "MemberExpression" && callee.object.type === "Identifier" && EFFECT_MODULES.has(callee.object.name);
+}
+function isInsideEffectCall(node) {
+  let inFunction = false;
+  let current = node;
+  while (current !== null && current !== undefined) {
+    if (inFunction && isEffectCall(current))
+      return true;
+    if (current.type === "FunctionExpression" || current.type === "ArrowFunctionExpression") {
+      inFunction = true;
+    } else if (current.type !== "ObjectExpression" && current.type !== "Property") {
+      inFunction = false;
+    }
+    current = current.parent;
+  }
+  return false;
+}
+function isInsideEffectTry(node) {
+  let current = node.parent;
+  while (current !== null && current !== undefined) {
+    if ((current.type === "FunctionExpression" || current.type === "ArrowFunctionExpression") && getEffectCallbackInfo(current)?.role === "try") {
+      return true;
+    }
+    current = current.parent;
+  }
+  return false;
+}
 function getEnclosingEffectBodyForThrow(node) {
   let current = node.parent;
   while (current !== null && current !== undefined) {
@@ -795,6 +833,247 @@ var noRunPromiseInEffectTestRule = defineRule({
   }
 });
 
+// oxlint/anti-slop/effect/rules/no-runtime-io-outside-effect.ts
+var only = (...members) => (member) => members.includes(member);
+var BUN = only("CryptoHasher", "color", "concatArrayBuffers", "deepEquals", "deepMatch", "escapeHTML", "fileURLToPath", "hash", "indexOfLine", "inspect", "pathToFileURL", "revision", "semver", "stringWidth", "stripANSI", "version", "wrapAnsi");
+var PROCESS = only("arch", "config", "execPath", "exitCode", "features", "pid", "platform", "ppid", "release", "title", "version", "versions");
+var MODULES = new Map([
+  ["assert", () => false],
+  ["assert/strict", () => false],
+  ["async_hooks", true],
+  ["buffer", true],
+  ["bun", BUN],
+  ["bun:ffi", only("FFIType", "suffix")],
+  ["bun:sqlite", only("SQLiteError", "constants")],
+  ["child_process", () => false],
+  ["crypto", only("constants", "createHash", "createHmac", "timingSafeEqual")],
+  ["events", true],
+  ["fs", only("constants")],
+  ["fs/promises", only("constants")],
+  ["http", only("METHODS", "STATUS_CODES")],
+  ["os", only("EOL", "constants", "devNull")],
+  ["path", true],
+  ["path/posix", true],
+  ["path/win32", true],
+  ["process", PROCESS],
+  ["punycode", true],
+  ["querystring", true],
+  ["string_decoder", true],
+  ["url", true],
+  ["util", (member) => member !== "parseArgs"],
+  ["util/types", true]
+]);
+var BARE = /^(?:cluster|dgram|dns(?:\/promises)?|https?|http2|inspector|module|net|perf_hooks|readline(?:\/promises)?|repl|stream(?:\/.+)?|timers(?:\/promises)?|tls|tty|v8|vm|worker_threads|zlib)$/u;
+function runtimeModule(source) {
+  if (typeof source !== "string")
+    return;
+  const name = source.replace(/^node:/u, "");
+  const known = MODULES.get(name);
+  if (known !== undefined)
+    return known;
+  return name !== source || source.startsWith("bun:") || BARE.test(source) ? () => false : undefined;
+}
+var calculates = (part, member) => part === true || part(member);
+function memberName(node) {
+  if (!node.computed) {
+    return node.property.type === "Identifier" ? node.property.name : undefined;
+  }
+  return node.property.type === "Literal" && typeof node.property.value === "string" ? node.property.value : undefined;
+}
+var isModuleAgain = (member) => member === "default" || member === "promises";
+var exportedName = (name) => name.type === "Literal" ? name.value : name.name;
+var isExported = (declarator) => declarator.parent.parent?.type === "ExportNamedDeclaration";
+var TYPE_PARENTS = new Set([
+  "TSClassImplements",
+  "TSInterfaceHeritage",
+  "TSQualifiedName",
+  "TSTypeQuery",
+  "TSTypeReference"
+]);
+var isType = ({ parent }) => parent?.type === "ExportSpecifier" ? parent.exportKind === "type" || parent.parent.type === "ExportNamedDeclaration" && parent.parent.exportKind === "type" : parent !== null && parent !== undefined && TYPE_PARENTS.has(parent.type);
+function outermost(node) {
+  let current = node;
+  while (current.parent?.type === "AwaitExpression" || current.parent?.type === "ParenthesizedExpression" || current.parent?.type === "TSAsExpression" || current.parent?.type === "TSNonNullExpression" || current.parent?.type === "TSSatisfiesExpression") {
+    current = current.parent;
+  }
+  return current;
+}
+var noRuntimeIoOutsideEffectRule = defineRule({
+  meta: {
+    type: "problem",
+    docs: {
+      description: "Disallow the input and output of Bun, process and the built-in modules outside a callback of an Effect, where a failure has no typed error."
+    },
+    messages: {
+      runtimeIoOutsideEffect: "`{{name}}` works outside an Effect. Use the Effect service for it, such as `FileSystem`, `ChildProcess` or `Crypto`, or call it in `Effect.try` or `Effect.tryPromise`."
+    }
+  },
+  createOnce(context) {
+    const report = (node, name) => {
+      if (isInsideEffectCall(node))
+        return;
+      context.report({
+        node,
+        messageId: "runtimeIoOutsideEffect",
+        data: { name }
+      });
+    };
+    const findVariable = (declared) => {
+      if (declared.type !== "Identifier")
+        return;
+      let scope = context.sourceCode.getScope(declared);
+      while (scope !== null) {
+        const found = scope.set.get(declared.name);
+        if (found !== undefined)
+          return found;
+        scope = scope.upper;
+      }
+      return;
+    };
+    const everyUse = (declared, visit) => {
+      for (const { identifier, init } of findVariable(declared)?.references ?? []) {
+        if (!init && !isType(identifier))
+          visit(identifier);
+      }
+    };
+    const use = (node, part, name) => {
+      const value = outermost(node);
+      const { parent } = value;
+      if (parent?.type === "UnaryExpression" && parent.operator === "typeof") {
+        return;
+      }
+      if (parent?.type === "MemberExpression" && parent.object === value) {
+        const member = memberName(parent);
+        if (member !== undefined) {
+          useMember(parent, part, member, name);
+          return;
+        }
+      }
+      if (parent?.type === "VariableDeclarator" && parent.init === value) {
+        if (part !== true && isExported(parent))
+          report(node, name);
+        follow(parent.id, part, name);
+        return;
+      }
+      if (part !== true)
+        report(node, name);
+    };
+    const useMember = (node, part, member, name) => {
+      if (isModuleAgain(member)) {
+        use(node, part, name);
+        return;
+      }
+      if (calculates(part, member))
+        return;
+      report(node, `${name}.${member}`);
+      const value = outermost(node);
+      const { parent } = value;
+      if (parent?.type === "VariableDeclarator" && parent.init === value) {
+        everyUse(parent.id, (reference) => {
+          report(reference, `${name}.${member}`);
+        });
+      }
+    };
+    const follow = (id, part, name) => {
+      if (id.type !== "ObjectPattern") {
+        everyUse(id, (reference) => {
+          use(reference, part, name);
+        });
+        return;
+      }
+      for (const property of id.properties) {
+        if (property.type !== "Property") {
+          follow(property.argument, part, name);
+          continue;
+        }
+        const member = !property.computed && property.key.type === "Identifier" ? property.key.name : undefined;
+        if (member === undefined) {
+          report(property, name);
+          continue;
+        }
+        const { value } = property;
+        followMember(value.type === "AssignmentPattern" ? value.left : value, part, member, name);
+      }
+    };
+    const followMember = (local, part, member, name) => {
+      if (isModuleAgain(member)) {
+        follow(local, part, name);
+      } else if (!calculates(part, member)) {
+        everyUse(local, (reference) => {
+          report(reference, `${name}.${member}`);
+        });
+      }
+    };
+    return {
+      Program() {
+        const scope = context.sourceCode.scopeManager.globalScope;
+        if (scope === null)
+          return;
+        for (const { identifier } of new Set([
+          ...scope.through,
+          ...scope.references
+        ])) {
+          const { name, parent } = identifier;
+          if (isType(identifier))
+            continue;
+          if (name === "Bun")
+            use(identifier, BUN, name);
+          if (name === "process" && !(parent?.type === "MemberExpression" && memberName(parent) === "env")) {
+            use(identifier, PROCESS, name);
+          }
+        }
+      },
+      ImportDeclaration(node) {
+        const part = runtimeModule(node.source.value);
+        if (part === undefined || node.importKind === "type")
+          return;
+        const name = node.source.value.replace(/^node:/u, "");
+        for (const specifier of node.specifiers) {
+          if (specifier.type !== "ImportSpecifier") {
+            follow(specifier.local, part, name);
+          } else if (specifier.importKind !== "type") {
+            followMember(specifier.local, part, exportedName(specifier.imported), name);
+          }
+        }
+      },
+      ExportNamedDeclaration(node) {
+        const part = runtimeModule(node.source?.value);
+        if (part === undefined || node.exportKind === "type")
+          return;
+        for (const specifier of node.specifiers) {
+          const member = exportedName(specifier.local);
+          if (specifier.exportKind !== "type" && !calculates(part, member)) {
+            report(specifier, member);
+          }
+        }
+      },
+      ExportAllDeclaration(node) {
+        const part = runtimeModule(node.source.value);
+        if (part === undefined || part === true || node.exportKind === "type") {
+          return;
+        }
+        report(node, node.source.value);
+      },
+      ImportExpression(node) {
+        if (node.source.type !== "Literal")
+          return;
+        const part = runtimeModule(node.source.value);
+        if (part !== undefined)
+          use(node, part, String(node.source.value));
+      },
+      CallExpression(node) {
+        const [source] = node.arguments;
+        if (node.callee.type !== "Identifier" || node.callee.name !== "require" || source?.type !== "Literal") {
+          return;
+        }
+        const part = runtimeModule(source.value);
+        if (part !== undefined)
+          use(node, part, String(source.value));
+      }
+    };
+  }
+});
+
 // oxlint/anti-slop/effect/rules/no-throw-in-effect.ts
 var noThrowInEffectRule = defineRule({
   meta: {
@@ -817,6 +1096,28 @@ var noThrowInEffectRule = defineRule({
           messageId: "throwInEffect",
           data: { method }
         });
+      }
+    };
+  }
+});
+
+// oxlint/anti-slop/effect/rules/no-throw-outside-try.ts
+var noThrowOutsideTryRule = defineRule({
+  meta: {
+    type: "problem",
+    docs: {
+      description: "Disallow ThrowStatement outside the `try` callback of Effect.try or Effect.tryPromise, so every failure has a typed error."
+    },
+    messages: {
+      throwOutsideTry: "This `throw` has no typed error. Make the function an Effect that fails with a `Schema.TaggedError`."
+    }
+  },
+  createOnce(context) {
+    return {
+      ThrowStatement(node) {
+        if (isInsideEffectTry(node))
+          return;
+        context.report({ node, messageId: "throwOutsideTry" });
       }
     };
   }
@@ -1163,7 +1464,9 @@ var index_default = eslintCompatPlugin({
     "no-manual-tagged-construction": noManualTaggedConstructionRule,
     "no-raw-json-parse": noRawJsonParseRule,
     "no-run-promise-in-effect-test": noRunPromiseInEffectTestRule,
+    "no-runtime-io-outside-effect": noRuntimeIoOutsideEffectRule,
     "no-throw-in-effect": noThrowInEffectRule,
+    "no-throw-outside-try": noThrowOutsideTryRule,
     "prefer-effect-match": preferEffectMatchRule,
     "require-excess-property-error": requireExcessPropertyErrorRule,
     "require-try-promise-abort-signal": requireTryPromiseAbortSignalRule
