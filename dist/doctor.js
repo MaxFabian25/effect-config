@@ -964,114 +964,19 @@ var inspectDocsRepositories = Effect2.fn("inspectDocsRepositories")(function* (d
 
 // src/github.ts
 import { spawn as spawn2 } from "node:child_process";
-import { Context as Context2, Effect as Effect3, Layer as Layer2, Predicate as Predicate2, Result as Result3, Schema as Schema4 } from "effect";
+import { Context as Context2, Effect as Effect3, Layer as Layer2, Predicate as Predicate2, Result as Result3, Schema as Schema3 } from "effect";
 
 // src/jsonc.ts
-import { Result as Result2, Schema as Schema3 } from "effect";
-var decodeJsonUnknown2 = Schema3.decodeUnknownResult(Schema3.fromJsonString(Schema3.Unknown), { onExcessProperty: "error" });
-function stripJsonCommentsAndTrailingCommasResult(input) {
-  const source = input.startsWith("\uFEFF") ? input.slice(1) : input;
-  let out = "";
-  let inString = false;
-  let escaping = false;
-  let i = 0;
-  while (i < source.length) {
-    const ch = source[i];
-    const next = source[i + 1];
-    if (inString) {
-      out += ch ?? "";
-      if (escaping) {
-        escaping = false;
-      } else if (ch === "\\") {
-        escaping = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      i += 1;
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      out += ch;
-      i += 1;
-      continue;
-    }
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < source.length && source[i] !== `
-` && source[i] !== "\r") {
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      i += 2;
-      let closed = false;
-      while (i < source.length) {
-        if (source[i] === "*" && source[i + 1] === "/") {
-          i += 2;
-          closed = true;
-          break;
-        }
-        i += 1;
-      }
-      if (!closed) {
-        return Result2.fail("Unterminated block comment");
-      }
-      continue;
-    }
-    out += ch ?? "";
-    i += 1;
-  }
-  let cleaned = "";
-  inString = false;
-  escaping = false;
-  for (let j = 0;j < out.length; j += 1) {
-    const ch = out[j];
-    if (inString) {
-      cleaned += ch ?? "";
-      if (escaping) {
-        escaping = false;
-      } else if (ch === "\\") {
-        escaping = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      cleaned += ch;
-      continue;
-    }
-    if (ch === ",") {
-      let k = j + 1;
-      while (k < out.length) {
-        const look = out[k];
-        if (look === " " || look === "\t" || look === `
-` || look === "\r") {
-          k += 1;
-          continue;
-        }
-        break;
-      }
-      const nextToken = out[k];
-      if (nextToken === "}" || nextToken === "]") {
-        continue;
-      }
-    }
-    cleaned += ch ?? "";
-  }
-  return Result2.succeed(cleaned);
-}
+import { Result as Result2 } from "effect";
+import { Jsonc } from "effect/encoding";
 function parseJsonc(input) {
-  return Result2.flatMap(stripJsonCommentsAndTrailingCommasResult(input), (sanitized) => Result2.mapError(decodeJsonUnknown2(sanitized), (error) => error.message));
+  return Result2.mapError(Jsonc.parse(input, { allowTrailingComma: true }), (error) => error.message);
 }
 
 // src/github.ts
-class DoctorGitHubError extends Schema4.TaggedError()("DoctorGitHubError", {
-  repo: Schema4.String,
-  message: Schema4.String
+class DoctorGitHubError extends Schema3.TaggedError()("DoctorGitHubError", {
+  repo: Schema3.String,
+  message: Schema3.String
 }) {
 }
 
@@ -1262,14 +1167,14 @@ function findMissingTypeScriptStatusChecks(state, workflowJobNames) {
 }
 
 // src/toml.ts
-import { Result as Result4, Schema as Schema5 } from "effect";
+import { Result as Result4, Schema as Schema4 } from "effect";
 import * as Toml from "effect/encoding/Toml";
-var runsWithBun = Schema5.is(Schema5.Struct({ bun: Schema5.Literal(true) }));
-var hasMinimumReleaseAge = Schema5.is(Schema5.Struct({
-  minimumReleaseAge: Schema5.Finite.check(Schema5.isGreaterThanOrEqualTo(86400))
+var runsWithBun = Schema4.is(Schema4.Struct({ bun: Schema4.Literal(true) }));
+var hasMinimumReleaseAge = Schema4.is(Schema4.Struct({
+  minimumReleaseAge: Schema4.Finite.check(Schema4.isGreaterThanOrEqualTo(86400))
 }));
-var hasPrintWidth = Schema5.is(Schema5.Struct({ printWidth: Schema5.Literal(80) }));
-var hasInstallLinker = Schema5.is(Schema5.Struct({ linker: Schema5.String }));
+var hasPrintWidth = Schema4.is(Schema4.Struct({ printWidth: Schema4.Literal(80) }));
+var hasInstallLinker = Schema4.is(Schema4.Struct({ linker: Schema4.String }));
 var TOML_LOCATION_RE = /\bat line (\d+), column (\d+)\b/u;
 function extractBunfigLinker(input) {
   const parsed = Toml.parse(input);

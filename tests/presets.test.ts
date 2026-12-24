@@ -184,7 +184,7 @@ describe("effect-config presets", () => {
     ]);
   });
 
-  test("parseJsonc strips UTF-8 BOM, supports comments and trailing commas, and rejects unclosed block comments", () => {
+  test("parseJsonc accepts a UTF-8 BOM, supports comments and trailing commas, and rejects unclosed block comments", () => {
     const withBom = parseJsonc(
       '\uFEFF{\n  // line comment\n  /* block comment */\n  "a": [1, 2,],\n}\n',
     );
@@ -196,7 +196,7 @@ describe("effect-config presets", () => {
     const unclosed = parseJsonc('{\n  "a": 1 /* never closed\n}');
     expect(Result.isFailure(unclosed)).toBe(true);
     if (Result.isFailure(unclosed)) {
-      expect(unclosed.failure).toContain("Unterminated block comment");
+      expect(unclosed.failure).toBe("Invalid JSONC at line 3, column 2");
     }
   });
 

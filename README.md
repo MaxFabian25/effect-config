@@ -26,6 +26,8 @@ When upgrading `effect-config`, remove all five direct pins from `devDependencie
 
 Version 0.3.0 asks for two more changes when you come from 0.2.0. Take the line that extends `node_modules/@effect/tsgo/oxlint-presets/recommended.json` out of `.oxlintrc.json`, because `effect-config/oxlint/base.json` already brings that preset. Remove unused local variables and private class members as well, because `tsconfig/base.json` now sets `noUnusedLocals`. Lint can also report code that passed before, because the preset has three new rules.
 
+From the version after 0.3.0, move `effect` to 4.2.2 or later in the same step. Bun doesn't warn when an installed version is below a peer range, and with an older `effect` the doctor calls a `tsconfig.json` with trailing commas invalid.
+
 For repositories that also install `vite-plus` (hosted web apps), keep `overrides` for `oxlint` and `@oxlint/plugins` matching `effect-config` when `vite-plus` pins a newer `oxlint` than `@effect/tsgo` supports.
 
 ## TypeScript presets and TS 7 editor setup
