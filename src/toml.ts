@@ -14,6 +14,8 @@ const hasPrintWidth = Schema.is(
   Schema.Struct({ printWidth: Schema.Literal(80) }),
 );
 
+const hasTimeout = Schema.is(Schema.Struct({ timeout: Schema.Unknown }));
+
 const hasInstallLinker = Schema.is(Schema.Struct({ linker: Schema.String }));
 
 const TOML_LOCATION_RE = /\bat line (\d+), column (\d+)\b/u;
@@ -42,7 +44,7 @@ export function inspectBunfig(input: string): ReadonlyArray<Finding> {
     return findings;
   }
 
-  const { run, install, fmt } = parsed.success;
+  const { run, install, fmt, test } = parsed.success;
   if (!runsWithBun(run)) {
     report(
       "bunfig-run-bun",
@@ -60,6 +62,15 @@ export function inspectBunfig(input: string): ReadonlyArray<Finding> {
       "bunfig-fmt-print-width",
       "bunfig.toml must set `printWidth = 80` under `[fmt]` for consistent `bun fmt` output.",
     );
+  }
+  if (hasTimeout(test)) {
+    findings.push({
+      code: "bunfig-test-timeout",
+      severity: "warn",
+      message:
+        "Bun 1.5.0 ignores `timeout` under `[test]`. Remove it. If `bun test` needs more than 5 seconds per test, run `bun test --timeout 30000`.",
+      file: "bunfig.toml",
+    });
   }
   return findings;
 }

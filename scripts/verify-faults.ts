@@ -323,6 +323,14 @@ const PLANTS: ReadonlyArray<PlantCase> = [
     expectedSubstring: "bunfig-fmt-print-width",
   },
   {
+    id: "doctor-bunfig-test-timeout",
+    kind: "doctor",
+    targetFile: "bunfig.toml",
+    find: "[fmt]\nprintWidth = 80\n",
+    replace: "[fmt]\nprintWidth = 80\n\n[test]\ntimeout = 30000\n",
+    expectedSubstring: "bunfig-test-timeout",
+  },
+  {
     id: "doctor-legacy-oxfmt",
     kind: "doctor",
     targetFile: "package.json",
