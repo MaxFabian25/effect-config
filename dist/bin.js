@@ -6258,30 +6258,10 @@ ${MODULE_BOUNDARIES_USAGE}`);
 // src/ratchet.ts
 import { spawnSync as spawnSync3 } from "node:child_process";
 import * as fs8 from "node:fs";
+import * as os from "node:os";
 import * as path12 from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
 import { Console as Console4, Effect as Effect11, Result as Result13, Schema as Schema13 } from "effect";
-// oxlint/ratchet.json
-var ratchet_default = {
-  plugins: ["effecttsgo"],
-  jsPlugins: [
-    {
-      name: "anti-slop",
-      specifier: "../dist/anti-slop/index.js"
-    }
-  ],
-  categories: {
-    correctness: "off"
-  },
-  options: {
-    typeAware: true
-  },
-  rules: {
-    "effecttsgo/async-function": "error",
-    "anti-slop/no-throw-outside-try": "error",
-    "anti-slop/require-effect": "error"
-  }
-};
 
 // src/checks.ts
 import * as fs6 from "node:fs";
@@ -6542,6 +6522,7 @@ function bundledEffectTsgo2(options) {
 
 // src/ratchet.ts
 var RATCHET_FILE = ".effect-ratchet.json";
+var CODE = /\.[cm]?[jt]sx?$/u;
 var NEVER_COUNTED = [
   "**/*.d.ts",
   "**/*.{test,spec}.*",
@@ -6551,17 +6532,11 @@ var NEVER_COUNTED = [
 
 class RatchetError extends Schema13.TaggedError()("RatchetError", { message: Schema13.String }) {
 }
-var TURNED_OFF = "rule-turned-off";
-var RULES = new Set(Object.keys(ratchet_default.rules).map((name) => name.replace(/^.*\//u, "")));
-var DIAGNOSTICS = new Set([...RULES].map((name) => name.replaceAll("-", "")));
-var Count = Schema13.Int.check(Schema13.isGreaterThan(0));
-var Counts = Schema13.Record(Schema13.String, Schema13.Record(Schema13.String, Count));
-var RatchetFile = Schema13.Struct({
+var Settings = Schema13.Struct({
   ignore: Schema13.optionalKey(Schema13.Array(Schema13.String)),
-  exempt: Schema13.optionalKey(Schema13.Record(Schema13.String, Schema13.String.check(Schema13.isPattern(/\S/u)))),
-  files: Counts
+  exempt: Schema13.optionalKey(Schema13.Record(Schema13.String, Schema13.String.check(Schema13.isPattern(/\S/u))))
 });
-var decodeRatchetFile = Schema13.decodeUnknownResult(RatchetFile, {
+var decodeSettings = Schema13.decodeUnknownResult(Settings, {
   onExcessProperty: "error"
 });
 var decodeReport = Schema13.decodeUnknownResult(Schema13.Struct({
@@ -6573,264 +6548,138 @@ var decodeReport = Schema13.decodeUnknownResult(Schema13.Struct({
   }))
 }), { onExcessProperty: "ignore" });
 var ownText = (cause) => cause instanceof Error ? cause.message : String(cause);
-var RULE_NAME = /^@?[a-z][\w-]*(?:\/[a-z][\w-]*)*$/iu;
-var isRatchetRule = (word) => RULES.has(word.replace(/^.*\//u, ""));
-var isOtherRule = (word) => RULE_NAME.test(word) && !word.includes("--") && !isRatchetRule(word);
-function hidingComments(text) {
-  const lint = /(?:\/\/|\/\*)[\s*]*(?:oxlint|eslint)-disable(?:-next-line|-line)?(?![\w-])/gu;
-  const linted = [...text.matchAll(lint)].flatMap(({ 0: start, index }) => {
-    const end = text.indexOf(start.startsWith("//") ? `
-` : "*/", index + start.length);
-    const comment = text.slice(index, end === -1 ? undefined : end);
-    const names = comment.slice(start.length).split(/\s--+(?:\s|$)/u, 1).join("").trim();
-    const own = names.split(String.raw`\n`, 1).join("");
-    const hides = names.split(/[\s,]+/u).some(isRatchetRule) || !own.split(/[\s,]+/u).every(isOtherRule);
-    return hides ? [{ index, comment }] : [];
-  });
-  const effect = /@effect-diagnostics(?:-next-line)?[ \t][^\n]*/gu;
-  const diagnosed = [...text.matchAll(effect)].flatMap(({ 0: comment, index }) => [...comment.matchAll(/([\w*]+):(?:off|skip-file)\b/giu)].some(([, name = ""]) => name === "*" || DIAGNOSTICS.has(name.toLowerCase())) ? [{ index, comment }] : []);
-  return [...linted, ...diagnosed].sort((a, b) => a.index - b.index).map(({ index, comment }) => ({
-    line: text.slice(0, index).split(`
-`).length,
-    comment: comment.replace(/\s+/gu, " ").trim()
-  }));
-}
-var ruleName = (code = "") => /^(?:effecttsgo|anti-slop)\((.+)\)$/u.exec(code)?.[1];
-function count(places) {
-  const files = {};
-  const sorted = [...places].sort((a, b) => compareText(a.file, b.file) || compareText(a.rule, b.rule));
-  for (const { file, rule } of sorted) {
-    const rules = files[file] ??= {};
-    rules[rule] = (rules[rule] ?? 0) + 1;
-  }
-  return files;
-}
-var compareText = (a, b) => a < b ? -1 : a > b ? 1 : 0;
-function changes(was, now) {
-  const files = [...new Set([...Object.keys(was), ...Object.keys(now)])];
-  return files.sort(compareText).flatMap((file) => {
-    const before = was[file] ?? {};
-    const after = now[file] ?? {};
-    return [...new Set([...Object.keys(before), ...Object.keys(after)])].sort(compareText).map((rule) => ({
-      file,
-      rule,
-      was: before[rule] ?? 0,
-      now: after[rule] ?? 0
-    })).filter((change) => change.was !== change.now);
-  });
-}
-function totals(counts) {
-  const sums = {};
-  for (const rules of Object.values(counts)) {
-    for (const [rule, times] of Object.entries(rules)) {
-      sums[rule] = (sums[rule] ?? 0) + times;
-    }
-  }
-  return Object.fromEntries(Object.entries(sums).sort(([a, x], [b, y]) => y - x || compareText(a, b)));
-}
-var parseRatchetFile = (text) => Result13.flatMap(Result13.mapError(parseJsonc(text), String), (value) => Result13.mapError(decodeRatchetFile(value), String));
-var readRatchetFile = Effect11.fn("readRatchetFile")(function* (target) {
-  if (!(yield* Effect11.sync(() => fs8.existsSync(target))))
-    return;
-  const decoded = parseRatchetFile(yield* readText(target));
-  if (Result13.isFailure(decoded)) {
-    return yield* new RatchetError({
-      message: `${target} isn't valid: ${decoded.failure}`
-    });
-  }
-  return decoded.success;
+var attempt = (what, run) => Effect11.try({
+  try: run,
+  catch: (cause) => new RatchetError({ message: `Cannot ${what}: ${ownText(cause)}` })
 });
+var orFail = (result, what) => Effect11.fromResult(Result13.mapError(result, (reason) => new RatchetError({ message: `${what}: ${reason}` })));
 var packageRoot = path12.resolve(path12.dirname(fileURLToPath3(import.meta.url)), "..");
-var runOxlint = Effect11.fn("runOxlint")(function* (dir, env, saved, output) {
-  return yield* Effect11.try({
-    try: () => {
-      const {
-        command,
-        args,
-        cwd,
-        env: toolEnv
-      } = bundledEffectTsgo2({
-        entryUrl: import.meta.url,
-        args: [
-          "oxlint",
-          "--type-aware",
-          `--config=${path12.join(packageRoot, "oxlint", "ratchet.json")}`,
-          output,
-          ...[...NEVER_COUNTED, ...saved.ignore ?? []].map((glob) => `--ignore-pattern=${glob}`),
-          "."
-        ],
-        env,
-        cwd: dir
-      });
-      return spawnSync3(command, args, {
-        cwd,
-        env: toolEnv,
-        encoding: "utf8",
-        maxBuffer: 1024 * 1024 * 1024
-      });
-    },
-    catch: (cause) => new RatchetError({ message: `Cannot run Oxlint: ${ownText(cause)}` })
-  });
-});
 var readReport = (stdout) => Result13.flatMap(Result13.mapError(parseJsonc(stdout.slice(Math.max(0, stdout.search(/\{\s*"diagnostics"/u)))), String), (value) => Result13.mapError(decodeReport(value), String));
-var unix = (file) => file.replaceAll("\\", "/");
-var readText = Effect11.fn("readText")(function* (target) {
-  return yield* Effect11.try({
-    try: () => fs8.readFileSync(target, "utf8"),
-    catch: (cause) => new RatchetError({ message: `Cannot read ${target}: ${ownText(cause)}` })
-  });
-});
-var findFiles = Effect11.fn("findFiles")(function* (dir, env, saved) {
-  const run = yield* runOxlint(dir, env, saved, "--debug=files");
-  const files = run.stdout.split(/\r?\n/u).filter((file) => file !== "" && fs8.existsSync(path12.join(dir, file))).map(unix);
-  if (files.length === 0) {
-    return yield* new RatchetError({
-      message: `Oxlint found no files to check in ${dir}${run.status === 0 ? ". Does Git ignore the folder?" : `: ${run.error?.message ?? (run.stderr.trim() || run.stdout.trim().slice(0, 2000))}`}`
+var lint = Effect11.fn("lint")(function* (files, settings, env) {
+  if (files.size === 0)
+    return { found: [], unreadable: [] };
+  const run = yield* Effect11.acquireUseRelease(attempt("make a folder for copies", () => fs8.mkdtempSync(path12.join(os.tmpdir(), "effect-ratchet-"))), (copies) => attempt("run Oxlint", () => {
+    for (const [file, text] of files) {
+      const target = path12.join(copies, file);
+      fs8.mkdirSync(path12.dirname(target), { recursive: true });
+      fs8.writeFileSync(target, text.replace(/(?<=\b(?:eslint|oxlint)-)disable/gu, "ignored"));
+    }
+    const command = bundledEffectTsgo2({
+      entryUrl: import.meta.url,
+      args: [
+        "oxlint",
+        `--config=${path12.join(packageRoot, "oxlint", "ratchet.json")}`,
+        "--format=json",
+        "--no-error-on-unmatched-pattern",
+        "--no-ignore=vcs",
+        ...[...NEVER_COUNTED, ...settings.ignore ?? []].map((glob) => `--ignore-pattern=${glob}`),
+        "."
+      ],
+      env,
+      cwd: copies
     });
-  }
-  const exempt = new Set(Object.keys(saved.exempt ?? {}));
-  const gone = [...exempt].filter((file) => !files.includes(file));
+    return spawnSync3(command.command, command.args, {
+      cwd: command.cwd,
+      env: command.env,
+      encoding: "utf8",
+      maxBuffer: 1024 * 1024 * 1024
+    });
+  }), (copies) => Effect11.sync(() => fs8.rmSync(copies, { recursive: true, force: true })));
+  const report = yield* orFail(Result13.mapError(readReport(run.stdout), (reason) => run.error?.message ?? (run.stderr.trim() || run.stdout.trim().slice(0, 2000) || reason)), "Oxlint gave no report");
+  const all = report.diagnostics.map(({ code, message, filename, labels }) => {
+    const file = filename.replaceAll("\\", "/");
+    const line = labels[0]?.span.line ?? 1;
+    const text = files.get(file)?.split(`
+`)[line - 1]?.trim() ?? "";
+    return { code, found: { file, line, message, text } };
+  });
+  const places = (isPlace) => all.filter(({ code }) => code !== undefined === isPlace).map(({ found }) => found);
+  return { found: places(true), unreadable: places(false) };
+});
+var readSettings = Effect11.fn("readSettings")(function* (root) {
+  const target = path12.join(root, RATCHET_FILE);
+  const text = yield* attempt(`read ${target}`, () => fs8.existsSync(target) ? fs8.readFileSync(target, "utf8") : "{}");
+  const settings = yield* orFail(Result13.flatMap(Result13.mapError(parseJsonc(text), String), (value) => Result13.mapError(decodeSettings(value), String)), `${target} isn't valid`);
+  const gone = yield* attempt("look for files", () => Object.keys(settings.exempt ?? {}).filter((file) => !fs8.existsSync(path12.join(root, file))));
   if (gone.length > 0) {
     return yield* new RatchetError({
-      message: `\`exempt\` in ${RATCHET_FILE} names ${gone.join(", ")}, which the ratchet doesn't check. Remove or repair the path.`
+      message: `\`exempt\` in ${RATCHET_FILE} names ${gone.join(", ")}, which is gone. Remove or repair the path.`
     });
   }
-  return files.filter((file) => !exempt.has(file));
+  return settings;
 });
-var findPlaces = Effect11.fn("findPlaces")(function* (dir, env, saved) {
-  const files = yield* findFiles(dir, env, saved);
-  const places = [];
-  for (const file of files) {
-    const text = yield* readText(path12.join(dir, file));
-    for (const { line, comment } of hidingComments(text)) {
-      places.push({
-        file,
-        rule: TURNED_OFF,
-        line,
-        message: `\`${comment}\` hides code from the count. Remove it, or list the file with a reason under \`exempt\`.`
-      });
-    }
-  }
-  const run = yield* runOxlint(dir, env, saved, "--format=json");
-  const report = readReport(run.stdout);
-  if (Result13.isFailure(report)) {
-    return yield* new RatchetError({
-      message: `Oxlint gave no report: ${run.error?.message ?? (run.stderr.trim() || run.stdout.trim().slice(0, 2000) || report.failure)}`
-    });
-  }
-  for (const { code, message, filename, labels } of report.success.diagnostics) {
-    const rule = ruleName(code);
-    if (rule === undefined) {
-      return yield* new RatchetError({
-        message: `Oxlint couldn't check ${filename}: ${message}. Repair it, or add its path to \`ignore\` in ${RATCHET_FILE} when it isn't code of this repository.`
-      });
-    }
-    const file = unix(filename);
-    if (saved.exempt?.[file] !== undefined)
-      continue;
-    places.push({ file, rule, line: labels[0]?.span.line ?? 1, message });
-  }
-  return places;
+var readNow = (root, files) => attempt("read the changed files", () => {
+  const isFile = (file) => fs8.lstatSync(path12.join(root, file), { throwIfNoEntry: false })?.isFile();
+  return new Map(files.filter(isFile).map((file) => [file, fs8.readFileSync(path12.join(root, file), "utf8")]));
 });
-var findTouched = (dir, env, saved) => {
-  const place = { cwd: dir, env };
-  const touched = Result13.gen(function* () {
-    const base = yield* isPullRequest(place) ? pullRequestBase(place) : branchBase2(place);
-    const files = (yield* changedFiles(place, base)).map(unix);
-    if (!files.includes(RATCHET_FILE))
-      return new Set(files);
-    const before = Result13.flatMap(git(place, "show", `${base}:./${RATCHET_FILE}`), parseRatchetFile);
-    const counts = Result13.isSuccess(before) ? before.success.files : {};
-    return new Set([
-      ...files,
-      ...changes(counts, saved).map(({ file }) => file)
-    ]);
+var readBefore = (project, base, files) => Effect11.sync(() => new Map(files.flatMap((file) => {
+  const text = git(project, "show", `${base}:${file}`);
+  return Result13.isSuccess(text) ? [[file, text.success]] : [];
+})));
+function newPlaces(before, now) {
+  const key = ({ message, text }) => `${message}
+${text}`;
+  const left = new Map;
+  for (const place of before) {
+    left.set(key(place), (left.get(key(place)) ?? 0) + 1);
+  }
+  return now.filter((place) => {
+    const times = left.get(key(place)) ?? 0;
+    left.set(key(place), times - 1);
+    return times <= 0;
   });
-  return Result13.isFailure(touched) ? () => true : (file) => touched.success.has(file);
-};
-var findParent = (dir) => {
-  let current = dir;
-  while (!fs8.existsSync(path12.join(current, ".git"))) {
-    const parent = path12.dirname(current);
-    if (parent === current)
-      return;
-    current = parent;
-    if (fs8.existsSync(path12.join(current, RATCHET_FILE)))
-      return current;
-  }
-  return;
-};
-var describeChange = ({ file, rule, was, now }) => `  ${file}: ${rule} ${String(was)} -> ${String(now)}`;
-var sum = (counts) => Object.values(totals(counts)).reduce((a, b) => a + b, 0);
-var describeState = (counts) => `${String(sum(counts))} place(s) in ${String(Object.keys(counts).length)} file(s) are outside Effect`;
-var runRatchet = Effect11.fn("runRatchet")(function* (options) {
-  const dir = path12.resolve(options.dir);
-  const target = path12.join(dir, RATCHET_FILE);
-  const saved = yield* readRatchetFile(target);
-  if (saved === undefined) {
-    const parent = yield* Effect11.sync(() => findParent(dir));
-    if (parent !== undefined || !options.write) {
-      return yield* new RatchetError({
-        message: parent === undefined ? `${target} is missing. Create it with \`effect-config ratchet --write\`.` : `The counts for this folder are in ${parent}. Run the command there.`
-      });
-    }
-  }
-  const before = saved ?? { files: {} };
-  const places = yield* findPlaces(dir, options.env, before);
-  const now = count(places);
-  if (options.write) {
-    const limit = totals(before.files);
-    const risen = Object.entries(totals(now)).filter(([rule, times]) => times > (limit[rule] ?? 0));
-    if (saved !== undefined && !options.raise && risen.length > 0) {
-      yield* Console4.log([
-        "FAIL effect-ratchet: these rules report more than before, so nothing was saved:",
-        ...risen.map(([rule, times]) => `  ${rule} ${String(limit[rule] ?? 0)} -> ${String(times)}`),
-        "Make the new code an Effect. Use `--raise` only when the rules themselves changed, such as after an update of effect-config."
-      ].join(`
+}
+var showAll = Effect11.fn("showAll")(function* (found) {
+  const files = new Map;
+  for (const { file } of found)
+    files.set(file, (files.get(file) ?? 0) + 1);
+  yield* Console4.log([
+    `${String(found.length)} place(s) in ${String(files.size)} file(s) are outside Effect.`,
+    ...[...files].sort(([a, x], [b, y]) => y - x || (a < b ? -1 : 1)).map(([file, times]) => `${String(times).padStart(6)} ${file}`)
+  ].join(`
 `));
-      return 1;
+  return 0;
+});
+var runRatchet = Effect11.fn("runRatchet")(function* ({ cwd, env }, { all }) {
+  const root = (yield* orFail(git({ cwd, env }, "rev-parse", "--show-toplevel"), "This isn't a Git repository")).trim();
+  const project = { cwd: root, env };
+  const settings = yield* readSettings(root);
+  const counts = (file) => CODE.test(file) && settings.exempt?.[file] === undefined;
+  if (all) {
+    const listed = yield* orFail(git(project, "ls-files", "-z", "--cached", "--others", "--exclude-standard"), "Cannot list the files");
+    const files = [...new Set(listed.split("\x00"))].filter(counts);
+    const { found, unreadable } = yield* lint(yield* readNow(root, files), settings, env);
+    for (const { file, message } of unreadable) {
+      yield* Console4.error(`Oxlint can't read ${file}: ${message}`);
     }
-    yield* Effect11.try({
-      try: () => {
-        fs8.writeFileSync(target, `${JSON.stringify({ ...before, files: now }, null, 2)}
-`);
-      },
-      catch: (cause) => new RatchetError({
-        message: `Cannot write ${target}: ${ownText(cause)}`
-      })
+    return yield* showAll(found);
+  }
+  const base = yield* orFail(isPullRequest(project) ? pullRequestBase(project) : branchBase2(project), "There is no commit to compare with");
+  const changed = yield* orFail(changedFiles(project, base), "Cannot list the changed files");
+  const files = changed.map((file) => file.replaceAll("\\", "/")).filter(counts);
+  const before = yield* lint(yield* readBefore(project, base, files), settings, env);
+  const now = yield* lint(yield* readNow(root, files), settings, env);
+  const broken = now.unreadable[0];
+  if (broken !== undefined) {
+    return yield* new RatchetError({
+      message: `Oxlint couldn't check ${broken.file}: ${broken.message}. Repair it, or add its path to \`ignore\` in ${RATCHET_FILE} when it isn't code of this repository.`
     });
-    yield* Console4.log(`Saved ${RATCHET_FILE}: ${describeState(now)}${saved === undefined ? "" : `, before ${String(sum(before.files))}`}.`);
+  }
+  const was = before.found;
+  const is = now.found;
+  const state = `${String(is.length)} place(s) in the changed files are outside Effect, before ${String(was.length)}.`;
+  if (is.length <= was.length) {
+    yield* Console4.log(`PASS effect-ratchet: ${state}`);
     return 0;
   }
-  const different = changes(before.files, now);
-  if (different.length === 0) {
-    yield* Console4.log(`PASS effect-ratchet: ${describeState(now)}.`);
-    return 0;
-  }
-  const touched = yield* Effect11.sync(() => findTouched(dir, options.env, before.files));
-  const rose = different.filter((change) => change.now > change.was);
-  const fell = different.filter((change) => change.now < change.was);
-  const own = fell.filter(({ file }) => touched(file));
-  const others = fell.filter(({ file }) => !touched(file));
-  const failed = rose.length > 0 || own.length > 0;
-  const lines = [
-    `${failed ? "FAIL" : "PASS"} effect-ratchet: ${describeState(now)}.`
-  ];
-  if (rose.length > 0) {
-    lines.push("", `More than ${RATCHET_FILE} allows. Make the new code an Effect with a typed error:`, ...rose.flatMap((change) => [
-      describeChange(change),
-      ...places.filter(({ file, rule }) => file === change.file && rule === change.rule).map(({ file, line, message }) => `    ${file}:${String(line)} ${message}`)
-    ]));
-  }
-  if (own.length > 0) {
-    lines.push("", "Fewer than before. Save the lower numbers with `effect-config ratchet --write`:", ...own.map(describeChange));
-  }
-  if (others.length > 0) {
-    lines.push("", "Also fewer in files that this change doesn't touch. The next `effect-config ratchet --write` saves them:", ...others.map(describeChange));
-  }
-  yield* Console4.log(lines.join(`
+  yield* Console4.log([
+    `FAIL effect-ratchet: ${state}`,
+    "Make the new code an Effect with a typed error. These places are new or changed:",
+    ...newPlaces(was, is).map(({ file, line, message }) => `  ${file}:${String(line)} ${message}`),
+    `A file that can't use Effect belongs under \`exempt\` in ${RATCHET_FILE}, with the reason.`
+  ].join(`
 `));
-  return failed ? 1 : 0;
+  return 1;
 });
 
 // src/bin.ts
@@ -6912,7 +6761,7 @@ var USAGE = [
   "  effect-config docs [options] [dir...]",
   "  effect-config boundaries [--json] [--strict] [dir...]",
   "  effect-config module-boundaries [options] [dir]",
-  "  effect-config ratchet [--write] [--raise] [dir]",
+  "  effect-config ratchet [--all]",
   "  effect-config checks [--base <revision>] [--all] [--list]",
   "  effect-config tsgo <args...>",
   "",
@@ -6922,7 +6771,7 @@ var USAGE = [
   "  docs                     Audit AGENTS.md budgets, 4-class docs/ taxonomy, links, scripts, orphans, verify-* feature maps, repeated sentences, and pointers into temporary folders (works on any repo)",
   "  boundaries               Audit Effect boundary hygiene (raw JSON.parse, raw throws in Effect, manual Effect.run* in tests, Data.TaggedError, strict-boundaries preset)",
   "  module-boundaries        Check workspace entry-point encapsulation, package.json DAG seams, and circular dependencies with optional baseline ratchets",
-  "  ratchet                  Count the code that can fail without being an Effect, and fail when the count in .effect-ratchet.json changes (--write saves a lower count, --raise a higher one)",
+  "  ratchet                  Fail when a change adds code that can fail without being an Effect (--all counts it in every file)",
   "  checks                   Run the commands in .effect-checks.json whose paths a change touches",
   "  tsgo                     Run the bundled @effect/tsgo CLI with effect-config's bundled toolchain on NODE_PATH",
   "",
@@ -7007,25 +6856,8 @@ function ratchetCommand(argv) {
     return;
   if (name !== "ratchet")
     return;
-  const parsed = Result14.try(() => parseArgs({
-    args,
-    allowPositionals: true,
-    options: {
-      write: { type: "boolean", default: false },
-      raise: { type: "boolean", default: false }
-    }
-  }));
-  if (Result14.isFailure(parsed))
-    return usageError(String(parsed.failure));
-  const { positionals, values } = parsed.success;
-  if (positionals.length > 1)
-    return usageError("ratchet takes one folder.");
-  return runRatchet({
-    dir: positionals[0] ?? ".",
-    env: process.env,
-    write: values.write || values.raise,
-    raise: values.raise
-  });
+  const parsed = Result14.try(() => parseArgs({ args, options: { all: { type: "boolean", default: false } } }));
+  return Result14.isSuccess(parsed) ? runRatchet({ cwd: process.cwd(), env: process.env }, parsed.success.values) : usageError(String(parsed.failure));
 }
 var argv = process.argv.slice(2);
 if (argv[0] === "tsgo") {

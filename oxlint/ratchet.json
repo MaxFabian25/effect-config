@@ -1,5 +1,5 @@
 {
-  "plugins": ["effecttsgo"],
+  "plugins": [],
   "jsPlugins": [
     {
       "name": "anti-slop",
@@ -9,11 +9,8 @@
   "categories": {
     "correctness": "off"
   },
-  "options": {
-    "typeAware": true
-  },
   "rules": {
-    "effecttsgo/async-function": "error",
+    "anti-slop/no-async-function": "error",
     "anti-slop/no-throw-outside-try": "error",
     "anti-slop/require-effect": "error"
   }
