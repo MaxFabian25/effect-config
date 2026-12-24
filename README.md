@@ -167,7 +167,7 @@ Add `ignorePatterns = [...]` under `[fmt]` when a repository needs to skip gener
 On Bun 1.5+, Bun-only repositories (CLIs, services, libraries, scripts) run tests natively with `bun test` and zero `vite-plus` overhead:
 
 - Write plain tests with `"bun:test"` and Effect tests (`it.effect`, `it.layer`, `it.live`, `TestClock`) with `"@effect/vitest"` pinned to the exact `effect` version.
-- Use `bun test --timeout 30000` in the `test` script when integration tests need more than Bun's 5-second default. Bun 1.5.0 ignores `timeout` under `[test]` in `bunfig.toml`. A plain `bun test` doesn't use the script, so set `test-command: bun run test` in `effect-verify.yml` too.
+- Use `bun test --timeout 30000` in the `test` script when integration tests need more than Bun's 5-second default. Bun 1.5.0 ignores `timeout` under `[test]` in `bunfig.toml`. A plain `bun test` doesn't use the script, so pass `test-command: bun run test` to `effect-verify.yml` too.
 
 For Vite web apps (or repositories that keep Vitest), use `effect-config/vitest` (`bunVitest` and `BUN_TEST_PATTERN`) together with `effect-test` (`node_modules/.bin/effect-test`) instead of copying custom Vitest pool workers and `scripts/run-tests.ts` across repositories. Write Effect tests with `it.effect` (and `it.live` for real time) from `@effect/vitest`, pinned to the same exact version as `effect`.
 

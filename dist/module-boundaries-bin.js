@@ -419,7 +419,9 @@ function readTokens(src, file) {
         controls.push(opensControl());
       else if (ch === ")")
         valueFollows = controls.pop() ?? false;
-      else if (ch === "!")
+      else if (ch === ".") {
+        valueFollows = isPunct(tokens.at(-1), ".") && isPunct(tokens.at(-2), ".");
+      } else if (ch === "!")
         valueFollows = valueNext || newLine;
       push({ kind: "punct", value: ch }, valueFollows);
       i += 1;
