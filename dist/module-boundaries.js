@@ -98,7 +98,7 @@ class DoctorFileSystem extends Context.Service()("effect-config/fs/DoctorFileSys
   }));
 }
 
-// src/import-reader.ts
+// src/source-reader.ts
 var JSX_FILE_RE = /\.(?:[cm]?js|[tj]sx)$/u;
 var VALUE_AFTER_WORD = new Set([
   "return",
@@ -118,13 +118,6 @@ var VALUE_AFTER_WORD = new Set([
 ]);
 var VALUE_AFTER_PUNCT = new Set("({[,;:=?!&|^~+-*/%<>}");
 var CONTROL_WORDS = new Set(["if", "while", "for", "with"]);
-function stripShebang(src) {
-  if (!src.startsWith("#!"))
-    return src;
-  const nl = src.indexOf(`
-`);
-  return nl === -1 ? "" : src.slice(nl + 1);
-}
 function isIdentStart(ch) {
   const c = ch.charCodeAt(0);
   return c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 36 || c > 127 && !/\s/u.test(ch);
@@ -133,10 +126,11 @@ function isIdentPart(ch) {
   const c = ch.charCodeAt(0);
   return isIdentStart(ch) || c >= 48 && c <= 57;
 }
-function tokenizeTs(src, mayHoldTags) {
+function readTokens(src, file) {
+  const mayHoldTags = JSX_FILE_RE.test(file);
   const tokens = [];
   const notTags = new Set;
-  let i = 0;
+  let i = src.startsWith("#!") ? src.search(/\n|$/u) : 0;
   let valueNext = true;
   let newLine = true;
   const push = (token, valueFollows = false) => {
@@ -359,9 +353,8 @@ function tokenizeTs(src, mayHoldTags) {
     while (isIdentPart(src.charAt(i)))
       i += 1;
     const value = src.slice(start, i);
-    const prev = tokens.at(-1);
-    const isMember = isPunct(prev, "#") || isPunct(prev, ".") && !isPunct(tokens.at(-2), ".");
-    push({ kind: "ident", value }, !isMember && VALUE_AFTER_WORD.has(value));
+    const isMember = isMemberName(tokens, tokens.length);
+    push({ kind: "ident", value, at: start }, !isMember && VALUE_AFTER_WORD.has(value));
   };
   const opensControl = () => {
     const at = isIdent(tokens.at(-1), "await") ? -2 : -1;
@@ -400,12 +393,17 @@ function tokenizeTs(src, mayHoldTags) {
         push({ kind: "literal" });
         continue;
       }
-      if (ch === end && !(ch === ">" && isPunct(tokens.at(-1), "="))) {
+      if (ch === end) {
         if (depth === 0)
           return true;
         depth -= 1;
       } else if (ch === open) {
         depth += 1;
+      }
+      if (ch === "=" && next === ">") {
+        push({ kind: "punct", value: "=>" }, true);
+        i += 2;
+        continue;
       }
       if ((ch === "+" || ch === "-") && next === ch) {
         push({ kind: "punct", value: `${ch}${next}` });
@@ -428,6 +426,10 @@ function tokenizeTs(src, mayHoldTags) {
 }
 var isIdent = (t, v) => t !== undefined && t.kind === "ident" && (v === undefined || t.value === v);
 var isPunct = (t, v) => t !== undefined && t.kind === "punct" && t.value === v;
+var isMemberName = (tokens, idx) => isPunct(tokens[idx - 1], "#") || isPunct(tokens[idx - 1], ".") && !isPunct(tokens[idx - 2], ".");
+var opensBracket = (t) => isPunct(t, "(") || isPunct(t, "${");
+
+// src/import-reader.ts
 function parseNamedSpecifiers(tokens, openIdx) {
   if (!isPunct(tokens[openIdx], "{"))
     return;
@@ -481,7 +483,7 @@ function closingBracket(tokens, start) {
   let depth = 0;
   let j = start;
   for (;j < tokens.length; j += 1) {
-    if (isPunct(tokens[j], "(") || isPunct(tokens[j], "${"))
+    if (opensBracket(tokens[j]))
       depth += 1;
     else if (isPunct(tokens[j], ")")) {
       if (depth === 0)
@@ -526,7 +528,7 @@ function unknownFormSpecifier(tokens, start) {
   return;
 }
 function extractModuleImports(src, relPath) {
-  const tokens = tokenizeTs(stripShebang(src), JSX_FILE_RE.test(relPath));
+  const tokens = readTokens(src, relPath);
   const bySpecifier = new Map;
   const add = (specifier, kind) => {
     const prev = bySpecifier.get(specifier);
@@ -540,7 +542,7 @@ function extractModuleImports(src, relPath) {
   };
   for (let i = 0;i < tokens.length; i += 1) {
     const tok = tokens[i];
-    if (isPunct(tokens[i - 1], ".") && !isPunct(tokens[i - 2], "."))
+    if (isMemberName(tokens, i))
       continue;
     if (isIdent(tok, "require")) {
       const optional = isPunct(tokens[i + 1], "?") && isPunct(tokens[i + 2], ".");

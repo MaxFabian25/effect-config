@@ -100,6 +100,337 @@ function parseJsonc(input) {
   return Result.mapError(Jsonc.parse(input, { allowTrailingComma: true }), (error) => error.message);
 }
 
+// src/source-reader.ts
+var JSX_FILE_RE = /\.(?:[cm]?js|[tj]sx)$/u;
+var VALUE_AFTER_WORD = new Set([
+  "return",
+  "throw",
+  "case",
+  "default",
+  "in",
+  "of",
+  "typeof",
+  "void",
+  "delete",
+  "new",
+  "yield",
+  "await",
+  "else",
+  "do"
+]);
+var VALUE_AFTER_PUNCT = new Set("({[,;:=?!&|^~+-*/%<>}");
+var CONTROL_WORDS = new Set(["if", "while", "for", "with"]);
+function isIdentStart(ch) {
+  const c = ch.charCodeAt(0);
+  return c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 36 || c > 127 && !/\s/u.test(ch);
+}
+function isIdentPart(ch) {
+  const c = ch.charCodeAt(0);
+  return isIdentStart(ch) || c >= 48 && c <= 57;
+}
+function readTokens(src, file) {
+  const mayHoldTags = JSX_FILE_RE.test(file);
+  const tokens = [];
+  const notTags = new Set;
+  let i = src.startsWith("#!") ? src.search(/\n|$/u) : 0;
+  let valueNext = true;
+  let newLine = true;
+  const push = (token, valueFollows = false) => {
+    tokens.push(token);
+    valueNext = valueFollows;
+    newLine = false;
+  };
+  const skipBlank = () => {
+    while (i < src.length) {
+      const ch = src.charAt(i);
+      const next = src.charAt(i + 1);
+      if (ch === "/" && (next === "/" || next === "*")) {
+        const end = next === "/" ? src.indexOf(`
+`, i) : src.indexOf("*/", i + 2);
+        const stop = end === -1 ? src.length : next === "/" ? end : end + 2;
+        if (next === "*" && src.slice(i, stop).includes(`
+`))
+          newLine = true;
+        i = stop;
+      } else if (/\s/u.test(ch)) {
+        if (ch === `
+` || ch === "\r")
+          newLine = true;
+        i += 1;
+      } else {
+        return;
+      }
+    }
+  };
+  const readString = () => {
+    const quote = src.charAt(i);
+    i += 1;
+    let value = "";
+    while (i < src.length) {
+      const ch = src.charAt(i);
+      if (ch === quote) {
+        i += 1;
+        push({ kind: "string", value });
+        return;
+      }
+      if (ch === `
+` || ch === "\r")
+        return;
+      if (ch !== "\\") {
+        value += ch;
+        i += 1;
+        continue;
+      }
+      const escaped = src.charAt(i + 1);
+      if (escaped === "\r" && src.charAt(i + 2) === `
+`)
+        i += 1;
+      else if (escaped !== `
+` && escaped !== "\r")
+        value += escaped;
+      i += 2;
+    }
+  };
+  const readHole = (openLength) => {
+    i += openLength;
+    push({ kind: "punct", value: "${" }, true);
+    const closed = readCode("}");
+    i += 1;
+    push({ kind: "punct", value: ")" });
+    return closed;
+  };
+  const readTemplate = () => {
+    i += 1;
+    let value = "";
+    let isFixed = true;
+    while (i < src.length) {
+      const ch = src.charAt(i);
+      if (ch === "`") {
+        i += 1;
+        break;
+      }
+      if (ch === "$" && src.charAt(i + 1) === "{") {
+        isFixed = false;
+        readHole(2);
+        continue;
+      }
+      value += ch === "\\" ? src.charAt(i + 1) : ch;
+      i += ch === "\\" ? 2 : 1;
+    }
+    if (isFixed)
+      push({ kind: "string", value });
+  };
+  const readRegex = () => {
+    let inClass = false;
+    for (let j = i + 1;j < src.length; j += 1) {
+      const ch = src.charAt(j);
+      if (ch === `
+` || ch === "\r")
+        return false;
+      if (ch === "\\")
+        j += 1;
+      else if (ch === "[")
+        inClass = true;
+      else if (ch === "]")
+        inClass = false;
+      else if (ch === "/" && !inClass) {
+        i = j + 1;
+        while (/[A-Za-z]/u.test(src.charAt(i)))
+          i += 1;
+        push({ kind: "literal" });
+        return true;
+      }
+    }
+    return false;
+  };
+  const readTagName = () => {
+    const start = i;
+    if (!isIdentStart(src.charAt(i)))
+      return "";
+    while (isIdentPart(src.charAt(i)) || /[-:.]/u.test(src.charAt(i)))
+      i += 1;
+    return src.slice(start, i);
+  };
+  const readAttributeValue = () => {
+    const ch = src.charAt(i);
+    if (ch === "{")
+      return readHole(1);
+    if (ch === "<")
+      return readTag();
+    const end = ch === '"' || ch === "'" ? src.indexOf(ch, i + 1) : -1;
+    i = end + 1;
+    return end !== -1;
+  };
+  const readAttributes = () => {
+    if (src.charAt(i) === "<") {
+      i += 1;
+      push({ kind: "punct", value: "<" }, true);
+      if (!readCode(">"))
+        return "not-a-tag";
+      i += 1;
+    }
+    while (i < src.length) {
+      skipBlank();
+      const ch = src.charAt(i);
+      if (ch === ">") {
+        i += 1;
+        return "open";
+      }
+      if (ch === "/") {
+        i += 1;
+        skipBlank();
+        i += 1;
+        return src.charAt(i - 1) === ">" ? "closed" : "not-a-tag";
+      }
+      if (ch === "{") {
+        if (!readHole(1))
+          return "not-a-tag";
+        continue;
+      }
+      if (readTagName() === "")
+        return "not-a-tag";
+      skipBlank();
+      if (src.charAt(i) !== "=")
+        continue;
+      i += 1;
+      skipBlank();
+      if (!readAttributeValue())
+        return "not-a-tag";
+    }
+    return "not-a-tag";
+  };
+  const readElement = () => {
+    i += 1;
+    skipBlank();
+    const name = readTagName();
+    const opening = readAttributes();
+    if (opening !== "open")
+      return opening === "closed";
+    while (i < src.length) {
+      const ch = src.charAt(i);
+      if (ch === ">" || ch === "}")
+        return false;
+      if (ch === "{") {
+        if (!readHole(1))
+          return false;
+        continue;
+      }
+      if (ch !== "<") {
+        i += 1;
+        continue;
+      }
+      const child = i;
+      i += 1;
+      skipBlank();
+      if (src.charAt(i) === "/") {
+        i += 1;
+        skipBlank();
+        const closes = readTagName() === name;
+        skipBlank();
+        i += 1;
+        return closes && src.charAt(i - 1) === ">";
+      }
+      i = child;
+      if (!readTag())
+        return false;
+    }
+    return false;
+  };
+  const readTag = () => {
+    if (notTags.has(i))
+      return false;
+    const before = { i, newLine, count: tokens.length };
+    if (readElement()) {
+      push({ kind: "literal" });
+      return true;
+    }
+    notTags.add(before.i);
+    tokens.length = before.count;
+    ({ i, newLine } = before);
+    valueNext = true;
+    return false;
+  };
+  const readWord = () => {
+    const start = i;
+    while (isIdentPart(src.charAt(i)))
+      i += 1;
+    const value = src.slice(start, i);
+    const isMember = isMemberName(tokens, tokens.length);
+    push({ kind: "ident", value, at: start }, !isMember && VALUE_AFTER_WORD.has(value));
+  };
+  const opensControl = () => {
+    const at = isIdent(tokens.at(-1), "await") ? -2 : -1;
+    const word = tokens.at(at);
+    return word?.kind === "ident" && CONTROL_WORDS.has(word.value) && !isPunct(tokens.at(at - 1), ".");
+  };
+  const readCode = (end) => {
+    const open = end === "}" ? "{" : "<";
+    let depth = 0;
+    const controls = [];
+    for (;; ) {
+      skipBlank();
+      if (i >= src.length)
+        return false;
+      const ch = src.charAt(i);
+      const next = src.charAt(i + 1);
+      if (ch === '"' || ch === "'") {
+        readString();
+        continue;
+      }
+      if (ch === "`") {
+        readTemplate();
+        continue;
+      }
+      if (ch === "/" && valueNext && readRegex())
+        continue;
+      if (ch === "<" && valueNext && mayHoldTags && readTag())
+        continue;
+      if (isIdentStart(ch)) {
+        readWord();
+        continue;
+      }
+      if (ch >= "0" && ch <= "9") {
+        while (/[0-9A-Za-z_$.]/u.test(src.charAt(i)))
+          i += 1;
+        push({ kind: "literal" });
+        continue;
+      }
+      if (ch === end) {
+        if (depth === 0)
+          return true;
+        depth -= 1;
+      } else if (ch === open) {
+        depth += 1;
+      }
+      if (ch === "=" && next === ">") {
+        push({ kind: "punct", value: "=>" }, true);
+        i += 2;
+        continue;
+      }
+      if ((ch === "+" || ch === "-") && next === ch) {
+        push({ kind: "punct", value: `${ch}${next}` });
+        i += 2;
+        continue;
+      }
+      let valueFollows = VALUE_AFTER_PUNCT.has(ch);
+      if (ch === "(")
+        controls.push(opensControl());
+      else if (ch === ")")
+        valueFollows = controls.pop() ?? false;
+      else if (ch === "!")
+        valueFollows = valueNext || newLine;
+      push({ kind: "punct", value: ch }, valueFollows);
+      i += 1;
+    }
+  };
+  readCode();
+  return tokens;
+}
+var isIdent = (t, v) => t !== undefined && t.kind === "ident" && (v === undefined || t.value === v);
+var isPunct = (t, v) => t !== undefined && t.kind === "punct" && t.value === v;
+var isMemberName = (tokens, idx) => isPunct(tokens[idx - 1], "#") || isPunct(tokens[idx - 1], ".") && !isPunct(tokens[idx - 2], ".");
+var opensBracket = (t) => isPunct(t, "(") || isPunct(t, "${");
+
 // src/boundaries.ts
 var BOUNDARY_CATEGORIES = [
   "raw-json-parse",
@@ -163,43 +494,6 @@ var VITEST_IMPORT_SOURCES = new Set([
   "vite-plus/test",
   "@effect/vitest"
 ]);
-var REGEX_PRE_KW = new Set([
-  "return",
-  "throw",
-  "case",
-  "in",
-  "of",
-  "typeof",
-  "void",
-  "delete",
-  "new",
-  "yield",
-  "await",
-  "else",
-  "do"
-]);
-var REGEX_PRE_PUNCT = new Set([
-  "(",
-  "[",
-  "{",
-  ",",
-  ";",
-  ":",
-  "=",
-  "?",
-  "!",
-  "&",
-  "|",
-  "^",
-  "~",
-  "+",
-  "-",
-  "*",
-  "/",
-  "%",
-  "<",
-  ">"
-]);
 function toPosix(filePath) {
   return filePath.replaceAll("\\", "/").replace(/^\.\//u, "");
 }
@@ -209,287 +503,12 @@ function isInsideSrc(relPosix) {
 function isRecord(value) {
   return Predicate.isObject(value) && !Array.isArray(value);
 }
-function isIdentStart(ch) {
-  const code = ch.charCodeAt(0);
-  return code >= 65 && code <= 90 || code >= 97 && code <= 122 || code === 95 || code === 36 || code > 127;
-}
-function isIdentPart(ch) {
-  const code = ch.charCodeAt(0);
-  return isIdentStart(ch) || code >= 48 && code <= 57;
-}
-function canStartRegex(prev, isTsx, source, slashIdx) {
-  if (prev === undefined)
-    return true;
-  if (prev.kind === "punct") {
-    if (isTsx && source[slashIdx - 1] === "<" && source[slashIdx - 2] !== "<") {
-      return false;
-    }
-    return REGEX_PRE_PUNCT.has(prev.value);
-  }
-  if (prev.kind === "ident") {
-    return REGEX_PRE_KW.has(prev.value);
-  }
-  return false;
-}
-function tokenizeSource(source, isTsx = false) {
-  const tokens = [];
-  const len = source.length;
-  const tplDepths = [];
-  let line = 1;
-  let i = 0;
-  if (source.startsWith("#!")) {
-    while (i < len && source[i] !== `
-`) {
-      i += 1;
-    }
-  }
-  while (i < len) {
-    const ch = source[i];
-    if (ch === undefined)
-      break;
-    const next = source[i + 1];
-    if (ch === `
-`) {
-      line += 1;
-      i += 1;
-      continue;
-    }
-    if (ch === " " || ch === "\t" || ch === "\r") {
-      i += 1;
-      continue;
-    }
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < len && source[i] !== `
-`) {
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i < len && !(source[i] === "*" && source[i + 1] === "/")) {
-        if (source[i] === `
-`)
-          line += 1;
-        i += 1;
-      }
-      i += 2;
-      continue;
-    }
-    if (ch === "/" && canStartRegex(tokens.at(-1), isTsx, source, i)) {
-      const startLine = line;
-      i += 1;
-      let inClass = false;
-      while (i < len) {
-        const cur = source[i];
-        if (cur === undefined || cur === `
-` || cur === "\r")
-          break;
-        if (cur === "\\" && i + 1 < len) {
-          i += 2;
-          continue;
-        }
-        if (cur === "[")
-          inClass = true;
-        else if (cur === "]")
-          inClass = false;
-        else if (cur === "/" && !inClass) {
-          i += 1;
-          while (i < len && /[A-Za-z]/u.test(source[i] ?? "")) {
-            i += 1;
-          }
-          break;
-        }
-        i += 1;
-      }
-      tokens.push({ kind: "number", value: "/re/", line: startLine });
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      const startLine = line;
-      const quote = ch;
-      i += 1;
-      let val = "";
-      let closed = false;
-      while (i < len) {
-        const cur = source[i];
-        if (cur === undefined || cur === `
-` || cur === "\r")
-          break;
-        if (cur === "\\" && i + 1 < len) {
-          const esc = source[i + 1];
-          if (esc === `
-`) {
-            line += 1;
-            i += 2;
-            continue;
-          }
-          if (esc === "\r") {
-            if (source[i + 2] === `
-`) {
-              line += 1;
-              i += 3;
-            } else {
-              i += 2;
-            }
-            continue;
-          }
-          val += esc ?? "";
-          i += 2;
-          continue;
-        }
-        if (cur === quote) {
-          closed = true;
-          i += 1;
-          break;
-        }
-        val += cur;
-        i += 1;
-      }
-      if (closed) {
-        tokens.push({ kind: "string", value: val, line: startLine });
-      }
-      continue;
-    }
-    if (ch === "`") {
-      const startLine = line;
-      i += 1;
-      let val = "";
-      let hasExpr = false;
-      while (i < len) {
-        const cur = source[i];
-        if (cur === undefined)
-          break;
-        if (cur === `
-`) {
-          line += 1;
-          val += cur;
-          i += 1;
-          continue;
-        }
-        if (cur === "\\" && i + 1 < len) {
-          if (source[i + 1] === `
-`)
-            line += 1;
-          val += source[i + 1] ?? "";
-          i += 2;
-          continue;
-        }
-        if (cur === "$" && source[i + 1] === "{") {
-          hasExpr = true;
-          tplDepths.push(0);
-          i += 2;
-          break;
-        }
-        if (cur === "`") {
-          i += 1;
-          break;
-        }
-        val += cur;
-        i += 1;
-      }
-      tokens.push(hasExpr ? { kind: "punct", value: "(", line: startLine } : { kind: "string", value: val, line: startLine });
-      continue;
-    }
-    if (tplDepths.length > 0) {
-      if (ch === "{") {
-        const last = tplDepths.at(-1) ?? 0;
-        tplDepths[tplDepths.length - 1] = last + 1;
-      } else if (ch === "}") {
-        const last = tplDepths.at(-1) ?? 0;
-        if (last === 0) {
-          tplDepths.pop();
-          tokens.push({ kind: "punct", value: ")", line });
-          i += 1;
-          while (i < len) {
-            const cur = source[i];
-            if (cur === undefined)
-              break;
-            if (cur === `
-`) {
-              line += 1;
-              i += 1;
-              continue;
-            }
-            if (cur === "\\" && i + 1 < len) {
-              if (source[i + 1] === `
-`)
-                line += 1;
-              i += 2;
-              continue;
-            }
-            if (cur === "$" && source[i + 1] === "{") {
-              tplDepths.push(0);
-              tokens.push({ kind: "punct", value: "(", line });
-              i += 2;
-              break;
-            }
-            if (cur === "`") {
-              i += 1;
-              break;
-            }
-            i += 1;
-          }
-          continue;
-        }
-        tplDepths[tplDepths.length - 1] = last - 1;
-      }
-    }
-    if (isIdentStart(ch)) {
-      const startLine = line;
-      const start = i;
-      i += 1;
-      while (i < len && isIdentPart(source[i] ?? "")) {
-        i += 1;
-      }
-      tokens.push({
-        kind: "ident",
-        value: source.slice(start, i),
-        line: startLine
-      });
-      continue;
-    }
-    if (ch >= "0" && ch <= "9") {
-      const startLine = line;
-      const start = i;
-      i += 1;
-      while (i < len && /[0-9A-Za-z_$.]/u.test(source[i] ?? "")) {
-        i += 1;
-      }
-      tokens.push({
-        kind: "number",
-        value: source.slice(start, i),
-        line: startLine
-      });
-      continue;
-    }
-    if (ch === "=" && next === ">") {
-      tokens.push({ kind: "punct", value: "=>", line });
-      i += 2;
-      continue;
-    }
-    if (ch === "+" && next === "+" || ch === "-" && next === "-") {
-      tokens.push({ kind: "punct", value: `${ch}${next}`, line });
-      i += 2;
-      continue;
-    }
-    tokens.push({ kind: "punct", value: ch, line });
-    i += 1;
-  }
-  return tokens;
-}
-function isIdent(tok, value) {
-  return tok !== undefined && tok.kind === "ident" && (value === undefined || tok.value === value);
-}
-function isPunct(tok, value) {
-  return tok !== undefined && tok.kind === "punct" && tok.value === value;
-}
+var nameOf = (tok) => tok?.kind === "ident" ? tok.value : undefined;
 function classifyCallBeforeParen(tokens, parenIdx) {
   const prev1 = tokens[parenIdx - 1];
   const prev2 = tokens[parenIdx - 2];
   const prev3 = tokens[parenIdx - 3];
-  if (prev1 !== undefined && prev1.kind === "ident" && isPunct(prev2, ".") && isIdent(prev3, "Effect") && !isPunct(tokens[parenIdx - 4], ".")) {
+  if (prev1 !== undefined && prev1.kind === "ident" && isPunct(prev2, ".") && isIdent(prev3, "Effect") && !isMemberName(tokens, parenIdx - 3)) {
     if (EFFECT_BODY_METHODS.has(prev1.value))
       return "effect-body-call";
     if (EFFECT_TRY_METHODS.has(prev1.value))
@@ -501,7 +520,7 @@ function classifyCallBeforeParen(tokens, parenIdx) {
     for (let k = parenIdx - 1;k >= 0; k -= 1) {
       if (isPunct(tokens[k], ")"))
         depth += 1;
-      else if (isPunct(tokens[k], "(")) {
+      else if (opensBracket(tokens[k])) {
         depth -= 1;
         if (depth === 0) {
           openIdx = k;
@@ -527,7 +546,7 @@ function classifyCallBeforeParen(tokens, parenIdx) {
       for (let k = cursor;k >= 0; k -= 1) {
         if (isPunct(tokens[k], ")"))
           depth += 1;
-        else if (isPunct(tokens[k], "(")) {
+        else if (opensBracket(tokens[k])) {
           depth -= 1;
           if (depth === 0) {
             matched = k;
@@ -624,7 +643,7 @@ function findFunctionBodyBraceIndex(tokens, startIdx) {
     return;
   let parenDepth = 0;
   while (j < tokens.length) {
-    if (isPunct(tokens[j], "("))
+    if (opensBracket(tokens[j]))
       parenDepth += 1;
     else if (isPunct(tokens[j], ")")) {
       parenDepth -= 1;
@@ -645,7 +664,7 @@ function findFunctionBodyBraceIndex(tokens, startIdx) {
   let angle = 0;
   while (j < tokens.length) {
     const tok = tokens[j];
-    if (isPunct(tok, "(")) {
+    if (opensBracket(tok)) {
       paren += 1;
       j += 1;
       continue;
@@ -694,7 +713,7 @@ function findFunctionBodyBraceIndex(tokens, startIdx) {
   return;
 }
 function scanFileBoundaries(relPosix, source) {
-  const tokens = tokenizeSource(source, relPosix.endsWith(".tsx"));
+  const tokens = readTokens(source, relPosix);
   const sites = [];
   const inSrc = isInsideSrc(relPosix);
   const inVitestTest = TEST_FILE_RE.test(relPosix) && hasVitestImport(tokens);
@@ -702,6 +721,12 @@ function scanFileBoundaries(relPosix, source) {
   const fnBodyRoles = new Map;
   let signatureSkipUntil = -1;
   let pendingTryKey;
+  const report = (at, category, message) => {
+    const line = source.slice(0, at).split(`
+`).length;
+    const location = `${relPosix}:${String(line)}`;
+    sites.push({ category, file: relPosix, line, location, message });
+  };
   const isInsideAnyEffect = () => {
     for (let s = stack.length - 1;s >= 0; s -= 1) {
       const role = stack[s]?.role;
@@ -785,7 +810,7 @@ function scanFileBoundaries(relPosix, source) {
       }
       continue;
     }
-    if (isPunct(tok, "(")) {
+    if (opensBracket(tok)) {
       const callRole = classifyCallBeforeParen(tokens, i);
       stack.push({ open: "(", role: callRole });
       continue;
@@ -824,44 +849,32 @@ function scanFileBoundaries(relPosix, source) {
       }
       continue;
     }
-    if (isIdent(tok, "JSON") && !isPunct(tokens[i - 1], ".") && (isPunct(tokens[i + 1], ".") && isIdent(tokens[i + 2], "parse") && isPunct(tokens[i + 3], "(") || isPunct(tokens[i + 1], "[") && tokens[i + 2]?.kind === "string" && tokens[i + 2]?.value === "parse" && isPunct(tokens[i + 3], "]") && isPunct(tokens[i + 4], "("))) {
-      if (inSrc || isInsideAnyEffect()) {
-        sites.push({
-          category: "raw-json-parse",
-          file: relPosix,
-          line: tok.line,
-          location: `${relPosix}:${String(tok.line)}`,
-          message: "Raw JSON.parse(...) in src/ or Effect callback; decode with Schema.fromJsonString instead."
-        });
+    if (tok.kind !== "ident" || isMemberName(tokens, i))
+      continue;
+    const next = tokens[i + 1];
+    const member = isPunct(next, ".") ? nameOf(tokens[i + 2]) : undefined;
+    if (tok.value === "JSON") {
+      const key = tokens[i + 2];
+      const parses = member === "parse" && isPunct(tokens[i + 3], "(") || isPunct(next, "[") && key?.kind === "string" && key.value === "parse" && isPunct(tokens[i + 3], "]") && isPunct(tokens[i + 4], "(");
+      if (parses && (inSrc || isInsideAnyEffect())) {
+        report(tok.at, "raw-json-parse", "Raw JSON.parse(...) in src/ or Effect callback; decode with Schema.fromJsonString instead.");
       }
       continue;
     }
-    if (isIdent(tok, "throw") && !isPunct(tokens[i - 1], ".") && isIdent(tokens[i + 1], "new") && isIdent(tokens[i + 2]) && NATIVE_ERROR_NAMES.has(tokens[i + 2]?.value ?? "")) {
-      if (nearestFunctionRole() === "effect-body-fn") {
-        sites.push({
-          category: "raw-throw-native-error",
-          file: relPosix,
-          line: tok.line,
-          location: `${relPosix}:${String(tok.line)}`,
-          message: `Raw \`throw new ${tokens[i + 2]?.value ?? "Error"}(...)\` inside an Effect body creates an untyped Defect; yield a Schema.TaggedError instead.`
-        });
+    if (tok.value === "throw") {
+      const thrown = isIdent(next, "new") ? nameOf(tokens[i + 2]) : undefined;
+      if (thrown !== undefined && NATIVE_ERROR_NAMES.has(thrown) && nearestFunctionRole() === "effect-body-fn") {
+        report(tok.at, "raw-throw-native-error", `Raw \`throw new ${thrown}(...)\` inside an Effect body creates an untyped Defect; yield a Schema.TaggedError instead.`);
       }
       continue;
     }
-    if (inVitestTest && isIdent(tok, "Effect") && !isPunct(tokens[i - 1], ".") && isPunct(tokens[i + 1], ".") && isIdent(tokens[i + 2]) && EFFECT_RUN_METHODS.has(tokens[i + 2]?.value ?? "") && isPunct(tokens[i + 3], "(")) {
-      if (isInsideTestCall()) {
-        const method = tokens[i + 2]?.value ?? "runPromise";
-        sites.push({
-          category: "manual-effect-run-in-test",
-          file: relPosix,
-          line: tok.line,
-          location: `${relPosix}:${String(tok.line)}`,
-          message: `Manual \`Effect.${method}(...)\` inside a test callback; use \`it.effect\`, \`it.scoped\`, or \`it.live\` from \`@effect/vitest\`.`
-        });
+    if (tok.value === "Effect") {
+      if (inVitestTest && member !== undefined && EFFECT_RUN_METHODS.has(member) && isPunct(tokens[i + 3], "(") && isInsideTestCall()) {
+        report(tok.at, "manual-effect-run-in-test", `Manual \`Effect.${member}(...)\` inside a test callback; use \`it.effect\`, \`it.scoped\`, or \`it.live\` from \`@effect/vitest\`.`);
       }
       continue;
     }
-    if (isIdent(tok, "Data") && !isPunct(tokens[i - 1], ".") && isPunct(tokens[i + 1], ".") && isIdent(tokens[i + 2], "TaggedError")) {
+    if (tok.value === "Data" && member === "TaggedError") {
       const after = tokens[i + 3];
       let hasCall = isPunct(after, "(");
       if (!hasCall && isPunct(after, "<")) {
@@ -880,15 +893,8 @@ function scanFileBoundaries(relPosix, source) {
         hasCall = isPunct(tokens[k + 1], "(");
       }
       if (hasCall) {
-        sites.push({
-          category: "data-tagged-error",
-          file: relPosix,
-          line: tok.line,
-          location: `${relPosix}:${String(tok.line)}`,
-          message: "Uses `Data.TaggedError`; prefer `Schema.TaggedError` for serializable, schema-backed typed errors."
-        });
+        report(tok.at, "data-tagged-error", "Uses `Data.TaggedError`; prefer `Schema.TaggedError` for serializable, schema-backed typed errors.");
       }
-      continue;
     }
   }
   return sites;
@@ -1050,6 +1056,5 @@ export {
   BoundaryAuditError,
   formatBoundaryAuditReport,
   inspectBoundaryRepositories,
-  inspectRepoBoundaries,
-  tokenizeSource
+  inspectRepoBoundaries
 };
