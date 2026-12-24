@@ -9,6 +9,7 @@ import {
   checkModuleBoundaries,
   extractModuleImports,
 } from "../src/module-boundaries.ts";
+import type { ModuleBoundaryReport } from "../src/module-boundaries.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 
@@ -124,6 +125,16 @@ describe("effect-boundaries / module-boundaries", () => {
       "dynamic-import",
     ],
     ["a cast path", 'const a = import("./a" as string);', "dynamic-import"],
+    [
+      "a path that satisfies a type",
+      'const a = import("./a" satisfies string);',
+      "dynamic-import",
+    ],
+    [
+      "a cast path in extra brackets",
+      'const a = import(("./a" as (string)));',
+      "dynamic-import",
+    ],
   ])("extractModuleImports reads %s", (_, source, kind) => {
     expect(extractModuleImports(source, "src/example.ts")).toEqual([
       { specifier: "./a", kind },
@@ -144,6 +155,10 @@ describe("effect-boundaries / module-boundaries", () => {
       'import("./a/" + x); require("./a/".concat(x)); import.defer("./a/" + x);',
     ],
     [
+      "a path that goes on after its brackets",
+      'import(("./a/") + x); require((("./a/")) + x); import(("./a/" as string) + x);',
+    ],
+    [
       "a template with a value",
       "import(`${'./a'}/b`); require(`./a/${name}`);",
     ],
@@ -160,6 +175,12 @@ describe("effect-boundaries / module-boundaries", () => {
       '<p>\n  To export data from "Drive"\n  click here.\n</p>',
     ],
     ["as a whole line", '<p>\n  export data from "Drive"\n</p>'],
+    [
+      "above more text",
+      '<p>\n  import data\n  from "Drive"\n  or type it in.\n</p>',
+    ],
+    ["between semicolons", '<p>Then; import data from "Drive"; or not.</p>'],
+    ["after a tag", '<p><b />\nexport data from "Drive"\nnow</p>'],
   ])("extractModuleImports skips text in a tag %s", (_, tag) => {
     const source = `export const Help = () => ${tag};\n`;
     for (const file of ["src/help.tsx", "src/help.jsx", "src/help.js"]) {
@@ -177,6 +198,336 @@ describe("effect-boundaries / module-boundaries", () => {
       { specifier: "./a", kind: "unknown-form" },
     ]);
   });
+
+  test.each([
+    ["a lone backtick in a tag", "<p>Press ` to open</p>"],
+    ["an open comment in a tag", "<p>All of src/* counts</p>"],
+    ["a web address in a tag", "<p>See https://example.com</p>"],
+    ["an apostrophe in a tag", "<p>Don't</p>"],
+    ["text in nested tags", "<p><b>`</b> or <i>/*</i> or <br /> `</p>"],
+    ["text in a fragment", "<>`</>"],
+    ["text in a tag with a dotted name", "<Menu.Item>`</Menu.Item>"],
+    ["text beside a value", "<p>{a}`{/* ` */}</p>"],
+    ["a backtick in an attribute", "<p title='`' {...a} b={<i>`</i>} c />"],
+    ["a comment in a tag", "<p /* ` > */ id='a' // `\n>`</p>"],
+    ["a tag with a type", "<List<Map<string, () => void>> a='b'>`</List>"],
+    ["a tag after a generic function", "[<T,>(a: T) => a, <p>`</p>]"],
+    ["a tag after a generic bound", "[<T extends A>(a: T) => a, <p>`</p>]"],
+    ["a tag after a type", "a as { b: <T>(c: T) => T } && <p>`</p>"],
+  ])("extractModuleImports reads an import after %s", (_, value) => {
+    const source = `export default ${value};\nconst b = import("./b");\n`;
+    expect(extractModuleImports(source, "src/example.tsx")).toEqual([
+      { specifier: "./b", kind: "dynamic-import" },
+    ]);
+  });
+
+  test("extractModuleImports takes no cast for a tag outside JSX", () => {
+    const source = 'const a = <b>"</b>`"; const c = import("./b");';
+    expect(extractModuleImports(source, "src/example.ts")).toEqual([
+      { specifier: "./b", kind: "dynamic-import" },
+    ]);
+  });
+
+  test("extractModuleImports reads the imports inside a tag", () => {
+    const source =
+      'const a = <A b={import("./b")}>import("./text") {import("./c")}</A>;';
+    expect(
+      extractModuleImports(source, "src/example.tsx").map((i) => i.specifier),
+    ).toEqual(["./b", "./c"]);
+  });
+
+  test.each([
+    ["if", "if (a.b(c)) /`/.test(d);"],
+    ["while", "while (a) /`/.test(d);"],
+    ["for", "for (const a of b) /`/.test(d);"],
+    ["for await", "for await (const a of b) /`/.test(d);"],
+    ["a block", "if (a) { b(); }\n/`/.test(d);"],
+    ["the start of a template value", "const a = `${/`/.test(d)}`;"],
+    ["not", "const a = b\n!/`/.test(d);"],
+  ])(
+    "extractModuleImports reads an import after a regular expression that follows %s",
+    (_, code) => {
+      const source = `${code}\nconst b = import("./b");\n`;
+      expect(extractModuleImports(source, "src/example.ts")).toEqual([
+        { specifier: "./b", kind: "dynamic-import" },
+      ]);
+    },
+  );
+
+  test.each([
+    ["brackets", "(a + b) / 2"],
+    ["a call of a method named if", "a.if(b) / 2"],
+    ["a value that isn't null", "a! / 2"],
+    ["a property named in", "a.in / 2"],
+    ["a private property named of", "this.#of / 2"],
+    ["a template", "`${a}` / 2"],
+    ["a list", "a[0] / 2"],
+  ])(
+    "extractModuleImports takes a slash after %s for a division",
+    (_, code) => {
+      const source = `const c = ${code}, d = import("./b"), e = 1 / 2;\n`;
+      expect(extractModuleImports(source, "src/example.ts")).toEqual([
+        { specifier: "./b", kind: "dynamic-import" },
+      ]);
+    },
+  );
+
+  it.effect(
+    "follows a #name, a package's own name and an alias that tsconfig.json inherits, as TypeScript does",
+    () =>
+      Effect.gen(function* () {
+        const loop = (name: string, specifier: string, dir = "src") => ({
+          [`${dir}/${name}.ts`]: `import { y } from "${specifier}";\nexport const x = y;\n`,
+          [`${dir}/${name}-back.ts`]: `import { x } from "./${name}.ts";\nexport const y = x;\n`,
+        });
+        const dir = yield* Effect.promise(() =>
+          makeFixture({
+            "package.json": JSON.stringify({
+              name: "core",
+              imports: {
+                "#exact": "./src/exact-back.ts",
+                "#lib/deep/*": "./src/deep-*.ts",
+                "#lib/*": "./src/*.ts",
+                "#typed": {
+                  types: "./src/typed-back.d.ts",
+                  default: ["./src/typed-back.ts"],
+                },
+                "#blocked/*": null,
+                "#package": "core",
+              },
+              exports: {
+                ".": "./src/own-back.ts",
+                "./sub/*": "./src/*.ts",
+                "./built": "./dist/built-back.js",
+                "./loop": "core/loop",
+              },
+            }),
+            "tsconfig.json": JSON.stringify({
+              extends: ["preset", "./config/base"],
+            }),
+            "node_modules/preset/tsconfig.json": JSON.stringify({
+              compilerOptions: {
+                rootDir: "${configDir}/lib",
+                paths: { "@inherited/*": ["./gone/*"] },
+              },
+            }),
+            "config/base.json": JSON.stringify({
+              extends: "./paths.json",
+              compilerOptions: { outDir: "../dist" },
+            }),
+            "config/paths.json": JSON.stringify({
+              compilerOptions: {
+                paths: {
+                  "@inherited/*": ["../src/*"],
+                  "@inherited/longer/*": ["../src/longest-*"],
+                  "@own/*": ["${configDir}/src/*"],
+                  "~/*": ["../src/*"],
+                  "@dist/*": ["../dist/*"],
+                },
+              },
+            }),
+            ...loop("exact", "#exact"),
+            ...loop("pattern", "#lib/pattern-back"),
+            ...loop("deep-pattern", "#lib/deep/pattern-back"),
+            ...loop("typed", "#typed"),
+            "src/typed-back.d.ts": "export const y: number;\n",
+            ...loop("own", "core"),
+            ...loop("subpath", "core/sub/subpath-back"),
+            ...loop("built", "core/built", "lib"),
+            "dist/built-back.js": "export const y = 1;\n",
+            ...loop("inherited", "@inherited/inherited-back"),
+            ...loop("longest", "@inherited/longer/back"),
+            ...loop("template", "@own/template-back"),
+            "src/package.ts":
+              'import "#package";\nimport "@dist/built-back";\n',
+            "src/nothing.ts":
+              'import "core/loop";\nimport "core/missing";\nimport "core-js";\nimport "#blocked/exact";\nimport "#missing";\n',
+            "packages/app/tsconfig.json": JSON.stringify({
+              compilerOptions: {
+                outDir: "dist",
+                paths: { "~/*": ["./src/*"] },
+              },
+            }),
+            "packages/app/package.json": JSON.stringify({
+              name: "app",
+              imports: { "#outside": "./../outside.ts" },
+              exports: {
+                "./guessed": "./dist/guessed-back.js",
+                "./declared": { types: "./dist/src/declared-back.d.ts" },
+              },
+            }),
+            ...loop("guessed", "app/guessed", "packages/app/src"),
+            ...loop("declared", "app/declared", "packages/app/src"),
+            "packages/app/src/outside.ts": 'import "#outside";\n',
+            "packages/outside.ts": 'import "./app/src/outside.ts";\n',
+            "src/nested-back.ts": "export const y = 1;\n",
+            ...loop("nested", "~/nested-back", "packages/app/src"),
+            ...loop(
+              "outer",
+              "@own/../packages/app/src/outer-back",
+              "packages/app/src",
+            ),
+          }),
+        );
+        try {
+          const report = yield* checkModuleBoundaries(dir, {
+            config: {
+              zones: {
+                dist: "dist",
+                own: "src/own-back.ts",
+                package: "src/package.ts",
+              },
+              forbidden: [
+                { from: "package", to: "dist", rule: "via-alias" },
+                { from: "package", to: "own", rule: "via-package" },
+              ],
+            },
+          });
+          const cycle = (name: string, folder = "src") =>
+            `${folder}/${name}-back.ts -> ${folder}/${name}.ts -> ${folder}/${name}-back.ts`;
+          expect(report.cycles.map((found) => found.key)).toEqual([
+            cycle("built", "lib"),
+            cycle("declared", "packages/app/src"),
+            cycle("guessed", "packages/app/src"),
+            cycle("nested", "packages/app/src"),
+            cycle("outer", "packages/app/src"),
+            ...[
+              "deep-pattern",
+              "exact",
+              "inherited",
+              "longest",
+              "own",
+              "pattern",
+              "subpath",
+              "template",
+              "typed",
+            ].map((name) => cycle(name)),
+          ]);
+          expect(report.violations.map((violation) => violation.key)).toEqual([
+            "[via-alias] src/package.ts -> dist/built-back.js (@dist/built-back)",
+            "[via-package] src/package.ts -> src/own-back.ts (#package)",
+          ]);
+        } finally {
+          yield* Effect.promise(() =>
+            fs.rm(dir, { recursive: true, force: true }),
+          );
+        }
+      }),
+  );
+
+  it.effect("lets an alias win over a package with the same name", () =>
+    Effect.gen(function* () {
+      const dir = yield* Effect.promise(() =>
+        makeFixture({
+          "package.json": JSON.stringify({ workspaces: ["packages/*"] }),
+          "tsconfig.json": JSON.stringify({
+            compilerOptions: {
+              paths: {
+                core: ["./packages/core/src/index.ts"],
+                "core/*": ["./packages/core/src/*"],
+                shipped: ["./packages/shipped/dist/index.js"],
+                utils: ["./packages/app/src/utils.ts"],
+              },
+            },
+          }),
+          "packages/app/package.json": JSON.stringify({
+            name: "app",
+            dependencies: { core: "workspace:*", shipped: "workspace:*" },
+          }),
+          "packages/app/src/index.ts":
+            'import "core";\nimport "core/secret";\nimport "shipped";\nimport "utils";\n',
+          "packages/app/src/utils.ts": "export const a = 1;\n",
+          "packages/core/package.json": JSON.stringify({
+            name: "core",
+            main: "./dist/index.js",
+            dependencies: { app: "workspace:*" },
+          }),
+          "packages/core/dist/index.js": "export const a = 1;\n",
+          "packages/core/src/index.ts":
+            'import "./secret.ts";\nexport const a = 1;\n',
+          "packages/core/src/secret.ts": 'import "core";\n',
+          "packages/shipped/package.json": JSON.stringify({
+            name: "shipped",
+            exports: "./src/index.ts",
+          }),
+          "packages/shipped/dist/index.js": "export const a = 1;\n",
+          "packages/shipped/src/index.ts": 'import "./inner.ts";\n',
+          "packages/shipped/src/inner.ts": 'import "shipped";\n',
+          "packages/utils/package.json": JSON.stringify({ name: "utils" }),
+          "packages/utils/index.ts": "export const a = 1;\n",
+        }),
+      );
+      try {
+        const report = yield* checkModuleBoundaries(dir);
+        expect(report.cycles.map((cycle) => cycle.key)).toEqual([
+          "packages/core/src/index.ts -> packages/core/src/secret.ts -> packages/core/src/index.ts",
+          "packages/shipped/src/index.ts -> packages/shipped/src/inner.ts -> packages/shipped/src/index.ts",
+        ]);
+        expect(report.violations.map((violation) => violation.key)).toEqual([
+          "[no-deep-internal-import] packages/app/src/index.ts -> packages/core/src/secret.ts (core/secret)",
+        ]);
+      } finally {
+        yield* Effect.promise(() =>
+          fs.rm(dir, { recursive: true, force: true }),
+        );
+      }
+    }),
+  );
+
+  it.effect("reports the same before and after a build into any folder", () =>
+    Effect.gen(function* () {
+      const folders = ["build", "lib", "out"];
+      const dir = yield* Effect.promise(() =>
+        makeFixture({
+          "package.json": JSON.stringify({ workspaces: ["packages/*"] }),
+          "tsconfig.json": JSON.stringify({
+            compilerOptions: { paths: { "@/*": ["./packages/*"] } },
+          }),
+          "packages/app/package.json": JSON.stringify({ name: "app" }),
+          "packages/app/src/index.ts": folders
+            .map((name) => `import "@/${name}";\n`)
+            .join(""),
+          ...Object.fromEntries(
+            folders.flatMap((name) => [
+              [
+                `packages/${name}/package.json`,
+                JSON.stringify({
+                  name,
+                  main: `./${name}/index.js`,
+                  types: "./src/index.ts",
+                  exports: "./src/index.ts",
+                }),
+              ],
+              [`packages/${name}/src/index.ts`, "export const a = 1;\n"],
+            ]),
+          ),
+        }),
+      );
+      try {
+        const keys = (report: ModuleBoundaryReport) =>
+          report.violations.map((violation) => violation.key);
+        const before = keys(yield* checkModuleBoundaries(dir));
+        for (const name of folders) {
+          const built = path.join(dir, "packages", name, name);
+          yield* Effect.promise(() => fs.mkdir(built));
+          yield* Effect.promise(() =>
+            fs.writeFile(path.join(built, "index.js"), "export const a = 1;\n"),
+          );
+        }
+        expect(keys(yield* checkModuleBoundaries(dir))).toEqual(before);
+        expect(before).toEqual(
+          folders.map(
+            (name) =>
+              `[no-cross-seam-leak] packages/app/src/index.ts -> packages/${name}/src/index.ts (@/${name})`,
+          ),
+        );
+      } finally {
+        yield* Effect.promise(() =>
+          fs.rm(dir, { recursive: true, force: true }),
+        );
+      }
+    }),
+  );
 
   it.effect(
     "follows imports through a byte order mark, import defer and the package.json of a folder, and reports a form that it can't read",
@@ -211,7 +562,11 @@ describe("effect-boundaries / module-boundaries", () => {
               "src/index.ts",
             ),
             "src/built-folder/dist/index.js": "export const y = 1;\n",
+            ...folder("script", { main: "./dist/index.js" }, "index.js"),
+            "src/script-folder/dist/index.js": "export const y = 1;\n",
             ...folder("jsx", {}, "index.jsx"),
+            ...folder("cts", {}, "index.cts"),
+            ...folder("cjs", {}, "index.cjs"),
             "src/later.ts": 'import later * as y from "./bom.ts";\n',
           }),
         );
@@ -221,6 +576,8 @@ describe("effect-boundaries / module-boundaries", () => {
             "src/bom-back.ts -> src/bom.ts -> src/bom-back.ts",
             "src/both-back.ts -> src/both.ts -> src/both-folder/entry.ts -> src/both-back.ts",
             "src/built-back.ts -> src/built.ts -> src/built-folder/src/index.ts -> src/built-back.ts",
+            "src/cjs-back.ts -> src/cjs.ts -> src/cjs-folder/index.cjs -> src/cjs-back.ts",
+            "src/cts-back.ts -> src/cts.ts -> src/cts-folder/index.cts -> src/cts-back.ts",
             "src/declared-back.ts -> src/declared.ts -> src/declared-folder/index.js -> src/declared-back.ts",
             "src/defer-back.ts -> src/defer.ts -> src/defer-back.ts",
             "src/gone-back.ts -> src/gone.ts -> src/gone-folder/index.ts -> src/gone-back.ts",
@@ -228,6 +585,7 @@ describe("effect-boundaries / module-boundaries", () => {
             "src/main-back.ts -> src/main.ts -> src/main-folder/entry.ts -> src/main-back.ts",
             "src/module-back.ts -> src/module.ts -> src/module-folder/entry.ts -> src/module-back.ts",
             "src/nested-back.ts -> src/nested.ts -> src/nested-folder/lib/index.ts -> src/nested-back.ts",
+            "src/script-back.ts -> src/script.ts -> src/script-folder/index.js -> src/script-back.ts",
             "src/types-back.ts -> src/types.ts -> src/types-folder/entry.ts -> src/types-back.ts",
           ]);
           expect(report.violations.map((violation) => violation.key)).toEqual([

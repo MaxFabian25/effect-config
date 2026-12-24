@@ -14,8 +14,13 @@ import {
   findMissingTypeScriptStatusChecks,
   parseGitHubRepositoryUrl,
 } from "./github.ts";
-import { parseJsonc } from "./jsonc.ts";
 import { extractBunfigLinker, inspectBunfig } from "./toml.ts";
+import {
+  getStringArray,
+  isRecord,
+  readJsoncFile,
+  resolveTsconfig,
+} from "./tsconfig.ts";
 
 export { DoctorFileSystem, DoctorFsError, formatReport };
 export type { DirEntry, DoctorReport, Finding, RepoSummary, Severity };
@@ -59,10 +64,6 @@ const RETIRED_EFFECT_UI_AGENTS_MD_RE =
 const JS_LANGUAGE_BOUNDARY_GLOB_RE =
   /^(?:\*\*\/)?(?:\*\.)?(?:m?js|cjs|jsx)$|^\*\*\/\*\.(?:m?js|cjs|jsx)$|^\*\.(?:m?js|cjs|jsx)$/u;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Predicate.isObject(value) && !Array.isArray(value);
-}
-
 function getStringMap(value: unknown): Record<string, string> {
   const result: Record<string, string> = {};
   if (!isRecord(value)) return result;
@@ -72,17 +73,6 @@ function getStringMap(value: unknown): Record<string, string> {
     }
   }
   return result;
-}
-
-function getStringArray(value: unknown): ReadonlyArray<string> {
-  if (!Array.isArray(value)) return [];
-  const items: Array<string> = [];
-  for (const entry of value) {
-    if (Predicate.isString(entry)) {
-      items.push(entry);
-    }
-  }
-  return items;
 }
 
 function isExactSemver(spec: string): boolean {
@@ -246,19 +236,6 @@ interface PackageJsonInfo {
   readonly workspaces: ReadonlyArray<string>;
 }
 
-const readJsoncFile = Effect.fn("readJsoncFile")(function* (filePath: string) {
-  const fsSvc = yield* DoctorFileSystem;
-  const text = yield* fsSvc.readText(filePath);
-  const parsed = parseJsonc(text);
-  if (Result.isFailure(parsed)) {
-    return yield* new DoctorFsError({
-      path: filePath,
-      message: `Invalid JSON/JSONC: ${parsed.failure}`,
-    });
-  }
-  return parsed.success;
-});
-
 const readPackageJson = Effect.fn("readPackageJson")(function* (
   filePath: string,
 ) {
@@ -343,143 +320,6 @@ const collectWorkspacePackageJsons = Effect.fn("collectWorkspacePackageJsons")(
     return results;
   },
 );
-
-const resolveTsconfigExtendsPath = Effect.fn("resolveTsconfigExtendsPath")(
-  function* (fromDir: string, specifier: string) {
-    const fsSvc = yield* DoctorFileSystem;
-
-    const tryCandidates = Effect.fn("tryCandidates")(function* (
-      basePath: string,
-    ) {
-      const candidates = basePath.endsWith(".json")
-        ? [basePath]
-        : [basePath, `${basePath}.json`, path.join(basePath, "tsconfig.json")];
-      for (const candidate of candidates) {
-        if (yield* fsSvc.exists(candidate)) {
-          return candidate;
-        }
-      }
-      return undefined;
-    });
-
-    if (specifier.startsWith(".") || path.isAbsolute(specifier)) {
-      return yield* tryCandidates(path.resolve(fromDir, specifier));
-    }
-
-    // Package specifier (e.g. "effect-config/tsconfig/ui.json", "astro/tsconfigs/strict")
-    let searchDir = fromDir;
-    for (let depth = 0; depth < 8; depth += 1) {
-      const direct = path.join(searchDir, "node_modules", specifier);
-      const resolvedDirect = yield* tryCandidates(direct);
-      if (resolvedDirect !== undefined) {
-        return resolvedDirect;
-      }
-
-      // Check package.json exports map for package specifier
-      const parts = specifier.split("/");
-      const pkgName =
-        specifier.startsWith("@") && parts.length >= 2
-          ? `${parts[0] ?? ""}/${parts[1] ?? ""}`
-          : (parts[0] ?? "");
-      const subpath = specifier.startsWith("@")
-        ? `./${parts.slice(2).join("/")}`
-        : `./${parts.slice(1).join("/")}`;
-      const pkgJsonPath = path.join(
-        searchDir,
-        "node_modules",
-        pkgName,
-        "package.json",
-      );
-      if (pkgName.length > 0 && (yield* fsSvc.exists(pkgJsonPath))) {
-        const pkgRaw = yield* readJsoncFile(pkgJsonPath).pipe(
-          Effect.orElseSucceed(() => undefined),
-        );
-        if (isRecord(pkgRaw) && isRecord(pkgRaw.exports)) {
-          const mapped = pkgRaw.exports[subpath];
-          if (Predicate.isString(mapped)) {
-            const resolvedExport = yield* tryCandidates(
-              path.resolve(path.dirname(pkgJsonPath), mapped),
-            );
-            if (resolvedExport !== undefined) {
-              return resolvedExport;
-            }
-          }
-        }
-      }
-
-      const parent = path.dirname(searchDir);
-      if (parent === searchDir) break;
-      searchDir = parent;
-    }
-
-    return undefined;
-  },
-);
-
-interface ResolvedTsconfig {
-  readonly compilerOptions: Record<string, unknown>;
-  readonly unresolvedExtends: ReadonlyArray<string>;
-}
-
-const resolveTsconfig = (
-  tsconfigPath: string,
-  visited: ReadonlySet<string> = new Set(),
-): Effect.Effect<ResolvedTsconfig, DoctorFsError, DoctorFileSystem> =>
-  Effect.gen(function* () {
-    const normalizedPath = path.resolve(tsconfigPath);
-    if (visited.has(normalizedPath)) {
-      return { compilerOptions: {}, unresolvedExtends: [] };
-    }
-    const nextVisited = new Set(visited);
-    nextVisited.add(normalizedPath);
-
-    const raw = yield* readJsoncFile(normalizedPath);
-    if (!isRecord(raw)) {
-      return yield* new DoctorFsError({
-        path: normalizedPath,
-        message: "tsconfig.json root must be a JSON object",
-      });
-    }
-
-    const mergedOptions: Record<string, unknown> = {};
-    const unresolvedExtends: Array<string> = [];
-    const extList: ReadonlyArray<string> = Predicate.isString(raw.extends)
-      ? [raw.extends]
-      : getStringArray(raw.extends);
-
-    for (const ext of extList) {
-      const resolvedExt = yield* resolveTsconfigExtendsPath(
-        path.dirname(normalizedPath),
-        ext,
-      );
-      if (resolvedExt === undefined) {
-        unresolvedExtends.push(ext);
-        continue;
-      }
-      const parentConfig = yield* resolveTsconfig(
-        resolvedExt,
-        nextVisited,
-      ).pipe(
-        Effect.orElseSucceed((): ResolvedTsconfig => ({
-          compilerOptions: {},
-          unresolvedExtends: [ext],
-        })),
-      );
-      Object.assign(mergedOptions, parentConfig.compilerOptions);
-      for (const missing of parentConfig.unresolvedExtends) {
-        unresolvedExtends.push(missing);
-      }
-    }
-
-    if (isRecord(raw.compilerOptions)) {
-      Object.assign(mergedOptions, raw.compilerOptions);
-    }
-
-    return {
-      compilerOptions: mergedOptions,
-      unresolvedExtends,
-    };
-  });
 
 function findEffectLanguageServicePlugin(
   compilerOptions: Record<string, unknown>,

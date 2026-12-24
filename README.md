@@ -536,4 +536,12 @@ bunx --no-install effect-boundaries --baseline .module-boundaries-baseline.json 
 bunx --no-install effect-boundaries --update-baseline .module-boundaries-baseline.json .
 ```
 
-`effect-boundaries` parses `tsconfig.json` `compilerOptions.paths` (including JSONC comments, trailing commas, and wildcard aliases such as `@app/*`) and supports both array- and object-form `package.json` `workspaces` with nested globs. An import of a folder leads to the file that the folder's `package.json` names in `main` or `module`, to its `index` file or to the file in `types`. The first of these that exists counts, and one in a build output such as `dist` only when there is no other. The checker doesn't follow an import with a computed path, such as `import(file)`, a `#name` from `imports` in `package.json`, a package's import of its own name in a repository without `workspaces`, or an alias that `tsconfig.json` inherits through `extends`. Pass `--runtime-only` to ignore type-only import/export edges during cycle checks.
+`effect-boundaries` supports both array- and object-form `package.json` `workspaces` with nested globs. Pass `--runtime-only` to ignore type-only import/export edges during cycle checks.
+
+The checker looks up a name in this order, as TypeScript does:
+
+1. **An alias** from `compilerOptions.paths`, also one that `tsconfig.json` inherits through `extends`. The `tsconfig.json` nearest to the importing file comes first, then the one in the root.
+2. **A name of the package itself,** which is a `#name` from `imports` in the nearest `package.json`, or the package's own name with a path from its `exports`. When that path lies in `outDir`, the import leads to the source in `rootDir`.
+3. **Another package** of the workspace.
+
+An import of a folder leads to the file that the folder's `package.json` names in `main` or `module`, to its `index` file or to the file in `types`. When several of these exist, a TypeScript source comes before a script, a script before a declaration file, and a file in a build output such as `dist` comes last. The checker doesn't follow an import with a computed path, such as `import(file)`.
