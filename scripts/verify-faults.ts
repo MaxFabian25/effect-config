@@ -320,6 +320,24 @@ const PLANTS: ReadonlyArray<PlantCase> = [
     expectedSubstring: "through the action ./.github/actions/setup",
   },
   {
+    id: "doctor-self-hosted-playwright",
+    kind: "doctor",
+    targetFile: ".github/workflows/ci.yml",
+    find: "      run-faults: true\n",
+    replace:
+      "      run-faults: true\n  browser:\n    runs-on: [self-hosted, linux]\n    steps:\n      - run: bunx playwright install --with-deps chromium\n",
+    expectedSubstring: "ci-self-hosted-playwright",
+  },
+  {
+    id: "doctor-self-hosted-playwright-in-script",
+    kind: "doctor",
+    targetFile: "package.json",
+    find: '"format": "bun fmt",',
+    replace:
+      '"format": "bun fmt",\n    "postinstall": "playwright install chromium",',
+    expectedSubstring: "through script `postinstall`",
+  },
+  {
     id: "doctor-production-install-missing-ignore-scripts",
     kind: "doctor",
     targetFile: "Dockerfile",
