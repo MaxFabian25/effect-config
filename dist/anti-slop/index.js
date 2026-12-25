@@ -1236,6 +1236,7 @@ var requireEffectRule = defineRule({
           visit(identifier);
       }
     };
+    const isRawText = (tag) => tag.type === "MemberExpression" && memberName(tag) === "raw" && tag.object.type === "Identifier" && tag.object.name === "String" && !findVariable(tag.object)?.defs.length;
     const fixedValue = (node, seen = new Set) => {
       if (seen.has(node))
         return;
@@ -1251,6 +1252,8 @@ var requireEffectRule = defineRule({
           return isFixed(node.argument) ? node : undefined;
         case "TemplateLiteral":
           return node.expressions.every(isFixed) ? node : undefined;
+        case "TaggedTemplateExpression":
+          return isRawText(node.tag) ? fixedValue(node.quasi, inner) : undefined;
         case "ArrayExpression":
           return node.elements.every(isFixed) ? node : undefined;
         case "ObjectExpression":
