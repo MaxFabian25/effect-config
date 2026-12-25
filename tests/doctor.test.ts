@@ -1932,6 +1932,7 @@ ${extra}
         ["pwsh", "sl apps/web; bun run native", 0],
         ["pwsh", "Push-Location apps/web\nbun run native", 0],
         ["pwsh", "Set-Location -Path apps/web\nbun run native", 0],
+        ["pwsh", "Set-Location -Path .\nbun run native", 1],
         ["pwsh", "try { echo ok } finally { cargo build }", 1],
         ["pwsh", "$output = cargo test --locked 2>&1", 1],
         ["pwsh", "$output=bun run native", 1],
