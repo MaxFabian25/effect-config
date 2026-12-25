@@ -70,6 +70,10 @@ describe("readPowerShell", () => {
     ['$a.Contains("b"); @("c"\n"d"); "e" -in $f', ["()", "()"]],
     ["a | foreach { b } | % { c }", ["a", "(b)", "(c)", "%"]],
     ["a ) b } c", ["a", "b", "c"]],
+    ["1\na; 2\nb", ["a", "b"]],
+    ["a 'b; c", ["a·b; c"]],
+    ['a "b`', ["a·b"]],
+    ["a >\nb", ["a", "b"]],
   ])("splits %j", (script, commands) => {
     expect(show(readPowerShell(script))).toEqual(commands);
   });
