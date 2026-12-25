@@ -1846,6 +1846,7 @@ ${extra}
     "sh -c -e 'cargo test'",
     "function build { cargo build; }; build",
     "pnpm exec cargo test",
+    "npm exec -p @scope/tools -- cargo test",
     'pwsh -NoProfile -Command "cargo test"',
   ])("finds Rust in the script %j", (script) =>
     Effect.gen(function* () {
@@ -1889,6 +1890,7 @@ ${extra}
     "printf $'don\\'t; cargo build\\n'",
     "rustup toolchain uninstall 1.80; rustup target remove wasm32; cargo uninstall a",
     "bash -e scripts/check.sh 'cargo test'",
+    "bash scripts/cargo",
     "pnpm exec vitest cargo",
     "pwsh -File build.ps1 cargo",
   ])("finds no Rust in the script %j", (script) =>
