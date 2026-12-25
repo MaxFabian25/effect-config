@@ -391,6 +391,19 @@ export const k = [encodeURIComponent("a b"), fileURLToPath(import.meta.url), cre
 export const l = [new Headers({ a: "b" }), new Headers([["a", "b"]]), DateTime.makeUnsafe("2026-01-01")];
 export const m = () => { const text: string = text; return new URL(text); };`,
   ],
+  "patterns-in-pieces": [
+    5,
+    `import { raw } from "./raw.ts";
+const word = String.raw\`[a-z]\\w*\`;
+const pair = String.raw\`(\${word}) (\${word})\`;
+let open = String.raw\`\\d\`;
+export const a = [new RegExp(String.raw\`\\d\`), new RegExp(word, "iy"), new RegExp(\`^\${pair}$\`, "u")];
+export const b = (text: string) => new RegExp(String.raw\`\${word}\${text}\`);
+export const c = () => new RegExp(String.raw\`\${open}\`);
+export const d = () => new RegExp(raw\`\\d\`);
+export const e = (String: { raw: (parts: TemplateStringsArray) => string }) => new RegExp(String.raw\`\\d\`);
+export const f = () => new RegExp(String.name + word);`,
+  ],
 };
 
 /** Comments that turn rules off for the linter. None of them hides code from the ratchet. */

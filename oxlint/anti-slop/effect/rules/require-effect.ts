@@ -235,6 +235,14 @@ export const requireEffectRule = defineRule({
       }
     };
 
+    /** `String.raw`, unless the file has a `String` of its own. */
+    const isRawText = (tag: ESTree.Node): boolean =>
+      tag.type === "MemberExpression" &&
+      memberName(tag) === "raw" &&
+      tag.object.type === "Identifier" &&
+      tag.object.name === "String" &&
+      !findVariable(tag.object)?.defs.length;
+
     /** The value of `"https://example.com"`, also through a `const`, or undefined when it can differ. */
     const fixedValue = (
       node: ESTree.Node,
@@ -256,6 +264,10 @@ export const requireEffectRule = defineRule({
           return isFixed(node.argument) ? node : undefined;
         case "TemplateLiteral":
           return node.expressions.every(isFixed) ? node : undefined;
+        case "TaggedTemplateExpression":
+          return isRawText(node.tag)
+            ? fixedValue(node.quasi, inner)
+            : undefined;
         case "ArrayExpression":
           return node.elements.every(isFixed) ? node : undefined;
         case "ObjectExpression":
