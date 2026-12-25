@@ -297,25 +297,26 @@ const PLANTS: ReadonlyArray<PlantCase> = [
     targetFile: "package.json",
     find: '"format": "bun fmt",',
     replace: '"format": "bun fmt",\n    "postinstall": "cargo build",',
-    addFile: {
-      path: ".github/workflows/native.yml",
-      content:
-        "on: push\njobs:\n  native:\n    runs-on: ${{ vars.CI_RUNNER }}\n    steps:\n      - run: bun install --frozen-lockfile\n",
-    },
     expectedSubstring: "through script `postinstall`",
   },
   {
     id: "doctor-self-hosted-rust-in-action",
     kind: "doctor",
-    targetFile: ".github/workflows/ci.yml",
-    find: "      run-faults: true\n",
-    replace:
-      "      run-faults: true\n  native:\n    runs-on: [self-hosted, linux]\n    steps:\n      - uses: ./.github/actions/setup\n",
-    addFile: {
-      path: ".github/actions/setup/action.yml",
-      content:
-        "runs:\n  using: composite\n  steps:\n    - uses: dtolnay/rust-toolchain@stable\n",
-    },
+    targetFile: ".github/workflows/native.yml",
+    find: "",
+    replace: "",
+    addFiles: [
+      {
+        path: ".github/workflows/native.yml",
+        content:
+          "on: push\njobs:\n  native:\n    runs-on: [self-hosted, linux]\n    steps:\n      - uses: ./.github/actions/setup\n",
+      },
+      {
+        path: ".github/actions/setup/action.yml",
+        content:
+          "runs:\n  using: composite\n  steps:\n    - uses: dtolnay/rust-toolchain@stable\n",
+      },
+    ],
     expectedSubstring: "through the action ./.github/actions/setup",
   },
   {

@@ -53,6 +53,10 @@ const RUST_ACTION_RE =
 const RUST_PACKAGE_RE = /^(?:rust|rustc|cargo|rustup|rustup-init)(?:@.*)?$/u;
 const RUST_DOWNLOAD_RE =
   /\b(?:sh|win)\.rustup\.rs\b|\bstatic\.rust-lang\.org\b/u;
+/** What builds and installs nothing. */
+const VERSION_RE = /^(?:--version|-v?Vv?|version|--help)$/u;
+const CLEAN_UP_RE =
+  /^(?:clean|uninstall|(?:self|toolchain|target|component) (?:uninstall|remove))\b/u;
 const DOWNLOADERS = new Set<string>([
   "curl",
   "wget",
@@ -217,13 +221,8 @@ function describeRust(words: ReadonlyArray<string>): string | undefined {
   const [word = "", ...args] = words;
   const name = baseName(word);
   if (RUST_TOOLS.has(name)) {
-    // A look at the version builds and installs nothing.
-    if (
-      args.length <= 2 &&
-      /^(?:--version|-v?V|--help)$/u.test(args.at(-1) ?? "")
-    ) {
-      return undefined;
-    }
+    const isLook = args.length <= 2 && args.some((arg) => VERSION_RE.test(arg));
+    if (isLook || CLEAN_UP_RE.test(args.join(" "))) return undefined;
     const verb = args.find((arg) => /^[a-z][\w-]*$/u.test(arg));
     return `\`${verb === undefined ? name : `${name} ${verb}`}\``;
   }

@@ -1693,6 +1693,7 @@ ${extra}
             "    # cargo test runs by hand",
             '    echo "Run cargo build; cargo test" >> cargo',
             "    if command -v cargo; then cargo --version 2>&1; fi",
+            "    rustc --version --verbose; rustup self uninstall -y; cargo clean",
             "    rm -rf $HOME/.cargo/bin/cargo && git diff --exit-code -- Cargo.lock",
             '    case "$1" in',
             "      cargo|rustc) echo no ;;",

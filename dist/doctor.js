@@ -2158,6 +2158,8 @@ var RUST_TOOLS = new Set([
 var RUST_ACTION_RE = /^(?:swatinem\/rust-cache|dtolnay\/rust-toolchain|actions-rust-lang\/setup-rust-toolchain|actions-rs\/[\w-]+|moonrepo\/setup-rust)(?=@)/iu;
 var RUST_PACKAGE_RE = /^(?:rust|rustc|cargo|rustup|rustup-init)(?:@.*)?$/u;
 var RUST_DOWNLOAD_RE = /\b(?:sh|win)\.rustup\.rs\b|\bstatic\.rust-lang\.org\b/u;
+var VERSION_RE = /^(?:--version|-v?Vv?|version|--help)$/u;
+var CLEAN_UP_RE = /^(?:clean|uninstall|(?:self|toolchain|target|component) (?:uninstall|remove))\b/u;
 var DOWNLOADERS = new Set([
   "curl",
   "wget",
@@ -2296,9 +2298,9 @@ function describeRust(words) {
   const [word = "", ...args] = words;
   const name = baseName(word);
   if (RUST_TOOLS.has(name)) {
-    if (args.length <= 2 && /^(?:--version|-v?V|--help)$/u.test(args.at(-1) ?? "")) {
+    const isLook = args.length <= 2 && args.some((arg) => VERSION_RE.test(arg));
+    if (isLook || CLEAN_UP_RE.test(args.join(" ")))
       return;
-    }
     const verb = args.find((arg) => /^[a-z][\w-]*$/u.test(arg));
     return `\`${verb === undefined ? name : `${name} ${verb}`}\``;
   }
