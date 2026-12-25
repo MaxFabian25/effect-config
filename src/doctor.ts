@@ -16,6 +16,7 @@ import {
 } from "./github.ts";
 import { extractBunfigLinker, inspectBunfig } from "./toml.ts";
 import { isRecord } from "./package-names.ts";
+import { findSelfHostedRust } from "./self-hosted-rust.ts";
 import { getStringArray, readJsoncFile, resolveTsconfig } from "./tsconfig.ts";
 
 export { DoctorFileSystem, DoctorFsError, formatReport };
@@ -1779,16 +1780,32 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
   const workflowJobNames: Array<string> = [];
   if (workflowFiles.length > 0) {
     let combinedWorkflowText = "";
+    const workflowTexts = new Map<string, string>();
     for (const wfName of workflowFiles) {
       const wfText = yield* fsSvc
         .readText(path.join(workflowsRoot, wfName))
         .pipe(Effect.orElseSucceed(() => ""));
       combinedWorkflowText += `\n${wfText}`;
+      workflowTexts.set(wfName, wfText);
       if (/\bpull_request\b|\bmerge_group\b/u.test(wfText)) {
         for (const jobName of extractWorkflowJobNames(wfText)) {
           workflowJobNames.push(jobName);
         }
       }
+    }
+
+    for (const rust of yield* findSelfHostedRust(
+      path.dirname(path.dirname(workflowsRoot)),
+      workflowTexts,
+    )) {
+      const through =
+        rust.through.length > 0 ? ` through ${rust.through.join(", ")}` : "";
+      pushFinding(
+        "ci-self-hosted-rust-build",
+        "error",
+        `Job \`${rust.job}\` can run on a self-hosted runner (\`${rust.runner}\`) and uses ${rust.use}${through}. Give Rust a job on a GitHub-hosted runner, such as \`runs-on: ubuntu-latest\`, or take it out of CI. A \`Cargo.toml\` for builds by hand can stay.`,
+        `.github/workflows/${rust.file}`,
+      );
     }
 
     const expandedCiText = expandScriptCommands(combinedWorkflowText, scripts);

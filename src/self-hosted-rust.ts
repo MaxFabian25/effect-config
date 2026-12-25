@@ -1,0 +1,923 @@
+/**
+ * Finds GitHub Actions jobs that can run on a self-hosted runner and build Rust
+ * or install its tools there. It follows conditions, matrices, scripts in
+ * `package.json`, composite actions and workflows of the same repository. What
+ * it can't read or tell passes.
+ */
+import * as path from "node:path";
+import { Effect, Option, Predicate, Result } from "effect";
+import * as Yaml from "effect/encoding/Yaml";
+import { CHECKS_FILE, parseChecks } from "./checks.ts";
+import { DoctorFileSystem } from "./fs.ts";
+import {
+  canRun,
+  evaluate,
+  fillTexts,
+  isKnown,
+  known,
+  matrixRows,
+  parseJson,
+  toText,
+  UNKNOWN,
+  Value,
+} from "./github-expressions.ts";
+import type { Scope, Values } from "./github-expressions.ts";
+import { isRecord } from "./package-names.ts";
+import { readPowerShell } from "./powershell-commands.ts";
+import { Command, KEYWORDS, readCommands } from "./shell-commands.ts";
+import type { Shell as PlainShell } from "./shell-commands.ts";
+import { readJsoncFile } from "./tsconfig.ts";
+
+export interface SelfHostedRust {
+  /** The name of the workflow's file. */
+  readonly file: string;
+  readonly job: string;
+  /** What makes the runner self-hosted, such as `vars.CI_RUNNER`. */
+  readonly runner: string;
+  /** What uses Rust, such as `cargo test`. */
+  readonly use: string;
+  /** The scripts, actions and workflows that lead to it, the nearest first. */
+  readonly through: ReadonlyArray<string>;
+}
+
+type Shell = PlainShell | "powershell";
+type RustUse = Pick<SelfHostedRust, "use" | "through">;
+type Found<A> = Effect.Effect<A | undefined, never, DoctorFileSystem>;
+type Fields = Readonly<Record<string, unknown>>;
+
+const RUST_TOOLS = new Set<string>([
+  "cargo",
+  "rustc",
+  "rustup",
+  "rustup-init",
+  "rustup-init.sh",
+]);
+const RUST_ACTION_RE =
+  /^(?:swatinem\/rust-cache|dtolnay\/rust-toolchain|actions-rust-lang\/setup-rust-toolchain|actions-rs\/[\w-]+|moonrepo\/setup-rust)(?=@)/iu;
+const RUST_PACKAGE_RE = /^(?:rust|rustc|cargo|rustup|rustup-init)(?:@.*)?$/u;
+const RUST_DOWNLOAD_RE =
+  /\b(?:sh|win)\.rustup\.rs\b|\bstatic\.rust-lang\.org\b/u;
+/** What builds and installs nothing. */
+const VERSION_RE = /^(?:--version|-v?Vv?|--help|-h)$/u;
+const CLEAN_UP_RE =
+  /^(?:version|help|clean|uninstall|(?:self|toolchain|target|component) (?:uninstall|remove|list))\b/u;
+const DOWNLOADERS = new Set<string>([
+  "curl",
+  "wget",
+  "iwr",
+  "irm",
+  "invoke-webrequest",
+  "invoke-restmethod",
+]);
+const PACKAGE_MANAGERS = new Set<string>([
+  "apt",
+  "apt-get",
+  "brew",
+  "dnf",
+  "yum",
+  "apk",
+  "pacman",
+  "mise",
+  "choco",
+  "winget",
+]);
+const INSTALLS = new Set<string>(["install", "add", "use", "-S", "-Sy"]);
+
+const OWN_LABEL_RE = /self-hosted/iu;
+/** GitHub's own runners. A larger one can have any name, mostly with the system's version in it. */
+const GITHUB_LABEL_RE =
+  /^(?:ubuntu|macos|windows)-|(?:^|[^a-z])(?:ubuntu|macos|windows)-(?:latest|\d)/iu;
+/** Clouds that rent out runners. */
+const CLOUD_LABEL_RE =
+  /^(?:(?:blacksmith|buildjet|codspeed|depot|namespace-profile|nscloud|tenki|ubicloud|warp)-|ghcr\.io\/cirruslabs\/)/iu;
+/** `windows`, `win11` or `self-hosted-win-x64`, but not `darwin`. */
+const WINDOWS_LABEL_RE = /(?<![a-z])win(?:dows)?(?![a-z])/iu;
+const UNIX_LABEL_RE = /linux|ubuntu|macos|darwin/iu;
+const RUNNER_VARIABLE_RE = /^CI_(?:\w+_)?RUNNER$|SELF_HOSTED/u;
+/** These workflows take `CI_RUNNER` unless the caller names a runner. */
+const SHARED_WORKFLOW_RE =
+  /^MaxFabian25\/effect-config\/\.github\/workflows\/(effect-verify|run-tests)\.yml@/iu;
+const LOCAL_WORKFLOW_RE = /^\.\/\.github\/workflows\/([^/@]+)$/u;
+
+/** Commands that start the command after them, with their flags that take the next word. */
+const WRAPPERS: ReadonlyMap<string, RegExp | undefined> = new Map([
+  ["sudo", /^(?:-[ugpCDRTUrth]|--(?:user|group|prompt|chdir|host))$/u],
+  ["env", /^(?:-[uC]|--(?:unset|chdir))$/u],
+  ["exec", /^-a$/u],
+  ["command", undefined],
+  ["time", /^-[fo]$/u],
+  ["timeout", /^(?:-[sk]|--(?:signal|kill-after))$/u],
+  ["nice", /^(?:-n|--adjustment)$/u],
+  ["ionice", /^(?:-[cn]|--(?:class|classdata))$/u],
+  ["nohup", undefined],
+  ["setsid", undefined],
+  ["stdbuf", /^-[ioe]$/u],
+  ["xargs", /^(?:-[InPLdsaE]|--(?:max-args|max-procs|max-lines|delimiter))$/u],
+  ["caffeinate", /^-[tw]$/u],
+  ["bunx", /^(?:-p|--package)$/u],
+  ["npx", /^(?:-p|--package)$/u],
+]);
+/** Flags of `docker run` and `docker exec` that take no word. */
+const CONTAINER_SWITCH_RE =
+  /^(?:-[itdPq]+|--(?:rm|init|interactive|tty|detach|privileged|read-only|publish-all|quiet|no-healthcheck|oom-kill-disable))$|^--[\w-]+=|^-[a-zA-Z]./u;
+const SHELLS = new Set<string>(["bash", "sh", "zsh", "dash"]);
+const POWERSHELL_RE = /^(?:pwsh|powershell)$/u;
+const CHANGE_FOLDER_RE =
+  /^(?:cd|chdir|sl|pushd|popd|(?:set|push|pop)-location)$/iu;
+const ASSIGNMENT_RE = /^\w+\+?=/u;
+const WRAPPER_ARGUMENT_RE = /^(?:-.*|\w+=.*|\{\}|\d+(?:\.\d+)?[smhd]?)$/su;
+
+const SCRIPT_RUNNERS = new Set<string>(["bun", "npm", "pnpm", "yarn"]);
+const NPM_SHORTHANDS: ReadonlyMap<string, string> = new Map([
+  ["test", "test"],
+  ["tst", "test"],
+  ["t", "test"],
+  ["start", "start"],
+  ["stop", "stop"],
+  ["restart", "restart"],
+]);
+/** Commands of pnpm or Yarn alone that come before a script of the same name. */
+const PNPM_OR_YARN_BUILT_IN = new Set<string>([
+  "approve-builds",
+  "bin",
+  "cache",
+  "config",
+  "constraints",
+  "dedupe",
+  "deploy",
+  "doctor",
+  "env",
+  "fetch",
+  "help",
+  "import",
+  "licenses",
+  "list",
+  "login",
+  "logout",
+  "ls",
+  "node",
+  "npm",
+  "pack",
+  "plugin",
+  "prune",
+  "rebuild",
+  "root",
+  "self-update",
+  "server",
+  "set",
+  "setup",
+  "store",
+  "up",
+  "version",
+  "versions",
+  "workspace",
+  "workspaces",
+]);
+/** Commands of Bun, pnpm or Yarn that do. */
+const BUILT_IN = new Set<string>([
+  "add",
+  "audit",
+  "create",
+  "dlx",
+  "exec",
+  "fmt",
+  "info",
+  "init",
+  "link",
+  "outdated",
+  "patch",
+  "pm",
+  "publish",
+  "remove",
+  "repl",
+  "unlink",
+  "update",
+  "upgrade",
+  "why",
+  "x",
+]);
+const INSTALL_SCRIPTS = [
+  "preinstall",
+  "install",
+  "postinstall",
+  "preprepare",
+  "prepare",
+  "postprepare",
+];
+const FOLDER_FLAGS = new Set<string>(["--cwd", "--prefix", "--dir", "-C"]);
+/** Other flags of a script runner that take the next word. */
+const VALUE_FLAGS = new Set<string>([
+  "--backend",
+  "--cache",
+  "--cache-dir",
+  "--cache-folder",
+  "--define",
+  "--env-file",
+  "--linker",
+  "--loader",
+  "--loglevel",
+  "--network-concurrency",
+  "--network-timeout",
+  "--omit",
+  "--port",
+  "--preload",
+  "--registry",
+  "--reporter",
+  "--shell",
+  "--store-dir",
+  "--userconfig",
+]);
+/** With these, the script belongs to other packages than the one in the folder. */
+const ELSEWHERE_RE =
+  /^(?:--filter|--workspaces?|--recursive|--global|-[Frwg])(?:=|$)/u;
+
+const asFields = (value: unknown): Fields => (isRecord(value) ? value : {});
+const asList = (value: unknown): ReadonlyArray<unknown> =>
+  Array.isArray(value) ? value : [];
+
+function firstFound<A, B>(
+  items: Iterable<A>,
+  find: (item: A) => Found<B>,
+): Found<B> {
+  return Effect.gen(function* () {
+    for (const item of items) {
+      const found = yield* find(item);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  });
+}
+
+function baseName(word: string): string {
+  return word
+    .slice(Math.max(word.lastIndexOf("/"), word.lastIndexOf("\\")) + 1)
+    .toLowerCase()
+    .replace(/\.exe$/u, "");
+}
+
+interface Started {
+  readonly words: ReadonlyArray<string>;
+  /** In a container or another folder that nobody can tell. */
+  readonly isElsewhere: boolean;
+}
+
+/** Where the command of a script runner stands, after the runner's own flags. */
+function findVerb(words: ReadonlyArray<string>, runner: number): number {
+  let at = runner + 1;
+  for (let flag = words[at]; flag?.startsWith("-"); flag = words[at]) {
+    const takesNext =
+      FOLDER_FLAGS.has(flag) ||
+      VALUE_FLAGS.has(flag) ||
+      /^(?:-F|--filter|--workspace)$/u.test(flag);
+    at += takesNext ? 2 : 1;
+  }
+  return at;
+}
+
+/** The command without what comes before it, such as `if` or `sudo`. */
+function unwrap(words: ReadonlyArray<string>): Started {
+  const nothing: Started = { words: [], isElsewhere: false };
+  let isElsewhere = false;
+  let at = 0;
+  /** Goes past flags and their words. */
+  const skip = (isFlag: RegExp, takesNext: (flag: string) => boolean) => {
+    for (let flag = words[at]; flag !== undefined; flag = words[at]) {
+      if (!isFlag.test(flag)) return;
+      at += takesNext(flag) ? 2 : 1;
+    }
+  };
+  for (;;) {
+    const word = words[at];
+    if (word === undefined) return nothing;
+    const name = baseName(word);
+    const next = words[at + 1] ?? "";
+    const verb = SCRIPT_RUNNERS.has(name) ? findVerb(words, at) : -1;
+    if (KEYWORDS.has(word) || ASSIGNMENT_RE.test(word)) {
+      at += 1;
+    } else if (word === "function") {
+      at += 2;
+    } else if (/^(?:x|exec|dlx)$/u.test(words[verb] ?? "")) {
+      const flags = words.slice(at, verb).map((flag) => flag.split("=")[0]);
+      isElsewhere ||= flags.some(
+        (flag = "") => FOLDER_FLAGS.has(flag) || ELSEWHERE_RE.test(flag),
+      );
+      at = verb + 1;
+      skip(WRAPPER_ARGUMENT_RE, (flag) =>
+        /^(?:-[pw]|--package|--workspace)$/u.test(flag),
+      );
+    } else if (WRAPPERS.has(name)) {
+      const start = at + 1;
+      at = start;
+      const flags = WRAPPERS.get(name);
+      skip(WRAPPER_ARGUMENT_RE, (flag) => flags?.test(flag) === true);
+      // `command -v` only looks a command up.
+      const isLook = words
+        .slice(start, at)
+        .some((flag) => /^-p?[vV]/u.test(flag));
+      if (name === "command" && isLook) return nothing;
+    } else if (name === "mise" && /^(?:x|exec)$/u.test(next)) {
+      const dashes = words.indexOf("--", at);
+      if (dashes === -1) return nothing;
+      at = dashes + 1;
+    } else if (
+      /^(?:docker|podman)$/u.test(name) &&
+      /^(?:run|exec)$/u.test(next)
+    ) {
+      at += 2;
+      skip(/^-/u, (flag) => !CONTAINER_SWITCH_RE.test(flag));
+      // The image or the container.
+      at += 1;
+      isElsewhere = true;
+    } else {
+      return { words: words.slice(at), isElsewhere };
+    }
+  }
+}
+
+/** How a command uses Rust itself. */
+function describeRust(words: ReadonlyArray<string>): string | undefined {
+  const [word = "", ...rest] = words;
+  const name = baseName(word);
+  // `cargo +nightly test` names a toolchain first.
+  const args = rest.filter((arg) => !arg.startsWith("+"));
+  if (RUST_TOOLS.has(name)) {
+    const isLook = args.length <= 2 && args.some((arg) => VERSION_RE.test(arg));
+    if (isLook || CLEAN_UP_RE.test(args.join(" "))) return undefined;
+    const verb = args.find((arg) => /^[a-z][\w-]*$/u.test(arg));
+    return `\`${verb === undefined ? name : `${name} ${verb}`}\``;
+  }
+  if (DOWNLOADERS.has(name) && args.some((arg) => RUST_DOWNLOAD_RE.test(arg))) {
+    return "the Rust installer";
+  }
+  const install = args.findIndex((arg) => INSTALLS.has(arg));
+  const tool = args.slice(install + 1).find((arg) => RUST_PACKAGE_RE.test(arg));
+  return PACKAGE_MANAGERS.has(name) && install !== -1 && tool !== undefined
+    ? `\`${name} ${args[install] ?? ""} ${tool}\``
+    : undefined;
+}
+
+interface ScriptCall {
+  readonly names: ReadonlyArray<string>;
+  readonly folder: string | undefined;
+}
+
+/** The scripts in `package.json` that a command starts. */
+function readScriptCall(words: ReadonlyArray<string>): ScriptCall | undefined {
+  const [word = "", ...args] = words;
+  const runner = baseName(word);
+  if (!SCRIPT_RUNNERS.has(runner)) return undefined;
+  const isInstall = (name: string) => /^(?:install|i|ci)$/u.test(name);
+  let folder: string | undefined;
+  let isRun = false;
+  let name: string | undefined;
+  for (let at = 0; at < args.length; at += 1) {
+    const arg = args[at] ?? "";
+    const [flag = "", value] = arg.split("=", 2);
+    if (FOLDER_FLAGS.has(flag)) {
+      folder = value ?? args[at + 1] ?? "?";
+      if (value === undefined) at += 1;
+    } else if (
+      ELSEWHERE_RE.test(arg) ||
+      arg === "--ignore-scripts" ||
+      /^(?:--version|-v|--help|-h)$/u.test(arg)
+    ) {
+      return undefined;
+    } else if (arg.startsWith("-")) {
+      if (VALUE_FLAGS.has(arg)) at += 1;
+    } else if (!isRun && /^run(?:-script)?$/u.test(arg)) {
+      isRun = true;
+    } else if (name === undefined) {
+      name = arg;
+      // The other flags of a script belong to the script.
+      if (isRun || !isInstall(arg)) break;
+    }
+  }
+  if (!isRun) {
+    if (name === undefined ? runner === "yarn" : isInstall(name)) {
+      return { names: INSTALL_SCRIPTS, folder };
+    }
+    if (runner === "npm") name = NPM_SHORTHANDS.get(name ?? "");
+    else if (
+      BUILT_IN.has(name ?? "") ||
+      (runner === "bun"
+        ? /^(?:test|build)$/u.test(name ?? "")
+        : PNPM_OR_YARN_BUILT_IN.has(name ?? ""))
+    ) {
+      return undefined;
+    }
+  }
+  return name === undefined
+    ? undefined
+    : { names: [`pre${name}`, name, `post${name}`], folder };
+}
+
+/** The script that a shell gets with `-c`. */
+function readInlineScript(words: ReadonlyArray<string>): string | undefined {
+  let isInline = false;
+  for (let at = 1; at < words.length; at += 1) {
+    const word = words[at] ?? "";
+    if (word === "--") return isInline ? words[at + 1] : undefined;
+    // What follows the flags is the script or a file.
+    if (!/^[-+]/u.test(word)) return isInline ? word : undefined;
+    if (/^-[a-z]*c/u.test(word)) isInline = true;
+    // `-o` takes the name of an option.
+    if (/^[-+][a-z]*o/iu.test(word)) at += 1;
+  }
+  return undefined;
+}
+
+/** A folder below the root, or undefined where nobody can tell. */
+function enter(from: string | undefined, to: string): string | undefined {
+  if (from === undefined || /^(?:[-/~\\]|[a-z]:)|[$?`]/iu.test(to)) {
+    return undefined;
+  }
+  const folder = path.posix.normalize(
+    path.posix.join(from, to.replaceAll("\\", "/")),
+  );
+  return folder.startsWith("..") ? undefined : folder;
+}
+
+/** The `working-directory` of a step or a shared workflow. */
+function readFolder(setting: unknown, scope: Scope): string | undefined {
+  const [folder, ...others] = evaluate(setting ?? ".", scope);
+  return folder !== undefined && isKnown(folder) && others.length === 0
+    ? enter(".", toText(folder.value) || ".")
+    : undefined;
+}
+
+/** The events that start a workflow, with their settings. */
+function readEvents(on: unknown): Fields {
+  const names = Predicate.isString(on)
+    ? [on]
+    : asList(on).filter(Predicate.isString);
+  return names.length === 0
+    ? asFields(on)
+    : Object.fromEntries(names.map((name) => [name, null]));
+}
+
+/**
+ * How to read the script of a step, or undefined for one that is no shell's.
+ * The first setting that isn't empty counts.
+ */
+function readShell(
+  settings: ReadonlyArray<unknown>,
+  scope: Scope,
+): Shell | undefined {
+  for (const setting of settings) {
+    const [shell = UNKNOWN] = evaluate(setting ?? "", scope);
+    if (!isKnown(shell)) return "posix";
+    const name = baseName(toText(shell.value).trim().split(/\s/u)[0] ?? "");
+    if (name === "") continue;
+    if (POWERSHELL_RE.test(name)) return "powershell";
+    if (name === "cmd") return "cmd";
+    return SHELLS.has(name) ? "posix" : undefined;
+  }
+  return "posix";
+}
+
+/** Reads the workflows below `root` once and finds each job that uses Rust on its own runner. */
+export const findSelfHostedRust = Effect.fn("findSelfHostedRust")(function* (
+  root: string,
+  workflowTexts: ReadonlyMap<string, string>,
+) {
+  const fsSvc = yield* DoctorFileSystem;
+  const readYaml = (text: string): Fields | undefined => {
+    const parsed = Yaml.parse(text);
+    return Result.isSuccess(parsed) && isRecord(parsed.success)
+      ? parsed.success
+      : undefined;
+  };
+  const workflows = new Map(
+    [...workflowTexts].flatMap(([file, text]) => {
+      const workflow = readYaml(text);
+      return workflow === undefined ? [] : [[file, workflow] as const];
+    }),
+  );
+
+  /** The `package.json` that a script runner uses in a folder. */
+  const readScripts = Effect.fnUntraced(function* (folder: string) {
+    let current = folder;
+    for (;;) {
+      const file = path.join(root, current, "package.json");
+      if (yield* fsSvc.exists(file)) {
+        const pkg = yield* readJsoncFile(file).pipe(
+          Effect.orElseSucceed(() => undefined),
+        );
+        return { folder: current, scripts: asFields(asFields(pkg)["scripts"]) };
+      }
+      if (current === ".") return { folder: current, scripts: {} };
+      current = path.posix.dirname(current);
+    }
+  });
+
+  /**
+   * The scripts and checks that a search has gone through. It ends with the
+   * first use of Rust, so one that it meets again holds none.
+   */
+  type Seen = Set<string>;
+
+  const findInScript = (
+    script: string,
+    folder: string | undefined,
+    seen: Seen,
+    shell?: Shell,
+  ): Found<RustUse> => {
+    const commands =
+      shell === "powershell"
+        ? readPowerShell(script)
+        : readCommands(script, shell);
+    return findInCommands(commands, folder, seen);
+  };
+
+  const findInCommands = (
+    commands: ReadonlyArray<Command>,
+    start: string | undefined,
+    seen: Seen,
+  ): Found<RustUse> => {
+    let folder = start;
+    return firstFound(commands, (command) => {
+      if (Command.$is("Group")(command)) {
+        return findInCommands(command.commands, folder, seen);
+      }
+      const { words, isElsewhere } = unwrap(command.words);
+      if (CHANGE_FOLDER_RE.test(words[0] ?? "")) {
+        const isFlag = /^-(?:literal)?path$/iu.test(words[1] ?? "");
+        folder = enter(folder, words[isFlag ? 2 : 1] ?? "?");
+      }
+      return findInWords(words, isElsewhere ? undefined : folder, seen);
+    });
+  };
+
+  const findInWords = Effect.fnUntraced(function* (
+    words: ReadonlyArray<string>,
+    folder: string | undefined,
+    seen: Seen,
+  ): Effect.fn.Return<RustUse | undefined, never, DoctorFileSystem> {
+    const use = describeRust(words);
+    if (use !== undefined) return { use, through: [] };
+    const name = baseName(words[0] ?? "");
+    if (name === "eval") {
+      return yield* findInScript(words.slice(1).join(" "), folder, seen);
+    }
+    if (SHELLS.has(name)) {
+      return yield* findInScript(readInlineScript(words) ?? "", folder, seen);
+    }
+    const isPowerShell = POWERSHELL_RE.test(name);
+    if (isPowerShell || name === "cmd") {
+      // After `-File`, all belongs to that file.
+      const flag = words.findIndex((word) =>
+        (isPowerShell ? /^-[cf]/iu : /^\/[ck]$/iu).test(word),
+      );
+      const isScript = flag !== -1 && !/^-f/iu.test(words[flag] ?? "");
+      const script = isScript ? words.slice(flag + 1).join(" ") : "";
+      const shell = isPowerShell ? "powershell" : "cmd";
+      return yield* findInScript(script, folder, seen, shell);
+    }
+    if (name === "effect-config" && words[1] === "checks") {
+      return folder === undefined || words.includes("--list")
+        ? undefined
+        : yield* findInChecks(folder, seen);
+    }
+    const call = readScriptCall(words);
+    const place = enter(folder, call?.folder ?? ".");
+    if (call === undefined || place === undefined) return undefined;
+    const pkg = yield* readScripts(place);
+    return yield* firstFound(call.names, (script) => {
+      const body = pkg.scripts[script];
+      const key = `${pkg.folder}#${script}`;
+      if (!Predicate.isString(body) || seen.has(key)) return Effect.undefined;
+      seen.add(key);
+      const file = path.posix.join(pkg.folder, "package.json");
+      return through(
+        `script \`${script}\` in ${file}`,
+        findInScript(body, pkg.folder, seen),
+      );
+    });
+  });
+
+  const findInChecks = Effect.fnUntraced(function* (
+    folder: string,
+    seen: Seen,
+  ): Effect.fn.Return<RustUse | undefined, never, DoctorFileSystem> {
+    const file = path.posix.join(folder, CHECKS_FILE);
+    if (seen.has(file)) return undefined;
+    seen.add(file);
+    const text = yield* fsSvc
+      .readText(path.join(root, file))
+      .pipe(Effect.orElseSucceed(() => ""));
+    const config = parseChecks(text);
+    if (Result.isFailure(config)) return undefined;
+    return yield* firstFound(config.success.checks, ({ name, run }) =>
+      through(
+        `check \`${name}\` in ${file}`,
+        findInScript(run ?? "", folder, seen),
+      ),
+    );
+  });
+
+  /** Searches each script once, because a matrix can start it hundreds of times. */
+  const searched = new Map<string, RustUse | undefined>();
+  const search = Effect.fnUntraced(function* (
+    script: string,
+    folder: string | undefined,
+    shell?: Shell,
+  ) {
+    const key = [shell, folder, script].join("\0");
+    if (!searched.has(key)) {
+      searched.set(key, yield* findInScript(script, folder, new Set(), shell));
+    }
+    return searched.get(key);
+  });
+
+  const through = (step: string, found: Found<RustUse>): Found<RustUse> =>
+    Effect.map(found, (rust) =>
+      rust === undefined
+        ? undefined
+        : { use: rust.use, through: [...rust.through, step] },
+    );
+
+  /** What a caller passes, or else the default. */
+  const readInputs = (
+    declared: unknown,
+    passed: unknown,
+    scope: Scope,
+    fallback: (input: Fields) => ReadonlyArray<Value>,
+  ): Values => {
+    const given = new Map(
+      Object.entries(asFields(passed)).map(
+        ([name, value]) => [name.toLowerCase(), value] as const,
+      ),
+    );
+    return new Map(
+      Object.entries(asFields(declared)).map(([name, input]) => {
+        const key = name.toLowerCase();
+        return [
+          key,
+          given.has(key)
+            ? evaluate(given.get(key), scope)
+            : fallback(asFields(input)),
+        ] as const;
+      }),
+    );
+  };
+
+  const actions = new Map<string, Fields | undefined>();
+  const readAction = Effect.fnUntraced(function* (folder: string) {
+    if (actions.has(folder)) return actions.get(folder);
+    let action: Fields | undefined;
+    for (const name of ["action.yaml", "action.yml"]) {
+      const file = path.join(root, folder, name);
+      if (!(yield* fsSvc.exists(file))) continue;
+      const text = yield* fsSvc
+        .readText(file)
+        .pipe(Effect.orElseSucceed(() => ""));
+      action = asFields(readYaml(text));
+    }
+    actions.set(folder, action);
+    return action;
+  });
+
+  const findInAction = Effect.fnUntraced(function* (
+    uses: string,
+    passed: unknown,
+    scope: Scope,
+    trail: ReadonlyArray<string>,
+  ): Effect.fn.Return<RustUse | undefined, never, DoctorFileSystem> {
+    const folder = enter(".", uses);
+    if (folder === undefined || trail.includes(folder)) return undefined;
+    const action = yield* readAction(folder);
+    if (action === undefined) return undefined;
+    const inputs = readInputs(action["inputs"], passed, scope, (input) =>
+      evaluate(input["default"] ?? "", { ...scope, inputs: undefined }),
+    );
+    // An action gets each input as text.
+    const texts = new Map(
+      [...inputs].map(([key, values]) => [
+        key,
+        values.map((value) =>
+          isKnown(value) ? known(toText(value.value)) : value,
+        ),
+      ]),
+    );
+    const found = findInSteps(
+      asFields(action["runs"])["steps"],
+      [],
+      { ...scope, inputs: texts },
+      [...trail, folder],
+    );
+    return yield* through(`the action ${uses}`, found);
+  });
+
+  const findInSteps = (
+    steps: unknown,
+    /** The `defaults.run` of the job, of the workflow and of the runner. */
+    defaults: ReadonlyArray<unknown>,
+    scope: Scope,
+    trail: ReadonlyArray<string>,
+  ): Found<RustUse> =>
+    firstFound(asList(steps).map(asFields), (step) => {
+      if (!canRun(step["if"], scope)) return Effect.undefined;
+      const { uses, run } = step;
+      if (Predicate.isString(uses)) {
+        const action = RUST_ACTION_RE.exec(uses)?.[0];
+        if (action !== undefined) {
+          return Effect.succeed({ use: `\`${action}\``, through: [] });
+        }
+        return uses.startsWith("./")
+          ? findInAction(uses, step["with"], scope, trail)
+          : Effect.undefined;
+      }
+      if (!Predicate.isString(run)) return Effect.undefined;
+      const settings = (key: string) =>
+        [step, ...defaults.map(asFields)].map((place) => place[key]);
+      const shell = readShell(settings("shell"), scope);
+      if (shell === undefined) return Effect.undefined;
+      const start = readFolder(
+        settings("working-directory").find(Predicate.isNotNullish),
+        scope,
+      );
+      return firstFound(fillTexts(run, scope), (script) =>
+        search(script, start, shell),
+      );
+    });
+
+  /** Each label that `runs-on` can have. A variable stands as `vars.NAME`. */
+  const readLabels = (setting: unknown, scope: Scope): ReadonlyArray<string> =>
+    evaluate(setting, scope).flatMap((value) => {
+      if (Value.$is("Variable")(value)) return [`vars.${value.name}`];
+      if (!isKnown(value)) return [];
+      if (Predicate.isString(value.value)) return [value.value.trim()];
+      const labels = isRecord(value.value)
+        ? [value.value["labels"]]
+        : asList(value.value);
+      return labels.flatMap((label) => readLabels(label, scope));
+    });
+
+  /** The label that makes a runner self-hosted, or undefined where none does. */
+  const findOwnLabel = (labels: ReadonlyArray<string>): string | undefined =>
+    labels.find((label) =>
+      label.startsWith("vars.")
+        ? RUNNER_VARIABLE_RE.test(label.slice("vars.".length))
+        : label !== "" &&
+          !label.includes("?") &&
+          (OWN_LABEL_RE.test(label) ||
+            !(GITHUB_LABEL_RE.test(label) || CLOUD_LABEL_RE.test(label))),
+    );
+
+  /** What the shared workflows run for a caller. */
+  const findInSharedWorkflow = Effect.fnUntraced(function* (
+    name: string,
+    passed: Fields,
+    scope: Scope,
+  ) {
+    const own = passed["runs-on"] ?? "";
+    const runner = findOwnLabel(readLabels(own, scope));
+    const isOpen = evaluate(own, scope).some(
+      (value) => isKnown(value) && toText(value.value) === "",
+    );
+    if (runner === undefined && !isOpen) return undefined;
+
+    const folder = readFolder(passed["working-directory"], scope);
+    const scripts = [
+      "setup-command",
+      "test-command",
+      "pull-request-test-command",
+    ].flatMap((input) =>
+      Predicate.isString(passed[input]) ? fillTexts(passed[input], scope) : [],
+    );
+    if (name === "run-tests") {
+      for (const groups of evaluate(
+        passed["pull-request-test-groups"],
+        scope,
+      )) {
+        const listed = isKnown(groups)
+          ? parseJson(groups.value)
+          : Option.none();
+        scripts.push(
+          ...asList(Option.getOrUndefined(listed)).map((group) =>
+            toText(asFields(group)["run"]),
+          ),
+        );
+      }
+    } else {
+      scripts.push("bun install", "effect-config checks");
+      if (canRun(passed["run-format"], scope)) {
+        scripts.push("bun run format:check");
+      }
+      if (canRun(passed["run-faults"] ?? false, scope)) {
+        scripts.push("bun run verify:faults");
+      }
+    }
+    const found = yield* firstFound(scripts, (script) =>
+      search(script, folder),
+    );
+    return found && { ...found, runner: runner ?? "vars.CI_RUNNER" };
+  });
+
+  type JobUse = Omit<SelfHostedRust, "file" | "job">;
+
+  const findInJob = (
+    workflow: Fields,
+    job: Fields,
+    inputs: Values | undefined,
+    trail: ReadonlyArray<string>,
+  ): Found<JobUse> => {
+    // A job's `if` can't see the matrix.
+    const outer: Scope = { inputs, matrix: undefined };
+    if (!canRun(job["if"], outer)) return Effect.undefined;
+    return firstFound(
+      matrixRows(job["strategy"], outer),
+      (matrix): Found<JobUse> => {
+        const scope: Scope = { inputs, matrix };
+        const { uses } = job;
+        if (Predicate.isString(uses)) {
+          const shared = SHARED_WORKFLOW_RE.exec(uses)?.[1]?.toLowerCase();
+          if (shared !== undefined) {
+            return findInSharedWorkflow(shared, asFields(job["with"]), scope);
+          }
+          const file = LOCAL_WORKFLOW_RE.exec(uses)?.[1] ?? "";
+          const called = workflows.get(file);
+          if (called === undefined || trail.includes(file)) {
+            return Effect.undefined;
+          }
+          const passed = readInputs(
+            asFields(readEvents(called["on"])["workflow_call"])["inputs"],
+            job["with"],
+            scope,
+            (input) => [known(defaultOf(input))],
+          );
+          return firstFound(
+            Object.entries(asFields(called["jobs"])),
+            ([id, inner]) =>
+              Effect.map(
+                findInJob(called, asFields(inner), passed, [...trail, file]),
+                (rust) =>
+                  rust && {
+                    ...rust,
+                    through: [...rust.through, `job \`${id}\` of ${file}`],
+                  },
+              ),
+          );
+        }
+        const labels = readLabels(job["runs-on"], scope);
+        const runner = findOwnLabel(labels);
+        if (runner === undefined) return Effect.undefined;
+        const isWindows =
+          WINDOWS_LABEL_RE.test(runner) ||
+          (labels.some((label) => WINDOWS_LABEL_RE.test(label)) &&
+            !labels.some((label) => UNIX_LABEL_RE.test(label)));
+        const defaults = [
+          ...[job, workflow].map((place) => asFields(place["defaults"])["run"]),
+          { shell: isWindows ? "pwsh" : "bash" },
+        ];
+        return Effect.map(
+          findInSteps(job["steps"], defaults, scope, []),
+          (rust) => rust && { ...rust, runner },
+        );
+      },
+    );
+  };
+
+  const calledFiles = new Set(
+    [...workflows.values()].flatMap((workflow) =>
+      Object.values(asFields(workflow["jobs"])).flatMap((job) => {
+        const { uses } = asFields(job);
+        return Predicate.isString(uses)
+          ? [LOCAL_WORKFLOW_RE.exec(uses)?.[1] ?? ""]
+          : [];
+      }),
+    ),
+  );
+
+  const findings: Array<SelfHostedRust> = [];
+  for (const [file, workflow] of workflows) {
+    const on = readEvents(workflow["on"]);
+    const events = Object.keys(on);
+    // Its callers decide what such a workflow does.
+    const isOnlyCalled = events.length === 1 && events[0] === "workflow_call";
+    if (isOnlyCalled && calledFiles.has(file)) continue;
+    const inputs = readInputs(
+      {
+        ...asFields(asFields(on["workflow_call"])["inputs"]),
+        ...asFields(asFields(on["workflow_dispatch"])["inputs"]),
+      },
+      undefined,
+      { inputs: undefined, matrix: undefined },
+      // Whoever starts the workflow can pass another value.
+      (input) => [known(defaultOf(input)), UNKNOWN],
+    );
+    for (const [id, job] of Object.entries(asFields(workflow["jobs"]))) {
+      const rust = yield* findInJob(workflow, asFields(job), inputs, [file]);
+      if (rust !== undefined) findings.push({ file, job: id, ...rust });
+    }
+  }
+  return findings;
+});
+
+/** What GitHub takes for an input that nobody passes. */
+function defaultOf(input: Fields): unknown {
+  const { default: value, type } = input;
+  if (value !== undefined && value !== null) return value;
+  if (type === "boolean") return false;
+  return type === "number" ? 0 : "";
+}

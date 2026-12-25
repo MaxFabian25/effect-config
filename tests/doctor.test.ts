@@ -1456,6 +1456,802 @@ ${extra}
     },
   );
 
+  const RUST_CODE = "ci-self-hosted-rust-build";
+  /** Inspects a clean repository that also holds these files. */
+  const inspectWith = (files: Readonly<Record<string, string>>) => {
+    const all = makeCleanRepoFiles("/repo");
+    for (const [file, text] of Object.entries(files)) {
+      all[`/repo/${file}`] = text;
+    }
+    return inspectRepository("/repo").pipe(
+      Effect.provideService(DoctorFileSystem, makeMemoryFs(all)),
+    );
+  };
+  const withScripts = (scripts: Readonly<Record<string, string>>) =>
+    (makeCleanRepoFiles("/repo")["/repo/package.json"] ?? "").replace(
+      '"scripts":{',
+      `"scripts":{${JSON.stringify(scripts).slice(1, -1)},`,
+    );
+  const RUST = ".github/workflows/rust.yml";
+  const job = (runsOn: string, ...steps: ReadonlyArray<string>) =>
+    [
+      "on: push",
+      "jobs:",
+      "  build:",
+      `    runs-on: ${runsOn}`,
+      "    steps:",
+      ...steps.map((step) => step.replace(/^/gmu, "      ")),
+    ].join("\n");
+  const SELF_HOSTED = "${{ vars.CI_RUNNER || 'ubuntu-latest' }}";
+  const run = (script: string) => job(SELF_HOSTED, `- run: ${script}`);
+  const SHARED = "MaxFabian25/effect-config/.github/workflows";
+  const setupAction = [
+    "inputs:",
+    "  rust:",
+    "    default: 'true'",
+    "runs:",
+    "  using: composite",
+    "  steps:",
+    "    - if: inputs.rust == 'true' && runner.environment == 'self-hosted'",
+    "      shell: bash",
+    "      run: rustup toolchain install stable",
+  ].join("\n");
+  const SETUP = ".github/actions/setup/action.yml";
+
+  it.effect.each<
+    readonly [
+      name: string,
+      files: Readonly<Record<string, string>>,
+      said: ReadonlyArray<string>,
+    ]
+  >([
+    [
+      "cargo",
+      { [RUST]: run("cargo test --locked") },
+      ["Job `build`", "`vars.CI_RUNNER`", "`cargo test`", "ubuntu-latest"],
+    ],
+    [
+      "rustup",
+      { [RUST]: job("agent", "- run: rustup show") },
+      ["(`agent`)", "`rustup show`"],
+    ],
+    [
+      "a Rust action",
+      { [RUST]: job("[self-hosted, linux]", "- uses: Swatinem/rust-cache@v2") },
+      ["(`self-hosted`)", "`Swatinem/rust-cache`"],
+    ],
+    [
+      "the toolchain action",
+      { [RUST]: job("{ labels: [box] }", "- uses: dtolnay/rust-toolchain@v1") },
+      ["(`box`)", "`dtolnay/rust-toolchain`"],
+    ],
+    [
+      "the other toolchain action",
+      {
+        [RUST]: job(
+          '${{ fromJSON(format(\'["self-hosted", "{0}"]\', github.job)) }}',
+          "- uses: actions-rust-lang/setup-rust-toolchain@v1",
+        ),
+      },
+      ["(`self-hosted`)", "`actions-rust-lang/setup-rust-toolchain`"],
+    ],
+    [
+      "the installer",
+      { [RUST]: run("curl -sSf https://sh.rustup.rs | sh -s -- -y") },
+      ["the Rust installer"],
+    ],
+    [
+      "a package",
+      { [RUST]: run("sudo apt-get install -y gcc cargo") },
+      ["`apt-get install cargo`"],
+    ],
+    [
+      "a command inside others",
+      {
+        [RUST]: run(
+          '|\n    if ! v=$(cd crates && RUSTFLAGS=-Dwarnings timeout 5m \\\n    "$HOME/.cargo/bin/cargo" build 2>&1); then exit 1; fi',
+        ),
+      },
+      ["`cargo build`"],
+    ],
+    [
+      "bash -c",
+      { [RUST]: run("bash -euo pipefail -c 'cd x && cargo build'") },
+      ["`cargo build`"],
+    ],
+    [
+      "a script of package.json",
+      {
+        [RUST]: run("bun run verify"),
+        "package.json": withScripts({
+          verify: "bun run check && bun run native",
+          native: "cargo build --release",
+        }),
+      },
+      [
+        "`cargo build` through script `native` in package.json, script `verify` in package.json",
+      ],
+    ],
+    [
+      "a script that the install starts",
+      {
+        [RUST]: run("bun install --frozen-lockfile"),
+        "package.json": withScripts({ postinstall: "cargo build" }),
+      },
+      ["script `postinstall`"],
+    ],
+    [
+      "a script of the step's folder",
+      {
+        [RUST]: job(
+          SELF_HOSTED,
+          "- working-directory: apps/native\n  run: npm test",
+        ),
+        "apps/native/package.json": '{ "scripts": { "test": "cargo test" } }',
+      },
+      ["script `test` in apps/native/package.json"],
+    ],
+    [
+      "a composite action",
+      {
+        [RUST]: job(SELF_HOSTED, "- uses: ./.github/actions/setup"),
+        [SETUP]: setupAction,
+      },
+      ["`rustup toolchain` through the action ./.github/actions/setup"],
+    ],
+    [
+      "a composite action that gets true",
+      {
+        [RUST]: job(
+          SELF_HOSTED,
+          "- uses: ./.github/actions/setup\n  with: { rust: true }",
+        ),
+        [SETUP]: setupAction.replace("default: 'true'", "default: ''"),
+      },
+      ["`rustup toolchain`"],
+    ],
+    [
+      "a workflow that gets its runner from a caller",
+      {
+        [RUST]:
+          "on: push\njobs:\n  build:\n    uses: ./.github/workflows/called.yml\n    with: { runner: agent }",
+        ".github/workflows/called.yml":
+          "on:\n  workflow_call:\n    inputs:\n      runner: { type: string, default: ubuntu-latest }\njobs:\n  inner:\n    runs-on: ${{ inputs.runner }}\n    steps:\n      - run: cargo test",
+      },
+      ["Job `build`", "(`agent`)", "job `inner` of called.yml"],
+    ],
+    [
+      "a command for a shared workflow",
+      {
+        [RUST]: `on: push\njobs:\n  build:\n    uses: ${SHARED}/run-tests.yml@main\n    with: { test-command: cargo test }`,
+      },
+      ["`vars.CI_RUNNER`", "`cargo test`"],
+    ],
+    [
+      "a check that a shared workflow runs",
+      {
+        [RUST]: `on: push\njobs:\n  build:\n    uses: ${SHARED}/effect-verify.yml@main`,
+        ".effect-checks.json":
+          '{ "checks": [{ "name": "rust", "paths": ["crates/**"], "run": "cargo test" }] }',
+      },
+      ["`cargo test` through check `rust` in .effect-checks.json"],
+    ],
+    [
+      "one row of a matrix",
+      {
+        [RUST]:
+          "on: push\njobs:\n  build:\n    strategy:\n      matrix:\n        include:\n          - { os: ubuntu-latest }\n          - { os: agent }\n    runs-on: ${{ matrix.os }}\n    steps:\n      - run: cargo test",
+      },
+      ["(`agent`)"],
+    ],
+  ])("reports Rust on a self-hosted runner: %s", ([, files, said]) =>
+    Effect.gen(function* () {
+      const { findings } = yield* inspectWith(files);
+      const rust = findings.filter(({ code }) => code === RUST_CODE);
+      expect(rust).toHaveLength(1);
+      expect(rust[0]).toMatchObject({ severity: "error", file: RUST });
+      for (const text of said) expect(rust[0]?.message).toContain(text);
+    }),
+  );
+
+  it.effect.each<
+    readonly [name: string, files: Readonly<Record<string, string>>]
+  >([
+    ...["ubuntu-latest", "macos-15", "windows-latest", "ubuntu-24.04-arm"].map(
+      (label) =>
+        [
+          `a release on ${label}`,
+          {
+            [RUST]: job(
+              label,
+              "- uses: Swatinem/rust-cache@v2",
+              "- run: cargo build --release",
+            ),
+          },
+        ] as const,
+    ),
+    [
+      "a larger runner of GitHub and a rented one",
+      {
+        [RUST]: job("github-ubuntu-24.04-x86_64-4", "- run: cargo test"),
+        ".github/workflows/rented.yml": job(
+          "depot-ubuntu-24.04",
+          "- run: cargo test",
+        ),
+      },
+    ],
+    [
+      "a Cargo.toml for builds by hand",
+      {
+        [RUST]: run("bun run test"),
+        "Cargo.toml": "[workspace]",
+        "rust-toolchain.toml": "[toolchain]",
+        "package.json": withScripts({
+          test: "bun test",
+          "build:native": "cargo build --release",
+        }),
+      },
+    ],
+    [
+      "words that start nothing",
+      {
+        [RUST]: job(
+          SELF_HOSTED,
+          "- uses: actions/cache@v4\n  with: { path: ~/.cargo, key: cargo }",
+          [
+            "- env: { CARGO_INCREMENTAL: 0 }",
+            "  run: |",
+            "    # cargo test runs by hand",
+            '    echo "Run cargo build; cargo test" >> cargo',
+            "    if command -v cargo; then cargo --version 2>&1; fi",
+            "    rustc --version --verbose; rustup self uninstall -y; cargo clean",
+            "    rm -rf $HOME/.cargo/bin/cargo && git diff --exit-code -- Cargo.lock",
+            '    case "$1" in',
+            "      cargo|rustc) echo no ;;",
+            "    esac",
+            "    tools=(cargo rustc)",
+            "    cat <<'EOF'",
+            "    cargo build",
+            "    EOF",
+            '    body="$(cat <<EOF',
+            "    it's cargo",
+            "    cargo test",
+            "    EOF",
+            '    )"',
+          ].join("\n"),
+          "- shell: python\n  run: |\n    cargo = 1",
+        ),
+      },
+    ],
+    [
+      "steps that never run there",
+      {
+        [RUST]: job(
+          SELF_HOSTED,
+          "- if: false\n  run: cargo test",
+          "- if: runner.environment == 'github-hosted'\n  run: cargo test",
+          "- uses: ./.github/actions/setup\n  with: { rust: false }",
+        ),
+        [SETUP]: setupAction,
+      },
+    ],
+    [
+      "rows of a matrix that keep Rust on GitHub's runners",
+      {
+        [RUST]:
+          "on: push\njobs:\n  build:\n    strategy:\n      matrix:\n        os: [ubuntu-latest, agent]\n        include:\n          - { os: ubuntu-latest, rust: true }\n    runs-on: ${{ matrix.os }}\n    steps:\n      - if: matrix.rust\n        run: cargo test\n      - if: matrix.os == 'ubuntu-latest'\n        run: cargo test",
+      },
+    ],
+    [
+      "a script of another folder",
+      {
+        [RUST]: job(
+          SELF_HOSTED,
+          "- working-directory: apps/web\n  run: bun run build",
+          "- run: (cd apps/web && bun run build) && bun run --filter web build",
+          '- run: cd "$OTHER" && bun run build',
+        ),
+        "package.json": withScripts({ build: "cargo build" }),
+        "apps/web/package.json": '{ "scripts": { "build": "bun build a.ts" } }',
+      },
+    ],
+    [
+      "a shared workflow on GitHub's runners",
+      {
+        [RUST]: `on: push\njobs:\n  build:\n    uses: ${SHARED}/run-tests.yml@main\n    with: { runs-on: ubuntu-latest, test-command: cargo test }`,
+      },
+    ],
+    [
+      "a workflow whose callers name GitHub's runners",
+      {
+        [RUST]:
+          "on: push\njobs:\n  build:\n    uses: ./.github/workflows/called.yml\n    with: { runner: ubuntu-latest }",
+        ".github/workflows/called.yml":
+          "on:\n  workflow_call:\n    inputs:\n      runner: { type: string, default: agent }\njobs:\n  inner:\n    runs-on: ${{ inputs.runner }}\n    steps:\n      - run: cargo test",
+      },
+    ],
+  ])("passes %s", ([, files]) =>
+    Effect.gen(function* () {
+      const { errorCount, findings } = yield* inspectWith(files);
+      expect(findings).toEqual([]);
+      expect(errorCount).toBe(0);
+    }),
+  );
+
+  /** A repository whose scripts and checks use Rust, and what a step on its own runner finds. */
+  const findRust = (files: Readonly<Record<string, string>>) =>
+    Effect.map(inspectWith(files), ({ findings }) =>
+      findings
+        .filter(({ code }) => code === RUST_CODE)
+        .map(({ message }) => message),
+    );
+  const step = (script: string, shell = "bash") =>
+    job(SELF_HOSTED, `- shell: ${shell}\n  run: ${JSON.stringify(script)}`);
+  const nativeScripts = {
+    "package.json": withScripts({
+      "build:web": "bun build src/index.ts",
+      deploy: "cargo build",
+      native: "cargo build",
+      postinstall: "cargo build",
+      prenative: "echo start",
+      after: "echo start",
+      postafter: "cargo build",
+      pretool: "cargo build",
+      tool: "echo done",
+      test: "cargo test",
+      version: "cargo build",
+    }),
+    "apps/web/package.json": '{ "scripts": { "native": "echo web" } }',
+    ".effect-checks.json":
+      '{ "checks": [{ "name": "rust", "paths": ["crates/**"], "run": "cargo test" }] }',
+  };
+
+  it.effect.each([
+    "if cargo check; then echo ok; fi",
+    "if ! (cargo check); then echo ok; fi",
+    'cargo test; case "$status" in 0) echo ok ;; esac',
+    'case "$1" in\n  # The default\n  a | b) echo a ;;\n  *) cargo test ;;\nesac',
+    'case "$1" in a) echo a ;; esac; cargo test',
+    'if [[ "$1" == a* && -n $2 ]]; then cargo test; fi',
+    "(( n > 0 )) && cargo test",
+    "files=($(cargo metadata))",
+    "echo ${X:-$(cargo metadata)}",
+    'echo "${X:-it\'s}"; cargo test',
+    "echo `cargo metadata`",
+    'out=$(\n  cat <<"EOF" # note\n)\nEOF\n)\ncargo test',
+    "env -u RUSTFLAGS cargo test",
+    "sudo -u builder cargo build",
+    "cargo +nightly test version",
+    "docker run --rm -v $PWD:/app -w /app rust:1.85 cargo test",
+    'docker run --rm rust:1.85 bash -c "cargo test"',
+    "bash -o pipefail -c 'cargo test'",
+    "eval 'cargo test'",
+    "bun --env-file .env.ci run native",
+    "bun run tool",
+    "bun --cwd=apps run --cwd . native",
+    "npm --prefix . test",
+    "mise exec rust -- cargo test",
+    "brew install rust",
+    "brew install -q rust",
+    "cd apps/web && cd ../.. && bun run native",
+    "npm t",
+    "yarn",
+    "(cd apps/web && echo ok) && bun run native",
+    "bunx --no-install effect-config checks",
+    "bun x --no-install effect-config checks",
+    "bun run after",
+    "forbidden=($'\\'' $'\"' $'\\n')\ncargo test",
+    "docker run --rm rust:1.85 bash -ceu 'cargo test'",
+    "bash -ceuo pipefail 'cargo test'",
+    "sh -c -e 'cargo test'",
+    "function build { cargo build; }; build",
+    "pnpm exec cargo test",
+    "npm exec -p @scope/tools -- cargo test",
+    "npm exec --package @scope/tools -- cargo test",
+    "bun --bun x --no-install effect-config checks",
+    "bun --no-env-file --env-file .env.ci x cargo test",
+    "pnpm --filter native exec cargo test",
+    "pnpm -w dlx cargo test",
+    "bash +o posix -c -- 'cargo test'",
+    'cmd /c "echo ok & cargo test"',
+    'pwsh -c "$out = cargo test"',
+    'pwsh -NoProfile -Command "cargo test"',
+  ])("finds Rust in the script %j", (script) =>
+    Effect.gen(function* () {
+      const files = { ...nativeScripts, [RUST]: step(script) };
+      expect(yield* findRust(files)).toHaveLength(1);
+    }),
+  );
+
+  it.effect.each([
+    'if [[ "$tool" =~ ^(cargo|rustc)$ ]]; then echo skipped; fi',
+    'if [[ "$1" == @(cargo|rustc) ]]; then echo no; fi',
+    "rm -rf !(cargo) @(cargo|rustc)",
+    "cargo=0; if (( cargo > 0 )); then echo ok; fi",
+    'case "$1" in (cargo|rustc) echo no ;; (*) echo ok ;; esac',
+    'msg=$(case "$1" in cargo) echo no ;; bun) echo yes ;; esac)',
+    'case "$1" in\n  cargo |\n  rustc) echo no ;;\nesac',
+    "out=$(\n  cat <<'EOF' # template\n)\ncargo build\nEOF\n)",
+    'body="$(cat <<EOF\n)\ncargo test\nEOF\n)"; echo ok',
+    "if command -pv cargo || command -p -v cargo; then echo found; fi",
+    "env -u RUSTC -u CARGO bun test",
+    "docker run --rm alpine echo cargo",
+    "docker run --rm --name cargo oven/bun:1.5.0 bun test",
+    "docker run --rm oven/bun:1.5.0 bun run native",
+    "cargo +nightly --version; cargo version",
+    "bash scripts/check.sh -c cargo",
+    "yarn --version",
+    "mise exec cargo",
+    "brew install rustup-notes; brew list rust",
+    "bun --cwd apps/web run native",
+    "npm run",
+    "npm native",
+    "bun test",
+    "bun ../../package.json",
+    "cd ../outside && bun run native",
+    "pnpm deploy ./out",
+    "yarn version",
+    "bun run build:web",
+    "cd apps/web\necho ok\ncd -\nbun run native",
+    "pushd apps/web\nbun run native\npopd",
+    "bunx effect-config checks --list",
+    "printf $'don\\'t; cargo build\\n'",
+    "rustup toolchain uninstall 1.80; rustup target remove wasm32; cargo uninstall a",
+    "rustup toolchain list; rustup target list --installed",
+    "bash -e scripts/check.sh 'cargo test'",
+    "bash scripts/cargo",
+    "curl -s https://example.com/run.sh | bash -s -- -c cargo",
+    "bash -- -c cargo",
+    "pwsh -File build.ps1 -Command cargo",
+    "npm exec -w cargo -- bun test",
+    "bun --cwd apps/web x --no-install effect-config checks",
+    "cmd /c build.cmd cargo",
+    "pnpm exec vitest cargo",
+    "pwsh -File build.ps1 cargo",
+  ])("finds no Rust in the script %j", (script) =>
+    Effect.gen(function* () {
+      const files = { ...nativeScripts, [RUST]: step(script) };
+      expect(yield* findRust(files)).toEqual([]);
+    }),
+  );
+
+  it.effect("reads the escapes of PowerShell and cmd", () =>
+    Effect.gen(function* () {
+      const scripts = [
+        ["pwsh", 'Write-Host "Run `"cargo`" locally"', 0],
+        ["pwsh", '$text = @"\nsay "hi"; cargo test\n"@', 0],
+        ["pwsh", '$dir = "C:\\build\\"\ncargo test', 1],
+        ["cmd", "echo it's\r\ncargo test", 1],
+        ["/bin/bash -e {0}", "cargo test", 1],
+        ["python", "cargo = 1", 0],
+        ["${{ matrix.absent }}", "cargo test", 1],
+        ["${{ github.event.shell }}", "cargo test", 1],
+        ["pwsh", "cd C:\\apps\nbun run native", 0],
+        ["pwsh", "Set-Location apps\\web\nbun run native", 0],
+        ["pwsh", "chdir apps/web\nbun run native", 0],
+        ["pwsh", "sl apps/web; bun run native", 0],
+        ["pwsh", "Push-Location apps/web\nbun run native", 0],
+        ["pwsh", "Set-Location -Path apps/web\nbun run native", 0],
+        ["pwsh", "try { echo ok } finally { cargo build }", 1],
+        ["pwsh", "$output = cargo test --locked 2>&1", 1],
+        ["pwsh", "$output=bun run native", 1],
+        ["pwsh", 'if ($env:PATH.Contains("cargo")) { echo ok }', 0],
+        ["pwsh", '$tools = @("cargo"\n"rustc"); $x = @{ cargo = 1 }', 0],
+        ["cmd", 'cmd /c "cargo test"', 1],
+      ] as const;
+      for (const [shell, script, count] of scripts) {
+        const files = { ...nativeScripts, [RUST]: step(script, shell) };
+        expect(yield* findRust(files), script).toHaveLength(count);
+      }
+    }),
+  );
+
+  it.effect.each<readonly [runsOn: string, isWindows: boolean]>([
+    ["[self-hosted, windows]", true],
+    ["[self-hosted, Windows, X64]", true],
+    ["win11-box", true],
+    ["${{ vars.CI_RUNNER || 'windows-latest' }}", true],
+    ["${{ vars.CI_WINDOWS_RUNNER }}", true],
+    ["[self-hosted, linux]", false],
+    ["[self-hosted, darwin]", false],
+    ["${{ github.ref == 'a' && 'windows-latest' || 'linux-box' }}", false],
+    ["agent", false],
+    ["${{ github.ref == 'a' && 'ubuntu-latest' || 'win-box' }}", true],
+    ["[self-hosted, ubuntu, win-vm]", false],
+    ["[self-hosted, macos, win-vm]", false],
+  ])("reads a script on %s for its own shell", ([runsOn, isWindows]) =>
+    Effect.gen(function* () {
+      const text = 'Write-Host "Run `"cargo`" locally"';
+      const path = '$dir = "C:\\build\\"\ncargo test';
+      const find = (script: string) =>
+        findRust({ [RUST]: job(runsOn, `- run: ${JSON.stringify(script)}`) });
+      expect(yield* find(text)).toHaveLength(isWindows ? 0 : 1);
+      expect(yield* find(path)).toHaveLength(isWindows ? 1 : 0);
+    }),
+  );
+
+  it.effect("reads the defaults of the job before those of the workflow", () =>
+    Effect.gen(function* () {
+      const withDefaults = (ofWorkflow: string, ofJob: string) =>
+        job("agent", "- run: bun run native")
+          .replace("jobs:", `defaults: { run: ${ofWorkflow} }\njobs:`)
+          .replace("  build:", `  build:\n    defaults: { run: ${ofJob} }`);
+      const python = "{ shell: python }";
+      const web = "{ working-directory: apps/web }";
+      for (const [ofWorkflow, ofJob, count] of [
+        ["{ }", "{ }", 1],
+        [python, "{ }", 0],
+        ["{ }", python, 0],
+        [python, "{ shell: bash }", 1],
+        [web, "{ }", 0],
+        ["{ }", web, 0],
+        [web, "{ working-directory: . }", 1],
+      ] as const) {
+        const files = {
+          ...nativeScripts,
+          [RUST]: withDefaults(ofWorkflow, ofJob),
+        };
+        const found = yield* findRust(files);
+        expect(found, `${ofWorkflow} ${ofJob}`).toHaveLength(count);
+      }
+    }),
+  );
+
+  it.effect("passes the runners that clouds rent out", () =>
+    Effect.gen(function* () {
+      for (const label of [
+        "blacksmith-4vcpu-linux",
+        "buildjet-4vcpu-linux",
+        "depot-arm",
+        "namespace-profile-big",
+        "nscloud-amd64",
+        "warp-x64",
+        "codspeed-macro",
+        "ubicloud-standard-2",
+        "tenki-standard-autoscale",
+        "ghcr.io/cirruslabs/macos-runner:sonoma",
+      ]) {
+        const files = { [RUST]: job(label, "- run: cargo test") };
+        expect(yield* findRust(files), label).toEqual([]);
+      }
+    }),
+  );
+
+  const matrixJob = (matrix: string, runsOn: string, ...rest: string[]) =>
+    [
+      "on: { push: , workflow_dispatch: { inputs: { runner: { type: string, default: ubuntu-latest } } } }",
+      "jobs:",
+      "  build:",
+      `    strategy: { matrix: ${matrix} }`,
+      `    runs-on: ${runsOn}`,
+      "    steps:",
+      ...rest.map((line) => `      ${line}`),
+    ].join("\n");
+  const OS = "${{ matrix.os }}";
+
+  it.effect.each<readonly [matrix: string, runsOn: string, steps: string[]]>([
+    [
+      "{ os: [ubuntu-latest, self-hosted] }",
+      OS,
+      ["- if: startsWith(matrix.os, 'ubuntu-')", "  run: cargo test"],
+    ],
+    [
+      "{ os: [ubuntu-latest, agent] }",
+      OS,
+      ["- if: endsWith(matrix.os, '-LATEST')", "  run: cargo test"],
+    ],
+    [
+      "{ os: [[ubuntu-latest], [self-hosted, linux]] }",
+      OS,
+      ["- if: \"!contains(matrix.os, 'self-hosted')\"", "  run: cargo test"],
+    ],
+    [
+      "{ os: [[ubuntu-latest], [self-hosted, linux]] }",
+      "${{ matrix.os[1] }}",
+      ["- if: matrix.os[0] == 'ubuntu-latest'", "  run: cargo test"],
+    ],
+    [
+      "{ target: [{ os: '${{ inputs.runner }}' }] }",
+      "${{ matrix.target.os }}",
+      ["- run: cargo test"],
+    ],
+    [
+      "{ os: [ubuntu-latest, agent], exclude: [{ os: agent }] }",
+      OS,
+      ["- run: cargo test"],
+    ],
+  ])("passes a job of the matrix %s on %s", ([matrix, runsOn, steps]) =>
+    Effect.gen(function* () {
+      const files = { [RUST]: matrixJob(matrix, runsOn, ...steps) };
+      expect(yield* findRust(files)).toEqual([]);
+    }),
+  );
+
+  it.effect.each<
+    readonly [matrix: string, runsOn: string, steps: string[], runner: string]
+  >([
+    [
+      "{ target: [{ os: \"${{ vars.CI_RUNNER || 'ubuntu-latest' }}\" }] }",
+      "${{ matrix.target.os }}",
+      ["- run: cargo test"],
+      "vars.CI_RUNNER",
+    ],
+    [
+      "{ include: '${{ fromJSON(needs.a.outputs.b) }}' }",
+      "self-hosted-ubuntu-24.04",
+      ["- run: cargo test"],
+      "self-hosted-ubuntu-24.04",
+    ],
+    [
+      "{ os: [ubuntu-latest, agent], rust: [false, true], exclude: [{ os: ubuntu-latest }] }",
+      OS,
+      [
+        "- if: matrix.rust && contains('one agent', matrix.os)",
+        "  run: cargo test",
+      ],
+      "agent",
+    ],
+    [
+      "{ include: [{ os: agent, sh: bash }] }",
+      OS,
+      ["- shell: ${{ matrix.sh }}", "  run: cargo test"],
+      "agent",
+    ],
+  ])(
+    "reports a job of the matrix %s on %s",
+    ([matrix, runsOn, steps, runner]) =>
+      Effect.gen(function* () {
+        const files = { [RUST]: matrixJob(matrix, runsOn, ...steps) };
+        const found = yield* findRust(files);
+        expect(found).toHaveLength(1);
+        expect(found[0]).toContain(`(\`${runner}\`)`);
+      }),
+  );
+
+  it.effect("reads a workflow that only others call at its callers", () =>
+    Effect.gen(function* () {
+      const caller = (condition: string) =>
+        `on: push\njobs:\n  call:\n    if: ${condition}\n    uses: ./.github/workflows/called.yml`;
+      const called = (on: string) =>
+        job("agent", "- run: cargo test").replace("on: push", on);
+      for (const on of ["on: workflow_call", "on: [workflow_call]"]) {
+        const files = { ".github/workflows/called.yml": called(on) };
+        const none = yield* findRust({ ...files, [RUST]: caller("false") });
+        expect(none).toEqual([]);
+        const one = yield* findRust({ ...files, [RUST]: caller("true") });
+        expect(one).toHaveLength(1);
+        // Workflows of other repositories can call it.
+        expect(yield* findRust(files)).toHaveLength(1);
+      }
+    }),
+  );
+
+  it.effect("ends where workflows or checks start each other", () =>
+    Effect.gen(function* () {
+      const call = (on: string, file: string) =>
+        `on: ${on}\njobs:\n  call:\n    uses: ./.github/workflows/${file}`;
+      const workflows = {
+        [RUST]: call("push", "a.yml"),
+        ".github/workflows/a.yml": call("workflow_call", "b.yml"),
+        ".github/workflows/b.yml": call("workflow_call", "a.yml"),
+      };
+      expect(yield* findRust(workflows)).toEqual([]);
+      const checks = {
+        [RUST]: run("bunx effect-config checks"),
+        ".effect-checks.json":
+          '{ "checks": [{ "name": "all", "paths": ["**"], "run": "effect-config checks" }] }',
+      };
+      expect(yield* findRust(checks)).toEqual([]);
+    }),
+  );
+
+  it.effect("reports what an input can switch on by hand", () =>
+    Effect.gen(function* () {
+      const byHand = job("agent", "- if: inputs.rust\n  run: cargo test");
+      const on = (event: string) =>
+        byHand.replace(
+          "on: push",
+          `on: { ${event}: { inputs: { rust: { type: boolean, default: false } } } }`,
+        );
+      const files = { [RUST]: on("workflow_dispatch") };
+      expect(yield* findRust(files)).toHaveLength(1);
+      const called = {
+        ".github/workflows/called.yml": on("workflow_call"),
+        [RUST]:
+          "on: push\njobs:\n  call:\n    uses: ./.github/workflows/called.yml",
+      };
+      expect(yield* findRust(called)).toEqual([]);
+    }),
+  );
+
+  it.effect("passes what it can't tell", () =>
+    Effect.gen(function* () {
+      const files = {
+        ...nativeScripts,
+        ".github/actions/again/action.yml":
+          "inputs: { rust: }\nruns:\n  using: composite\n  steps:\n    - uses: ./.github/actions/again\n    - if: inputs.rust == 'yes'\n      run: cargo test\n      shell: bash",
+      };
+      const jobs = [
+        job("${{ vars.BIG }}", "- run: cargo test"),
+        job("{ group: builders }", "- run: cargo test"),
+        job("${{ needs.a.outputs.runner }}", "- run: cargo test"),
+        job(
+          SELF_HOSTED,
+          "- working-directory: ${{ matrix.a || github.job }}\n  run: bun run native",
+        ),
+        job(SELF_HOSTED, "- uses: ./.github/actions/absent"),
+        job(SELF_HOSTED, "- uses: ./../elsewhere"),
+        job(SELF_HOSTED, "- uses: ./.github/actions/again"),
+        job(
+          SELF_HOSTED,
+          "- uses: ./.github/actions/again\n  with: { rust: no }",
+        ),
+      ];
+      for (const text of jobs) {
+        expect(yield* findRust({ ...files, [RUST]: text }), text).toEqual([]);
+      }
+      const passed = job(
+        SELF_HOSTED,
+        "- uses: ./.github/actions/again\n  with: { RUST: yes }",
+      );
+      expect(yield* findRust({ ...files, [RUST]: passed })).toHaveLength(1);
+    }),
+  );
+
+  it.effect("reads what a shared workflow gets", () =>
+    Effect.gen(function* () {
+      const call = (name: string, inputs: string) =>
+        `on: push\njobs:\n  build:\n    uses: ${SHARED}/${name}.yml@main\n    with: ${inputs}`;
+      const scripts = '{ "scripts": { "format:check": "cargo fmt --check" } }';
+      const verify = (inputs: string) =>
+        findRust({
+          "crates/package.json": scripts,
+          [RUST]: call("effect-verify", inputs),
+        });
+      expect(yield* verify("{ working-directory: crates }")).toHaveLength(1);
+      expect(
+        yield* verify("{ working-directory: crates, run-format: false }"),
+      ).toEqual([]);
+      const faults = (run: boolean) =>
+        findRust({
+          "crates/package.json":
+            '{ "scripts": { "verify:faults": "cargo test" } }',
+          [RUST]: call(
+            "effect-verify",
+            `{ working-directory: crates, run-faults: ${run} }`,
+          ),
+        });
+      expect(yield* faults(true)).toHaveLength(1);
+      expect(yield* faults(false)).toEqual([]);
+      const groups =
+        '\'[{ "paths": ["a.rs"], "run": "cargo test" }, { "paths": ["b"] }]\'';
+      const tests = yield* findRust({
+        [RUST]: call(
+          "run-tests",
+          `{ test-command: bun test, pull-request-test-groups: ${groups} }`,
+        ),
+      });
+      expect(tests).toHaveLength(1);
+    }),
+  );
+
+  it.effect("reads each script once, however many paths lead to it", () =>
+    Effect.gen(function* () {
+      const scripts = Object.fromEntries(
+        Array.from({ length: 40 }, (_, index) => [
+          `s${index}`,
+          `bun run s${index + 1} && bun run s${index + 1}`,
+        ]),
+      );
+      const files = { [RUST]: run("bun run s0") };
+      const clean = withScripts({ ...scripts, s40: "bun run s0" });
+      const rust = withScripts({ ...scripts, s40: "cargo test" });
+      expect(yield* findRust({ ...files, "package.json": clean })).toEqual([]);
+      const found = yield* findRust({ ...files, "package.json": rust });
+      expect(found).toHaveLength(1);
+    }),
+  );
+
   test("CLI binary runs end-to-end with --json on a real temp fixture", async () => {
     const tmpDir = await fs.mkdtemp(
       path.join(os.tmpdir(), "effect-doctor-cli-"),
