@@ -2218,7 +2218,7 @@ ${extra}
     "npx playwright uninstall --all",
     "npx @playwright/mcp --version",
     "echo playwright test; # playwright test",
-    "rm -rf ~/.cache/ms-playwright playwright-report",
+    "rm -rf .cache/ms-playwright playwright-report",
     "bun test tests/playwright",
     "node scripts/check.js playwright",
     "node playwright.config.ts",
