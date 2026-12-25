@@ -1794,6 +1794,8 @@ ${extra}
       native: "cargo build",
       postinstall: "cargo build",
       prenative: "echo start",
+      after: "echo start",
+      postafter: "cargo build",
       pretool: "cargo build",
       tool: "echo done",
       test: "cargo test",
@@ -1836,6 +1838,15 @@ ${extra}
     "yarn",
     "(cd apps/web && echo ok) && bun run native",
     "bunx --no-install effect-config checks",
+    "bun x --no-install effect-config checks",
+    "bun run after",
+    "forbidden=($'\\'' $'\"' $'\\n')\ncargo test",
+    "docker run --rm rust:1.85 bash -ceu 'cargo test'",
+    "bash -ceuo pipefail 'cargo test'",
+    "sh -c -e 'cargo test'",
+    "function build { cargo build; }; build",
+    "pnpm exec cargo test",
+    'pwsh -NoProfile -Command "cargo test"',
   ])("finds Rust in the script %j", (script) =>
     Effect.gen(function* () {
       const files = { ...nativeScripts, [RUST]: step(script) };
@@ -1875,6 +1886,11 @@ ${extra}
     "cd apps/web\necho ok\ncd -\nbun run native",
     "pushd apps/web\nbun run native\npopd",
     "bunx effect-config checks --list",
+    "printf $'don\\'t; cargo build\\n'",
+    "rustup toolchain uninstall 1.80; rustup target remove wasm32; cargo uninstall a",
+    "bash -e scripts/check.sh 'cargo test'",
+    "pnpm exec vitest cargo",
+    "pwsh -File build.ps1 cargo",
   ])("finds no Rust in the script %j", (script) =>
     Effect.gen(function* () {
       const files = { ...nativeScripts, [RUST]: step(script) };
@@ -1891,10 +1907,79 @@ ${extra}
         ["cmd", "echo it's\r\ncargo test", 1],
         ["/bin/bash -e {0}", "cargo test", 1],
         ["python", "cargo = 1", 0],
+        ["${{ matrix.absent }}", "cargo test", 1],
+        ["${{ github.event.shell }}", "cargo test", 1],
+        ["pwsh", "cd C:\\apps\nbun run native", 0],
+        ["pwsh", "Set-Location apps\\web\nbun run native", 0],
+        ["pwsh", "try { cargo build } finally { echo ok }", 1],
       ] as const;
       for (const [shell, script, count] of scripts) {
-        const found = yield* findRust({ [RUST]: step(script, shell) });
-        expect(found, script).toHaveLength(count);
+        const files = { ...nativeScripts, [RUST]: step(script, shell) };
+        expect(yield* findRust(files), script).toHaveLength(count);
+      }
+    }),
+  );
+
+  it.effect.each<readonly [runsOn: string, isWindows: boolean]>([
+    ["[self-hosted, windows]", true],
+    ["[self-hosted, Windows, X64]", true],
+    ["win11-box", true],
+    ["${{ vars.CI_RUNNER || 'windows-latest' }}", true],
+    ["${{ vars.CI_WINDOWS_RUNNER }}", true],
+    ["[self-hosted, linux]", false],
+    ["[self-hosted, darwin]", false],
+    ["${{ github.ref == 'a' && 'windows-latest' || 'linux-box' }}", false],
+    ["agent", false],
+  ])("reads a script on %s for its own shell", ([runsOn, isWindows]) =>
+    Effect.gen(function* () {
+      const text = 'Write-Host "Run `"cargo`" locally"';
+      const path = '$dir = "C:\\build\\"\ncargo test';
+      const find = (script: string) =>
+        findRust({ [RUST]: job(runsOn, `- run: ${JSON.stringify(script)}`) });
+      expect(yield* find(text)).toHaveLength(isWindows ? 0 : 1);
+      expect(yield* find(path)).toHaveLength(isWindows ? 1 : 0);
+    }),
+  );
+
+  it.effect("reads the defaults of the job before those of the workflow", () =>
+    Effect.gen(function* () {
+      const withDefaults = (ofWorkflow: string, ofJob: string) =>
+        job("agent", "- run: bun run native")
+          .replace("jobs:", `defaults: { run: ${ofWorkflow} }\njobs:`)
+          .replace("  build:", `  build:\n    defaults: { run: ${ofJob} }`);
+      const python = "{ shell: python }";
+      const web = "{ working-directory: apps/web }";
+      for (const [ofWorkflow, ofJob, count] of [
+        ["{ }", "{ }", 1],
+        [python, "{ }", 0],
+        ["{ }", python, 0],
+        [python, "{ shell: bash }", 1],
+        [web, "{ }", 0],
+        ["{ }", web, 0],
+        [web, "{ working-directory: . }", 1],
+      ] as const) {
+        const files = {
+          ...nativeScripts,
+          [RUST]: withDefaults(ofWorkflow, ofJob),
+        };
+        const found = yield* findRust(files);
+        expect(found, `${ofWorkflow} ${ofJob}`).toHaveLength(count);
+      }
+    }),
+  );
+
+  it.effect("passes the runners that clouds rent out", () =>
+    Effect.gen(function* () {
+      for (const label of [
+        "blacksmith-4vcpu-linux",
+        "buildjet-4vcpu-linux",
+        "depot-arm",
+        "namespace-profile-big",
+        "nscloud-amd64",
+        "warp-x64",
+      ]) {
+        const files = { [RUST]: job(label, "- run: cargo test") };
+        expect(yield* findRust(files), label).toEqual([]);
       }
     }),
   );
@@ -2002,7 +2087,47 @@ ${extra}
         expect(none).toEqual([]);
         const one = yield* findRust({ ...files, [RUST]: caller("true") });
         expect(one).toHaveLength(1);
+        // Workflows of other repositories can call it.
+        expect(yield* findRust(files)).toHaveLength(1);
       }
+    }),
+  );
+
+  it.effect("ends where workflows or checks start each other", () =>
+    Effect.gen(function* () {
+      const call = (on: string, file: string) =>
+        `on: ${on}\njobs:\n  call:\n    uses: ./.github/workflows/${file}`;
+      const workflows = {
+        [RUST]: call("push", "a.yml"),
+        ".github/workflows/a.yml": call("workflow_call", "b.yml"),
+        ".github/workflows/b.yml": call("workflow_call", "a.yml"),
+      };
+      expect(yield* findRust(workflows)).toEqual([]);
+      const checks = {
+        [RUST]: run("bunx effect-config checks"),
+        ".effect-checks.json":
+          '{ "checks": [{ "name": "all", "paths": ["**"], "run": "effect-config checks" }] }',
+      };
+      expect(yield* findRust(checks)).toEqual([]);
+    }),
+  );
+
+  it.effect("reports what an input can switch on by hand", () =>
+    Effect.gen(function* () {
+      const byHand = job("agent", "- if: inputs.rust\n  run: cargo test");
+      const on = (event: string) =>
+        byHand.replace(
+          "on: push",
+          `on: { ${event}: { inputs: { rust: { type: boolean, default: false } } } }`,
+        );
+      const files = { [RUST]: on("workflow_dispatch") };
+      expect(yield* findRust(files)).toHaveLength(1);
+      const called = {
+        ".github/workflows/called.yml": on("workflow_call"),
+        [RUST]:
+          "on: push\njobs:\n  call:\n    uses: ./.github/workflows/called.yml",
+      };
+      expect(yield* findRust(called)).toEqual([]);
     }),
   );
 
@@ -2054,6 +2179,17 @@ ${extra}
       expect(
         yield* verify("{ working-directory: crates, run-format: false }"),
       ).toEqual([]);
+      const faults = (run: boolean) =>
+        findRust({
+          "crates/package.json":
+            '{ "scripts": { "verify:faults": "cargo test" } }',
+          [RUST]: call(
+            "effect-verify",
+            `{ working-directory: crates, run-faults: ${run} }`,
+          ),
+        });
+      expect(yield* faults(true)).toHaveLength(1);
+      expect(yield* faults(false)).toEqual([]);
       const groups =
         '\'[{ "paths": ["a.rs"], "run": "cargo test" }, { "paths": ["b"] }]\'';
       const tests = yield* findRust({

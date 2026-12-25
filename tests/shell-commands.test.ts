@@ -55,6 +55,11 @@ describe("readCommands", () => {
     ["a ) b", ["a", "b"]],
     ["a 'b", ["a·b"]],
     ['a "b $(c', ["(c)", "a·b $(c"]],
+    ["a $'b\\'; c\\n' $\"d; e\"; f", ["a·b'; c\n·d; e", "f"]],
+    ["a \"${b//$'\\''/}\" \"$'c\"; d", ["a·${b//$'\\''/}·$'c", "d"]],
+    ["case $x in $')') a ;; esac; b", ["a", "b"]],
+    ['[[ a == "]]" && b ]] && c', ["[[·a·==·]]·&&·b·]]", "c"]],
+    ["[[ a && # don't\n b ]]; c", ["[[·a·&&·b·]]", "c"]],
   ])("splits %j", (script, commands) => {
     expect(show(readCommands(script))).toEqual(commands);
   });
@@ -64,7 +69,15 @@ describe("readCommands", () => {
     ["powershell", "$x=(a b); c # d", ["(a·b)", "$x=", "c"]],
     ["powershell", "a @'\nb'; c\n'@ d; e", ["a·@'\nb'; c\n'@·d", "e"]],
     ["powershell", "if ((a) -and b) { c }", ["((a); -and·b)", "if·{·c·}"]],
+    ["powershell", "a <# b\nc #> d # e\nf $'g'", ["a·d", "f·$g"]],
+    ["powershell", "a <# b\nc", ["a"]],
     ["cmd", "a it's ^& b & c # d", ["a·it's·&·b", "c·#·d"]],
+    ["cmd", 'a "^" & b', ["a·^", "b"]],
+    [
+      "cmd",
+      "REM a & b\n@rem c & d\n:: e & f\ng rem & remove",
+      ["g·rem", "remove"],
+    ],
   ])("splits the %s script %j", (shell, script, commands) => {
     expect(show(readCommands(script, shell))).toEqual(commands);
   });

@@ -88,6 +88,9 @@ const GITHUB_LABEL_RE =
 /** Clouds that rent out runners. */
 const CLOUD_LABEL_RE =
   /^(?:blacksmith|buildjet|depot|namespace-profile|nscloud|warp)-/iu;
+/** `windows`, `win11` or `self-hosted-win-x64`, but not `darwin`. */
+const WINDOWS_LABEL_RE = /(?<![a-z])win(?:dows)?(?![a-z])/iu;
+const UNIX_LABEL_RE = /linux|ubuntu|macos|darwin/iu;
 const RUNNER_VARIABLE_RE = /^CI_(?:\w+_)?RUNNER$|SELF_HOSTED/u;
 /** These workflows take `CI_RUNNER` unless the caller names a runner. */
 const SHARED_WORKFLOW_RE =
@@ -116,6 +119,9 @@ const WRAPPERS: ReadonlyMap<string, RegExp | undefined> = new Map([
 const CONTAINER_SWITCH_RE =
   /^(?:-[itdPq]+|--(?:rm|init|interactive|tty|detach|privileged|read-only|publish-all|quiet|no-healthcheck|oom-kill-disable))$|^--[\w-]+=|^-[a-zA-Z]./u;
 const SHELLS = new Set<string>(["bash", "sh", "zsh", "dash"]);
+const POWERSHELL_RE = /^(?:pwsh|powershell)$/u;
+const CHANGE_FOLDER_RE =
+  /^(?:cd|chdir|sl|pushd|popd|(?:set|push|pop)-location)$/iu;
 const ASSIGNMENT_RE = /^\w+\+?=/u;
 const WRAPPER_ARGUMENT_RE = /^(?:-.*|\w+=.*|\{\}|\d+(?:\.\d+)?[smhd]?)$/su;
 
@@ -272,6 +278,11 @@ function unwrap(words: ReadonlyArray<string>): Started {
     const next = words[at + 1] ?? "";
     if (KEYWORDS.has(word) || ASSIGNMENT_RE.test(word)) {
       at += 1;
+    } else if (word === "function") {
+      at += 2;
+    } else if (SCRIPT_RUNNERS.has(name) && /^(?:x|exec|dlx)$/u.test(next)) {
+      at += 2;
+      skip(WRAPPER_ARGUMENT_RE, (flag) => /^(?:-p|--package)$/u.test(flag));
     } else if (WRAPPERS.has(name)) {
       const start = at + 1;
       at = start;
@@ -378,22 +389,28 @@ function readScriptCall(words: ReadonlyArray<string>): ScriptCall | undefined {
     : { names: [`pre${name}`, name, `post${name}`], folder };
 }
 
-/** The script that a shell gets after `-c`. */
+/** The script that a shell gets with `-c`. */
 function readInlineScript(words: ReadonlyArray<string>): string | undefined {
+  let isInline = false;
   for (let at = 1; at < words.length; at += 1) {
     const word = words[at] ?? "";
-    if (/^-[a-z]*c$/u.test(word)) return words[at + 1];
-    // `-o` takes the name of an option, and a file ends the flags.
-    if (/^[-+][a-z]*o$/iu.test(word)) at += 1;
-    else if (!/^[-+]/u.test(word)) return undefined;
+    // What follows the flags is the script or a file.
+    if (!/^[-+]/u.test(word)) return isInline ? word : undefined;
+    if (/^-[a-z]*c/u.test(word)) isInline = true;
+    // `-o` takes the name of an option.
+    if (/^[-+][a-z]*o/iu.test(word)) at += 1;
   }
   return undefined;
 }
 
 /** A folder below the root, or undefined where nobody can tell. */
 function enter(from: string | undefined, to: string): string | undefined {
-  if (from === undefined || /^[-/~\\]|[$?`]/u.test(to)) return undefined;
-  const folder = path.posix.normalize(path.posix.join(from, to));
+  if (from === undefined || /^(?:[-/~\\]|[a-z]:)|[$?`]/iu.test(to)) {
+    return undefined;
+  }
+  const folder = path.posix.normalize(
+    path.posix.join(from, to.replaceAll("\\", "/")),
+  );
   return folder.startsWith("..") ? undefined : folder;
 }
 
@@ -415,14 +432,24 @@ function readEvents(on: unknown): Fields {
     : Object.fromEntries(names.map((name) => [name, null]));
 }
 
-/** How to read the script of a step, or undefined for one that is no shell's. */
-function readShell(setting: unknown, scope: Scope): Shell | undefined {
-  const [shell = UNKNOWN] = evaluate(setting ?? "bash", scope);
-  if (!isKnown(shell)) return "posix";
-  const name = baseName(toText(shell.value).trim().split(/\s/u)[0] ?? "");
-  if (/^(?:pwsh|powershell)$/u.test(name)) return "powershell";
-  if (name === "cmd") return "cmd";
-  return SHELLS.has(name) ? "posix" : undefined;
+/**
+ * How to read the script of a step, or undefined for one that is no shell's.
+ * The first setting that isn't empty counts.
+ */
+function readShell(
+  settings: ReadonlyArray<unknown>,
+  scope: Scope,
+): Shell | undefined {
+  for (const setting of settings) {
+    const [shell = UNKNOWN] = evaluate(setting ?? "", scope);
+    if (!isKnown(shell)) return "posix";
+    const name = baseName(toText(shell.value).trim().split(/\s/u)[0] ?? "");
+    if (name === "") continue;
+    if (POWERSHELL_RE.test(name)) return "powershell";
+    if (name === "cmd") return "cmd";
+    return SHELLS.has(name) ? "posix" : undefined;
+  }
+  return "posix";
 }
 
 /** Reads the workflows below `root` once and finds each job that uses Rust on its own runner. */
@@ -485,7 +512,7 @@ export const findSelfHostedRust = Effect.fn("findSelfHostedRust")(function* (
         return findInCommands(command.commands, folder, seen);
       }
       const { words, isContained } = unwrap(command.words);
-      if (/^(?:cd|pushd|popd)$/u.test(words[0] ?? "")) {
+      if (CHANGE_FOLDER_RE.test(words[0] ?? "")) {
         folder = enter(folder, words[1] ?? "?");
       }
       return findInWords(words, isContained ? undefined : folder, seen);
@@ -505,6 +532,11 @@ export const findSelfHostedRust = Effect.fn("findSelfHostedRust")(function* (
     }
     if (SHELLS.has(name)) {
       return yield* findInScript(readInlineScript(words) ?? "", folder, seen);
+    }
+    if (POWERSHELL_RE.test(name)) {
+      const flag = words.findIndex((word) => /^-c(?:ommand)?$/iu.test(word));
+      const script = flag === -1 ? "" : words.slice(flag + 1).join(" ");
+      return yield* findInScript(script, folder, seen, "powershell");
     }
     if (name === "effect-config" && words[1] === "checks") {
       return folder === undefined || words.includes("--list")
@@ -643,7 +675,7 @@ export const findSelfHostedRust = Effect.fn("findSelfHostedRust")(function* (
 
   const findInSteps = (
     steps: unknown,
-    /** The `defaults.run` of the job and of the workflow. */
+    /** The `defaults.run` of the job, of the workflow and of the runner. */
     defaults: ReadonlyArray<unknown>,
     scope: Scope,
     trail: ReadonlyArray<string>,
@@ -661,50 +693,41 @@ export const findSelfHostedRust = Effect.fn("findSelfHostedRust")(function* (
           : Effect.undefined;
       }
       if (!Predicate.isString(run)) return Effect.undefined;
-      const setting = (key: string) =>
-        [step, ...defaults.map(asFields)].find(
-          (place) => place[key] !== undefined && place[key] !== null,
-        )?.[key];
-      const shell = readShell(setting("shell"), scope);
+      const settings = (key: string) =>
+        [step, ...defaults.map(asFields)].map((place) => place[key]);
+      const shell = readShell(settings("shell"), scope);
       if (shell === undefined) return Effect.undefined;
-      const start = readFolder(setting("working-directory"), scope);
+      const start = readFolder(
+        settings("working-directory").find(Predicate.isNotNullish),
+        scope,
+      );
       return firstFound(fillTexts(run, scope), (script) =>
         search(script, start, shell),
       );
     });
 
-  /** What makes a runner self-hosted, or undefined for one that need not be. */
-  const describeRunner = (
-    setting: unknown,
-    scope: Scope,
-  ): string | undefined => {
-    for (const value of evaluate(setting, scope)) {
-      if (Value.$is("Variable")(value) && RUNNER_VARIABLE_RE.test(value.name)) {
-        return `vars.${value.name}`;
-      }
-      if (!isKnown(value)) continue;
-      if (Predicate.isString(value.value)) {
-        const label = value.value.trim();
-        if (
-          label !== "" &&
-          !label.includes("?") &&
-          (OWN_LABEL_RE.test(label) ||
-            !(GITHUB_LABEL_RE.test(label) || CLOUD_LABEL_RE.test(label)))
-        ) {
-          return label;
-        }
-        continue;
-      }
+  /** Each label that `runs-on` can have. A variable stands as `vars.NAME`. */
+  const readLabels = (setting: unknown, scope: Scope): ReadonlyArray<string> =>
+    evaluate(setting, scope).flatMap((value) => {
+      if (Value.$is("Variable")(value)) return [`vars.${value.name}`];
+      if (!isKnown(value)) return [];
+      if (Predicate.isString(value.value)) return [value.value.trim()];
       const labels = isRecord(value.value)
         ? [value.value["labels"]]
         : asList(value.value);
-      for (const label of labels) {
-        const runner = describeRunner(label, scope);
-        if (runner !== undefined) return runner;
-      }
-    }
-    return undefined;
-  };
+      return labels.flatMap((label) => readLabels(label, scope));
+    });
+
+  /** The label that makes a runner self-hosted, or undefined where none does. */
+  const findOwnLabel = (labels: ReadonlyArray<string>): string | undefined =>
+    labels.find((label) =>
+      label.startsWith("vars.")
+        ? RUNNER_VARIABLE_RE.test(label.slice("vars.".length))
+        : label !== "" &&
+          !label.includes("?") &&
+          (OWN_LABEL_RE.test(label) ||
+            !(GITHUB_LABEL_RE.test(label) || CLOUD_LABEL_RE.test(label))),
+    );
 
   /** What the shared workflows run for a caller. */
   const findInSharedWorkflow = Effect.fnUntraced(function* (
@@ -713,7 +736,7 @@ export const findSelfHostedRust = Effect.fn("findSelfHostedRust")(function* (
     scope: Scope,
   ) {
     const own = passed["runs-on"] ?? "";
-    const runner = describeRunner(own, scope);
+    const runner = findOwnLabel(readLabels(own, scope));
     const isOpen = evaluate(own, scope).some(
       (value) => isKnown(value) && toText(value.value) === "",
     );
@@ -801,11 +824,16 @@ export const findSelfHostedRust = Effect.fn("findSelfHostedRust")(function* (
               ),
           );
         }
-        const runner = describeRunner(job["runs-on"], scope);
+        const labels = readLabels(job["runs-on"], scope);
+        const runner = findOwnLabel(labels);
         if (runner === undefined) return Effect.undefined;
-        const defaults = [job, workflow].map(
-          (place) => asFields(place["defaults"])["run"],
-        );
+        const isWindows =
+          labels.some((label) => WINDOWS_LABEL_RE.test(label)) &&
+          !labels.some((label) => UNIX_LABEL_RE.test(label));
+        const defaults = [
+          ...[job, workflow].map((place) => asFields(place["defaults"])["run"]),
+          { shell: isWindows ? "pwsh" : "bash" },
+        ];
         return Effect.map(
           findInSteps(job["steps"], defaults, scope, []),
           (rust) => rust && { ...rust, runner },

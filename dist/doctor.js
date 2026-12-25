@@ -1823,6 +1823,8 @@ var KEYWORDS = new Set([
   "while",
   "until",
   "do",
+  "try",
+  "finally",
   "!",
   "{",
   "}"
@@ -1831,6 +1833,17 @@ var ESCAPES = { posix: "\\", powershell: "`", cmd: "^" };
 var HEREDOC_RE = /<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([\w.-]+))/uy;
 var REDIRECTION_RE = /&?[<>]+[&|]?/uy;
 var HERE_STRING_RE = /@(["'])[ \t]*\r?\n[\s\S]*?\n\1@/uy;
+var COMMENT_RES = {
+  posix: /#[^\n]*/uy,
+  powershell: /<#[\s\S]*?(?:#>|$)|#[^\n]*/uy,
+  cmd: /@?(?:rem\b|::)[^\n]*/iuy
+};
+var SPACE_ESCAPES = new Map([
+  ["n", `
+`],
+  ["r", "\r"],
+  ["t", "\t"]
+]);
 var BLANK_RE = /(?:\s|#.*)*/uy;
 var FALLBACK_RE = /\{!?\w+(?:\[[^\]]*\])?:?[-+=?]/uy;
 function matchAt(pattern, text, at) {
@@ -1863,6 +1876,20 @@ function readCommands(script, shell = "posix") {
     at = stop + 1;
     return text;
   };
+  const readEscapedQuoted = () => {
+    let text = "";
+    at += 2;
+    while (at < script.length && script[at] !== "'") {
+      const isEscaped = script[at] === "\\";
+      if (isEscaped)
+        at += 1;
+      const char = script[at] ?? "";
+      text += (isEscaped ? SPACE_ESCAPES.get(char) : undefined) ?? char;
+      at += 1;
+    }
+    at += 1;
+    return text;
+  };
   const readDoubleQuoted = (groups) => {
     let text = "";
     at += 1;
@@ -1872,13 +1899,22 @@ function readCommands(script, shell = "posix") {
         text += inner;
         continue;
       }
-      if (script[at] === escape)
+      if (script[at] === escape && shell !== "cmd")
         at += 1;
       text += script[at] ?? "";
       at += 1;
     }
     at += 1;
     return text;
+  };
+  const readQuoted = (groups) => {
+    if (isPosix && script.startsWith("$'", at))
+      return readEscapedQuoted();
+    if (isPosix && script.startsWith('$"', at))
+      at += 1;
+    if (script[at] === '"')
+      return readDoubleQuoted(groups);
+    return script[at] === "'" && shell !== "cmd" ? readSingleQuoted() : undefined;
   };
   const skipBrackets = (groups, close, isQuoted) => {
     const open = script[at];
@@ -1888,10 +1924,10 @@ function readCommands(script, shell = "posix") {
       const char = script[at];
       if (char === escape)
         at += 2;
-      else if (char === "'" && !hasPlainQuotes)
-        readSingleQuoted();
-      else if (char === '"')
+      else if (hasPlainQuotes && char === '"')
         readDoubleQuoted(groups);
+      else if (!hasPlainQuotes && readQuoted(groups) !== undefined)
+        continue;
       else if (readSubstitution(groups, isQuoted) === undefined) {
         at += 1;
         if (char === open)
@@ -1939,10 +1975,8 @@ function readCommands(script, shell = "posix") {
       const char = script[at];
       if (char === "\\")
         at += 2;
-      else if (char === "'")
-        readSingleQuoted();
-      else if (char === '"')
-        readDoubleQuoted(groups);
+      else if (readQuoted(groups) !== undefined)
+        continue;
       else if (char === "(")
         skipBrackets(groups, ")", false);
       else if (readSubstitution(groups, false) === undefined)
@@ -2025,16 +2059,29 @@ function readCommands(script, shell = "posix") {
       }
     };
     while (at < script.length) {
-      if (isTest && word === "]]") {
+      if (isTest && word === "]]" && script.startsWith("]]", at - 2)) {
         endWord();
         isTest = false;
       }
-      const char = script[at] ?? "";
+      const canComment = word === undefined && (shell !== "cmd" || words.length === 0);
+      const comment = canComment ? matchAt(COMMENT_RES[shell], script, at) : null;
+      if (comment !== null) {
+        at += comment[0].length;
+        continue;
+      }
       const hereString = shell === "powershell" ? matchAt(HERE_STRING_RE, script, at) : null;
       if (hereString !== null) {
         add(hereString[0]);
         at += hereString[0].length;
-      } else if (char === escape) {
+        continue;
+      }
+      const quoted = readQuoted(commands);
+      if (quoted !== undefined) {
+        add(quoted);
+        continue;
+      }
+      const char = script[at] ?? "";
+      if (char === escape) {
         const next = script[at + 1] ?? "";
         const isContinued = next === `
 ` || script.startsWith(`\r
@@ -2042,10 +2089,6 @@ function readCommands(script, shell = "posix") {
         if (!isContinued)
           add(next);
         at += isContinued && next === "\r" ? 3 : 2;
-      } else if (char === "'" && shell !== "cmd") {
-        add(readSingleQuoted());
-      } else if (char === '"') {
-        add(readDoubleQuoted(commands));
       } else if (char === `
 ` && !isTest) {
         at += 1;
@@ -2062,10 +2105,6 @@ function readCommands(script, shell = "posix") {
       } else if (isTest) {
         add(char);
         at += 1;
-      } else if (char === "#" && word === undefined && shell !== "cmd") {
-        const end = script.indexOf(`
-`, at);
-        at = end === -1 ? script.length : end;
       } else if (char === "<" || char === ">" || script.startsWith("&>", at)) {
         readRedirection();
       } else if (char === ";" || char === "&" || char === "|") {
@@ -2298,6 +2337,8 @@ var INSTALLS = new Set(["install", "add", "use", "-S", "-Sy"]);
 var OWN_LABEL_RE = /self-hosted/iu;
 var GITHUB_LABEL_RE = /^(?:ubuntu|macos|windows)-|(?:^|[^a-z])(?:ubuntu|macos|windows)-(?:latest|\d)/iu;
 var CLOUD_LABEL_RE = /^(?:blacksmith|buildjet|depot|namespace-profile|nscloud|warp)-/iu;
+var WINDOWS_LABEL_RE = /(?<![a-z])win(?:dows)?(?![a-z])/iu;
+var UNIX_LABEL_RE = /linux|ubuntu|macos|darwin/iu;
 var RUNNER_VARIABLE_RE = /^CI_(?:\w+_)?RUNNER$|SELF_HOSTED/u;
 var SHARED_WORKFLOW_RE = /^MaxFabian25\/effect-config\/\.github\/workflows\/(effect-verify|run-tests)\.yml@/iu;
 var LOCAL_WORKFLOW_RE = /^\.\/\.github\/workflows\/([^/@]+)$/u;
@@ -2320,6 +2361,8 @@ var WRAPPERS = new Map([
 ]);
 var CONTAINER_SWITCH_RE = /^(?:-[itdPq]+|--(?:rm|init|interactive|tty|detach|privileged|read-only|publish-all|quiet|no-healthcheck|oom-kill-disable))$|^--[\w-]+=|^-[a-zA-Z]./u;
 var SHELLS = new Set(["bash", "sh", "zsh", "dash"]);
+var POWERSHELL_RE = /^(?:pwsh|powershell)$/u;
+var CHANGE_FOLDER_RE = /^(?:cd|chdir|sl|pushd|popd|(?:set|push|pop)-location)$/iu;
 var ASSIGNMENT_RE = /^\w+\+?=/u;
 var WRAPPER_ARGUMENT_RE = /^(?:-.*|\w+=.*|\{\}|\d+(?:\.\d+)?[smhd]?)$/su;
 var SCRIPT_RUNNERS = new Set(["bun", "npm", "pnpm", "yarn"]);
@@ -2454,6 +2497,11 @@ function unwrap(words) {
     const next = words[at + 1] ?? "";
     if (KEYWORDS.has(word) || ASSIGNMENT_RE.test(word)) {
       at += 1;
+    } else if (word === "function") {
+      at += 2;
+    } else if (SCRIPT_RUNNERS.has(name) && /^(?:x|exec|dlx)$/u.test(next)) {
+      at += 2;
+      skip(WRAPPER_ARGUMENT_RE, (flag) => /^(?:-p|--package)$/u.test(flag));
     } else if (WRAPPERS.has(name)) {
       const start = at + 1;
       at = start;
@@ -2537,21 +2585,23 @@ function readScriptCall(words) {
   return name === undefined ? undefined : { names: [`pre${name}`, name, `post${name}`], folder };
 }
 function readInlineScript(words) {
+  let isInline = false;
   for (let at = 1;at < words.length; at += 1) {
     const word = words[at] ?? "";
-    if (/^-[a-z]*c$/u.test(word))
-      return words[at + 1];
-    if (/^[-+][a-z]*o$/iu.test(word))
+    if (!/^[-+]/u.test(word))
+      return isInline ? word : undefined;
+    if (/^-[a-z]*c/u.test(word))
+      isInline = true;
+    if (/^[-+][a-z]*o/iu.test(word))
       at += 1;
-    else if (!/^[-+]/u.test(word))
-      return;
   }
   return;
 }
 function enter(from, to) {
-  if (from === undefined || /^[-/~\\]|[$?`]/u.test(to))
+  if (from === undefined || /^(?:[-/~\\]|[a-z]:)|[$?`]/iu.test(to)) {
     return;
-  const folder = path6.posix.normalize(path6.posix.join(from, to));
+  }
+  const folder = path6.posix.normalize(path6.posix.join(from, to.replaceAll("\\", "/")));
   return folder.startsWith("..") ? undefined : folder;
 }
 function readFolder(setting, scope) {
@@ -2562,16 +2612,21 @@ function readEvents(on) {
   const names = Predicate6.isString(on) ? [on] : asList(on).filter(Predicate6.isString);
   return names.length === 0 ? asFields(on) : Object.fromEntries(names.map((name) => [name, null]));
 }
-function readShell(setting, scope) {
-  const [shell = UNKNOWN] = evaluate(setting ?? "bash", scope);
-  if (!isKnown(shell))
-    return "posix";
-  const name = baseName(toText(shell.value).trim().split(/\s/u)[0] ?? "");
-  if (/^(?:pwsh|powershell)$/u.test(name))
-    return "powershell";
-  if (name === "cmd")
-    return "cmd";
-  return SHELLS.has(name) ? "posix" : undefined;
+function readShell(settings, scope) {
+  for (const setting of settings) {
+    const [shell = UNKNOWN] = evaluate(setting ?? "", scope);
+    if (!isKnown(shell))
+      return "posix";
+    const name = baseName(toText(shell.value).trim().split(/\s/u)[0] ?? "");
+    if (name === "")
+      continue;
+    if (POWERSHELL_RE.test(name))
+      return "powershell";
+    if (name === "cmd")
+      return "cmd";
+    return SHELLS.has(name) ? "posix" : undefined;
+  }
+  return "posix";
 }
 var findSelfHostedRust = Effect6.fn("findSelfHostedRust")(function* (root, workflowTexts) {
   const fsSvc = yield* DoctorFileSystem;
@@ -2606,7 +2661,7 @@ var findSelfHostedRust = Effect6.fn("findSelfHostedRust")(function* (root, workf
         return findInCommands(command.commands, folder, seen);
       }
       const { words, isContained } = unwrap(command.words);
-      if (/^(?:cd|pushd|popd)$/u.test(words[0] ?? "")) {
+      if (CHANGE_FOLDER_RE.test(words[0] ?? "")) {
         folder = enter(folder, words[1] ?? "?");
       }
       return findInWords(words, isContained ? undefined : folder, seen);
@@ -2622,6 +2677,11 @@ var findSelfHostedRust = Effect6.fn("findSelfHostedRust")(function* (root, workf
     }
     if (SHELLS.has(name)) {
       return yield* findInScript(readInlineScript(words) ?? "", folder, seen);
+    }
+    if (POWERSHELL_RE.test(name)) {
+      const flag = words.findIndex((word) => /^-c(?:ommand)?$/iu.test(word));
+      const script = flag === -1 ? "" : words.slice(flag + 1).join(" ");
+      return yield* findInScript(script, folder, seen, "powershell");
     }
     if (name === "effect-config" && words[1] === "checks") {
       return folder === undefined || words.includes("--list") ? undefined : yield* findInChecks(folder, seen);
@@ -2714,39 +2774,27 @@ var findSelfHostedRust = Effect6.fn("findSelfHostedRust")(function* (root, workf
     }
     if (!Predicate6.isString(run))
       return Effect6.undefined;
-    const setting = (key) => [step, ...defaults.map(asFields)].find((place) => place[key] !== undefined && place[key] !== null)?.[key];
-    const shell = readShell(setting("shell"), scope);
+    const settings = (key) => [step, ...defaults.map(asFields)].map((place) => place[key]);
+    const shell = readShell(settings("shell"), scope);
     if (shell === undefined)
       return Effect6.undefined;
-    const start = readFolder(setting("working-directory"), scope);
+    const start = readFolder(settings("working-directory").find(Predicate6.isNotNullish), scope);
     return firstFound(fillTexts(run, scope), (script) => search(script, start, shell));
   });
-  const describeRunner = (setting, scope) => {
-    for (const value of evaluate(setting, scope)) {
-      if (Value.$is("Variable")(value) && RUNNER_VARIABLE_RE.test(value.name)) {
-        return `vars.${value.name}`;
-      }
-      if (!isKnown(value))
-        continue;
-      if (Predicate6.isString(value.value)) {
-        const label = value.value.trim();
-        if (label !== "" && !label.includes("?") && (OWN_LABEL_RE.test(label) || !(GITHUB_LABEL_RE.test(label) || CLOUD_LABEL_RE.test(label)))) {
-          return label;
-        }
-        continue;
-      }
-      const labels = isRecord3(value.value) ? [value.value["labels"]] : asList(value.value);
-      for (const label of labels) {
-        const runner = describeRunner(label, scope);
-        if (runner !== undefined)
-          return runner;
-      }
-    }
-    return;
-  };
+  const readLabels = (setting, scope) => evaluate(setting, scope).flatMap((value) => {
+    if (Value.$is("Variable")(value))
+      return [`vars.${value.name}`];
+    if (!isKnown(value))
+      return [];
+    if (Predicate6.isString(value.value))
+      return [value.value.trim()];
+    const labels = isRecord3(value.value) ? [value.value["labels"]] : asList(value.value);
+    return labels.flatMap((label) => readLabels(label, scope));
+  });
+  const findOwnLabel = (labels) => labels.find((label) => label.startsWith("vars.") ? RUNNER_VARIABLE_RE.test(label.slice("vars.".length)) : label !== "" && !label.includes("?") && (OWN_LABEL_RE.test(label) || !(GITHUB_LABEL_RE.test(label) || CLOUD_LABEL_RE.test(label))));
   const findInSharedWorkflow = Effect6.fnUntraced(function* (name, passed, scope) {
     const own = passed["runs-on"] ?? "";
-    const runner = describeRunner(own, scope);
+    const runner = findOwnLabel(readLabels(own, scope));
     const isOpen = evaluate(own, scope).some((value) => isKnown(value) && toText(value.value) === "");
     if (runner === undefined && !isOpen)
       return;
@@ -2796,10 +2844,15 @@ var findSelfHostedRust = Effect6.fn("findSelfHostedRust")(function* (root, workf
           through: [...rust.through, `job \`${id}\` of ${file}`]
         }));
       }
-      const runner = describeRunner(job["runs-on"], scope);
+      const labels = readLabels(job["runs-on"], scope);
+      const runner = findOwnLabel(labels);
       if (runner === undefined)
         return Effect6.undefined;
-      const defaults = [job, workflow].map((place) => asFields(place["defaults"])["run"]);
+      const isWindows = labels.some((label) => WINDOWS_LABEL_RE.test(label)) && !labels.some((label) => UNIX_LABEL_RE.test(label));
+      const defaults = [
+        ...[job, workflow].map((place) => asFields(place["defaults"])["run"]),
+        { shell: isWindows ? "pwsh" : "bash" }
+      ];
       return Effect6.map(findInSteps(job["steps"], defaults, scope, []), (rust) => rust && { ...rust, runner });
     });
   };

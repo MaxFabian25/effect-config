@@ -22,6 +22,8 @@ export const KEYWORDS: ReadonlySet<string> = new Set([
   "while",
   "until",
   "do",
+  "try",
+  "finally",
   "!",
   "{",
   "}",
@@ -38,6 +40,17 @@ const HEREDOC_RE = /<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([\w.-]+))/uy;
 const REDIRECTION_RE = /&?[<>]+[&|]?/uy;
 /** PowerShell's text over several lines. */
 const HERE_STRING_RE = /@(["'])[ \t]*\r?\n[\s\S]*?\n\1@/uy;
+const COMMENT_RES = {
+  posix: /#[^\n]*/uy,
+  powershell: /<#[\s\S]*?(?:#>|$)|#[^\n]*/uy,
+  cmd: /@?(?:rem\b|::)[^\n]*/iuy,
+} as const;
+/** The escapes in `$'…'` that split words. */
+const SPACE_ESCAPES: ReadonlyMap<string, string> = new Map([
+  ["n", "\n"],
+  ["r", "\r"],
+  ["t", "\t"],
+]);
 const BLANK_RE = /(?:\s|#.*)*/uy;
 /** In `"${name:-…}"`, a single quote is plain text. */
 const FALLBACK_RE = /\{!?\w+(?:\[[^\]]*\])?:?[-+=?]/uy;
@@ -82,6 +95,21 @@ export function readCommands(
     return text;
   };
 
+  /** Reads Bash's `$'…'`, in which a backslash escapes a quote. */
+  const readEscapedQuoted = (): string => {
+    let text = "";
+    at += 2;
+    while (at < script.length && script[at] !== "'") {
+      const isEscaped = script[at] === "\\";
+      if (isEscaped) at += 1;
+      const char = script[at] ?? "";
+      text += (isEscaped ? SPACE_ESCAPES.get(char) : undefined) ?? char;
+      at += 1;
+    }
+    at += 1;
+    return text;
+  };
+
   const readDoubleQuoted = (groups: Array<Command>): string => {
     let text = "";
     at += 1;
@@ -91,12 +119,23 @@ export function readCommands(
         text += inner;
         continue;
       }
-      if (script[at] === escape) at += 1;
+      // Between quotes, the `^` of cmd is plain text.
+      if (script[at] === escape && shell !== "cmd") at += 1;
       text += script[at] ?? "";
       at += 1;
     }
     at += 1;
     return text;
+  };
+
+  /** Reads the quoted text that starts at `at`, or returns undefined. */
+  const readQuoted = (groups: Array<Command>): string | undefined => {
+    if (isPosix && script.startsWith("$'", at)) return readEscapedQuoted();
+    if (isPosix && script.startsWith('$"', at)) at += 1;
+    if (script[at] === '"') return readDoubleQuoted(groups);
+    return script[at] === "'" && shell !== "cmd"
+      ? readSingleQuoted()
+      : undefined;
   };
 
   /** Goes past the bracket that closes the one at `at`. What is between is no command. */
@@ -112,8 +151,8 @@ export function readCommands(
     while (at < script.length) {
       const char = script[at];
       if (char === escape) at += 2;
-      else if (char === "'" && !hasPlainQuotes) readSingleQuoted();
-      else if (char === '"') readDoubleQuoted(groups);
+      else if (hasPlainQuotes && char === '"') readDoubleQuoted(groups);
+      else if (!hasPlainQuotes && readQuoted(groups) !== undefined) continue;
       else if (readSubstitution(groups, isQuoted) === undefined) {
         at += 1;
         if (char === open) depth += 1;
@@ -163,8 +202,7 @@ export function readCommands(
     while (at < script.length && script[at] !== ")") {
       const char = script[at];
       if (char === "\\") at += 2;
-      else if (char === "'") readSingleQuoted();
-      else if (char === '"') readDoubleQuoted(groups);
+      else if (readQuoted(groups) !== undefined) continue;
       else if (char === "(") skipBrackets(groups, ")", false);
       else if (readSubstitution(groups, false) === undefined) at += 1;
     }
@@ -261,25 +299,38 @@ export function readCommands(
     };
 
     while (at < script.length) {
-      if (isTest && word === "]]") {
+      // A quoted `"]]"` ends no test.
+      if (isTest && word === "]]" && script.startsWith("]]", at - 2)) {
         endWord();
         isTest = false;
       }
-      const char = script[at] ?? "";
+      const canComment =
+        word === undefined && (shell !== "cmd" || words.length === 0);
+      const comment = canComment
+        ? matchAt(COMMENT_RES[shell], script, at)
+        : null;
+      if (comment !== null) {
+        at += comment[0].length;
+        continue;
+      }
       const hereString =
         shell === "powershell" ? matchAt(HERE_STRING_RE, script, at) : null;
       if (hereString !== null) {
         add(hereString[0]);
         at += hereString[0].length;
-      } else if (char === escape) {
+        continue;
+      }
+      const quoted = readQuoted(commands);
+      if (quoted !== undefined) {
+        add(quoted);
+        continue;
+      }
+      const char = script[at] ?? "";
+      if (char === escape) {
         const next = script[at + 1] ?? "";
         const isContinued = next === "\n" || script.startsWith("\r\n", at + 1);
         if (!isContinued) add(next);
         at += isContinued && next === "\r" ? 3 : 2;
-      } else if (char === "'" && shell !== "cmd") {
-        add(readSingleQuoted());
-      } else if (char === '"') {
-        add(readDoubleQuoted(commands));
       } else if (char === "\n" && !isTest) {
         at += 1;
         // The next line can hold the first pattern of a `case`.
@@ -295,9 +346,6 @@ export function readCommands(
       } else if (isTest) {
         add(char);
         at += 1;
-      } else if (char === "#" && word === undefined && shell !== "cmd") {
-        const end = script.indexOf("\n", at);
-        at = end === -1 ? script.length : end;
       } else if (char === "<" || char === ">" || script.startsWith("&>", at)) {
         readRedirection();
       } else if (char === ";" || char === "&" || char === "|") {
