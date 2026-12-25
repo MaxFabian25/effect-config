@@ -60,17 +60,17 @@ describe("readCommands", () => {
     ["case $x in $')') a ;; esac; b", ["a", "b"]],
     ['[[ a == "]]" && b ]] && c', ["[[·a·==·]]·&&·b·]]", "c"]],
     ["[[ a && # don't\n b ]]; c", ["[[·a·&&·b·]]", "c"]],
+    [
+      "[[ a == ]]* && b ]] && (c) || [[ d ]]",
+      ["[[·a·==·]]*·&&·b·]]", "(c)", "[[·d·]]"],
+    ],
+    ["a $'b\\r\\tc'", ["a·b\r\tc"]],
+    ['a "${b:-"c}"}"; d', ['a·${b:-"c}"}', "d"]],
   ])("splits %j", (script, commands) => {
     expect(show(readCommands(script))).toEqual(commands);
   });
 
   test.each<[shell: Shell, script: string, commands: string[]]>([
-    ["powershell", 'a "b`"c" `d; e "C:\\"; f', ['a·b"c·d', "e·C:\\", "f"]],
-    ["powershell", "$x=(a b); c # d", ["(a·b)", "$x=", "c"]],
-    ["powershell", "a @'\nb'; c\n'@ d; e", ["a·@'\nb'; c\n'@·d", "e"]],
-    ["powershell", "if ((a) -and b) { c }", ["((a); -and·b)", "if·{·c·}"]],
-    ["powershell", "a <# b\nc #> d # e\nf $'g'", ["a·d", "f·$g"]],
-    ["powershell", "a <# b\nc", ["a"]],
     ["cmd", "a it's ^& b & c # d", ["a·it's·&·b", "c·#·d"]],
     ["cmd", 'a "^" & b', ["a·^", "b"]],
     [

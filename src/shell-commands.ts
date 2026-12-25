@@ -1,6 +1,7 @@
 /**
- * Splits a shell script into the commands that it starts. Quoted text, comments,
- * heredocs, redirections, tests, `case` patterns and arrays are not commands.
+ * Splits a script for Bash or cmd into the commands that it starts. Quoted text,
+ * comments, heredocs, redirections, tests, `case` patterns and arrays are not
+ * commands.
  */
 import { Data } from "effect";
 
@@ -11,7 +12,7 @@ export type Command = Data.TaggedEnum<{
 }>;
 export const Command = Data.taggedEnum<Command>();
 
-export type Shell = "posix" | "powershell" | "cmd";
+export type Shell = "posix" | "cmd";
 
 /** Words that can stand before a command. */
 export const KEYWORDS: ReadonlySet<string> = new Set([
@@ -22,14 +23,12 @@ export const KEYWORDS: ReadonlySet<string> = new Set([
   "while",
   "until",
   "do",
-  "try",
-  "finally",
   "!",
   "{",
   "}",
 ]);
 
-const ESCAPES = { posix: "\\", powershell: "`", cmd: "^" } as const;
+const ESCAPES = { posix: "\\", cmd: "^" } as const;
 
 interface Heredoc {
   readonly end: string;
@@ -38,11 +37,8 @@ interface Heredoc {
 
 const HEREDOC_RE = /<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([\w.-]+))/uy;
 const REDIRECTION_RE = /&?[<>]+[&|]?/uy;
-/** PowerShell's text over several lines. */
-const HERE_STRING_RE = /@(["'])[ \t]*\r?\n[\s\S]*?\n\1@/uy;
 const COMMENT_RES = {
   posix: /#[^\n]*/uy,
-  powershell: /<#[\s\S]*?(?:#>|$)|#[^\n]*/uy,
   cmd: /@?(?:rem\b|::)[^\n]*/iuy,
 } as const;
 /** The escapes in `$'…'` that split words. */
@@ -120,7 +116,7 @@ export function readCommands(
         continue;
       }
       // Between quotes, the `^` of cmd is plain text.
-      if (script[at] === escape && shell !== "cmd") at += 1;
+      if (script[at] === escape && isPosix) at += 1;
       text += script[at] ?? "";
       at += 1;
     }
@@ -133,9 +129,7 @@ export function readCommands(
     if (isPosix && script.startsWith("$'", at)) return readEscapedQuoted();
     if (isPosix && script.startsWith('$"', at)) at += 1;
     if (script[at] === '"') return readDoubleQuoted(groups);
-    return script[at] === "'" && shell !== "cmd"
-      ? readSingleQuoted()
-      : undefined;
+    return script[at] === "'" && isPosix ? readSingleQuoted() : undefined;
   };
 
   /** Goes past the bracket that closes the one at `at`. What is between is no command. */
@@ -299,25 +293,22 @@ export function readCommands(
     };
 
     while (at < script.length) {
-      // A quoted `"]]"` ends no test.
-      if (isTest && word === "]]" && script.startsWith("]]", at - 2)) {
+      // A quoted `"]]"` ends no test, and neither does the pattern `]]*`.
+      if (
+        isTest &&
+        word === "]]" &&
+        script.startsWith("]]", at - 2) &&
+        /[\s;&|)]/u.test(script[at] ?? "")
+      ) {
         endWord();
         isTest = false;
       }
-      const canComment =
-        word === undefined && (shell !== "cmd" || words.length === 0);
+      const canComment = word === undefined && (isPosix || words.length === 0);
       const comment = canComment
         ? matchAt(COMMENT_RES[shell], script, at)
         : null;
       if (comment !== null) {
         at += comment[0].length;
-        continue;
-      }
-      const hereString =
-        shell === "powershell" ? matchAt(HERE_STRING_RE, script, at) : null;
-      if (hereString !== null) {
-        add(hereString[0]);
-        at += hereString[0].length;
         continue;
       }
       const quoted = readQuoted(commands);

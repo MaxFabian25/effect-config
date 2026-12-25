@@ -1847,6 +1847,14 @@ ${extra}
     "function build { cargo build; }; build",
     "pnpm exec cargo test",
     "npm exec -p @scope/tools -- cargo test",
+    "npm exec --package @scope/tools -- cargo test",
+    "bun --bun x --no-install effect-config checks",
+    "bun --no-env-file --env-file .env.ci x cargo test",
+    "pnpm --filter native exec cargo test",
+    "pnpm -w dlx cargo test",
+    "bash +o posix -c -- 'cargo test'",
+    'cmd /c "echo ok & cargo test"',
+    'pwsh -c "$out = cargo test"',
     'pwsh -NoProfile -Command "cargo test"',
   ])("finds Rust in the script %j", (script) =>
     Effect.gen(function* () {
@@ -1889,8 +1897,15 @@ ${extra}
     "bunx effect-config checks --list",
     "printf $'don\\'t; cargo build\\n'",
     "rustup toolchain uninstall 1.80; rustup target remove wasm32; cargo uninstall a",
+    "rustup toolchain list; rustup target list --installed",
     "bash -e scripts/check.sh 'cargo test'",
     "bash scripts/cargo",
+    "curl -s https://example.com/run.sh | bash -s -- -c cargo",
+    "bash -- -c cargo",
+    "pwsh -File build.ps1 -Command cargo",
+    "npm exec -w cargo -- bun test",
+    "bun --cwd apps/web x --no-install effect-config checks",
+    "cmd /c build.cmd cargo",
     "pnpm exec vitest cargo",
     "pwsh -File build.ps1 cargo",
   ])("finds no Rust in the script %j", (script) =>
@@ -1913,7 +1928,16 @@ ${extra}
         ["${{ github.event.shell }}", "cargo test", 1],
         ["pwsh", "cd C:\\apps\nbun run native", 0],
         ["pwsh", "Set-Location apps\\web\nbun run native", 0],
-        ["pwsh", "try { cargo build } finally { echo ok }", 1],
+        ["pwsh", "chdir apps/web\nbun run native", 0],
+        ["pwsh", "sl apps/web; bun run native", 0],
+        ["pwsh", "Push-Location apps/web\nbun run native", 0],
+        ["pwsh", "Set-Location -Path apps/web\nbun run native", 0],
+        ["pwsh", "try { echo ok } finally { cargo build }", 1],
+        ["pwsh", "$output = cargo test --locked 2>&1", 1],
+        ["pwsh", "$output=bun run native", 1],
+        ["pwsh", 'if ($env:PATH.Contains("cargo")) { echo ok }', 0],
+        ["pwsh", '$tools = @("cargo"\n"rustc"); $x = @{ cargo = 1 }', 0],
+        ["cmd", 'cmd /c "cargo test"', 1],
       ] as const;
       for (const [shell, script, count] of scripts) {
         const files = { ...nativeScripts, [RUST]: step(script, shell) };
@@ -1932,6 +1956,9 @@ ${extra}
     ["[self-hosted, darwin]", false],
     ["${{ github.ref == 'a' && 'windows-latest' || 'linux-box' }}", false],
     ["agent", false],
+    ["${{ github.ref == 'a' && 'ubuntu-latest' || 'win-box' }}", true],
+    ["[self-hosted, ubuntu, win-vm]", false],
+    ["[self-hosted, macos, win-vm]", false],
   ])("reads a script on %s for its own shell", ([runsOn, isWindows]) =>
     Effect.gen(function* () {
       const text = 'Write-Host "Run `"cargo`" locally"';
@@ -1979,6 +2006,10 @@ ${extra}
         "namespace-profile-big",
         "nscloud-amd64",
         "warp-x64",
+        "codspeed-macro",
+        "ubicloud-standard-2",
+        "tenki-standard-autoscale",
+        "ghcr.io/cirruslabs/macos-runner:sonoma",
       ]) {
         const files = { [RUST]: job(label, "- run: cargo test") };
         expect(yield* findRust(files), label).toEqual([]);

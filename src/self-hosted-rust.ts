@@ -23,8 +23,9 @@ import {
 } from "./github-expressions.ts";
 import type { Scope, Values } from "./github-expressions.ts";
 import { isRecord } from "./package-names.ts";
+import { readPowerShell } from "./powershell-commands.ts";
 import { Command, KEYWORDS, readCommands } from "./shell-commands.ts";
-import type { Shell } from "./shell-commands.ts";
+import type { Shell as PlainShell } from "./shell-commands.ts";
 import { readJsoncFile } from "./tsconfig.ts";
 
 export interface SelfHostedRust {
@@ -39,6 +40,7 @@ export interface SelfHostedRust {
   readonly through: ReadonlyArray<string>;
 }
 
+type Shell = PlainShell | "powershell";
 type RustUse = Pick<SelfHostedRust, "use" | "through">;
 type Found<A> = Effect.Effect<A | undefined, never, DoctorFileSystem>;
 type Fields = Readonly<Record<string, unknown>>;
@@ -58,7 +60,7 @@ const RUST_DOWNLOAD_RE =
 /** What builds and installs nothing. */
 const VERSION_RE = /^(?:--version|-v?Vv?|--help|-h)$/u;
 const CLEAN_UP_RE =
-  /^(?:version|help|clean|uninstall|(?:self|toolchain|target|component) (?:uninstall|remove))\b/u;
+  /^(?:version|help|clean|uninstall|(?:self|toolchain|target|component) (?:uninstall|remove|list))\b/u;
 const DOWNLOADERS = new Set<string>([
   "curl",
   "wget",
@@ -87,7 +89,7 @@ const GITHUB_LABEL_RE =
   /^(?:ubuntu|macos|windows)-|(?:^|[^a-z])(?:ubuntu|macos|windows)-(?:latest|\d)/iu;
 /** Clouds that rent out runners. */
 const CLOUD_LABEL_RE =
-  /^(?:blacksmith|buildjet|depot|namespace-profile|nscloud|warp)-/iu;
+  /^(?:(?:blacksmith|buildjet|codspeed|depot|namespace-profile|nscloud|tenki|ubicloud|warp)-|ghcr\.io\/cirruslabs\/)/iu;
 /** `windows`, `win11` or `self-hosted-win-x64`, but not `darwin`. */
 const WINDOWS_LABEL_RE = /(?<![a-z])win(?:dows)?(?![a-z])/iu;
 const UNIX_LABEL_RE = /linux|ubuntu|macos|darwin/iu;
@@ -255,14 +257,27 @@ function baseName(word: string): string {
 
 interface Started {
   readonly words: ReadonlyArray<string>;
-  /** In a container, whose folders nobody can tell. */
-  readonly isContained: boolean;
+  /** In a container or another folder that nobody can tell. */
+  readonly isElsewhere: boolean;
+}
+
+/** Where the command of a script runner stands, after the runner's own flags. */
+function findVerb(words: ReadonlyArray<string>, runner: number): number {
+  let at = runner + 1;
+  for (let flag = words[at]; flag?.startsWith("-"); flag = words[at]) {
+    const takesNext =
+      FOLDER_FLAGS.has(flag) ||
+      VALUE_FLAGS.has(flag) ||
+      /^(?:-F|--filter|--workspace)$/u.test(flag);
+    at += takesNext ? 2 : 1;
+  }
+  return at;
 }
 
 /** The command without what comes before it, such as `if` or `sudo`. */
 function unwrap(words: ReadonlyArray<string>): Started {
-  const nothing: Started = { words: [], isContained: false };
-  let isContained = false;
+  const nothing: Started = { words: [], isElsewhere: false };
+  let isElsewhere = false;
   let at = 0;
   /** Goes past flags and their words. */
   const skip = (isFlag: RegExp, takesNext: (flag: string) => boolean) => {
@@ -276,13 +291,20 @@ function unwrap(words: ReadonlyArray<string>): Started {
     if (word === undefined) return nothing;
     const name = baseName(word);
     const next = words[at + 1] ?? "";
+    const verb = SCRIPT_RUNNERS.has(name) ? findVerb(words, at) : -1;
     if (KEYWORDS.has(word) || ASSIGNMENT_RE.test(word)) {
       at += 1;
     } else if (word === "function") {
       at += 2;
-    } else if (SCRIPT_RUNNERS.has(name) && /^(?:x|exec|dlx)$/u.test(next)) {
-      at += 2;
-      skip(WRAPPER_ARGUMENT_RE, (flag) => /^(?:-p|--package)$/u.test(flag));
+    } else if (/^(?:x|exec|dlx)$/u.test(words[verb] ?? "")) {
+      const flags = words.slice(at, verb).map((flag) => flag.split("=")[0]);
+      isElsewhere ||= flags.some(
+        (flag = "") => FOLDER_FLAGS.has(flag) || ELSEWHERE_RE.test(flag),
+      );
+      at = verb + 1;
+      skip(WRAPPER_ARGUMENT_RE, (flag) =>
+        /^(?:-[pw]|--package|--workspace)$/u.test(flag),
+      );
     } else if (WRAPPERS.has(name)) {
       const start = at + 1;
       at = start;
@@ -305,9 +327,9 @@ function unwrap(words: ReadonlyArray<string>): Started {
       skip(/^-/u, (flag) => !CONTAINER_SWITCH_RE.test(flag));
       // The image or the container.
       at += 1;
-      isContained = true;
+      isElsewhere = true;
     } else {
-      return { words: words.slice(at), isContained };
+      return { words: words.slice(at), isElsewhere };
     }
   }
 }
@@ -394,6 +416,7 @@ function readInlineScript(words: ReadonlyArray<string>): string | undefined {
   let isInline = false;
   for (let at = 1; at < words.length; at += 1) {
     const word = words[at] ?? "";
+    if (word === "--") return isInline ? words[at + 1] : undefined;
     // What follows the flags is the script or a file.
     if (!/^[-+]/u.test(word)) return isInline ? word : undefined;
     if (/^-[a-z]*c/u.test(word)) isInline = true;
@@ -498,8 +521,13 @@ export const findSelfHostedRust = Effect.fn("findSelfHostedRust")(function* (
     folder: string | undefined,
     seen: Seen,
     shell?: Shell,
-  ): Found<RustUse> =>
-    findInCommands(readCommands(script, shell), folder, seen);
+  ): Found<RustUse> => {
+    const commands =
+      shell === "powershell"
+        ? readPowerShell(script)
+        : readCommands(script, shell);
+    return findInCommands(commands, folder, seen);
+  };
 
   const findInCommands = (
     commands: ReadonlyArray<Command>,
@@ -511,11 +539,12 @@ export const findSelfHostedRust = Effect.fn("findSelfHostedRust")(function* (
       if (Command.$is("Group")(command)) {
         return findInCommands(command.commands, folder, seen);
       }
-      const { words, isContained } = unwrap(command.words);
+      const { words, isElsewhere } = unwrap(command.words);
       if (CHANGE_FOLDER_RE.test(words[0] ?? "")) {
-        folder = enter(folder, words[1] ?? "?");
+        const isFlag = /^-(?:literal)?path$/iu.test(words[1] ?? "");
+        folder = enter(folder, words[isFlag ? 2 : 1] ?? "?");
       }
-      return findInWords(words, isContained ? undefined : folder, seen);
+      return findInWords(words, isElsewhere ? undefined : folder, seen);
     });
   };
 
@@ -533,10 +562,16 @@ export const findSelfHostedRust = Effect.fn("findSelfHostedRust")(function* (
     if (SHELLS.has(name)) {
       return yield* findInScript(readInlineScript(words) ?? "", folder, seen);
     }
-    if (POWERSHELL_RE.test(name)) {
-      const flag = words.findIndex((word) => /^-c(?:ommand)?$/iu.test(word));
-      const script = flag === -1 ? "" : words.slice(flag + 1).join(" ");
-      return yield* findInScript(script, folder, seen, "powershell");
+    const isPowerShell = POWERSHELL_RE.test(name);
+    if (isPowerShell || name === "cmd") {
+      // After `-File`, all belongs to that file.
+      const flag = words.findIndex((word) =>
+        (isPowerShell ? /^-[cf]/iu : /^\/[ck]$/iu).test(word),
+      );
+      const isScript = flag !== -1 && !/^-f/iu.test(words[flag] ?? "");
+      const script = isScript ? words.slice(flag + 1).join(" ") : "";
+      const shell = isPowerShell ? "powershell" : "cmd";
+      return yield* findInScript(script, folder, seen, shell);
     }
     if (name === "effect-config" && words[1] === "checks") {
       return folder === undefined || words.includes("--list")
@@ -828,8 +863,9 @@ export const findSelfHostedRust = Effect.fn("findSelfHostedRust")(function* (
         const runner = findOwnLabel(labels);
         if (runner === undefined) return Effect.undefined;
         const isWindows =
-          labels.some((label) => WINDOWS_LABEL_RE.test(label)) &&
-          !labels.some((label) => UNIX_LABEL_RE.test(label));
+          WINDOWS_LABEL_RE.test(runner) ||
+          (labels.some((label) => WINDOWS_LABEL_RE.test(label)) &&
+            !labels.some((label) => UNIX_LABEL_RE.test(label)));
         const defaults = [
           ...[job, workflow].map((place) => asFields(place["defaults"])["run"]),
           { shell: isWindows ? "pwsh" : "bash" },
