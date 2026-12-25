@@ -2230,6 +2230,7 @@ ${extra}
     "uv run pytest",
     "poetry install",
     "grep -r playwright src",
+    "grep -r com.microsoft.playwright.CLI pom.xml",
     "concurrently playwright unit",
     `docker rmi ${image}`,
     `docker image inspect ${image}`,

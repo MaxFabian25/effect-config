@@ -3227,6 +3227,7 @@ var LIBRARY_MANAGERS = new Set([
   "poetry",
   "dotnet"
 ]);
+var JAVA_RUNNER_RE = /^(?:mvnw?|gradlew?|java)(?:\.cmd|\.bat)?$/u;
 var INTERPRETER_RE = /^(?:node|bun|deno|pwsh|powershell|py|python[\d.]*)$/u;
 function describePlaywright(words) {
   let [word = "", ...args] = words;
@@ -3248,7 +3249,7 @@ function describePlaywright(words) {
     const isLook = args.some((arg) => LOOK_RE.test(arg) || arg === "--list" || arg === "--dry-run");
     return verb === undefined || isLook || PLAYWRIGHT_LOOKS.has(verb) ? undefined : `\`playwright ${verb}\``;
   }
-  if (args.some((arg) => arg.includes("com.microsoft.playwright.CLI"))) {
+  if (JAVA_RUNNER_RE.test(baseName(word)) && args.some((arg) => arg.includes("com.microsoft.playwright.CLI"))) {
     return "Playwright's command for Java";
   }
   return describeInstall([word, ...args], LIBRARY_MANAGERS, /^(?:install|i|add)$/u, PLAYWRIGHT_PACKAGE_RE);
