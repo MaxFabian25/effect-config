@@ -488,7 +488,7 @@ export function matrixRows(
 
     const names = new Set(Object.keys(axes).map((key) => key.toLowerCase()));
     const excluded = readRecords(exclude, scope);
-    const jobs: Array<{ readonly row: Values; all: Values | undefined }> =
+    const jobs: Array<{ readonly row: Values; all: Values }> =
       names.size === 0
         ? []
         : rows
@@ -504,7 +504,7 @@ export function matrixRows(
     for (const entry of readRecords(include, scope)) {
       let isAdded = false;
       for (const job of jobs) {
-        if (job.row.size === 0 || job.all === undefined) continue;
+        if (job.row.size === 0) continue;
         const fits = [...entry].every(
           ([key, item]) =>
             !names.has(key) || Equal.equals(job.row.get(key), item),

@@ -3611,7 +3611,7 @@ function matrixRows(strategy, scope) {
     for (const entry of readRecords(include, scope)) {
       let isAdded = false;
       for (const job of jobs) {
-        if (job.row.size === 0 || job.all === undefined)
+        if (job.row.size === 0)
           continue;
         const fits = [...entry].every(([key, item]) => !names.has(key) || Equal.equals(job.row.get(key), item));
         if (!fits)

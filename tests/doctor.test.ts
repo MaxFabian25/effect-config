@@ -1815,6 +1815,11 @@ ${extra}
     "eval 'cargo test'",
     "bun --env-file .env.ci run native",
     "bun run tool",
+    "bun --cwd=apps run --cwd . native",
+    "npm --prefix . test",
+    "mise exec rust -- cargo test",
+    "brew install -q rust",
+    "cd apps/web && cd ../.. && bun run native",
     "npm t",
     "yarn",
     "(cd apps/web && echo ok) && bun run native",
@@ -1844,6 +1849,14 @@ ${extra}
     "cargo +nightly --version; cargo version",
     "bash scripts/check.sh -c cargo",
     "yarn --version",
+    "mise exec cargo",
+    "brew install rustup-notes; brew list rust",
+    "bun --cwd apps/web run native",
+    "npm run",
+    "npm native",
+    "bun test",
+    "bun ../../package.json",
+    "cd ../outside && bun run native",
     "pnpm deploy ./out",
     "yarn version",
     "bun run build:web",
@@ -1978,6 +1991,40 @@ ${extra}
         const one = yield* findRust({ ...files, [RUST]: caller("true") });
         expect(one).toHaveLength(1);
       }
+    }),
+  );
+
+  it.effect("passes what it can't tell", () =>
+    Effect.gen(function* () {
+      const files = {
+        ...nativeScripts,
+        ".github/actions/again/action.yml":
+          "inputs: { rust: }\nruns:\n  using: composite\n  steps:\n    - uses: ./.github/actions/again\n    - if: inputs.rust == 'yes'\n      run: cargo test\n      shell: bash",
+      };
+      const jobs = [
+        job("${{ vars.BIG }}", "- run: cargo test"),
+        job("{ group: builders }", "- run: cargo test"),
+        job("${{ needs.a.outputs.runner }}", "- run: cargo test"),
+        job(
+          SELF_HOSTED,
+          "- working-directory: ${{ matrix.a || github.job }}\n  run: bun run native",
+        ),
+        job(SELF_HOSTED, "- uses: ./.github/actions/absent"),
+        job(SELF_HOSTED, "- uses: ./../elsewhere"),
+        job(SELF_HOSTED, "- uses: ./.github/actions/again"),
+        job(
+          SELF_HOSTED,
+          "- uses: ./.github/actions/again\n  with: { rust: no }",
+        ),
+      ];
+      for (const text of jobs) {
+        expect(yield* findRust({ ...files, [RUST]: text }), text).toEqual([]);
+      }
+      const passed = job(
+        SELF_HOSTED,
+        "- uses: ./.github/actions/again\n  with: { RUST: yes }",
+      );
+      expect(yield* findRust({ ...files, [RUST]: passed })).toHaveLength(1);
     }),
   );
 
