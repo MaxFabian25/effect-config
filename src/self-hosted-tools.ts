@@ -30,7 +30,9 @@ function describeInstall(
   const name = baseName(word);
   const install = args.findIndex((arg) => installs.test(arg));
   const item = args.slice(install + 1).find((arg) => packages.test(arg));
-  return managers.has(name) && install !== -1 && item !== undefined
+  // `npm run i18n add playwright` starts a script.
+  const isScript = args.slice(0, Math.max(install, 0)).includes("run");
+  return managers.has(name) && install !== -1 && !isScript && item !== undefined
     ? `\`${name} ${args[install] ?? ""} ${item}\``
     : undefined;
 }
@@ -95,7 +97,7 @@ export const RUST: Tool = {
 
 /** `playwright`, `@playwright/test@1.60.0` and `node_modules/playwright/cli.js`. */
 const PLAYWRIGHT_RE =
-  /(?:^|[\\/])(?:@playwright[\\/]test|playwright(?:-core)?)(?:@[^\\/]*)?(?:[\\/]cli(?:\.[cm]?js)?|\.ps1|\.cmd)?$/iu;
+  /(?:^|[\\/])(?:@playwright[\\/]test|playwright(?:-core)?)(?:@[^\\/]*)?(?:[\\/]cli(?:\.[cm]?js)?|\.ps1|\.cmd|\.exe)?$/iu;
 /** Other commands that start Playwright, whatever follows. */
 const PLAYWRIGHT_WRAPPER_RE =
   /(?:^|[\\/])(?:@playwright[\\/](?:mcp|cli)|playwright-(?:cli|mcp|test)|test-storybook)(?:@[^\\/]*)?$/iu;

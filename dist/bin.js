@@ -3151,7 +3151,8 @@ function describeInstall(words, managers, installs, packages) {
   const name = baseName(word);
   const install = args.findIndex((arg) => installs.test(arg));
   const item = args.slice(install + 1).find((arg) => packages.test(arg));
-  return managers.has(name) && install !== -1 && item !== undefined ? `\`${name} ${args[install] ?? ""} ${item}\`` : undefined;
+  const isScript = args.slice(0, Math.max(install, 0)).includes("run");
+  return managers.has(name) && install !== -1 && !isScript && item !== undefined ? `\`${name} ${args[install] ?? ""} ${item}\`` : undefined;
 }
 var RUST_TOOLS = new Set([
   "cargo",
@@ -3204,7 +3205,7 @@ var RUST = {
   describe: describeRust,
   action: /^(?:swatinem\/rust-cache|dtolnay\/rust-toolchain|actions-rust-lang\/setup-rust-toolchain|actions-rs\/[\w-]+|moonrepo\/setup-rust)(?=@)/iu
 };
-var PLAYWRIGHT_RE = /(?:^|[\\/])(?:@playwright[\\/]test|playwright(?:-core)?)(?:@[^\\/]*)?(?:[\\/]cli(?:\.[cm]?js)?|\.ps1|\.cmd)?$/iu;
+var PLAYWRIGHT_RE = /(?:^|[\\/])(?:@playwright[\\/]test|playwright(?:-core)?)(?:@[^\\/]*)?(?:[\\/]cli(?:\.[cm]?js)?|\.ps1|\.cmd|\.exe)?$/iu;
 var PLAYWRIGHT_WRAPPER_RE = /(?:^|[\\/])(?:@playwright[\\/](?:mcp|cli)|playwright-(?:cli|mcp|test)|test-storybook)(?:@[^\\/]*)?$/iu;
 var PLAYWRIGHT_LOOKS = new Set([
   "help",
@@ -4148,10 +4149,11 @@ ${quote}@` : quote;
     };
     const readStart = () => {
       const call = matchAt2(CALL_RE, script, at);
-      const plain = matchAt2(NUMBER_RE, script, at) || (isName ? matchAt2(NAME_RE, script, at) : "");
-      at += call.length + plain.length;
+      at += call.length;
       if (call !== "")
         return "command";
+      const plain = matchAt2(NUMBER_RE, script, at) || (isName ? matchAt2(NAME_RE, script, at) : "");
+      at += plain.length;
       if (plain !== "")
         return "expression";
       const prefix = matchAt2(PREFIX_RE, script, at);
@@ -4424,6 +4426,12 @@ var WRAPPERS = new Map([
   ["env", /^(?:-[uC]|--(?:unset|chdir))$/u],
   ["exec", /^-a$/u],
   ["command", undefined],
+  ["call", undefined],
+  ["corepack", undefined],
+  [
+    "start-process",
+    /^-(?:argumentlist|args|credential|redirectstandard\w+|verb|windowstyle|workingdirectory)$/iu
+  ],
   ["time", /^-[fo]$/u],
   ["timeout", /^(?:-[sk]|--(?:signal|kill-after))$/u],
   ["nice", /^(?:-n|--adjustment)$/u],
@@ -4444,6 +4452,7 @@ var CONTAINER_SWITCH_RE = /^(?:-[itdPq]+|--(?:rm|init|interactive|tty|detach|pri
 var CONTAINER_TOOL_RE = /^(?:docker|podman|nerdctl)$/u;
 var PYTHON_RUNNERS = new Set([
   "uv",
+  "pipx",
   "poetry",
   "pipenv",
   "pdm",
@@ -4451,6 +4460,9 @@ var PYTHON_RUNNERS = new Set([
 ]);
 var SCRIPT_STARTERS = new Set([
   "concurrently",
+  "npm-run-all",
+  "run-p",
+  "run-s",
   "start-server-and-test",
   "start-test"
 ]);
@@ -4557,6 +4569,7 @@ var VALUE_FLAGS = new Set([
   "--userconfig"
 ]);
 var ELSEWHERE_RE = /^(?:--filter|--workspaces?|--recursive|--global|-[Frwg])(?:=|$)/u;
+var isElsewhereFlag = (flag, runner) => ELSEWHERE_RE.test(flag) && !(flag === "-w" && runner === "pnpm");
 var asFields = (value) => isRecord5(value) ? value : {};
 var asList = (value) => Array.isArray(value) ? value : [];
 function firstFound(items, find) {
@@ -4570,9 +4583,10 @@ function firstFound(items, find) {
   });
 }
 function findVerb(words, runner) {
+  const isNpm = baseName(words[runner] ?? "") === "npm";
   let at = runner + 1;
   for (let flag = words[at];flag?.startsWith("-"); flag = words[at]) {
-    const takesNext = FOLDER_FLAGS.has(flag) || VALUE_FLAGS.has(flag) || /^(?:-F|--filter|--workspace)$/u.test(flag);
+    const takesNext = FOLDER_FLAGS.has(flag) || VALUE_FLAGS.has(flag) || isNpm && flag === "-w" || /^(?:-F|--filter|--workspace)$/u.test(flag);
     at += takesNext ? 2 : 1;
   }
   return at;
@@ -4601,7 +4615,7 @@ function unwrap(words) {
       at += 2;
     } else if (/^(?:x|exec|dlx)$/u.test(words[verb] ?? "")) {
       const flags = words.slice(at, verb).map((flag) => flag.split("=")[0]);
-      isElsewhere ||= flags.some((flag = "") => FOLDER_FLAGS.has(flag) || ELSEWHERE_RE.test(flag));
+      isElsewhere ||= flags.some((flag = "") => FOLDER_FLAGS.has(flag) || isElsewhereFlag(flag, name));
       at = verb + 1;
       skip(WRAPPER_ARGUMENT_RE, (flag) => /^(?:-[pw]|--package|--workspace)$/u.test(flag));
     } else if (WRAPPERS.has(name)) {
@@ -4614,7 +4628,7 @@ function unwrap(words) {
         return nothing;
     } else if (PYTHON_RUNNERS.has(name) && next === "run") {
       at += 2;
-      skip(WRAPPER_ARGUMENT_RE, (flag) => /^(?:-p|--(?:with|python|project|directory|extra|group|package|env-file))$/u.test(flag));
+      skip(WRAPPER_ARGUMENT_RE, (flag) => /^(?:-p|--(?:with|spec|python|project|directory|extra|group|package|env-file))$/u.test(flag));
     } else if (name === "mise" && /^(?:x|exec)$/u.test(next)) {
       const dashes = words.indexOf("--", at);
       if (dashes === -1)
@@ -4644,11 +4658,13 @@ function readScriptCall(words) {
   for (let at = 0;at < args.length; at += 1) {
     const arg = args[at] ?? "";
     const [flag = "", value] = arg.split("=", 2);
+    if (arg === "--" && name !== undefined)
+      break;
     if (FOLDER_FLAGS.has(flag)) {
       folder = value ?? args[at + 1] ?? "?";
       if (value === undefined)
         at += 1;
-    } else if (ELSEWHERE_RE.test(arg)) {
+    } else if (isElsewhereFlag(arg, runner)) {
       isElsewhere = true;
       if (/^(?:-F|--filter|--workspace)$/u.test(arg))
         at += 1;
@@ -4663,7 +4679,7 @@ function readScriptCall(words) {
       name = arg;
       if (runner !== "npm")
         command = args.slice(at);
-      if (isRun || !isInstall(arg))
+      if (runner !== "npm" && (isRun || !isInstall(arg)))
         break;
     }
   }
@@ -4685,6 +4701,19 @@ function readScriptCall(words) {
     return;
   const names = isElsewhere ? [] : [`pre${name}`, name, `post${name}`];
   return { names, folder, command };
+}
+function readStarted(words) {
+  const isConcurrently = baseName(words[0] ?? "") === "concurrently";
+  return words.slice(1).flatMap((word, index) => {
+    if (word.startsWith("-") || /^(?:-n|--names)$/u.test(words[index] ?? "")) {
+      return [];
+    }
+    if (/\s/u.test(word))
+      return [word];
+    if (word.startsWith("npm:"))
+      return [`npm run ${word.slice(4)}`];
+    return [isConcurrently ? word : `npm run ${word}`];
+  });
 }
 function readInlineScript(words) {
   let isInline = false;
@@ -4811,7 +4840,7 @@ var findSelfHosted = Effect9.fn("findSelfHosted")(function* (tool, root, workflo
       return folder === undefined || words.includes("--list") ? undefined : yield* findInChecks(folder, seen);
     }
     if (SCRIPT_STARTERS.has(name)) {
-      return yield* firstFound(words.slice(1), (script) => findInScript(/\s/u.test(script) ? script : "", folder, seen));
+      return yield* firstFound(readStarted(words), (script) => findInScript(script, folder, seen));
     }
     const call = readScriptCall(words);
     if (call === undefined)
@@ -4819,7 +4848,8 @@ var findSelfHosted = Effect9.fn("findSelfHosted")(function* (tool, root, workflo
     const place = enter(folder, call.folder ?? ".");
     const pkg = place === undefined ? undefined : yield* readScripts(place);
     if (!call.names.some((script) => pkg?.scripts[script] !== undefined)) {
-      return call.command.length === 0 ? undefined : yield* findInWords(call.command, place, seen);
+      const inner = unwrap(call.command);
+      return call.command.length === 0 ? undefined : yield* findInWords(inner.words, inner.isElsewhere ? undefined : place, seen);
     }
     if (pkg === undefined)
       return;

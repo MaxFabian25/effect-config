@@ -33,7 +33,7 @@ Version 0.4.0 asks for these changes when you come from 0.3.0:
 - Run `effect-boundaries` and `effect-config docs` once and look at what they newly report. Both find more than before, and a workspace that only `pnpm-workspace.yaml` lists is checked for the first time.
 - If you call `effect-verify.yml`, move its commit and the package in the same step. The workflow now runs `effect-config ratchet` on every pull request, and 0.3.0 doesn't have that command.
 
-Version 0.5.0 asks for one change when you come from 0.4.0. Move every job that uses Rust to a GitHub-hosted runner, or take Rust out of it, because the doctor now reports [Rust on a self-hosted runner](#rust-on-a-self-hosted-runner).
+Version 0.5.0 asks for one change when you come from 0.4.0. Move every job that uses Rust or Playwright to a GitHub-hosted runner, or take them out of it, because the doctor now reports [Rust or Playwright on a self-hosted runner](#rust-or-playwright-on-a-self-hosted-runner). A repository that can't do that yet stays on 0.4.0.
 
 For repositories that also install `vite-plus` (hosted web apps), keep `overrides` for `oxlint` and `@oxlint/plugins` matching `effect-config` when `vite-plus` pins a newer `oxlint` than `@effect/tsgo` supports.
 
@@ -352,7 +352,7 @@ List them in `.effect-checks.json`. `effect-verify.yml` runs them before the tes
 - **`paths`** are the files that the check reads. **`ignore`** lists files that none of the checks reads.
 - **Any doubt runs them all:** a file in neither list, a workflow, a lockfile, a manifest, compiler settings, this file, a base that can't be compared, or a run that is not for a pull request.
 - **A path that matches no file is an error**, so a rename can't quietly switch a check off.
-- **A check that uses Rust** needs a GitHub-hosted runner, because [the doctor reports it anywhere else](#rust-on-a-self-hosted-runner). Give `effect-verify.yml` the input `runs-on: ubuntu-latest`, or leave out `run` and give the check a job of its own there.
+- **A check that uses Rust** needs a GitHub-hosted runner, because [the doctor reports it anywhere else](#rust-or-playwright-on-a-self-hosted-runner). Give `effect-verify.yml` the input `runs-on: ubuntu-latest`, or leave out `run` and give the check a job of its own there.
 - **A check without `run`** belongs to a job of its own, for example on another runner. `effect-config checks --list` writes the chosen names to the step output `checks`. Put the condition on that job's steps, not on the job, so that it still passes on `main`.
 
 ### Use what has passed

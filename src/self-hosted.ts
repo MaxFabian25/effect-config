@@ -69,6 +69,12 @@ const WRAPPERS: ReadonlyMap<string, RegExp | undefined> = new Map([
   ["env", /^(?:-[uC]|--(?:unset|chdir))$/u],
   ["exec", /^-a$/u],
   ["command", undefined],
+  ["call", undefined],
+  ["corepack", undefined],
+  [
+    "start-process",
+    /^-(?:argumentlist|args|credential|redirectstandard\w+|verb|windowstyle|workingdirectory)$/iu,
+  ],
   ["time", /^-[fo]$/u],
   ["timeout", /^(?:-[sk]|--(?:signal|kill-after))$/u],
   ["nice", /^(?:-n|--adjustment)$/u],
@@ -92,14 +98,18 @@ const CONTAINER_TOOL_RE = /^(?:docker|podman|nerdctl)$/u;
 /** `uv run` and its like start the command after them. */
 const PYTHON_RUNNERS = new Set<string>([
   "uv",
+  "pipx",
   "poetry",
   "pipenv",
   "pdm",
   "rye",
 ]);
-/** Each word that they get can be a script of its own. */
+/** Each word that they get is a command or the name of a script. */
 const SCRIPT_STARTERS = new Set<string>([
   "concurrently",
+  "npm-run-all",
+  "run-p",
+  "run-s",
   "start-server-and-test",
   "start-test",
 ]);
@@ -213,6 +223,9 @@ const VALUE_FLAGS = new Set<string>([
 /** With these, the script belongs to other packages than the one in the folder. */
 const ELSEWHERE_RE =
   /^(?:--filter|--workspaces?|--recursive|--global|-[Frwg])(?:=|$)/u;
+/** `-w` names a workspace for npm. For pnpm, it stands for the root. */
+const isElsewhereFlag = (flag: string, runner: string): boolean =>
+  ELSEWHERE_RE.test(flag) && !(flag === "-w" && runner === "pnpm");
 
 const asFields = (value: unknown): Fields => (isRecord(value) ? value : {});
 const asList = (value: unknown): ReadonlyArray<unknown> =>
@@ -239,11 +252,13 @@ interface Started {
 
 /** Where the command of a script runner stands, after the runner's own flags. */
 function findVerb(words: ReadonlyArray<string>, runner: number): number {
+  const isNpm = baseName(words[runner] ?? "") === "npm";
   let at = runner + 1;
   for (let flag = words[at]; flag?.startsWith("-"); flag = words[at]) {
     const takesNext =
       FOLDER_FLAGS.has(flag) ||
       VALUE_FLAGS.has(flag) ||
+      (isNpm && flag === "-w") ||
       /^(?:-F|--filter|--workspace)$/u.test(flag);
     at += takesNext ? 2 : 1;
   }
@@ -275,7 +290,7 @@ function unwrap(words: ReadonlyArray<string>): Started {
     } else if (/^(?:x|exec|dlx)$/u.test(words[verb] ?? "")) {
       const flags = words.slice(at, verb).map((flag) => flag.split("=")[0]);
       isElsewhere ||= flags.some(
-        (flag = "") => FOLDER_FLAGS.has(flag) || ELSEWHERE_RE.test(flag),
+        (flag = "") => FOLDER_FLAGS.has(flag) || isElsewhereFlag(flag, name),
       );
       at = verb + 1;
       skip(WRAPPER_ARGUMENT_RE, (flag) =>
@@ -294,7 +309,7 @@ function unwrap(words: ReadonlyArray<string>): Started {
     } else if (PYTHON_RUNNERS.has(name) && next === "run") {
       at += 2;
       skip(WRAPPER_ARGUMENT_RE, (flag) =>
-        /^(?:-p|--(?:with|python|project|directory|extra|group|package|env-file))$/u.test(
+        /^(?:-p|--(?:with|spec|python|project|directory|extra|group|package|env-file))$/u.test(
           flag,
         ),
       );
@@ -336,10 +351,11 @@ function readScriptCall(words: ReadonlyArray<string>): ScriptCall | undefined {
   for (let at = 0; at < args.length; at += 1) {
     const arg = args[at] ?? "";
     const [flag = "", value] = arg.split("=", 2);
+    if (arg === "--" && name !== undefined) break;
     if (FOLDER_FLAGS.has(flag)) {
       folder = value ?? args[at + 1] ?? "?";
       if (value === undefined) at += 1;
-    } else if (ELSEWHERE_RE.test(arg)) {
+    } else if (isElsewhereFlag(arg, runner)) {
       isElsewhere = true;
       if (/^(?:-F|--filter|--workspace)$/u.test(arg)) at += 1;
     } else if (
@@ -354,8 +370,8 @@ function readScriptCall(words: ReadonlyArray<string>): ScriptCall | undefined {
     } else if (name === undefined) {
       name = arg;
       if (runner !== "npm") command = args.slice(at);
-      // The other flags of a script belong to the script.
-      if (isRun || !isInstall(arg)) break;
+      // What follows belongs to the script, except that npm reads flags up to `--`.
+      if (runner !== "npm" && (isRun || !isInstall(arg))) break;
     }
   }
   if (!isRun) {
@@ -379,6 +395,20 @@ function readScriptCall(words: ReadonlyArray<string>): ScriptCall | undefined {
   if (name === undefined) return undefined;
   const names = isElsewhere ? [] : [`pre${name}`, name, `post${name}`];
   return { names, folder, command };
+}
+
+/** What `concurrently`, `run-s` and their like start. */
+function readStarted(words: ReadonlyArray<string>): ReadonlyArray<string> {
+  const isConcurrently = baseName(words[0] ?? "") === "concurrently";
+  return words.slice(1).flatMap((word, index) => {
+    if (word.startsWith("-") || /^(?:-n|--names)$/u.test(words[index] ?? "")) {
+      return [];
+    }
+    if (/\s/u.test(word)) return [word];
+    // `concurrently npm:e2e` starts a script, and `concurrently e2e` a command.
+    if (word.startsWith("npm:")) return [`npm run ${word.slice(4)}`];
+    return [isConcurrently ? word : `npm run ${word}`];
+  });
 }
 
 /** The script that a shell gets with `-c`. */
@@ -578,8 +608,8 @@ export const findSelfHosted = Effect.fn("findSelfHosted")(function* (
         : yield* findInChecks(folder, seen);
     }
     if (SCRIPT_STARTERS.has(name)) {
-      return yield* firstFound(words.slice(1), (script) =>
-        findInScript(/\s/u.test(script) ? script : "", folder, seen),
+      return yield* firstFound(readStarted(words), (script) =>
+        findInScript(script, folder, seen),
       );
     }
     const call = readScriptCall(words);
@@ -587,9 +617,14 @@ export const findSelfHosted = Effect.fn("findSelfHosted")(function* (
     const place = enter(folder, call.folder ?? ".");
     const pkg = place === undefined ? undefined : yield* readScripts(place);
     if (!call.names.some((script) => pkg?.scripts[script] !== undefined)) {
+      const inner = unwrap(call.command);
       return call.command.length === 0
         ? undefined
-        : yield* findInWords(call.command, place, seen);
+        : yield* findInWords(
+            inner.words,
+            inner.isElsewhere ? undefined : place,
+            seen,
+          );
     }
     if (pkg === undefined) return undefined;
     return yield* firstFound(call.names, (script) => {
