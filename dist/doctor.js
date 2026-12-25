@@ -1823,19 +1823,15 @@ var KEYWORDS = new Set([
   "while",
   "until",
   "do",
-  "try",
-  "finally",
   "!",
   "{",
   "}"
 ]);
-var ESCAPES = { posix: "\\", powershell: "`", cmd: "^" };
+var ESCAPES = { posix: "\\", cmd: "^" };
 var HEREDOC_RE = /<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([\w.-]+))/uy;
 var REDIRECTION_RE = /&?[<>]+[&|]?/uy;
-var HERE_STRING_RE = /@(["'])[ \t]*\r?\n[\s\S]*?\n\1@/uy;
 var COMMENT_RES = {
   posix: /#[^\n]*/uy,
-  powershell: /<#[\s\S]*?(?:#>|$)|#[^\n]*/uy,
   cmd: /@?(?:rem\b|::)[^\n]*/iuy
 };
 var SPACE_ESCAPES = new Map([
@@ -1899,7 +1895,7 @@ function readCommands(script, shell = "posix") {
         text += inner;
         continue;
       }
-      if (script[at] === escape && shell !== "cmd")
+      if (script[at] === escape && isPosix)
         at += 1;
       text += script[at] ?? "";
       at += 1;
@@ -1914,7 +1910,7 @@ function readCommands(script, shell = "posix") {
       at += 1;
     if (script[at] === '"')
       return readDoubleQuoted(groups);
-    return script[at] === "'" && shell !== "cmd" ? readSingleQuoted() : undefined;
+    return script[at] === "'" && isPosix ? readSingleQuoted() : undefined;
   };
   const skipBrackets = (groups, close, isQuoted) => {
     const open = script[at];
@@ -2059,20 +2055,14 @@ function readCommands(script, shell = "posix") {
       }
     };
     while (at < script.length) {
-      if (isTest && word === "]]" && script.startsWith("]]", at - 2)) {
+      if (isTest && word === "]]" && script.startsWith("]]", at - 2) && /[\s;&|)]/u.test(script[at] ?? "")) {
         endWord();
         isTest = false;
       }
-      const canComment = word === undefined && (shell !== "cmd" || words.length === 0);
+      const canComment = word === undefined && (isPosix || words.length === 0);
       const comment = canComment ? matchAt(COMMENT_RES[shell], script, at) : null;
       if (comment !== null) {
         at += comment[0].length;
-        continue;
-      }
-      const hereString = shell === "powershell" ? matchAt(HERE_STRING_RE, script, at) : null;
-      if (hereString !== null) {
-        add(hereString[0]);
-        at += hereString[0].length;
         continue;
       }
       const quoted = readQuoted(commands);
@@ -2129,6 +2119,192 @@ function readCommands(script, shell = "posix") {
     return commands;
   };
   return readList(false);
+}
+
+// src/powershell-commands.ts
+var COMMENT_RE = /<#[\s\S]*?(?:#>|$)|#[^\n]*/uy;
+var CALL_RE = /&(?!&)|\.(?=[\s"'$({])/uy;
+var VARIABLE_RE = /\$(?:\{[^}]*\}?|[\w:?^$]*)/uy;
+var NUMBER_RE = /(?:0x[\da-f]+|\.?\d[\d.]*)(?:[kmgtp]b|[dlnsuy])?(?![\w\\/])/iuy;
+var NAME_RE = /[\w.:-]+/uy;
+var EXPRESSION_RE2 = /[-+!@[\]:,=]/u;
+var REDIRECTION_RE2 = /[1-6*]?>>?(?:&[12])?|</uy;
+var PREFIX_RE = /(?:else|do|try|finally|return|exit|throw|(?:begin|process|end)(?=\s*\{))(?![\w-])/iuy;
+var CLAUSE_RE = /(?:if|elseif|while|until|for|foreach|switch|catch|trap|function|filter|param|class|enum|using|break|continue)(?![\w-])/iuy;
+function matchAt2(pattern, text, at) {
+  pattern.lastIndex = at;
+  return pattern.exec(text)?.[0] ?? "";
+}
+function readPowerShell(script) {
+  let at = 0;
+  const readSingleQuoted = (end) => {
+    const found = script.indexOf(end, at);
+    const stop = found === -1 ? script.length : found;
+    const text = script.slice(at, stop);
+    at = stop + end.length;
+    return text;
+  };
+  const readDoubleQuoted = (end, groups) => {
+    let text = "";
+    while (at < script.length && !script.startsWith(end, at)) {
+      if (script.startsWith("$(", at)) {
+        text += readGroup(2, ")", groups);
+        continue;
+      }
+      if (script[at] === "`")
+        at += 1;
+      text += script[at] ?? "";
+      at += 1;
+    }
+    at += end.length;
+    return text;
+  };
+  const readQuoted = (groups) => {
+    const open = matchAt2(/@["'][ \t]*\r?\n|["']/uy, script, at);
+    if (open === "")
+      return;
+    at += open.length;
+    const isBlock = open.startsWith("@");
+    if (isBlock)
+      at -= 1;
+    const quote = open.includes('"') ? '"' : "'";
+    const end = isBlock ? `
+${quote}@` : quote;
+    return quote === '"' ? readDoubleQuoted(end, groups) : readSingleQuoted(end);
+  };
+  const readGroup = (open, close, groups, hasNames = false) => {
+    at += open;
+    groups.push(Command.Group({ commands: readBlock(close, hasNames) }));
+    return "$()";
+  };
+  const readBlock = (close, hasNames) => {
+    const commands = [];
+    let mode = "start";
+    let isName = hasNames;
+    let clause = "";
+    let words = [];
+    let word;
+    let isTarget = false;
+    let isNamed = false;
+    let isListed = false;
+    const add = (text) => {
+      if (mode === "start")
+        mode = "expression";
+      if (mode === "command")
+        word = (word ?? "") + text;
+      isListed = false;
+    };
+    const endWord = () => {
+      if (word === undefined)
+        return;
+      if (!isTarget)
+        words.push(word);
+      isTarget = false;
+      word = undefined;
+    };
+    const endStatement = () => {
+      endWord();
+      if (words.length > 0)
+        commands.push(Command.Words({ words }));
+      words = [];
+      mode = "start";
+      clause = "";
+      isTarget = false;
+      isListed = false;
+    };
+    const readStart = () => {
+      const call = matchAt2(CALL_RE, script, at);
+      const plain = matchAt2(NUMBER_RE, script, at) || (isName ? matchAt2(NAME_RE, script, at) : "");
+      at += call.length + plain.length;
+      if (call !== "")
+        return "command";
+      if (plain !== "")
+        return "expression";
+      const prefix = matchAt2(PREFIX_RE, script, at);
+      const keyword = matchAt2(CLAUSE_RE, script, at);
+      at += prefix.length + keyword.length;
+      if (prefix !== "")
+        return "start";
+      clause = keyword.toLowerCase();
+      return keyword !== "" || EXPRESSION_RE2.test(script[at] ?? "") ? "expression" : "command";
+    };
+    while (at < script.length) {
+      const char = script[at] ?? "";
+      if (char !== "(")
+        isNamed = false;
+      const comment = word === undefined ? matchAt2(COMMENT_RE, script, at) : "";
+      if (comment !== "") {
+        at += comment.length;
+        continue;
+      }
+      const gap = matchAt2(isListed ? /\s+/uy : /(?:[^\S\n]|`\r?\n)+/uy, script, at) || (clause === "" ? "" : matchAt2(/\s+(?=\{)/uy, script, at));
+      if (gap !== "") {
+        at += gap.length;
+        endWord();
+        continue;
+      }
+      const quoted = readQuoted(commands);
+      if (quoted !== undefined) {
+        add(quoted);
+      } else if (char === close) {
+        at += 1;
+        break;
+      } else if (script.startsWith("$(", at) || script.startsWith("@(", at)) {
+        add(readGroup(2, ")", commands));
+      } else if (script.startsWith("@{", at)) {
+        add(readGroup(2, "}", commands, true));
+      } else if (char === "(") {
+        const isCall = mode === "expression" && isNamed;
+        add(readGroup(1, ")", commands, isCall));
+        if (clause === "param")
+          endStatement();
+      } else if (char === "{") {
+        endWord();
+        readGroup(1, "}", commands, /^(?:switch|enum)$/u.test(clause));
+        if (clause !== "" || hasNames) {
+          endStatement();
+          isName = hasNames;
+        }
+      } else if (char === "$") {
+        const variable = matchAt2(VARIABLE_RE, script, at);
+        add(variable);
+        at += variable.length;
+      } else if (/[\n;|)}]/u.test(char) || char === "&" && (mode !== "start" || script[at + 1] === "&")) {
+        at += script.startsWith("&&", at) ? 2 : 1;
+        if (char !== `
+` || mode !== "start") {
+          isName = hasNames && char !== "|";
+        }
+        endStatement();
+      } else if (mode === "start") {
+        mode = readStart();
+      } else if (mode === "expression") {
+        const name = matchAt2(NAME_RE, script, at);
+        at += name.length || 1;
+        isNamed = script[at] === "(" && /^[^-]/u.test(name);
+        if (/^in$/iu.test(name) || char === "=") {
+          mode = "start";
+          isName = false;
+        }
+      } else {
+        const redirection = word === undefined || char === ">" ? matchAt2(REDIRECTION_RE2, script, at) : "";
+        if (redirection !== "") {
+          endWord();
+          at += redirection.length;
+          isTarget = !redirection.includes("&");
+          continue;
+        }
+        if (char === "`")
+          at += 1;
+        add(script[at] ?? "");
+        isListed = char === ",";
+        at += 1;
+      }
+    }
+    endStatement();
+    return commands;
+  };
+  return readBlock(undefined, false);
 }
 
 // src/tsconfig.ts
@@ -2312,7 +2488,7 @@ var RUST_ACTION_RE = /^(?:swatinem\/rust-cache|dtolnay\/rust-toolchain|actions-r
 var RUST_PACKAGE_RE = /^(?:rust|rustc|cargo|rustup|rustup-init)(?:@.*)?$/u;
 var RUST_DOWNLOAD_RE = /\b(?:sh|win)\.rustup\.rs\b|\bstatic\.rust-lang\.org\b/u;
 var VERSION_RE = /^(?:--version|-v?Vv?|--help|-h)$/u;
-var CLEAN_UP_RE = /^(?:version|help|clean|uninstall|(?:self|toolchain|target|component) (?:uninstall|remove))\b/u;
+var CLEAN_UP_RE = /^(?:version|help|clean|uninstall|(?:self|toolchain|target|component) (?:uninstall|remove|list))\b/u;
 var DOWNLOADERS = new Set([
   "curl",
   "wget",
@@ -2336,7 +2512,7 @@ var PACKAGE_MANAGERS = new Set([
 var INSTALLS = new Set(["install", "add", "use", "-S", "-Sy"]);
 var OWN_LABEL_RE = /self-hosted/iu;
 var GITHUB_LABEL_RE = /^(?:ubuntu|macos|windows)-|(?:^|[^a-z])(?:ubuntu|macos|windows)-(?:latest|\d)/iu;
-var CLOUD_LABEL_RE = /^(?:blacksmith|buildjet|depot|namespace-profile|nscloud|warp)-/iu;
+var CLOUD_LABEL_RE = /^(?:(?:blacksmith|buildjet|codspeed|depot|namespace-profile|nscloud|tenki|ubicloud|warp)-|ghcr\.io\/cirruslabs\/)/iu;
 var WINDOWS_LABEL_RE = /(?<![a-z])win(?:dows)?(?![a-z])/iu;
 var UNIX_LABEL_RE = /linux|ubuntu|macos|darwin/iu;
 var RUNNER_VARIABLE_RE = /^CI_(?:\w+_)?RUNNER$|SELF_HOSTED/u;
@@ -2478,9 +2654,17 @@ function firstFound(items, find) {
 function baseName(word) {
   return word.slice(Math.max(word.lastIndexOf("/"), word.lastIndexOf("\\")) + 1).toLowerCase().replace(/\.exe$/u, "");
 }
+function findVerb(words, runner) {
+  let at = runner + 1;
+  for (let flag = words[at];flag?.startsWith("-"); flag = words[at]) {
+    const takesNext = FOLDER_FLAGS.has(flag) || VALUE_FLAGS.has(flag) || /^(?:-F|--filter|--workspace)$/u.test(flag);
+    at += takesNext ? 2 : 1;
+  }
+  return at;
+}
 function unwrap(words) {
-  const nothing = { words: [], isContained: false };
-  let isContained = false;
+  const nothing = { words: [], isElsewhere: false };
+  let isElsewhere = false;
   let at = 0;
   const skip = (isFlag, takesNext) => {
     for (let flag = words[at];flag !== undefined; flag = words[at]) {
@@ -2495,13 +2679,16 @@ function unwrap(words) {
       return nothing;
     const name = baseName(word);
     const next = words[at + 1] ?? "";
+    const verb = SCRIPT_RUNNERS.has(name) ? findVerb(words, at) : -1;
     if (KEYWORDS.has(word) || ASSIGNMENT_RE.test(word)) {
       at += 1;
     } else if (word === "function") {
       at += 2;
-    } else if (SCRIPT_RUNNERS.has(name) && /^(?:x|exec|dlx)$/u.test(next)) {
-      at += 2;
-      skip(WRAPPER_ARGUMENT_RE, (flag) => /^(?:-p|--package)$/u.test(flag));
+    } else if (/^(?:x|exec|dlx)$/u.test(words[verb] ?? "")) {
+      const flags = words.slice(at, verb).map((flag) => flag.split("=")[0]);
+      isElsewhere ||= flags.some((flag = "") => FOLDER_FLAGS.has(flag) || ELSEWHERE_RE.test(flag));
+      at = verb + 1;
+      skip(WRAPPER_ARGUMENT_RE, (flag) => /^(?:-[pw]|--package|--workspace)$/u.test(flag));
     } else if (WRAPPERS.has(name)) {
       const start = at + 1;
       at = start;
@@ -2519,9 +2706,9 @@ function unwrap(words) {
       at += 2;
       skip(/^-/u, (flag) => !CONTAINER_SWITCH_RE.test(flag));
       at += 1;
-      isContained = true;
+      isElsewhere = true;
     } else {
-      return { words: words.slice(at), isContained };
+      return { words: words.slice(at), isElsewhere };
     }
   }
 }
@@ -2588,6 +2775,8 @@ function readInlineScript(words) {
   let isInline = false;
   for (let at = 1;at < words.length; at += 1) {
     const word = words[at] ?? "";
+    if (word === "--")
+      return isInline ? words[at + 1] : undefined;
     if (!/^[-+]/u.test(word))
       return isInline ? word : undefined;
     if (/^-[a-z]*c/u.test(word))
@@ -2653,18 +2842,22 @@ var findSelfHostedRust = Effect6.fn("findSelfHostedRust")(function* (root, workf
       current = path6.posix.dirname(current);
     }
   });
-  const findInScript = (script, folder, seen, shell) => findInCommands(readCommands(script, shell), folder, seen);
+  const findInScript = (script, folder, seen, shell) => {
+    const commands = shell === "powershell" ? readPowerShell(script) : readCommands(script, shell);
+    return findInCommands(commands, folder, seen);
+  };
   const findInCommands = (commands, start, seen) => {
     let folder = start;
     return firstFound(commands, (command) => {
       if (Command.$is("Group")(command)) {
         return findInCommands(command.commands, folder, seen);
       }
-      const { words, isContained } = unwrap(command.words);
+      const { words, isElsewhere } = unwrap(command.words);
       if (CHANGE_FOLDER_RE.test(words[0] ?? "")) {
-        folder = enter(folder, words[1] ?? "?");
+        const isFlag = /^-(?:literal)?path$/iu.test(words[1] ?? "");
+        folder = enter(folder, words[isFlag ? 2 : 1] ?? "?");
       }
-      return findInWords(words, isContained ? undefined : folder, seen);
+      return findInWords(words, isElsewhere ? undefined : folder, seen);
     });
   };
   const findInWords = Effect6.fnUntraced(function* (words, folder, seen) {
@@ -2678,10 +2871,13 @@ var findSelfHostedRust = Effect6.fn("findSelfHostedRust")(function* (root, workf
     if (SHELLS.has(name)) {
       return yield* findInScript(readInlineScript(words) ?? "", folder, seen);
     }
-    if (POWERSHELL_RE.test(name)) {
-      const flag = words.findIndex((word) => /^-c(?:ommand)?$/iu.test(word));
-      const script = flag === -1 ? "" : words.slice(flag + 1).join(" ");
-      return yield* findInScript(script, folder, seen, "powershell");
+    const isPowerShell = POWERSHELL_RE.test(name);
+    if (isPowerShell || name === "cmd") {
+      const flag = words.findIndex((word) => (isPowerShell ? /^-[cf]/iu : /^\/[ck]$/iu).test(word));
+      const isScript = flag !== -1 && !/^-f/iu.test(words[flag] ?? "");
+      const script = isScript ? words.slice(flag + 1).join(" ") : "";
+      const shell = isPowerShell ? "powershell" : "cmd";
+      return yield* findInScript(script, folder, seen, shell);
     }
     if (name === "effect-config" && words[1] === "checks") {
       return folder === undefined || words.includes("--list") ? undefined : yield* findInChecks(folder, seen);
@@ -2848,7 +3044,7 @@ var findSelfHostedRust = Effect6.fn("findSelfHostedRust")(function* (root, workf
       const runner = findOwnLabel(labels);
       if (runner === undefined)
         return Effect6.undefined;
-      const isWindows = labels.some((label) => WINDOWS_LABEL_RE.test(label)) && !labels.some((label) => UNIX_LABEL_RE.test(label));
+      const isWindows = WINDOWS_LABEL_RE.test(runner) || labels.some((label) => WINDOWS_LABEL_RE.test(label)) && !labels.some((label) => UNIX_LABEL_RE.test(label));
       const defaults = [
         ...[job, workflow].map((place) => asFields(place["defaults"])["run"]),
         { shell: isWindows ? "pwsh" : "bash" }
