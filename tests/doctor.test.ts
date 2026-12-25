@@ -1767,6 +1767,263 @@ ${extra}
     }),
   );
 
+  /** A repository whose scripts and checks use Rust, and what a step on its own runner finds. */
+  const findRust = (files: Readonly<Record<string, string>>) =>
+    Effect.map(inspectWith(files), ({ findings }) =>
+      findings
+        .filter(({ code }) => code === RUST_CODE)
+        .map(({ message }) => message),
+    );
+  const step = (script: string, shell = "bash") =>
+    job(SELF_HOSTED, `- shell: ${shell}\n  run: ${JSON.stringify(script)}`);
+  const nativeScripts = {
+    "package.json": withScripts({
+      "build:web": "bun build src/index.ts",
+      deploy: "cargo build",
+      native: "cargo build",
+      postinstall: "cargo build",
+      prenative: "echo start",
+      pretool: "cargo build",
+      tool: "echo done",
+      test: "cargo test",
+      version: "cargo build",
+    }),
+    "apps/web/package.json": '{ "scripts": { "native": "echo web" } }',
+    ".effect-checks.json":
+      '{ "checks": [{ "name": "rust", "paths": ["crates/**"], "run": "cargo test" }] }',
+  };
+
+  it.effect.each([
+    "if cargo check; then echo ok; fi",
+    "if ! (cargo check); then echo ok; fi",
+    'cargo test; case "$status" in 0) echo ok ;; esac',
+    'case "$1" in\n  # The default\n  a | b) echo a ;;\n  *) cargo test ;;\nesac',
+    'case "$1" in a) echo a ;; esac; cargo test',
+    'if [[ "$1" == a* && -n $2 ]]; then cargo test; fi',
+    "(( n > 0 )) && cargo test",
+    "files=($(cargo metadata))",
+    "echo ${X:-$(cargo metadata)}",
+    'echo "${X:-it\'s}"; cargo test',
+    "echo `cargo metadata`",
+    'out=$(\n  cat <<"EOF" # note\n)\nEOF\n)\ncargo test',
+    "env -u RUSTFLAGS cargo test",
+    "sudo -u builder cargo build",
+    "cargo +nightly test version",
+    "docker run --rm -v $PWD:/app -w /app rust:1.85 cargo test",
+    'docker run --rm rust:1.85 bash -c "cargo test"',
+    "bash -o pipefail -c 'cargo test'",
+    "eval 'cargo test'",
+    "bun --env-file .env.ci run native",
+    "bun run tool",
+    "npm t",
+    "yarn",
+    "(cd apps/web && echo ok) && bun run native",
+    "bunx --no-install effect-config checks",
+  ])("finds Rust in the script %j", (script) =>
+    Effect.gen(function* () {
+      const files = { ...nativeScripts, [RUST]: step(script) };
+      expect(yield* findRust(files)).toHaveLength(1);
+    }),
+  );
+
+  it.effect.each([
+    'if [[ "$tool" =~ ^(cargo|rustc)$ ]]; then echo skipped; fi',
+    'if [[ "$1" == @(cargo|rustc) ]]; then echo no; fi',
+    "rm -rf !(cargo) @(cargo|rustc)",
+    "cargo=0; if (( cargo > 0 )); then echo ok; fi",
+    'case "$1" in (cargo|rustc) echo no ;; (*) echo ok ;; esac',
+    'msg=$(case "$1" in cargo) echo no ;; bun) echo yes ;; esac)',
+    'case "$1" in\n  cargo |\n  rustc) echo no ;;\nesac',
+    "out=$(\n  cat <<'EOF' # template\n)\ncargo build\nEOF\n)",
+    'body="$(cat <<EOF\n)\ncargo test\nEOF\n)"; echo ok',
+    "if command -pv cargo || command -p -v cargo; then echo found; fi",
+    "env -u RUSTC -u CARGO bun test",
+    "docker run --rm alpine echo cargo",
+    "docker run --rm --name cargo oven/bun:1.5.0 bun test",
+    "docker run --rm oven/bun:1.5.0 bun run native",
+    "cargo +nightly --version; cargo version",
+    "bash scripts/check.sh -c cargo",
+    "yarn --version",
+    "pnpm deploy ./out",
+    "yarn version",
+    "bun run build:web",
+    "cd apps/web\necho ok\ncd -\nbun run native",
+    "pushd apps/web\nbun run native\npopd",
+    "bunx effect-config checks --list",
+  ])("finds no Rust in the script %j", (script) =>
+    Effect.gen(function* () {
+      const files = { ...nativeScripts, [RUST]: step(script) };
+      expect(yield* findRust(files)).toEqual([]);
+    }),
+  );
+
+  it.effect("reads the escapes of PowerShell and cmd", () =>
+    Effect.gen(function* () {
+      const scripts = [
+        ["pwsh", 'Write-Host "Run `"cargo`" locally"', 0],
+        ["pwsh", '$text = @"\nsay "hi"; cargo test\n"@', 0],
+        ["pwsh", '$dir = "C:\\build\\"\ncargo test', 1],
+        ["cmd", "echo it's\r\ncargo test", 1],
+        ["/bin/bash -e {0}", "cargo test", 1],
+        ["python", "cargo = 1", 0],
+      ] as const;
+      for (const [shell, script, count] of scripts) {
+        const found = yield* findRust({ [RUST]: step(script, shell) });
+        expect(found, script).toHaveLength(count);
+      }
+    }),
+  );
+
+  const matrixJob = (matrix: string, runsOn: string, ...rest: string[]) =>
+    [
+      "on: { push: , workflow_dispatch: { inputs: { runner: { type: string, default: ubuntu-latest } } } }",
+      "jobs:",
+      "  build:",
+      `    strategy: { matrix: ${matrix} }`,
+      `    runs-on: ${runsOn}`,
+      "    steps:",
+      ...rest.map((line) => `      ${line}`),
+    ].join("\n");
+  const OS = "${{ matrix.os }}";
+
+  it.effect.each<readonly [matrix: string, runsOn: string, steps: string[]]>([
+    [
+      "{ os: [ubuntu-latest, self-hosted] }",
+      OS,
+      ["- if: startsWith(matrix.os, 'ubuntu-')", "  run: cargo test"],
+    ],
+    [
+      "{ os: [ubuntu-latest, agent] }",
+      OS,
+      ["- if: endsWith(matrix.os, '-LATEST')", "  run: cargo test"],
+    ],
+    [
+      "{ os: [[ubuntu-latest], [self-hosted, linux]] }",
+      OS,
+      ["- if: \"!contains(matrix.os, 'self-hosted')\"", "  run: cargo test"],
+    ],
+    [
+      "{ os: [[ubuntu-latest], [self-hosted, linux]] }",
+      "${{ matrix.os[1] }}",
+      ["- if: matrix.os[0] == 'ubuntu-latest'", "  run: cargo test"],
+    ],
+    [
+      "{ target: [{ os: '${{ inputs.runner }}' }] }",
+      "${{ matrix.target.os }}",
+      ["- run: cargo test"],
+    ],
+    [
+      "{ os: [ubuntu-latest, agent], exclude: [{ os: agent }] }",
+      OS,
+      ["- run: cargo test"],
+    ],
+  ])("passes a job of the matrix %s on %s", ([matrix, runsOn, steps]) =>
+    Effect.gen(function* () {
+      const files = { [RUST]: matrixJob(matrix, runsOn, ...steps) };
+      expect(yield* findRust(files)).toEqual([]);
+    }),
+  );
+
+  it.effect.each<
+    readonly [matrix: string, runsOn: string, steps: string[], runner: string]
+  >([
+    [
+      "{ target: [{ os: \"${{ vars.CI_RUNNER || 'ubuntu-latest' }}\" }] }",
+      "${{ matrix.target.os }}",
+      ["- run: cargo test"],
+      "vars.CI_RUNNER",
+    ],
+    [
+      "{ include: '${{ fromJSON(needs.a.outputs.b) }}' }",
+      "self-hosted-ubuntu-24.04",
+      ["- run: cargo test"],
+      "self-hosted-ubuntu-24.04",
+    ],
+    [
+      "{ os: [ubuntu-latest, agent], rust: [false, true], exclude: [{ os: ubuntu-latest }] }",
+      OS,
+      [
+        "- if: matrix.rust && contains('one agent', matrix.os)",
+        "  run: cargo test",
+      ],
+      "agent",
+    ],
+    [
+      "{ include: [{ os: agent, sh: bash }] }",
+      OS,
+      ["- shell: ${{ matrix.sh }}", "  run: cargo test"],
+      "agent",
+    ],
+  ])(
+    "reports a job of the matrix %s on %s",
+    ([matrix, runsOn, steps, runner]) =>
+      Effect.gen(function* () {
+        const files = { [RUST]: matrixJob(matrix, runsOn, ...steps) };
+        const found = yield* findRust(files);
+        expect(found).toHaveLength(1);
+        expect(found[0]).toContain(`(\`${runner}\`)`);
+      }),
+  );
+
+  it.effect("reads a workflow that only others call at its callers", () =>
+    Effect.gen(function* () {
+      const caller = (condition: string) =>
+        `on: push\njobs:\n  call:\n    if: ${condition}\n    uses: ./.github/workflows/called.yml`;
+      const called = (on: string) =>
+        job("agent", "- run: cargo test").replace("on: push", on);
+      for (const on of ["on: workflow_call", "on: [workflow_call]"]) {
+        const files = { ".github/workflows/called.yml": called(on) };
+        const none = yield* findRust({ ...files, [RUST]: caller("false") });
+        expect(none).toEqual([]);
+        const one = yield* findRust({ ...files, [RUST]: caller("true") });
+        expect(one).toHaveLength(1);
+      }
+    }),
+  );
+
+  it.effect("reads what a shared workflow gets", () =>
+    Effect.gen(function* () {
+      const call = (name: string, inputs: string) =>
+        `on: push\njobs:\n  build:\n    uses: ${SHARED}/${name}.yml@main\n    with: ${inputs}`;
+      const scripts = '{ "scripts": { "format:check": "cargo fmt --check" } }';
+      const verify = (inputs: string) =>
+        findRust({
+          "crates/package.json": scripts,
+          [RUST]: call("effect-verify", inputs),
+        });
+      expect(yield* verify("{ working-directory: crates }")).toHaveLength(1);
+      expect(
+        yield* verify("{ working-directory: crates, run-format: false }"),
+      ).toEqual([]);
+      const groups =
+        '\'[{ "paths": ["a.rs"], "run": "cargo test" }, { "paths": ["b"] }]\'';
+      const tests = yield* findRust({
+        [RUST]: call(
+          "run-tests",
+          `{ test-command: bun test, pull-request-test-groups: ${groups} }`,
+        ),
+      });
+      expect(tests).toHaveLength(1);
+    }),
+  );
+
+  it.effect("reads each script once, however many paths lead to it", () =>
+    Effect.gen(function* () {
+      const scripts = Object.fromEntries(
+        Array.from({ length: 40 }, (_, index) => [
+          `s${index}`,
+          `bun run s${index + 1} && bun run s${index + 1}`,
+        ]),
+      );
+      const files = { [RUST]: run("bun run s0") };
+      const clean = withScripts({ ...scripts, s40: "bun run s0" });
+      const rust = withScripts({ ...scripts, s40: "cargo test" });
+      expect(yield* findRust({ ...files, "package.json": clean })).toEqual([]);
+      const found = yield* findRust({ ...files, "package.json": rust });
+      expect(found).toHaveLength(1);
+    }),
+  );
+
   test("CLI binary runs end-to-end with --json on a real temp fixture", async () => {
     const tmpDir = await fs.mkdtemp(
       path.join(os.tmpdir(), "effect-doctor-cli-"),

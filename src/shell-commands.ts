@@ -1,6 +1,6 @@
 /**
  * Splits a shell script into the commands that it starts. Quoted text, comments,
- * heredocs, redirections, `case` patterns and arrays are not commands.
+ * heredocs, redirections, tests, `case` patterns and arrays are not commands.
  */
 import { Data } from "effect";
 
@@ -11,15 +11,23 @@ export type Command = Data.TaggedEnum<{
 }>;
 export const Command = Data.taggedEnum<Command>();
 
-/** Where a quoted text that starts at `start` ends. */
-function endOfQuote(text: string, start: number): number {
-  const quote = text[start];
-  let at = start + 1;
-  while (at < text.length && text[at] !== quote) {
-    at += text[at] === "\\" && quote !== "'" ? 2 : 1;
-  }
-  return Math.min(at, text.length);
-}
+export type Shell = "posix" | "powershell" | "cmd";
+
+/** Words that can stand before a command. */
+export const KEYWORDS: ReadonlySet<string> = new Set([
+  "if",
+  "then",
+  "elif",
+  "else",
+  "while",
+  "until",
+  "do",
+  "!",
+  "{",
+  "}",
+]);
+
+const ESCAPES = { posix: "\\", powershell: "`", cmd: "^" } as const;
 
 interface Heredoc {
   readonly end: string;
@@ -28,204 +36,289 @@ interface Heredoc {
 
 const HEREDOC_RE = /<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([\w.-]+))/uy;
 const REDIRECTION_RE = /&?[<>]+[&|]?/uy;
+/** PowerShell's text over several lines. */
+const HERE_STRING_RE = /@(["'])[ \t]*\r?\n[\s\S]*?\n\1@/uy;
+const BLANK_RE = /(?:\s|#.*)*/uy;
+/** In `"${name:-…}"`, a single quote is plain text. */
+const FALLBACK_RE = /\{!?\w+(?:\[[^\]]*\])?:?[-+=?]/uy;
 
-/** The heredoc that starts at `at`, and where its first line goes on. */
-function readHeredoc(
+function matchAt(
+  pattern: RegExp,
   text: string,
   at: number,
-): { readonly heredoc: Heredoc; readonly next: number } | undefined {
-  if (!text.startsWith("<<", at) || text.startsWith("<<<", at))
-    return undefined;
-  HEREDOC_RE.lastIndex = at;
-  const match = HEREDOC_RE.exec(text);
-  const end = match?.[2] ?? match?.[3] ?? match?.[4];
-  return match === null || end === undefined
-    ? undefined
-    : {
-        heredoc: { end, hasTabs: match[1] === "-" },
-        next: HEREDOC_RE.lastIndex,
-      };
+): RegExpExecArray | null {
+  pattern.lastIndex = at;
+  return pattern.exec(text);
 }
 
-/** Where the line after these heredocs starts. */
-function skipHeredocs(
-  text: string,
-  start: number,
-  heredocs: ReadonlyArray<Heredoc>,
-): number {
-  let at = start;
-  for (const { end, hasTabs } of heredocs) {
-    while (at < text.length) {
-      const newline = text.indexOf("\n", at);
-      const stop = newline === -1 ? text.length : newline;
-      const line = text.slice(at, stop).replace(/\r$/u, "");
-      at = stop + 1;
-      if ((hasTabs ? line.replace(/^\t+/u, "") : line) === end) break;
-    }
-  }
-  return at;
-}
+export function readCommands(
+  script: string,
+  shell: Shell = "posix",
+): ReadonlyArray<Command> {
+  const isPosix = shell === "posix";
+  const escape = ESCAPES[shell];
+  let at = 0;
+  /** Those whose text starts on the next line. */
+  let heredocs: Array<Heredoc> = [];
 
-/** Where the bracket that opens at `start` closes. */
-function endOfGroup(text: string, start: number): number {
-  const open = text[start];
-  const close = open === "(" ? ")" : "}";
-  // In `(( … ))`, `<<` shifts a number.
-  const hasHeredocs = open === "(" && text[start + 1] !== "(";
-  const heredocs: Array<Heredoc> = [];
-  let depth = 0;
-  let at = start;
-  while (at < text.length) {
-    const char = text[at] ?? "";
-    const opened = hasHeredocs ? readHeredoc(text, at) : undefined;
-    if (opened !== undefined) {
-      heredocs.push(opened.heredoc);
-      at = opened.next;
-      continue;
+  const skipHeredocs = (): void => {
+    for (const { end, hasTabs } of heredocs) {
+      while (at < script.length) {
+        const newline = script.indexOf("\n", at);
+        const stop = newline === -1 ? script.length : newline;
+        const line = script.slice(at, stop).replace(/\r$/u, "");
+        at = stop + 1;
+        if ((hasTabs ? line.replace(/^\t+/u, "") : line) === end) break;
+      }
     }
-    if (char === "\n" && heredocs.length > 0) {
-      at = skipHeredocs(text, at + 1, heredocs.splice(0));
-      continue;
-    }
-    if (char === "\\") {
+    heredocs = [];
+  };
+
+  const readSingleQuoted = (): string => {
+    const end = script.indexOf("'", at + 1);
+    const stop = end === -1 ? script.length : end;
+    const text = script.slice(at + 1, stop);
+    at = stop + 1;
+    return text;
+  };
+
+  const readDoubleQuoted = (groups: Array<Command>): string => {
+    let text = "";
+    at += 1;
+    while (at < script.length && script[at] !== '"') {
+      const inner = readSubstitution(groups, true);
+      if (inner !== undefined) {
+        text += inner;
+        continue;
+      }
+      if (script[at] === escape) at += 1;
+      text += script[at] ?? "";
       at += 1;
-    } else if (char === "'" || char === '"' || char === "`") {
-      at = endOfQuote(text, at);
-    } else if (char === "#" && /\s/u.test(text[at - 1] ?? "")) {
-      const end = text.indexOf("\n", at);
-      if (end === -1) return text.length;
-      at = end;
-    } else if (char === open) {
-      depth += 1;
-    } else if (char === close) {
-      depth -= 1;
-      if (depth === 0) return at;
     }
     at += 1;
-  }
-  return text.length;
-}
+    return text;
+  };
 
-export function readCommands(script: string): ReadonlyArray<Command> {
-  const commands: Array<Command> = [];
-  const heredocs: Array<Heredoc> = [];
-  let words: Array<string> = [];
-  let word: string | undefined;
-  let isTarget = false;
-  /** Where the commands begin that a `case` pattern could turn out to be. */
-  let patternStart = 0;
-  let at = 0;
+  /** Goes past the bracket that closes the one at `at`. What is between is no command. */
+  const skipBrackets = (
+    groups: Array<Command>,
+    close: string,
+    isQuoted: boolean,
+  ): void => {
+    const open = script[at];
+    const hasPlainQuotes =
+      isQuoted && matchAt(FALLBACK_RE, script, at) !== null;
+    let depth = 0;
+    while (at < script.length) {
+      const char = script[at];
+      if (char === escape) at += 2;
+      else if (char === "'" && !hasPlainQuotes) readSingleQuoted();
+      else if (char === '"') readDoubleQuoted(groups);
+      else if (readSubstitution(groups, isQuoted) === undefined) {
+        at += 1;
+        if (char === open) depth += 1;
+        if (char === close) depth -= 1;
+        if (depth === 0) return;
+      }
+    }
+  };
 
-  const endWord = () => {
-    if (word === undefined) return;
-    if (!isTarget) words.push(word);
-    isTarget = false;
-    word = undefined;
+  /** Reads `$( … )`, `${ … }` or `` ` … ` `` and returns its source. */
+  const readSubstitution = (
+    groups: Array<Command>,
+    isQuoted: boolean,
+  ): string | undefined => {
+    const start = at;
+    if (isPosix && script[at] === "`") {
+      at += 1;
+      while (at < script.length && script[at] !== "`") {
+        at += script[at] === "\\" ? 2 : 1;
+      }
+      const inner = script.slice(start + 1, at).replaceAll("\\`", "`");
+      groups.push(Command.Group({ commands: readCommands(inner) }));
+      at += 1;
+    } else if (isPosix && script.startsWith("$((", at)) {
+      at += 1;
+      skipBrackets(groups, ")", false);
+    } else if (script.startsWith("$(", at)) {
+      at += 2;
+      groups.push(Command.Group({ commands: readList(true) }));
+    } else if (script.startsWith("${", at)) {
+      at += 1;
+      skipBrackets(groups, "}", isQuoted);
+    } else {
+      return undefined;
+    }
+    return script.slice(start, at);
   };
-  const endCommand = () => {
-    endWord();
-    isTarget = false;
-    if (words.length > 0) commands.push(Command.Words({ words }));
-    words = [];
-  };
-  const addGroup = (text: string) => {
-    commands.push(Command.Group({ commands: readCommands(text) }));
-  };
-  /** Reads `$( … )`, `${ … }` or `` ` … ` `` and leaves the text in the word. */
-  const readSubstitution = (): boolean => {
-    const next = script[at + 1];
-    const isTick = script[at] === "`";
-    if (!isTick && next !== "(" && next !== "{") return false;
-    const start = isTick ? at : at + 1;
-    const end = isTick ? endOfQuote(script, at) : endOfGroup(script, start);
-    const inner = script.slice(start + 1, end);
-    if (isTick || (next === "(" && !inner.startsWith("("))) addGroup(inner);
-    word = (word ?? "") + script.slice(at, end + 1);
-    at = end + 1;
+
+  /** Goes past the pattern of a `case`, or returns false after its `esac`. */
+  const skipPattern = (groups: Array<Command>): boolean => {
+    at += matchAt(BLANK_RE, script, at)?.[0].length ?? 0;
+    if (/^esac\b/u.test(script.slice(at, at + 5))) {
+      at += 4;
+      return false;
+    }
+    if (script[at] === "(") at += 1;
+    while (at < script.length && script[at] !== ")") {
+      const char = script[at];
+      if (char === "\\") at += 2;
+      else if (char === "'") readSingleQuoted();
+      else if (char === '"') readDoubleQuoted(groups);
+      else if (char === "(") skipBrackets(groups, ")", false);
+      else if (readSubstitution(groups, false) === undefined) at += 1;
+    }
+    at += 1;
     return true;
   };
 
-  while (at < script.length) {
-    const char = script[at] ?? "";
-    if (char === "\\") {
-      const next = script[at + 1] ?? "";
-      const isContinued = next === "\n" || script.startsWith("\r\n", at + 1);
-      if (!isContinued) word = (word ?? "") + next;
-      at += isContinued && next === "\r" ? 3 : 2;
-    } else if (char === "'") {
-      const end = endOfQuote(script, at);
-      word = (word ?? "") + script.slice(at + 1, end);
-      at = end + 1;
-    } else if (char === '"') {
-      word ??= "";
-      at += 1;
-      while (at < script.length && script[at] !== '"') {
-        const inner = script[at] ?? "";
-        if ((inner === "$" || inner === "`") && readSubstitution()) continue;
-        if (inner === "\\") at += 1;
-        word += script[at] ?? "";
-        at += 1;
+  /** Reads commands to the end, or past the `)` that closes the group. */
+  const readList = (isGroup: boolean): ReadonlyArray<Command> => {
+    const commands: Array<Command> = [];
+    let words: Array<string> = [];
+    let word: string | undefined;
+    let isTarget = false;
+    /** Inside `[[ … ]]`. */
+    let isTest = false;
+    /** How many `case` are open. */
+    let cases = 0;
+
+    const add = (text: string): void => {
+      word = (word ?? "") + text;
+    };
+    const endWord = (): void => {
+      const ended = word;
+      word = undefined;
+      if (ended === undefined) return;
+      if (isTarget) {
+        isTarget = false;
+        return;
       }
-      at += 1;
-    } else if ((char === "$" || char === "`") && readSubstitution()) {
-      continue;
-    } else if (char === "#" && word === undefined) {
-      const end = script.indexOf("\n", at);
-      at = end === -1 ? script.length : end;
-    } else if (char === "\n") {
-      endCommand();
-      patternStart = commands.length;
-      at = skipHeredocs(script, at + 1, heredocs.splice(0));
-    } else if (/\s/u.test(char)) {
+      const start = words.findIndex((item) => !KEYWORDS.has(item));
+      if (start === -1 && isPosix && ended === "[[") {
+        isTest = script.includes("]]", at);
+      } else if (start === -1 && ended === "esac" && cases > 0) {
+        cases -= 1;
+        return;
+      }
+      words.push(ended);
+      if (
+        isPosix &&
+        ended === "in" &&
+        words[start] === "case" &&
+        words.length === start + 3
+      ) {
+        words = [];
+        if (skipPattern(commands)) cases += 1;
+      }
+    };
+    const endCommand = (): void => {
       endWord();
-      at += 1;
-    } else if (char === "<" || char === ">" || script.startsWith("&>", at)) {
+      isTarget = false;
+      if (words.length > 0) commands.push(Command.Words({ words }));
+      words = [];
+    };
+
+    const readRedirection = (): void => {
       // The number before it names a stream.
       if (word !== undefined && /^\d+$/u.test(word)) word = undefined;
       endWord();
-      const opened = readHeredoc(script, at);
-      if (opened !== undefined) {
-        heredocs.push(opened.heredoc);
-        at = opened.next;
+      const heredoc = isPosix ? matchAt(HEREDOC_RE, script, at) : null;
+      const end = heredoc?.[2] ?? heredoc?.[3] ?? heredoc?.[4];
+      if (heredoc !== null && end !== undefined) {
+        heredocs.push({ end, hasTabs: heredoc[1] === "-" });
+        at += heredoc[0].length;
       } else {
-        REDIRECTION_RE.lastIndex = at;
-        at += REDIRECTION_RE.exec(script)?.[0].length ?? 1;
+        at += matchAt(REDIRECTION_RE, script, at)?.[0].length ?? 1;
         // `<( … )` starts commands of its own.
         isTarget = script[at] !== "(";
       }
-    } else if (char === ";" || char === "&" || char === "|") {
-      endCommand();
-      if (script.startsWith(";;", at)) {
-        patternStart = commands.length;
+    };
+    const readBracket = (): void => {
+      const before = word ?? "";
+      if (isPosix && before.endsWith("=")) {
+        // An array. Only a substitution in it starts a command.
         at += 1;
-      }
-      at += 1;
-    } else if (char === "(") {
-      const end = endOfGroup(script, at);
-      const inner = script.slice(at + 1, end);
-      if (word?.endsWith("=") === true) {
-        // An array.
-        word += "()";
-      } else if (inner.trim() === "" && words.length + (word ? 1 : 0) > 0) {
-        // The name of a function.
-        word = undefined;
-        words = [];
+        commands.push(...readList(true).filter(Command.$is("Group")));
+      } else if (
+        isPosix &&
+        (script[at + 1] === "(" ||
+          /[@?*+]$/u.test(before) ||
+          (before === "!" && words.some((item) => !KEYWORDS.has(item))))
+      ) {
+        // `(( … ))` counts, and `@( … )` is a pattern.
+        skipBrackets(commands, ")", false);
+        add("()");
       } else {
         endWord();
-        addGroup(inner);
+        at += 1;
+        const isFunction =
+          words.length > 0 && matchAt(/\s*\)/uy, script, at) !== null;
+        const group = readList(true);
+        if (isFunction) words = [];
+        else commands.push(Command.Group({ commands: group }));
       }
-      at = end + 1;
-    } else if (char === ")") {
-      // Only the pattern of a `case` closes a bracket that nothing opened.
-      word = undefined;
-      words = [];
-      commands.length = Math.min(commands.length, patternStart);
-      at += 1;
-    } else {
-      word = (word ?? "") + char;
-      at += 1;
+    };
+
+    while (at < script.length) {
+      if (isTest && word === "]]") {
+        endWord();
+        isTest = false;
+      }
+      const char = script[at] ?? "";
+      const hereString =
+        shell === "powershell" ? matchAt(HERE_STRING_RE, script, at) : null;
+      if (hereString !== null) {
+        add(hereString[0]);
+        at += hereString[0].length;
+      } else if (char === escape) {
+        const next = script[at + 1] ?? "";
+        const isContinued = next === "\n" || script.startsWith("\r\n", at + 1);
+        if (!isContinued) add(next);
+        at += isContinued && next === "\r" ? 3 : 2;
+      } else if (char === "'" && shell !== "cmd") {
+        add(readSingleQuoted());
+      } else if (char === '"') {
+        add(readDoubleQuoted(commands));
+      } else if (char === "\n" && !isTest) {
+        at += 1;
+        // The next line can hold the first pattern of a `case`.
+        skipHeredocs();
+        endCommand();
+      } else if (/\s/u.test(char)) {
+        at += 1;
+        endWord();
+      } else if (char === "$" || char === "`") {
+        const inner = readSubstitution(commands, false);
+        add(inner ?? char);
+        if (inner === undefined) at += 1;
+      } else if (isTest) {
+        add(char);
+        at += 1;
+      } else if (char === "#" && word === undefined && shell !== "cmd") {
+        const end = script.indexOf("\n", at);
+        at = end === -1 ? script.length : end;
+      } else if (char === "<" || char === ">" || script.startsWith("&>", at)) {
+        readRedirection();
+      } else if (char === ";" || char === "&" || char === "|") {
+        endCommand();
+        const sign = matchAt(/;;&|;[;&]/uy, script, at)?.[0] ?? char;
+        at += sign.length;
+        if (cases > 0 && sign !== char && !skipPattern(commands)) cases -= 1;
+      } else if (char === "(") {
+        readBracket();
+      } else if (char === ")") {
+        at += 1;
+        if (isGroup) break;
+        endCommand();
+      } else {
+        add(char);
+        at += 1;
+      }
     }
-  }
-  endCommand();
-  return commands;
+    endCommand();
+    return commands;
+  };
+
+  return readList(false);
 }

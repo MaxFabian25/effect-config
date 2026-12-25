@@ -36,7 +36,7 @@ const TOKEN_RE =
 const EXPRESSION_RE = /\$\{\{((?:'[^']*'|[^'])*?)\}\}/gu;
 
 const Json = Schema.fromJsonString(Schema.Unknown);
-const parseJson = Schema.decodeUnknownOption(Json, {
+export const parseJson = Schema.decodeUnknownOption(Json, {
   onExcessProperty: "error",
 });
 const printJson = Schema.encodeUnknownOption(Json);
@@ -103,15 +103,22 @@ function distinct(values: ReadonlyArray<Value>): ReadonlyArray<Value> {
   return kept.length > MAX_VALUES ? [UNKNOWN] : kept;
 }
 
+const isValue = (item: unknown): item is Value =>
+  isKnown(item) || Value.$is("Variable")(item) || Value.$is("Unknown")(item);
+/** An item of a list or an object, which can itself be a value that nobody can tell. */
+const asValue = (item: unknown): Value => (isValue(item) ? item : known(item));
+
 /** The value below a known one. An undefined name could be any. */
 function dig(value: Value, names: ReadonlyArray<string | undefined>): Value {
   let current = value;
   for (const name of names) {
     if (!isKnown(current) || name === undefined) return UNKNOWN;
     const parent = current.value;
-    const entries = Predicate.isObject(parent) ? Object.entries(parent) : [];
+    const entries = Predicate.isObjectOrArray(parent)
+      ? Object.entries(parent)
+      : [];
     const entry = entries.find(([key]) => key.toLowerCase() === name);
-    current = known(entry?.[1] ?? null);
+    current = asValue(entry?.[1] ?? null);
   }
   return current;
 }
@@ -152,6 +159,25 @@ function formatText(
           }),
         )
       : template,
+  );
+}
+
+const isText = Predicate.not(Predicate.isObjectOrArray);
+
+/** GitHub's functions that ask about a text, or about the items of a list. */
+function ask(name: string, left: Value, right: Value): Value {
+  if (!isKnown(left) || !isKnown(right)) return UNKNOWN;
+  if (name === "contains" && Array.isArray(left.value)) {
+    const answers = left.value.map((item) => areEqual(asValue(item), right));
+    if (answers.some((answer) => truth(answer) === true)) return known(true);
+    return answers.every(isKnown) ? known(false) : UNKNOWN;
+  }
+  if (!isText(left.value) || !isText(right.value)) return known(false);
+  const text = toText(left.value).toLowerCase();
+  const part = toText(right.value).toLowerCase();
+  if (name === "contains") return known(text.includes(part));
+  return known(
+    name === "startswith" ? text.startsWith(part) : text.endsWith(part),
   );
 }
 
@@ -206,8 +232,14 @@ export function evaluateExpression(
       expect(")");
     }
     if (name === "format") return formatText(args);
+    const [first = [UNKNOWN], second = [UNKNOWN]] = args;
+    if (/^(?:contains|startswith|endswith)$/u.test(name)) {
+      return distinct(
+        first.flatMap((left) => second.map((right) => ask(name, left, right))),
+      );
+    }
     if (name !== "fromjson") return [UNKNOWN];
-    return (args[0] ?? [UNKNOWN]).map((value) =>
+    return first.map((value) =>
       isKnown(value)
         ? Option.match(parseJson(value.value), {
             onNone: () => UNKNOWN,
@@ -352,12 +384,44 @@ function wholeExpression(text: string): string | undefined {
     : undefined;
 }
 
-/** Every value of a setting in a workflow. */
+/** Every value of a setting in a workflow. Expressions inside a list or an object stay as they are. */
 export function evaluate(setting: unknown, scope: Scope): ReadonlyArray<Value> {
-  if (!Predicate.isString(setting)) return [known(setting)];
+  if (!Predicate.isString(setting)) return [asValue(setting)];
   const source = wholeExpression(setting);
   if (source !== undefined) return evaluateExpression(source, scope);
   return fill(setting, scope).map(({ text, gap }) => gap ?? known(text));
+}
+
+/** Like `evaluate`, with the expressions inside a list or an object worked out. */
+function evaluateDeep(
+  setting: unknown,
+  scope: Scope,
+  parents: ReadonlyArray<unknown> = [],
+): ReadonlyArray<Value> {
+  if (!Array.isArray(setting) && !isRecord(setting)) {
+    return evaluate(setting, scope);
+  }
+  // An alias in YAML can stand inside its own anchor.
+  if (parents.includes(setting)) return [UNKNOWN];
+  let results: ReadonlyArray<ReadonlyArray<readonly [string, unknown]>> = [[]];
+  for (const [key, item] of Object.entries(setting)) {
+    const values = evaluateDeep(item, scope, [...parents, setting]);
+    const usable =
+      results.length * values.length > MAX_VALUES ? [UNKNOWN] : values;
+    results = results.flatMap((entries) =>
+      usable.map((value) => [
+        ...entries,
+        [key, isKnown(value) ? value.value : value] as const,
+      ]),
+    );
+  }
+  return results.map((entries) =>
+    known(
+      Array.isArray(setting)
+        ? entries.map(([, item]) => item)
+        : Object.fromEntries(entries),
+    ),
+  );
 }
 
 /** False only for an `if` that no run can meet. */
@@ -388,7 +452,7 @@ function readRecords(
               new Map(
                 Object.entries(entry).map(
                   ([key, item]) =>
-                    [key.toLowerCase(), evaluate(item, scope)] as const,
+                    [key.toLowerCase(), evaluateDeep(item, scope)] as const,
                 ),
               ),
           )
@@ -412,7 +476,7 @@ export function matrixRows(
       const items = evaluate(setting, scope).flatMap(
         (value): ReadonlyArray<ReadonlyArray<Value>> =>
           isKnown(value) && Array.isArray(value.value)
-            ? value.value.map((item: unknown) => evaluate(item, scope))
+            ? value.value.map((item: unknown) => evaluateDeep(item, scope))
             : [[UNKNOWN]],
       );
       const choices =
@@ -424,7 +488,7 @@ export function matrixRows(
 
     const names = new Set(Object.keys(axes).map((key) => key.toLowerCase()));
     const excluded = readRecords(exclude, scope);
-    const jobs: Array<{ readonly row: Values; readonly all: Values }> =
+    const jobs: Array<{ readonly row: Values; all: Values | undefined }> =
       names.size === 0
         ? []
         : rows
@@ -439,18 +503,22 @@ export function matrixRows(
             .map((row) => ({ row, all: row }));
     for (const entry of readRecords(include, scope)) {
       let isAdded = false;
-      for (const [index, job] of jobs.entries()) {
-        if (job.row.size === 0) continue;
+      for (const job of jobs) {
+        if (job.row.size === 0 || job.all === undefined) continue;
         const fits = [...entry].every(
           ([key, item]) =>
             !names.has(key) || Equal.equals(job.row.get(key), item),
         );
         if (!fits) continue;
-        jobs[index] = { row: job.row, all: new Map([...job.all, ...entry]) };
+        job.all = new Map([...job.all, ...entry]);
         isAdded = true;
       }
       if (!isAdded) jobs.push({ row: new Map(), all: entry });
     }
-    return jobs.map(({ all }) => all);
+    // A list that only a run knows can add any job.
+    const isOpen =
+      include !== undefined &&
+      evaluate(include, scope).some((value) => !isKnown(value));
+    return [...jobs.map(({ all }) => all), ...(isOpen ? [undefined] : [])];
   });
 }
