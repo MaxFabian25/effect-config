@@ -3,7 +3,7 @@
  * repository's own files tell. An event, a secret or an output stays unknown,
  * so an expression can have several values.
  */
-import { Data, Option, Predicate, Schema } from "effect";
+import { Array as Arr, Data, Equal, Option, Predicate, Schema } from "effect";
 import { isRecord } from "./package-names.ts";
 
 export type Value = Data.TaggedEnum<{
@@ -35,10 +35,11 @@ const TOKEN_RE =
   /\s*(?:('(?:[^']|'')*')|(-?(?:0x[\da-f]+|\d+(?:\.\d+)?(?:e[+-]?\d+)?))|([a-z_][\w-]*)|(\|\||&&|[=!<>]=|[<>!()[\],.*]))/iy;
 const EXPRESSION_RE = /\$\{\{((?:'[^']*'|[^'])*?)\}\}/gu;
 
-const parseJson = Schema.decodeUnknownOption(
-  Schema.fromJsonString(Schema.Unknown),
-  { onExcessProperty: "error" },
-);
+const Json = Schema.fromJsonString(Schema.Unknown);
+const parseJson = Schema.decodeUnknownOption(Json, {
+  onExcessProperty: "error",
+});
+const printJson = Schema.encodeUnknownOption(Json);
 
 type Token =
   | { readonly kind: "literal"; readonly value: unknown }
@@ -98,10 +99,8 @@ function areEqual(left: Value, right: Value): Value {
 }
 
 function distinct(values: ReadonlyArray<Value>): ReadonlyArray<Value> {
-  const byText = new Map(
-    values.map((value) => [JSON.stringify(value), value] as const),
-  );
-  return byText.size > MAX_VALUES ? [UNKNOWN] : [...byText.values()];
+  const kept = Arr.dedupe(values);
+  return kept.length > MAX_VALUES ? [UNKNOWN] : kept;
 }
 
 /** The value below a known one. An undefined name could be any. */
@@ -310,7 +309,8 @@ export function evaluateExpression(
 
 export function toText(value: unknown): string {
   if (value === null || value === undefined) return "";
-  return Predicate.isString(value) ? value : JSON.stringify(value);
+  if (Predicate.isString(value)) return value;
+  return Option.getOrElse(printJson(value), () => "");
 }
 
 interface Filled {
@@ -375,13 +375,6 @@ export function canRun(condition: unknown, scope: Scope): boolean {
   return values.some((value) => truth(value) !== false);
 }
 
-function isSame(
-  left: ReadonlyArray<Value> | undefined,
-  right: ReadonlyArray<Value>,
-): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
-}
-
 function readRecords(
   setting: unknown,
   scope: Scope,
@@ -438,7 +431,9 @@ export function matrixRows(
             .filter(
               (row) =>
                 !excluded.some((entry) =>
-                  [...entry].every(([key, item]) => isSame(row.get(key), item)),
+                  [...entry].every(([key, item]) =>
+                    Equal.equals(row.get(key), item),
+                  ),
                 ),
             )
             .map((row) => ({ row, all: row }));
@@ -447,7 +442,8 @@ export function matrixRows(
       for (const [index, job] of jobs.entries()) {
         if (job.row.size === 0) continue;
         const fits = [...entry].every(
-          ([key, item]) => !names.has(key) || isSame(job.row.get(key), item),
+          ([key, item]) =>
+            !names.has(key) || Equal.equals(job.row.get(key), item),
         );
         if (!fits) continue;
         jobs[index] = { row: job.row, all: new Map([...job.all, ...entry]) };

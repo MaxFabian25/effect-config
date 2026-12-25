@@ -3268,7 +3268,7 @@ ${name}: ${run}`);
 });
 
 // src/github-expressions.ts
-import { Data, Option as Option2, Predicate as Predicate6, Schema as Schema10 } from "effect";
+import { Array as Arr, Data, Equal, Option as Option2, Predicate as Predicate6, Schema as Schema10 } from "effect";
 var Value = Data.taggedEnum();
 var isKnown = Value.$is("Known");
 var known = (value) => Value.Known({ value });
@@ -3277,7 +3277,11 @@ var MAX_VALUES = 64;
 var MAX_ROWS = 256;
 var TOKEN_RE = /\s*(?:('(?:[^']|'')*')|(-?(?:0x[\da-f]+|\d+(?:\.\d+)?(?:e[+-]?\d+)?))|([a-z_][\w-]*)|(\|\||&&|[=!<>]=|[<>!()[\],.*]))/iy;
 var EXPRESSION_RE = /\$\{\{((?:'[^']*'|[^'])*?)\}\}/gu;
-var parseJson = Schema10.decodeUnknownOption(Schema10.fromJsonString(Schema10.Unknown), { onExcessProperty: "error" });
+var Json = Schema10.fromJsonString(Schema10.Unknown);
+var parseJson = Schema10.decodeUnknownOption(Json, {
+  onExcessProperty: "error"
+});
+var printJson = Schema10.encodeUnknownOption(Json);
 var CONSTANTS = new Map([
   ["true", true],
   ["false", false],
@@ -3328,8 +3332,8 @@ function areEqual(left, right) {
   return known(toNumber(a) === toNumber(b));
 }
 function distinct(values) {
-  const byText = new Map(values.map((value) => [JSON.stringify(value), value]));
-  return byText.size > MAX_VALUES ? [UNKNOWN] : [...byText.values()];
+  const kept = Arr.dedupe(values);
+  return kept.length > MAX_VALUES ? [UNKNOWN] : kept;
 }
 function dig(value, names) {
   let current = value;
@@ -3499,7 +3503,9 @@ function evaluateExpression(source, scope) {
 function toText(value) {
   if (value === null || value === undefined)
     return "";
-  return Predicate6.isString(value) ? value : JSON.stringify(value);
+  if (Predicate6.isString(value))
+    return value;
+  return Option2.getOrElse(printJson(value), () => "");
 }
 function fill(text, scope) {
   let results = [{ text: "", gap: undefined }];
@@ -3541,9 +3547,6 @@ function canRun(condition, scope) {
   const values = source === undefined ? [known(condition)] : evaluateExpression(source, scope);
   return values.some((value) => truth(value) !== false);
 }
-function isSame(left, right) {
-  return JSON.stringify(left) === JSON.stringify(right);
-}
 function readRecords(setting, scope) {
   return evaluate(setting, scope).flatMap((value) => isKnown(value) && Array.isArray(value.value) ? value.value.filter(isRecord5).map((entry) => new Map(Object.entries(entry).map(([key, item]) => [key.toLowerCase(), evaluate(item, scope)]))) : []);
 }
@@ -3563,13 +3566,13 @@ function matrixRows(strategy, scope) {
     }
     const names = new Set(Object.keys(axes).map((key) => key.toLowerCase()));
     const excluded = readRecords(exclude, scope);
-    const jobs = names.size === 0 ? [] : rows.filter((row) => !excluded.some((entry) => [...entry].every(([key, item]) => isSame(row.get(key), item)))).map((row) => ({ row, all: row }));
+    const jobs = names.size === 0 ? [] : rows.filter((row) => !excluded.some((entry) => [...entry].every(([key, item]) => Equal.equals(row.get(key), item)))).map((row) => ({ row, all: row }));
     for (const entry of readRecords(include, scope)) {
       let isAdded = false;
       for (const [index, job] of jobs.entries()) {
         if (job.row.size === 0)
           continue;
-        const fits = [...entry].every(([key, item]) => !names.has(key) || isSame(job.row.get(key), item));
+        const fits = [...entry].every(([key, item]) => !names.has(key) || Equal.equals(job.row.get(key), item));
         if (!fits)
           continue;
         jobs[index] = { row: job.row, all: new Map([...job.all, ...entry]) };
