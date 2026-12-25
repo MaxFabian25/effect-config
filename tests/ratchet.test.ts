@@ -392,7 +392,7 @@ export const l = [new Headers({ a: "b" }), new Headers([["a", "b"]]), DateTime.m
 export const m = () => { const text: string = text; return new URL(text); };`,
   ],
   "patterns-in-pieces": [
-    5,
+    7,
     `import { raw } from "./raw.ts";
 const word = String.raw\`[a-z]\\w*\`;
 const pair = String.raw\`(\${word}) (\${word})\`;
@@ -402,7 +402,8 @@ export const b = (text: string) => new RegExp(String.raw\`\${word}\${text}\`);
 export const c = () => new RegExp(String.raw\`\${open}\`);
 export const d = () => new RegExp(raw\`\\d\`);
 export const e = (String: { raw: (parts: TemplateStringsArray) => string }) => new RegExp(String.raw\`\\d\`);
-export const f = () => new RegExp(String.name + word);`,
+export const f = () => new RegExp(String.name + word);
+export const g = () => [new RegExp(Number.raw\`a\`), new RegExp(String.name\`a\`)];`,
   ],
 };
 

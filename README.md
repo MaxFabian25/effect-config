@@ -528,7 +528,7 @@ Where a library expects a `throw` from a callback, run the Effect there with `Ef
 | `Effect.runSync`, `runtime.runPromise` and `process.exitCode` in a function                                                   | the same at the top level of a file, where a program starts and ends                          |
 | `Schema.decodeUnknownSync`, `Option.getOrThrow`, `DateTime.nowUnsafe` and every other name that ends in `OrThrow` or `Unsafe` | `Schema.decodeUnknownEffect`, `Option.getOrElse`                                              |
 
-Text that comes in pieces stands in the code too, as in ``new RegExp(String.raw`^${word}$`)`` with a `const word` whose value is fixed.
+Fixed pieces inside a `${}` stand in the code too, as in ``new RegExp(String.raw`^${word}$`)`` with a `const word` whose value is fixed. Pieces that a `+`, `.join()` or `.source` puts together still count.
 
 A plain function inside an Effect counts as plain code when it has a name, is returned or is handed on, such as `Effect.sync(() => ({ read: () => fs.readFileSync("a") }))` or `Files.of({ read: () => fs.readFileSync("a") })`, because somebody can call it later. `Layer.succeed`, `Effect.succeed` and `Effect.provideService` don't run a function, so code in there counts too.
 
