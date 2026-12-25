@@ -33,6 +33,8 @@ Version 0.4.0 asks for these changes when you come from 0.3.0:
 - Run `effect-boundaries` and `effect-config docs` once and look at what they newly report. Both find more than before, and a workspace that only `pnpm-workspace.yaml` lists is checked for the first time.
 - If you call `effect-verify.yml`, move its commit and the package in the same step. The workflow now runs `effect-config ratchet` on every pull request, and 0.3.0 doesn't have that command.
 
+Version 0.5.0 asks for one change when you come from 0.4.0. Move every job that uses Rust to a GitHub-hosted runner, or take Rust out of it, because the doctor now reports [Rust on a self-hosted runner](#rust-on-a-self-hosted-runner).
+
 For repositories that also install `vite-plus` (hosted web apps), keep `overrides` for `oxlint` and `@oxlint/plugins` matching `effect-config` when `vite-plus` pins a newer `oxlint` than `@effect/tsgo` supports.
 
 ## TypeScript presets and TS 7 editor setup
@@ -350,6 +352,7 @@ List them in `.effect-checks.json`. `effect-verify.yml` runs them before the tes
 - **`paths`** are the files that the check reads. **`ignore`** lists files that none of the checks reads.
 - **Any doubt runs them all:** a file in neither list, a workflow, a lockfile, a manifest, compiler settings, this file, a base that can't be compared, or a run that is not for a pull request.
 - **A path that matches no file is an error**, so a rename can't quietly switch a check off.
+- **A check that uses Rust** needs a GitHub-hosted runner, because [the doctor reports it anywhere else](#rust-on-a-self-hosted-runner). Give `effect-verify.yml` the input `runs-on: ubuntu-latest`, or leave out `run` and give the check a job of its own there.
 - **A check without `run`** belongs to a job of its own, for example on another runner. `effect-config checks --list` writes the chosen names to the step output `checks`. Put the condition on that job's steps, not on the job, so that it still passes on `main`.
 
 ### Use what has passed
@@ -409,9 +412,21 @@ The package also installs the same command as `effect-doctor`, its earlier name.
 9. `.gitignore` coverage of `.env` / `.env.*` (and `.alchemy/`) when Alchemy or `.env.example` is present.
 10. `AGENTS.md` pointer to `node_modules/effect/AGENTS.md`.
 11. Absence of untyped `.js` / `.mjs` test files under `tests/` or `test/`.
-12. CI workflow coverage of `effect-tsgo tsc`, `effect-tsgo oxlint`, formatting (`bun fmt` / `format:check`), `bun audit`, `actionlint`, and planted-fault checks (`verify:faults`).
+12. CI workflow coverage of `effect-tsgo tsc`, `effect-tsgo oxlint`, formatting (`bun fmt` / `format:check`), `bun audit`, `actionlint`, and planted-fault checks (`verify:faults`). No job may use [Rust on a self-hosted runner](#rust-on-a-self-hosted-runner) (`ci-self-hosted-rust-build`).
 13. Vite boundary enforcement: blocks `vite` / `@tailwindcss/vite` in non-web packages (`vite-in-non-web-package`) and blocks Vite-only imports (`vite`, `virtual:*`, `@tailwindcss/vite`, `effect/ui/html/HtmlServerVite`, `effect/ui/html/MarkdownVite`, `@effect/ui-devtools/node`, `@effect/ui-devtools/node/DevToolsVite`, `@effect/ui-devtools/DevToolsVite`, and legacy `@effect/ui/html/*` specifiers) inside source files outside `entry.server.*` / `vite-entry.*` / `vite.config.*` (`vite-import-outside-entry`).
 14. Optional `--github` audit of default-branch rulesets, pull-request requirements, and required TypeScript/Effect status checks.
+
+### Rust on a self-hosted runner
+
+A Rust build takes many gigabytes and all the cores of a machine that other jobs share. So `ci-self-hosted-rust-build` reports a job that can run on a self-hosted runner and calls `cargo`, `rustc` or `rustup` there, installs Rust, or uses an action such as `Swatinem/rust-cache` or `dtolnay/rust-toolchain`.
+
+- **A runner counts as self-hosted** when `runs-on` can be `self-hosted`, a label of your own, a variable such as `CI_RUNNER` or `CI_SHORT_RUNNER`, or one with `SELF_HOSTED` in its name. The doctor can't see a variable's value, so `${{ vars.CI_RUNNER || 'ubuntu-latest' }}` counts too.
+- **GitHub's runners pass**, such as `ubuntu-latest`, `macos-15`, `windows-latest` and a larger one called `team-ubuntu-24.04`. So do rented ones, such as `depot-ubuntu-24.04`.
+- **It follows** scripts in `package.json`, composite actions and workflows of the same repository, the commands that you give `effect-verify.yml` and `run-tests.yml`, and `.effect-checks.json`.
+- **It leaves out what can't run**, such as a step with `if: matrix.rust` in a row of the matrix without `rust`.
+- **It doesn't look into** other files that a command starts, such as `scripts/build.sh` or a `Makefile`, and it passes a runner that it can't tell, such as `group: builders`.
+
+A `Cargo.toml` or a script that calls `cargo` can stay for builds by hand, as long as no such job starts it.
 
 ## Check a repository's Markdown (`effect-config docs`)
 
@@ -423,7 +438,7 @@ bunx --no-install --bun effect-config --docs --strict .
 bunx --no-install --bun effect-config docs --json ../app-a ../app-b
 ```
 
-In a repository without `effect-config` in `node_modules`, name an exact version, such as `bunx --bun effect-config@0.4.0 docs --strict .`.
+In a repository without `effect-config` in `node_modules`, name an exact version, such as `bunx --bun effect-config@0.5.0 docs --strict .`.
 
 In a Git repository, the checks read the files that Git tracks and new files that it does not ignore. Elsewhere, they read every file in the folder.
 

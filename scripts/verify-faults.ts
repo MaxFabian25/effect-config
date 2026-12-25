@@ -283,6 +283,42 @@ const PLANTS: ReadonlyArray<PlantCase> = [
     expectedSubstring: "ci-missing-effect-tsgo-tsc",
   },
   {
+    id: "doctor-self-hosted-cargo",
+    kind: "doctor",
+    targetFile: ".github/workflows/ci.yml",
+    find: "      run-faults: true\n",
+    replace:
+      "      run-faults: true\n  native:\n    runs-on: [self-hosted, linux]\n    steps:\n      - run: cargo test --locked\n",
+    expectedSubstring: "ci-self-hosted-rust-build",
+  },
+  {
+    id: "doctor-self-hosted-cargo-in-script",
+    kind: "doctor",
+    targetFile: "package.json",
+    find: '"format": "bun fmt",',
+    replace: '"format": "bun fmt",\n    "postinstall": "cargo build",',
+    addFile: {
+      path: ".github/workflows/native.yml",
+      content:
+        "on: push\njobs:\n  native:\n    runs-on: ${{ vars.CI_RUNNER }}\n    steps:\n      - run: bun install --frozen-lockfile\n",
+    },
+    expectedSubstring: "through script `postinstall`",
+  },
+  {
+    id: "doctor-self-hosted-rust-in-action",
+    kind: "doctor",
+    targetFile: ".github/workflows/ci.yml",
+    find: "      run-faults: true\n",
+    replace:
+      "      run-faults: true\n  native:\n    runs-on: [self-hosted, linux]\n    steps:\n      - uses: ./.github/actions/setup\n",
+    addFile: {
+      path: ".github/actions/setup/action.yml",
+      content:
+        "runs:\n  using: composite\n  steps:\n    - uses: dtolnay/rust-toolchain@stable\n",
+    },
+    expectedSubstring: "through the action ./.github/actions/setup",
+  },
+  {
     id: "doctor-production-install-missing-ignore-scripts",
     kind: "doctor",
     targetFile: "Dockerfile",
