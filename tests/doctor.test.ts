@@ -1600,6 +1600,17 @@ ${extra}
       ["`rustup toolchain` through the action ./.github/actions/setup"],
     ],
     [
+      "a composite action that gets true",
+      {
+        [RUST]: job(
+          SELF_HOSTED,
+          "- uses: ./.github/actions/setup\n  with: { rust: true }",
+        ),
+        [SETUP]: setupAction.replace("default: 'true'", "default: ''"),
+      },
+      ["`rustup toolchain`"],
+    ],
+    [
       "a workflow that gets its runner from a caller",
       {
         [RUST]:
@@ -1818,6 +1829,7 @@ ${extra}
     "bun --cwd=apps run --cwd . native",
     "npm --prefix . test",
     "mise exec rust -- cargo test",
+    "brew install rust",
     "brew install -q rust",
     "cd apps/web && cd ../.. && bun run native",
     "npm t",
