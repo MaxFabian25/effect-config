@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { Context, Effect, Layer, Predicate, Result, Schema } from "effect";
 import { parseJsonc } from "./jsonc.ts";
+import { isRecord } from "./package-names.ts";
 
 export interface GitHubRepoRef {
   readonly host: string;
@@ -61,10 +62,6 @@ export function parseGitHubRepositoryUrl(
   return undefined;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Predicate.isObject(value) && !Array.isArray(value);
-}
-
 const runGhApi = Effect.fn("runGhApi")(function* (
   host: string,
   endpoint: string,
@@ -119,10 +116,7 @@ function parseJsonArray(text: string): ReadonlyArray<unknown> | undefined {
   if (Result.isFailure(parsed) || !Array.isArray(parsed.success)) {
     return undefined;
   }
-  const items: Array<unknown> = [];
-  for (const item of parsed.success) {
-    items.push(item);
-  }
+  const items: ReadonlyArray<unknown> = parsed.success;
   return items;
 }
 

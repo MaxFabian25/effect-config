@@ -31,7 +31,6 @@ const GUARDED_PREFIXES = [
 ] as const;
 
 function isGuardedRequest(request: string): boolean {
-  if (request.length === 0) return false;
   if (GUARDED_EXACT.has(request)) return true;
   for (const prefix of GUARDED_PREFIXES) {
     if (request.startsWith(prefix)) return true;
@@ -48,7 +47,6 @@ function safeRealpath(target: string): string {
 }
 
 function isWithinDir(candidate: string, dir: string): boolean {
-  if (dir.length === 0) return false;
   const rel = path.relative(dir, candidate);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }

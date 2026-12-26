@@ -30,7 +30,6 @@ export function resolveBundledNodeModules(pkgRoot: string): Array<string> {
   ];
   const dirs: Array<string> = [];
   for (const dir of candidates) {
-    if (dirs.includes(dir)) continue;
     if (
       fs.existsSync(path.join(dir, "oxlint")) ||
       fs.existsSync(path.join(dir, "typescript"))
@@ -120,9 +119,6 @@ export function extractEffectTsgoBin(pkgJson: unknown): string {
     throw new Error("@effect/tsgo/package.json root must be a JSON object.");
   }
   const bin = pkgJson["bin"];
-  if (typeof bin === "string" && bin.length > 0) {
-    return bin;
-  }
   if (isRecord(bin)) {
     const entry = bin["effect-tsgo"];
     if (typeof entry === "string" && entry.length > 0) {

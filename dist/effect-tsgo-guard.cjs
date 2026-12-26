@@ -52,8 +52,6 @@ var GUARDED_PREFIXES = [
   "@effect/tsgo-"
 ];
 function isGuardedRequest(request) {
-  if (request.length === 0)
-    return false;
   if (GUARDED_EXACT.has(request))
     return true;
   for (const prefix of GUARDED_PREFIXES) {
@@ -70,8 +68,6 @@ function safeRealpath(target) {
   }
 }
 function isWithinDir(candidate, dir) {
-  if (dir.length === 0)
-    return false;
   const rel = path.relative(dir, candidate);
   return rel === "" || !rel.startsWith("..") && !path.isAbsolute(rel);
 }

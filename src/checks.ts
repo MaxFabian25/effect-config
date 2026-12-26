@@ -13,6 +13,7 @@ import {
   CiError,
   git,
   isPullRequest,
+  listFiles,
   pullRequestBase,
   runShell,
 } from "./ci.ts";
@@ -179,22 +180,12 @@ export const runChecks = Effect.fn("runChecks")(function* (
       (message) => new CiError({ message }),
     ),
   );
-  const tracked = yield* Effect.fromResult(
-    Result.mapError(
-      git(
-        place,
-        "ls-files",
-        "-z",
-        "--cached",
-        "--others",
-        "--exclude-standard",
-      ),
-      (message) => new CiError({ message }),
-    ),
+  const listed = yield* Effect.fromResult(
+    Result.mapError(listFiles(place), (message) => new CiError({ message })),
   );
-  const present = tracked
-    .split("\0")
-    .filter((name) => name !== "" && fs.existsSync(path.join(place.cwd, name)));
+  const present = listed.filter((name) =>
+    fs.existsSync(path.join(place.cwd, name)),
+  );
   const dead = findDeadGlobs(config, present);
   if (dead.length > 0) {
     return yield* new CiError({
@@ -215,7 +206,6 @@ export const runChecks = Effect.fn("runChecks")(function* (
   }
   appendToActions(
     place,
-    "GITHUB_OUTPUT",
     `checks=${JSON.stringify([...selected.reasons.keys()])}`,
   );
   if (options.list) return 0;

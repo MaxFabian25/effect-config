@@ -22,6 +22,15 @@ export interface RepoSummary {
   readonly warnCount: number;
 }
 
+export function countFindings(
+  findings: ReadonlyArray<Finding>,
+): Pick<RepoSummary, "errorCount" | "warnCount"> {
+  const errorCount = findings.filter(
+    ({ severity }) => severity === "error",
+  ).length;
+  return { errorCount, warnCount: findings.length - errorCount };
+}
+
 export interface DoctorReport {
   readonly repos: ReadonlyArray<RepoSummary>;
   readonly crossRepoFindings: ReadonlyArray<Finding>;
@@ -43,6 +52,12 @@ export class DoctorFsError extends Schema.TaggedError<
   path: Schema.String,
   message: Schema.String,
 }) {}
+
+const fsError = (filePath: string) => (error: unknown) =>
+  new DoctorFsError({
+    path: filePath,
+    message: error instanceof Error ? error.message : String(error),
+  });
 
 /** The files that Git tracks or would add, or undefined where it lists none. */
 function listGitFiles(
@@ -111,21 +126,13 @@ export class DoctorFileSystem extends Context.Service<
       readText: (filePath) =>
         Effect.tryPromise({
           try: (signal) => fs.readFile(filePath, { encoding: "utf8", signal }),
-          catch: (error) =>
-            new DoctorFsError({
-              path: filePath,
-              message: error instanceof Error ? error.message : String(error),
-            }),
+          catch: fsError(filePath),
         }),
       listDir: (dirPath) =>
         Effect.tryPromise({
           // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- node:fs/promises fs.readdir has no AbortSignal parameter
           try: () => fs.readdir(dirPath),
-          catch: (error) =>
-            new DoctorFsError({
-              path: dirPath,
-              message: error instanceof Error ? error.message : String(error),
-            }),
+          catch: fsError(dirPath),
         }),
       readDirEntries: (dirPath) =>
         Effect.tryPromise({
@@ -138,11 +145,7 @@ export class DoctorFileSystem extends Context.Service<
               isSymbolicLink: entry.isSymbolicLink(),
             }));
           },
-          catch: (error) =>
-            new DoctorFsError({
-              path: dirPath,
-              message: error instanceof Error ? error.message : String(error),
-            }),
+          catch: fsError(dirPath),
         }),
       gitFiles: (dirPath) =>
         Effect.tryPromise({

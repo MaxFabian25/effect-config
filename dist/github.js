@@ -1,6 +1,6 @@
 // src/github.ts
 import { spawn } from "node:child_process";
-import { Context, Effect, Layer, Predicate, Result as Result2, Schema } from "effect";
+import { Context, Effect, Layer, Predicate as Predicate2, Result as Result2, Schema } from "effect";
 
 // src/jsonc.ts
 import { Result } from "effect";
@@ -8,6 +8,14 @@ import { Jsonc } from "effect/encoding";
 function parseJsonc(input) {
   return Result.mapError(Jsonc.parse(input, { allowTrailingComma: true }), (error) => error.message);
 }
+
+// src/package-names.ts
+import { Predicate } from "effect";
+function isRecord(value) {
+  return Predicate.isObject(value) && !Array.isArray(value);
+}
+var CONDITIONS = new Set(["node", "types", "import", "default"]);
+var SOURCE_CONDITIONS = new Set(["bun", "source"]);
 
 // src/github.ts
 class DoctorGitHubError extends Schema.TaggedError()("DoctorGitHubError", {
@@ -36,9 +44,6 @@ function parseGitHubRepositoryUrl(rawUrl) {
     }
   }
   return;
-}
-function isRecord(value) {
-  return Predicate.isObject(value) && !Array.isArray(value);
 }
 var runGhApi = Effect.fn("runGhApi")(function* (host, endpoint) {
   return yield* Effect.tryPromise({
@@ -81,10 +86,7 @@ function parseJsonArray(text) {
   if (Result2.isFailure(parsed) || !Array.isArray(parsed.success)) {
     return;
   }
-  const items = [];
-  for (const item of parsed.success) {
-    items.push(item);
-  }
+  const items = parsed.success;
   return items;
 }
 var inspectGitHubViaGh = Effect.fn("inspectGitHubViaGh")(function* (target) {
@@ -97,7 +99,7 @@ var inspectGitHubViaGh = Effect.fn("inspectGitHubViaGh")(function* (target) {
     });
   }
   const repoObj = parseJsonObject(repoRes.stdout);
-  const defaultBranch = repoObj !== undefined && Predicate.isString(repoObj.default_branch) ? repoObj.default_branch : "main";
+  const defaultBranch = repoObj !== undefined && Predicate2.isString(repoObj.default_branch) ? repoObj.default_branch : "main";
   let hasProtectionOrRuleset = false;
   let requiresPullRequest = false;
   const requiredChecks = new Set;
@@ -114,14 +116,14 @@ var inspectGitHubViaGh = Effect.fn("inspectGitHubViaGh")(function* (target) {
         const contexts = protObj.required_status_checks.contexts;
         if (Array.isArray(contexts)) {
           for (const ctx of contexts) {
-            if (Predicate.isString(ctx))
+            if (Predicate2.isString(ctx))
               requiredChecks.add(ctx);
           }
         }
         const checks = protObj.required_status_checks.checks;
         if (Array.isArray(checks)) {
           for (const entry of checks) {
-            if (isRecord(entry) && Predicate.isString(entry.context)) {
+            if (isRecord(entry) && Predicate2.isString(entry.context)) {
               requiredChecks.add(entry.context);
             }
           }
@@ -140,7 +142,7 @@ var inspectGitHubViaGh = Effect.fn("inspectGitHubViaGh")(function* (target) {
       if (summary.target !== "branch")
         continue;
       const id = summary.id;
-      if (!Predicate.isNumber(id))
+      if (!Predicate2.isNumber(id))
         continue;
       const detailRes = yield* runGhApi(target.host, `repos/${repoSlug}/rulesets/${String(id)}`);
       if (detailRes.exitCode !== 0)
@@ -160,7 +162,7 @@ var inspectGitHubViaGh = Effect.fn("inspectGitHubViaGh")(function* (target) {
           const rsc = rule.parameters.required_status_checks;
           if (Array.isArray(rsc)) {
             for (const entry of rsc) {
-              if (isRecord(entry) && Predicate.isString(entry.context)) {
+              if (isRecord(entry) && Predicate2.isString(entry.context)) {
                 requiredChecks.add(entry.context);
               }
             }
