@@ -2227,7 +2227,8 @@ var TestsConfig = Schema7.Struct({
   runner: Schema7.optional(Schema7.Literals(["bun", "vitest"])),
   select: Schema7.optional(Schema7.NonEmptyString),
   also: Schema7.optional(Schema7.Record(Schema7.NonEmptyString, Schema7.NonEmptyString)),
-  inputs: Schema7.optional(Schema7.NonEmptyString)
+  inputs: Schema7.optional(Schema7.NonEmptyString),
+  selectInputs: Schema7.optional(Schema7.Boolean)
 });
 var decodeConfig2 = Schema7.decodeUnknownResult(TestsConfig, {
   onExcessProperty: "error"
@@ -2287,12 +2288,15 @@ var listCommands = ({
   inputs,
   ...Object.values(also ?? {})
 ];
-function select(place, command, base, known) {
+function select(place, command, base, known, baseInputs = "") {
   if (command === undefined) {
     return { everything: `${TESTS_FILE} has no "select"` };
   }
   const selection = Result8.gen(function* () {
-    const said = yield* readShell({ ...place, env: { ...place.env, BASE_SHA: base } }, command);
+    const said = yield* readShell({
+      ...place,
+      env: { ...place.env, BASE_SHA: base, BASE_INPUTS: baseInputs }
+    }, command);
     return yield* Result8.mapError(Result8.flatMap(parseJsonc(said), decodeSelection), (error) => typeof error === "string" ? error : error.message);
   });
   if (Result8.isFailure(selection)) {
@@ -2304,6 +2308,9 @@ function select(place, command, base, known) {
   const unknown = names.find((name) => !known.has(name));
   return unknown === undefined ? names : { everything: `the selection names ${unknown}, which is no test here` };
 }
+var comparable = ({ selectInputs = false }, { inputs, system }) => (record) => record.system === system && (record.inputs === inputs || selectInputs && record.inputs.split(`
+`, 1)[0] === inputs.split(`
+`, 1)[0]);
 function nameContent(place, config) {
   return Result8.gen(function* () {
     const left = yield* git(place, "status", "--porcelain");
@@ -2344,7 +2351,7 @@ function rebuild(place, { base, head, tree }) {
     return (yield* git(place, ...identity.flatMap((pair) => ["-c", pair]), "commit-tree", tree, "-m", "Content of an earlier run")).trim();
   });
 }
-function carry(place, config, wanted, known, sources) {
+function carry(place, config, wanted, known, { inputs }, sources) {
   const carried = new Map;
   const left = new Set(wanted);
   for (const { commit, names, record } of sources) {
@@ -2354,7 +2361,8 @@ function carry(place, config, wanted, known, sources) {
     const from = commit();
     if (Result8.isFailure(from))
       continue;
-    const since = select(place, config.select, from.success, known);
+    const since = select(place, config.select, from.success, known, record.inputs === inputs ? "" : record.inputs.slice(record.inputs.indexOf(`
+`) + 1));
     if ("everything" in since)
       continue;
     const affected = new Set(since);
@@ -2367,7 +2375,7 @@ function carry(place, config, wanted, known, sources) {
   }
   return carried;
 }
-var readMain = Effect5.fnUntraced(function* (place, folder, content, wanted) {
+var readMain = Effect5.fnUntraced(function* (place, config, folder, content, wanted) {
   const failed = new Set;
   const failures = [];
   const lost = yield* readText(path6.join(folder, "lost")).pipe(Effect5.option);
@@ -2377,7 +2385,7 @@ var readMain = Effect5.fnUntraced(function* (place, folder, content, wanted) {
   }
   const contains = (later, earlier) => Result8.isSuccess(git(place, "merge-base", "--is-ancestor", earlier, later));
   const all = records.flatMap(Option2.toArray);
-  const usable = all.filter((record) => record.system === content.system && record.inputs === content.inputs && contains(content.head, record.head));
+  const usable = all.filter(comparable(config, content)).filter((record) => contains(content.head, record.head));
   const passes = usable.flatMap(({ kept = {} }) => Object.entries(kept).flatMap(([name, { ran }]) => ran === undefined ? [] : [{ name, head: ran }]));
   for (const { head, names } of [
     ...all.map((record) => ({ head: record.head, names: record.failed ?? [] })),
@@ -2414,22 +2422,23 @@ var plan = Effect5.fnUntraced(function* (place, config, wanted, known, content) 
       failed: new Set
     };
   }
-  const { inputs, system, tree } = content.success;
-  const earlier = (yield* readRecords(folder)).flatMap(Option2.toArray).filter((record) => record.system === system && record.inputs === inputs);
-  const passed = new Set(earlier.filter((record) => record.tree === tree).flatMap((record) => record.passed).filter((name) => known.has(name)));
+  const { inputs, tree } = content.success;
+  const isSame = (record) => record.tree === tree && record.inputs === inputs;
+  const earlier = (yield* readRecords(folder)).flatMap(Option2.toArray).filter(comparable(config, content.success));
+  const passed = new Set(earlier.filter(isSame).flatMap((record) => record.passed).filter((name) => known.has(name)));
   const { failed, sources } = isPullRequest(place) ? {
     failed: new Set,
-    sources: earlier.filter((record) => record.tree !== tree).map((record) => ({
+    sources: earlier.filter((record) => !isSame(record)).map((record) => ({
       record,
       names: record.passed,
       commit: () => rebuild(place, record)
     }))
-  } : yield* readMain(place, path6.join(folder, "main"), content.success, wanted);
+  } : yield* readMain(place, config, path6.join(folder, "main"), content.success, wanted);
   const same = new Map([...passed.difference(failed)].map((name) => [
     name,
     sources.map(({ record }) => record.kept?.[name]?.ran).find((ran) => ran !== undefined)
   ]));
-  const carried = carry(place, config, wanted.filter((name) => !same.has(name)), known, sources);
+  const carried = carry(place, config, wanted.filter((name) => !same.has(name)), known, content.success, sources);
   return {
     run: wanted.filter((name) => !same.has(name) && !carried.has(name)),
     same,
