@@ -1,7 +1,5 @@
 import { describe, expect, it, test } from "@effect/vitest";
 import * as fs from "node:fs";
-import * as fsPromises from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { Effect } from "effect";
 import {
@@ -13,87 +11,10 @@ import {
   stripCodeFences,
 } from "../src/docs.ts";
 import { inspectRepositories } from "../src/doctor.ts";
-import { DoctorFileSystem, DoctorFsError } from "../src/fs.ts";
+import { DoctorFileSystem } from "../src/fs.ts";
 import { DoctorGitHub } from "../src/github.ts";
+import { makeMemoryFs } from "./memory-fs.ts";
 import { Sandbox } from "./sandbox.ts";
-
-function makeMemoryFs(files: Readonly<Record<string, string>>) {
-  const normalized = new Map<string, string>();
-  for (const [key, value] of Object.entries(files)) {
-    normalized.set(path.resolve(key), value);
-  }
-
-  return DoctorFileSystem.of({
-    exists: (filePath) => {
-      const resolved = path.resolve(filePath);
-      if (normalized.has(resolved)) return Effect.succeed(true);
-      const prefix = resolved.endsWith(path.sep)
-        ? resolved
-        : `${resolved}${path.sep}`;
-      for (const key of normalized.keys()) {
-        if (key.startsWith(prefix)) return Effect.succeed(true);
-      }
-      return Effect.succeed(false);
-    },
-    readText: (filePath) => {
-      const resolved = path.resolve(filePath);
-      const content = normalized.get(resolved);
-      if (content === undefined) {
-        return new DoctorFsError({ path: resolved, message: "ENOENT" });
-      }
-      return Effect.succeed(content);
-    },
-    listDir: (dirPath) => {
-      const resolved = path.resolve(dirPath);
-      const prefix = resolved.endsWith(path.sep)
-        ? resolved
-        : `${resolved}${path.sep}`;
-      const entries = new Set<string>();
-      for (const fileKey of normalized.keys()) {
-        if (fileKey.startsWith(prefix)) {
-          const rest = fileKey.slice(prefix.length);
-          const first = rest.split(path.sep)[0];
-          if (first !== undefined && first.length > 0) entries.add(first);
-        }
-      }
-      if (entries.size === 0) {
-        return new DoctorFsError({ path: resolved, message: "ENOENT" });
-      }
-      return Effect.succeed([...entries]);
-    },
-    readDirEntries: (dirPath) => {
-      const resolved = path.resolve(dirPath);
-      const prefix = resolved.endsWith(path.sep)
-        ? resolved
-        : `${resolved}${path.sep}`;
-      const entryMap = new Map<string, boolean>();
-      for (const fileKey of normalized.keys()) {
-        if (fileKey.startsWith(prefix)) {
-          const rest = fileKey.slice(prefix.length);
-          const parts = rest.split(path.sep);
-          const first = parts[0];
-          if (first !== undefined && first.length > 0) {
-            const isDir = parts.length > 1;
-            const prev = entryMap.get(first);
-            entryMap.set(first, prev === true || isDir);
-          }
-        }
-      }
-      if (entryMap.size === 0) {
-        return new DoctorFsError({ path: resolved, message: "ENOENT" });
-      }
-      return Effect.succeed(
-        [...entryMap.entries()].map(([name, isDirectory]) => ({
-          name,
-          isDirectory,
-          isSymbolicLink: false,
-        })),
-      );
-    },
-    gitFiles: () => Effect.undefined,
-    resolve: (...segments) => path.resolve(...segments),
-  });
-}
 
 // Exactly as long as a sentence must be to count.
 const UPLOAD_FACT =
@@ -356,45 +277,14 @@ describe("effect-doctor docs", () => {
       Effect.gen(function* () {
         const root = "/virtual/depth-ignore";
         const findings = yield* inspectRepoDocs(root, { maxAgentsBytes: 100 });
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-taxonomy-unknown-subdir" &&
-              f.file === "docs/build/howto.md",
-          ),
-        ).toBe(true);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-taxonomy-unknown-subdir" &&
-              f.file === "docs/tasks/todo.md",
-          ),
-        ).toBe(true);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-reference-missing-metadata" &&
-              f.file === "docs/reference/build/spec.md",
-          ),
-        ).toBe(true);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-agents-size" && f.file === "tasks/AGENTS.md",
-          ),
-        ).toBe(true);
-        expect(
-          findings.some((f) => f.file?.includes("node_modules") === true),
-        ).toBe(false);
-        expect(findings.some((f) => f.file?.includes(".venv") === true)).toBe(
-          false,
-        );
-        expect(
-          findings.some((f) => f.file?.includes(".worktrees") === true),
-        ).toBe(false);
-        expect(findings.some((f) => f.file?.includes("shared") === true)).toBe(
-          false,
-        );
+        expect(findings.map((f) => [f.code, f.file])).toEqual([
+          ["docs-agents-size", "tasks/AGENTS.md"],
+          ["docs-skill-missing-entrypoint", ".agents/skills/helper"],
+          ["docs-skill-missing-entrypoint", ".agents/skills/py"],
+          ["docs-taxonomy-unknown-subdir", "docs/build/howto.md"],
+          ["docs-taxonomy-unknown-subdir", "docs/tasks/todo.md"],
+          ["docs-reference-missing-metadata", "docs/reference/build/spec.md"],
+        ]);
       }).pipe(
         Effect.provideService(
           DoctorFileSystem,
@@ -432,29 +322,15 @@ describe("effect-doctor docs", () => {
       Effect.gen(function* () {
         const root = "/virtual/oversized";
         const findings = yield* inspectRepoDocs(root, { maxAgentsBytes: 200 });
-        expect(
-          findings.some(
-            (f) => f.code === "docs-agents-size" && f.file === "AGENTS.md",
-          ),
-        ).toBe(true);
-        expect(
-          findings.some(
-            (f) => f.code === "docs-agents-size" && f.file === "app/AGENTS.md",
-          ),
-        ).toBe(true);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-missing-script" && f.file === "app/AGENTS.md",
-          ),
-        ).toBe(true);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-skill-size" &&
-              f.file === ".agents/skills/verify-app/SKILL.md",
-          ),
-        ).toBe(true);
+        expect(findings.map((f) => [f.code, f.file])).toEqual([
+          ["docs-agents-size", "AGENTS.md"],
+          ["docs-agents-size", "app/AGENTS.md"],
+          ["docs-missing-script", "app/AGENTS.md"],
+          ["docs-skill-size", ".agents/skills/verify-app/SKILL.md"],
+          ["docs-orphan-file", "docs/adr/0001-initial.md"],
+          ["docs-orphan-file", "docs/reference/vendor/README.md"],
+          ["docs-orphan-file", "docs/reference/vendor/api.md"],
+        ]);
       }).pipe(
         Effect.provideService(
           DoctorFileSystem,
@@ -480,20 +356,10 @@ describe("effect-doctor docs", () => {
       Effect.gen(function* () {
         const root = "/virtual/skill-hygiene";
         const findings = yield* inspectRepoDocs(root);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-skill-missing-entrypoint" &&
-              f.file === ".agents/skills/retired-lane",
-          ),
-        ).toBe(true);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-shadow-codex-skills" &&
-              f.file === ".codex/skills/legacy-helper/SKILL.md",
-          ),
-        ).toBe(true);
+        expect(findings.map((f) => [f.code, f.file])).toEqual([
+          ["docs-skill-missing-entrypoint", ".agents/skills/retired-lane"],
+          ["docs-shadow-codex-skills", ".codex/skills/legacy-helper/SKILL.md"],
+        ]);
       }).pipe(
         Effect.provideService(
           DoctorFileSystem,
@@ -540,76 +406,18 @@ describe("effect-doctor docs", () => {
       Effect.gen(function* () {
         const root = "/virtual/messy";
         const findings = yield* inspectRepoDocs(root);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-disallowed-wiki" &&
-              f.file === "docs/wiki/notes.md",
-          ),
-        ).toBe(true);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-wip-research-file" &&
-              f.file === "docs/billing-research.md",
-          ),
-        ).toBe(true);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-wip-research-file" &&
-              f.file === "docs/research/spike.md",
-          ),
-        ).toBe(true);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-wip-research-file" &&
-              f.file === "docs/reviews/r1.md",
-          ),
-        ).toBe(true);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-wip-research-file" &&
-              f.file === "docs/setup-evidence/e1.md",
-          ),
-        ).toBe(true);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-wip-research-file" &&
-              f.file === "docs/adr/0002-rollout-plan.md",
-          ),
-        ).toBe(true);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-taxonomy-root-file" &&
-              f.file === "docs/operations.md",
-          ),
-        ).toBe(true);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-shadow-verify-feature" &&
-              f.file === "docs/invoices.md",
-          ),
-        ).toBe(true);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-shadow-verify-feature" &&
-              f.file === "docs/features/invoices.md",
-          ),
-        ).toBe(true);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-taxonomy-unknown-subdir" &&
-              f.file === "docs/misc/foo.md",
-          ),
-        ).toBe(true);
+        expect(findings.map((f) => [f.code, f.file])).toEqual([
+          ["docs-wip-research-file", "docs/adr/0002-rollout-plan.md"],
+          ["docs-wip-research-file", "docs/billing-research.md"],
+          ["docs-shadow-verify-feature", "docs/features/invoices.md"],
+          ["docs-shadow-verify-feature", "docs/invoices.md"],
+          ["docs-taxonomy-unknown-subdir", "docs/misc/foo.md"],
+          ["docs-taxonomy-root-file", "docs/operations.md"],
+          ["docs-wip-research-file", "docs/research/spike.md"],
+          ["docs-wip-research-file", "docs/reviews/r1.md"],
+          ["docs-wip-research-file", "docs/setup-evidence/e1.md"],
+          ["docs-disallowed-wiki", "docs/wiki/notes.md"],
+        ]);
       }).pipe(
         Effect.provideService(
           DoctorFileSystem,
@@ -636,58 +444,27 @@ describe("effect-doctor docs", () => {
       Effect.gen(function* () {
         const root = "/virtual/broken";
         const findings = yield* inspectRepoDocs(root);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-broken-link" &&
-              f.message.includes("docs/adr/nope.md"),
-          ),
-        ).toBe(true);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-broken-link" &&
-              f.message.includes("resolves outside the repository"),
-          ),
-        ).toBe(true);
-        const inApp = findings.filter((f) => f.file === "apps/web/README.md");
-        expect(inApp.map((f) => f.code)).toEqual(["docs-broken-link"]);
-        expect(inApp[0]?.message).toContain("apps/web/missing.md");
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-orphan-file" &&
-              f.file === "docs/adr/0001-orphan.md",
-          ),
-        ).toBe(true);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-orphan-feature-file" &&
-              f.file === ".agents/skills/verify-app/features/unlinked.md",
-          ),
-        ).toBe(true);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-verify-skill-missing-features" &&
-              f.file === ".agents/skills/verify-empty/SKILL.md",
-          ),
-        ).toBe(true);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-reference-missing-metadata" &&
-              f.file === "docs/reference/untagged.md",
-          ),
-        ).toBe(true);
-        expect(
-          findings.some(
-            (f) =>
-              f.code === "docs-reference-missing-metadata" &&
-              f.file === "docs/reference/tagged.md",
-          ),
-        ).toBe(false);
+        expect(findings.map((f) => [f.code, f.file])).toEqual([
+          [
+            "docs-orphan-feature-file",
+            ".agents/skills/verify-app/features/unlinked.md",
+          ],
+          [
+            "docs-verify-skill-missing-features",
+            ".agents/skills/verify-empty/SKILL.md",
+          ],
+          ["docs-broken-link", "AGENTS.md"],
+          ["docs-broken-link", "AGENTS.md"],
+          ["docs-broken-link", "apps/web/README.md"],
+          ["docs-orphan-file", "docs/adr/0001-orphan.md"],
+          ["docs-reference-missing-metadata", "docs/reference/untagged.md"],
+        ]);
+        const links = findings
+          .filter((f) => f.code === "docs-broken-link")
+          .map((f) => f.message);
+        expect(links[0]).toContain("docs/adr/nope.md");
+        expect(links[1]).toContain("resolves outside the repository");
+        expect(links[2]).toContain("apps/web/missing.md");
       }).pipe(
         Effect.provideService(
           DoctorFileSystem,
@@ -1082,100 +859,47 @@ describe("effect-doctor docs", () => {
     expect(brokenLinks("cache")).toEqual(["README.md", "forced/README.md"]);
   });
 
-  test("CLI supports docs, --docs, --max-agents-bytes, --allow-public-guides, and fails closed on bad flags or missing dirs", async () => {
-    const tmpDir = await fsPromises.mkdtemp(
-      path.join(os.tmpdir(), "effect-doctor-docs-cli-"),
-    );
-    try {
-      const files = makeClean4ClassRepo(tmpDir);
-      for (const [fullPath, content] of Object.entries(files)) {
-        await fsPromises.mkdir(path.dirname(fullPath), { recursive: true });
-        await fsPromises.writeFile(fullPath, content, "utf8");
-      }
+  test("CLI supports docs, --docs, --max-agents-bytes, --allow-public-guides, and fails closed on bad flags or missing dirs", () => {
+    using repo = new Sandbox(makeClean4ClassRepo("."));
+    const { root } = repo;
+    const clean = repo.cli(["docs", "--strict", "--json", root]);
+    expect(clean.exitCode).toBe(0);
+    expect(JSON.parse(clean.output)).toMatchObject({
+      totalErrors: 0,
+      totalWarnings: 0,
+    });
 
-      const binPath = path.resolve(import.meta.dirname, "../src/bin.ts");
-      const runBin = async (args: ReadonlyArray<string>) => {
-        const proc = Bun.spawn(["bun", binPath, ...args], {
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        const exitCode = await proc.exited;
-        const stdout = await new Response(proc.stdout).text();
-        const stderr = await new Response(proc.stderr).text();
-        return { exitCode, stdout, stderr };
-      };
+    const missingDir = repo.cli(["docs", "--strict", `${root}/nope`]);
+    expect(missingDir.exitCode).toBe(1);
+    expect(missingDir.output).toContain("docs-dir-missing");
 
-      const clean = await runBin(["docs", "--strict", "--json", tmpDir]);
-      expect(clean.exitCode).toBe(0);
-      expect(JSON.parse(clean.stdout)).toMatchObject({
-        totalErrors: 0,
-        totalWarnings: 0,
-      });
+    const budget = ["--max-agents-bytes", "20"];
+    const tightBudget = repo.cli(["docs", "--strict", ...budget, root]);
+    expect(tightBudget.exitCode).toBe(1);
+    expect(tightBudget.output).toContain("docs-agents-size");
 
-      // Missing target directory fails closed
-      const missingDir = await runBin([
-        "docs",
-        "--strict",
-        path.join(tmpDir, "nope"),
-      ]);
-      expect(missingDir.exitCode).toBe(1);
-      expect(missingDir.stdout).toContain("docs-dir-missing");
+    repo.write({
+      "docs/guide/start.md": "# Start\n",
+      "AGENTS.md": `${repo.read("AGENTS.md")}- Guide: [Start](docs/guide/start.md)\n`,
+    });
+    const guideBlocked = repo.cli(["docs", "--strict", root]);
+    expect(guideBlocked.exitCode).toBe(1);
+    expect(guideBlocked.output).toContain("docs-taxonomy-unknown-subdir");
+    const allowed = ["docs", "--strict", "--allow-public-guides", root];
+    expect(repo.cli(allowed).exitCode).toBe(0);
 
-      // --max-agents-bytes actually overrides budget
-      const tightBudget = await runBin([
-        "docs",
-        "--strict",
-        "--max-agents-bytes",
-        "20",
-        tmpDir,
-      ]);
-      expect(tightBudget.exitCode).toBe(1);
-      expect(tightBudget.stdout).toContain("docs-agents-size");
+    const combined = repo.cli(["--docs", root]);
+    expect(combined.exitCode).toBe(1);
+    expect(combined.output).toContain("docs-taxonomy-unknown-subdir");
 
-      // --allow-public-guides toggles docs/guide/
-      await fsPromises.mkdir(path.join(tmpDir, "docs", "guide"), {
-        recursive: true,
-      });
-      await fsPromises.writeFile(
-        path.join(tmpDir, "docs", "guide", "start.md"),
-        "# Start\n",
-        "utf8",
-      );
-      await fsPromises.appendFile(
-        path.join(tmpDir, "AGENTS.md"),
-        "- Guide: [Start](docs/guide/start.md)\n",
-        "utf8",
-      );
-      const guideBlocked = await runBin(["docs", "--strict", tmpDir]);
-      expect(guideBlocked.exitCode).toBe(1);
-      expect(guideBlocked.stdout).toContain("docs-taxonomy-unknown-subdir");
-
-      const guideAllowed = await runBin([
-        "docs",
-        "--strict",
-        "--allow-public-guides",
-        tmpDir,
-      ]);
-      expect(guideAllowed.exitCode).toBe(0);
-
-      // Combined --docs mode surfaces doc errors alongside TS checks
-      const combined = await runBin(["--docs", tmpDir]);
-      expect(combined.exitCode).toBe(1);
-      expect(combined.stdout).toContain("docs-taxonomy-unknown-subdir");
-
-      // Invalid --max-agents-bytes and unknown flags exit 2
-      for (const badArgs of [
-        ["docs", "--bogus-flag"],
-        ["docs", "--max-agents-bytes", "abc"],
-        ["docs", "--max-agents-bytes", "0"],
-        ["docs", "--max-agents-bytes", "-1"],
-        ["docs", "--max-agents-bytes", "1e3"],
-      ]) {
-        const res = await runBin(badArgs);
-        expect(res.exitCode).toBe(2);
-      }
-    } finally {
-      await fsPromises.rm(tmpDir, { recursive: true, force: true });
+    for (const badArgs of [
+      ["docs", "--bogus-flag"],
+      ["docs", "--max-agents-bytes", "abc"],
+      ["docs", "--max-agents-bytes", "0"],
+      ["docs", "--max-agents-bytes", "-1"],
+      ["docs", "--max-agents-bytes", "1e3"],
+    ]) {
+      expect(repo.cli(badArgs).exitCode).toBe(2);
     }
   }, 30_000);
 });

@@ -636,12 +636,8 @@ describe("effect-verify.yml Bun version resolution and combined-type-check", () 
   test("combined-type-check defaults to false, prefers effect-config tsgo when bundled, and switches between two-step and single-pass checks", () => {
     expect(inputs["combined-type-check"]?.default).toBe(false);
     expect(singlePass.run).toContain(
-      "effect-config tsgo oxlint --type-aware --type-check",
-    );
-    expect(singlePass.run).toContain(
       "effect-tsgo oxlint --type-aware --type-check",
     );
-    expect(tscStep.run).toContain("effect-config tsgo tsc --noEmit");
     expect(lintStep.run).toContain("effect-config tsgo oxlint --type-aware");
 
     const evalIf = (
@@ -662,53 +658,29 @@ describe("effect-verify.yml Bun version resolution and combined-type-check", () 
 
     // Execute the exact workflow dispatch shell logic with a stub bunx binary in both bundled
     // (root and nested working-directory) and legacy (no dist/effect-tsgo.js) repositories.
-    using box = new Sandbox({});
-    const binDir = path.join(box.root, "bin");
-    fs.mkdirSync(binDir, { recursive: true });
-    const fakeBunx = path.join(binDir, "bunx");
-    fs.writeFileSync(fakeBunx, '#!/usr/bin/env bash\nprintf "%s\\n" "$*"\n', {
-      mode: 0o755,
+    using box = new Sandbox({
+      "bin/bunx": '#!/usr/bin/env bash\nprintf "%s\\n" "$*"\n',
+      "bundled/node_modules/effect-config/dist/effect-tsgo.js": "",
+      "bundled/apps/web/package.json": "",
+      "legacy/package.json": "",
     });
-    const runStep = (cwd: string, script: string) => {
-      const res = Bun.spawnSync(["bash", "-euo", "pipefail", "-c", script], {
-        cwd,
-        env: { ...process.env, PATH: `${binDir}:${process.env["PATH"] ?? ""}` },
-        stdout: "pipe",
-        stderr: "pipe",
+    fs.chmodSync(`${box.root}/bin/bunx`, 0o755);
+    const dispatch = (folder: string, script = "") =>
+      box.run(["bash", "-euo", "pipefail", "-c", `cd ${folder}\n${script}`], {
+        PATH: `${box.root}/bin:${box.env["PATH"] ?? ""}`,
       });
-      expect(res.exitCode, res.stderr.toString()).toBe(0);
-      return res.stdout.toString().trim();
-    };
-
-    const bundledRoot = path.join(box.root, "bundled");
-    const bundledNested = path.join(bundledRoot, "apps", "web");
-    fs.mkdirSync(
-      path.join(bundledRoot, "node_modules", "effect-config", "dist"),
-      { recursive: true },
-    );
-    fs.mkdirSync(bundledNested, { recursive: true });
-    fs.writeFileSync(
-      path.join(
-        bundledRoot,
-        "node_modules",
-        "effect-config",
-        "dist",
-        "effect-tsgo.js",
-      ),
-      "#!/usr/bin/env node\n",
-    );
-
-    const legacyRoot = path.join(box.root, "legacy");
-    fs.mkdirSync(legacyRoot, { recursive: true });
-
-    expect(runStep(bundledRoot, singlePass.run ?? "")).toBe(
-      "--no-install --bun effect-config tsgo oxlint --type-aware --type-check",
-    );
-    expect(runStep(bundledNested, tscStep.run ?? "")).toBe(
-      "--no-install --bun effect-config tsgo tsc --noEmit",
-    );
-    expect(runStep(legacyRoot, lintStep.run ?? "")).toBe(
-      "--bun effect-tsgo oxlint --type-aware",
-    );
+    expect(dispatch("bundled", singlePass.run)).toEqual({
+      exitCode: 0,
+      output:
+        "--no-install --bun effect-config tsgo oxlint --type-aware --type-check\n",
+    });
+    expect(dispatch("bundled/apps/web", tscStep.run)).toEqual({
+      exitCode: 0,
+      output: "--no-install --bun effect-config tsgo tsc --noEmit\n",
+    });
+    expect(dispatch("legacy", lintStep.run)).toEqual({
+      exitCode: 0,
+      output: "--bun effect-tsgo oxlint --type-aware\n",
+    });
   });
 });

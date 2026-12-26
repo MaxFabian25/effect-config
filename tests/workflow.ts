@@ -20,7 +20,6 @@ const Job = Schema.Struct({
   name: Schema.optional(Schema.String),
   if: Schema.optional(Schema.String),
   needs: Schema.optional(Schema.Unknown),
-  uses: Schema.optional(Schema.String),
   permissions: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   concurrency: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
   outputs: Schema.optional(Schema.Record(Schema.String, Schema.String)),
@@ -56,11 +55,17 @@ const decode = Schema.decodeUnknownSync(
   { onExcessProperty: "ignore" },
 );
 
+/** Each answer once, because a new VM context is slow and the simulation in main-status.test.ts asks thousands of times. */
+const answers = new Map<string, string>();
+
 /**
  * Evaluates a GitHub expression as JavaScript. GitHub ignores case when
  * comparing strings, so test ref spelling in the job scripts themselves.
  */
 export function evaluate(expression: string, context: object): string {
+  const key = JSON.stringify([expression, context]);
+  const known = answers.get(key);
+  if (known !== undefined) return known;
   const source = expression
     .replace(/^\$\{\{|\}\}$/gu, "")
     .replaceAll(/\.([a-z]+(?:-[a-z]+)+)/gu, '["$1"]');
@@ -70,7 +75,9 @@ export function evaluate(expression: string, context: object): string {
       text.replaceAll(/\{(\d)\}/gu, (_, index) => values[Number(index)] ?? ""),
     startsWith: (text: string, start: string) => text.startsWith(start),
   };
-  return String(runInNewContext(source, { ...functions, ...context }));
+  const answer = String(runInNewContext(source, { ...functions, ...context }));
+  answers.set(key, answer);
+  return answer;
 }
 
 export const WORKFLOWS = path.resolve(

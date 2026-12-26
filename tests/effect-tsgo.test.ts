@@ -25,6 +25,62 @@ function linkDir(target: string, linkPath: string): void {
   );
 }
 
+/**
+ * Simulates Bun's isolated layout: `node_modules` has only direct dependencies,
+ * while the toolchain lies beside effect-config in `node_modules/.bun`.
+ */
+function installIsolated(workspace: string): void {
+  const modules = path.join(workspace, "node_modules");
+  const store = path.join(
+    modules,
+    ".bun",
+    "effect-config@test",
+    "node_modules",
+  );
+  const installed = path.join(store, "effect-config");
+  fs.mkdirSync(installed, { recursive: true });
+  for (const entry of [
+    "package.json",
+    "dist",
+    "oxlint",
+    "tsconfig",
+    "vscode",
+  ]) {
+    fs.cpSync(path.join(ROOT, entry), path.join(installed, entry), {
+      recursive: true,
+    });
+  }
+  for (const pkg of [
+    "@effect/tsgo",
+    "@oxlint/plugins",
+    "oxlint",
+    "oxlint-tsgolint",
+    "typescript",
+  ]) {
+    linkDir(path.join(ROOT, "node_modules", pkg), path.join(store, pkg));
+  }
+  linkDir(installed, path.join(modules, "effect-config"));
+  linkDir(
+    path.join(ROOT, "node_modules", "effect"),
+    path.join(modules, "effect"),
+  );
+}
+
+function runLauncher(
+  workspace: string,
+  runtime: string,
+  args: ReadonlyArray<string>,
+  script = "effect-tsgo.js",
+) {
+  const installed = path.join(workspace, "node_modules", "effect-config");
+  return spawnSync(runtime, [path.join(installed, "dist", script), ...args], {
+    cwd: workspace,
+    env: { ...process.env, NODE_PATH: undefined },
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+}
+
 describe("effect-tsgo bundled launcher", () => {
   test("appendNodePath preserves caller order, deduplicates, and supports platform delimiters", () => {
     expect(appendNodePath(undefined, ["/a", "/b"], ":")).toBe("/a:/b");
@@ -70,45 +126,7 @@ describe("effect-tsgo bundled launcher", () => {
   test("dist/effect-tsgo.js works in an isolated Bun workspace without hoisted toolchain devDeps and catches planted errors", () => {
     const tmp = makeTempDir("ec-isolated-ws-");
     try {
-      // Simulate Bun's isolated workspace layout: root node_modules has only direct deps
-      // (effect, effect-config, @types/bun) while transitive toolchain deps live alongside
-      // effect-config inside node_modules/.bun/effect-config@test/node_modules/.
-      const storeNm = path.join(
-        tmp,
-        "node_modules",
-        ".bun",
-        "effect-config@test",
-        "node_modules",
-      );
-      const ecStoreDir = path.join(storeNm, "effect-config");
-      fs.mkdirSync(ecStoreDir, { recursive: true });
-      for (const entry of [
-        "package.json",
-        "dist",
-        "oxlint",
-        "tsconfig",
-        "vscode",
-      ]) {
-        fs.cpSync(path.join(ROOT, entry), path.join(ecStoreDir, entry), {
-          recursive: true,
-        });
-      }
-      for (const pkg of [
-        "@effect/tsgo",
-        "@oxlint/plugins",
-        "oxlint",
-        "oxlint-tsgolint",
-        "typescript",
-      ]) {
-        linkDir(path.join(ROOT, "node_modules", pkg), path.join(storeNm, pkg));
-      }
-
-      // Root node_modules only exposes direct dependencies.
-      linkDir(ecStoreDir, path.join(tmp, "node_modules", "effect-config"));
-      linkDir(
-        path.join(ROOT, "node_modules", "effect"),
-        path.join(tmp, "node_modules", "effect"),
-      );
+      installIsolated(tmp);
       linkDir(
         path.join(ROOT, "node_modules", "@types", "bun"),
         path.join(tmp, "node_modules", "@types", "bun"),
@@ -179,63 +197,31 @@ describe("effect-tsgo bundled launcher", () => {
       ].join("\n");
       fs.writeFileSync(appFile, cleanCode);
 
-      const launcher = path.join(
-        tmp,
-        "node_modules",
-        "effect-config",
-        "dist",
-        "effect-tsgo.js",
-      );
-      const runLauncher = (runtime: string, args: ReadonlyArray<string>) =>
-        spawnSync(runtime, [launcher, ...args], {
-          cwd: tmp,
-          env: {
-            ...process.env,
-            NODE_PATH: undefined,
-          },
-          encoding: "utf8",
-          timeout: 30_000,
-        });
-
       // 1. Clean combined oxlint --type-aware --type-check passes under Bun, Node, and collision-free `effect-config tsgo`.
-      const cleanBun = runLauncher(process.execPath, [
+      const cleanBun = runLauncher(tmp, process.execPath, [
         "oxlint",
         "--type-aware",
         "--type-check",
       ]);
       expect(cleanBun.status, cleanBun.stdout + cleanBun.stderr).toBe(0);
 
-      const binLauncher = path.join(
+      const cleanSubcommand = runLauncher(
         tmp,
-        "node_modules",
-        "effect-config",
-        "dist",
-        "bin.js",
-      );
-      const cleanSubcommand = spawnSync(
         process.execPath,
-        [binLauncher, "tsgo", "oxlint", "--type-aware", "--type-check"],
-        {
-          cwd: tmp,
-          env: {
-            ...process.env,
-            NODE_PATH: undefined,
-          },
-          encoding: "utf8",
-          timeout: 30_000,
-        },
+        ["tsgo", "oxlint", "--type-aware", "--type-check"],
+        "bin.js",
       );
       expect(
         cleanSubcommand.status,
         cleanSubcommand.stdout + cleanSubcommand.stderr,
       ).toBe(0);
 
-      const cleanTsc = runLauncher(process.execPath, ["tsc", "--noEmit"]);
+      const cleanTsc = runLauncher(tmp, process.execPath, ["tsc", "--noEmit"]);
       expect(cleanTsc.status, cleanTsc.stdout + cleanTsc.stderr).toBe(0);
 
       const nodeBin = Bun.which("node");
       if (nodeBin !== null) {
-        const cleanNode = runLauncher(nodeBin, [
+        const cleanNode = runLauncher(tmp, nodeBin, [
           "oxlint",
           "--type-aware",
           "--type-check",
@@ -255,7 +241,7 @@ describe("effect-tsgo bundled launcher", () => {
           "",
         ].join("\n"),
       );
-      const floating = runLauncher(process.execPath, [
+      const floating = runLauncher(tmp, process.execPath, [
         "oxlint",
         "--type-aware",
         "--type-check",
@@ -273,7 +259,7 @@ describe("effect-tsgo bundled launcher", () => {
           "",
         ].join("\n"),
       );
-      const antiSlop = runLauncher(process.execPath, [
+      const antiSlop = runLauncher(tmp, process.execPath, [
         "oxlint",
         "--type-aware",
         "--type-check",
@@ -285,7 +271,7 @@ describe("effect-tsgo bundled launcher", () => {
 
       // 4. Planted TS2322 type error is caught.
       fs.writeFileSync(appFile, 'export const bad: number = "wrong";\n');
-      const typeErr = runLauncher(process.execPath, [
+      const typeErr = runLauncher(tmp, process.execPath, [
         "oxlint",
         "--type-aware",
         "--type-check",
@@ -298,7 +284,7 @@ describe("effect-tsgo bundled launcher", () => {
         appFile,
         'import { defineRule } from "@oxlint/plugins";\nexport const r = defineRule;\n',
       );
-      const phantom = runLauncher(process.execPath, [
+      const phantom = runLauncher(tmp, process.execPath, [
         "oxlint",
         "--type-aware",
         "--type-check",
@@ -362,34 +348,7 @@ describe("effect-tsgo bundled launcher", () => {
       );
 
       const child = path.join(tmp, "child-workspace");
-      const storeNm = path.join(
-        child,
-        "node_modules",
-        ".bun",
-        "effect-config@test",
-        "node_modules",
-      );
-      const ecStoreDir = path.join(storeNm, "effect-config");
-      fs.mkdirSync(ecStoreDir, { recursive: true });
-      for (const entry of ["package.json", "dist", "oxlint", "tsconfig"]) {
-        fs.cpSync(path.join(ROOT, entry), path.join(ecStoreDir, entry), {
-          recursive: true,
-        });
-      }
-      for (const pkg of [
-        "@effect/tsgo",
-        "@oxlint/plugins",
-        "oxlint",
-        "oxlint-tsgolint",
-        "typescript",
-      ]) {
-        linkDir(path.join(ROOT, "node_modules", pkg), path.join(storeNm, pkg));
-      }
-      linkDir(ecStoreDir, path.join(child, "node_modules", "effect-config"));
-      linkDir(
-        path.join(ROOT, "node_modules", "effect"),
-        path.join(child, "node_modules", "effect"),
-      );
+      installIsolated(child);
       fs.mkdirSync(path.join(child, "src"), { recursive: true });
       fs.writeFileSync(path.join(child, ".gitignore"), "node_modules/\n");
       fs.writeFileSync(
@@ -416,49 +375,24 @@ describe("effect-tsgo bundled launcher", () => {
         "export const ok: number = 42;\n",
       );
 
-      const launcher = path.join(
-        child,
-        "node_modules",
-        "effect-config",
-        "dist",
-        "effect-tsgo.js",
-      );
-
-      const oxlintRes = spawnSync(
-        process.execPath,
-        [launcher, "oxlint", "--type-aware"],
-        {
-          cwd: child,
-          env: { ...process.env, NODE_PATH: undefined },
-          encoding: "utf8",
-          timeout: 30_000,
-        },
-      );
+      const oxlintRes = runLauncher(child, process.execPath, [
+        "oxlint",
+        "--type-aware",
+      ]);
       expect(oxlintRes.status, oxlintRes.stdout + oxlintRes.stderr).toBe(0);
       expect(oxlintRes.stderr).not.toContain("SHADOWED_BY_ANCESTOR");
 
-      const tsrsRes = spawnSync(
-        process.execPath,
-        [launcher, "tsrs@7.1.0", "--noEmit"],
-        {
-          cwd: child,
-          env: { ...process.env, NODE_PATH: undefined },
-          encoding: "utf8",
-          timeout: 30_000,
-        },
-      );
+      const tsrsRes = runLauncher(child, process.execPath, [
+        "tsrs@7.1.0",
+        "--noEmit",
+      ]);
       expect(tsrsRes.status, tsrsRes.stdout + tsrsRes.stderr).toBe(0);
 
-      const tsrsLintRes = spawnSync(
-        process.execPath,
-        [launcher, "--tsrs-lint", "oxlint", "--type-aware"],
-        {
-          cwd: child,
-          env: { ...process.env, NODE_PATH: undefined },
-          encoding: "utf8",
-          timeout: 30_000,
-        },
-      );
+      const tsrsLintRes = runLauncher(child, process.execPath, [
+        "--tsrs-lint",
+        "oxlint",
+        "--type-aware",
+      ]);
       expect(tsrsLintRes.status, tsrsLintRes.stdout + tsrsLintRes.stderr).toBe(
         0,
       );

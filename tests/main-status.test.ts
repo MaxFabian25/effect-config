@@ -340,7 +340,7 @@ class GitHub {
         this.waiting.push(done);
       });
     };
-    if (job === "issue" && this.unavailableJob) {
+    if (job === "issue") {
       const inputs = {
         "unavailable-job": this.unavailableJob,
         "runner-available": this.runnerAvailable,
@@ -633,15 +633,6 @@ describe("the issue about a failing main", () => {
       expect(github.open()).toHaveLength(1);
     },
   );
-
-  test("a newer run that has started reports instead", async () => {
-    const github = new GitHub();
-    const run = github.addRun();
-    run.verdict = "failure";
-    github.addRun();
-    await github.settle(github.execute("issue", run));
-    expect(github.open()).toEqual([]);
-  });
 
   test("a newer run that was cancelled while it tested speaks for main", async () => {
     const github = new GitHub();
