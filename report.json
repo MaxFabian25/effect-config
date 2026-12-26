@@ -1,0 +1,50 @@
+[
+ [
+  "an older push speaks too",
+  "CHOSEN_AT && context.eventName !== \"push\" && ",
+  "CHOSEN_AT && ",
+  {
+   "test": "a push that ends with failure (chosen at \"2026-01-01T11:00:00Z\") speaks beside a newer push: false"
+  }
+ ],
+ [
+  "it speaks without the option",
+  "foundMore = CHOSEN_AT && ",
+  "foundMore = ",
+  {
+   "test": "a schedule that ends with failure (chosen at \"\") speaks beside a newer push: false"
+  }
+ ],
+ [
+  "a cancelled daily run speaks",
+  "bad.some(([, job]) => job.result === \"failure\")",
+  "bad.length > 0",
+  {
+   "test": "a schedule that ends with cancelled (chosen at \"2026-01-01T11:00:00Z\") speaks beside a newer push: false"
+  }
+ ],
+ [
+  "a daily run stays silent beside a newer push",
+  "page = 1; !foundMore; page",
+  "page = 1; ; page",
+  {
+   "test": "a schedule that ends with failure (chosen at \"2026-01-01T11:00:00Z\") speaks beside a newer push: true"
+  }
+ ],
+ [
+  "a push closes what it didn't know of",
+  "if (CHOSEN_AT && Date.parse(issue.created_at) > Date.parse(CHOSEN_AT))",
+  "if (false)",
+  {
+   "test": "a push that chose its tests before the failure was known leaves the issue open"
+  }
+ ],
+ [
+  "a push closes nothing",
+  "if (CHOSEN_AT && Date.parse(issue.created_at) > Date.parse(CHOSEN_AT))",
+  "if (CHOSEN_AT)",
+  {
+   "test": "a push that chose its tests afterwards closes it"
+  }
+ ]
+]

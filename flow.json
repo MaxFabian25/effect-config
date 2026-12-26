@@ -1,0 +1,58 @@
+[
+ [
+  "files of another branch count",
+  "isOurs(one) && one.workflow_run.head_branch === BRANCH",
+  "isOurs(one)",
+  {
+   "test": "takes nothing from another branch, a fork or other checks, or that has expired"
+  }
+ ],
+ [
+  "GitHub's order counts",
+  "                .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));",
+  "                ;",
+  {
+   "test": "fetches the ten newest files of main, the newest first"
+  }
+ ],
+ [
+  "a rerun hides its first try",
+  " || (conclusion === null && run_attempt > 1)",
+  "",
+  {
+   "test": "names the failed runs of the last day that left no file"
+  }
+ ],
+ [
+  "a failed run with a file is lost too",
+  " && !records.some(({ workflow_run: run }) => run.id === id)",
+  "",
+  {
+   "test": "names the failed runs of the last day that left no file"
+  }
+ ],
+ [
+  "the list of lost runs comes first",
+  "              const texts = await Promise.all(records.slice(0, 10).map(download));\n              mkdirSync(`${earlier}/main`);\n",
+  "              mkdirSync(`${earlier}/main`);\n              writeFileSync(`${earlier}/main/lost`, \"\");\n              const texts = await Promise.all(records.slice(0, 10).map(download));\n",
+  {
+   "test": "leaves its list of failed runs away when GitHub gives no whole answer"
+  }
+ ],
+ [
+  "it is always on",
+  "MAIN_AFFECTED_ONLY === \"true\" ?",
+  "true ?",
+  {
+   "test": "does none of this when it is off"
+  }
+ ],
+ [
+  "a failed run keeps no file",
+  "always() && steps.passed.outputs.main",
+  "steps.passed.outputs.main",
+  {
+   "test": "hands over the names and the file that the command writes"
+  }
+ ]
+]

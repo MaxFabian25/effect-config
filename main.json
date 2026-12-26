@@ -1,0 +1,122 @@
+[
+ [
+  "a failure of an older run is forgotten",
+  "for (const name of names) if (!answered.has(name)) failed.add(name);",
+  "",
+  {
+   "test": "repeats what an older commit failed after newer ones had passed"
+  }
+ ],
+ [
+  "a pass on the same commit answers a failure",
+  "(sha) => sha !== head && contains(sha, head)",
+  "(sha) => contains(sha, head)",
+  {
+   "test": "repeats a test that both passed and failed on one commit"
+  }
+ ],
+ [
+  "a pass on an older commit answers a failure",
+  "(sha) => sha !== head && contains(sha, head)",
+  "(sha) => sha !== head",
+  {
+   "test": "repeats what failed until it passes, although no change reaches it"
+  }
+ ],
+ [
+  "no later pass ever answers a failure",
+  "(sha) => sha !== head && contains(sha, head)",
+  "() => false",
+  {
+   "test": "forgets an older commit's failure once the test has passed on a newer one"
+  }
+ ],
+ [
+  "the record of a newer commit counts",
+  "      contains(content.head, record.head),",
+  "      true,",
+  {
+   "test": "takes nothing from a newer commit when an older one runs again"
+  }
+ ],
+ [
+  "an answer without its end counts",
+  "if (Option.isNone(lost) || records.some(Option.isNone))",
+  "if (records.some(Option.isNone) || Option.isNone(lost) && false)",
+  {
+   "test": "runs everything when GitHub's answer has no end"
+  }
+ ],
+ [
+  "a record that can't be read is skipped",
+  "if (Option.isNone(lost) || records.some(Option.isNone))",
+  "if (Option.isNone(lost))",
+  {
+   "test": "runs everything when one of the records can't be read"
+  }
+ ],
+ [
+  "an old pass counts for ever",
+  "now - at < LONGEST",
+  "now - at < Infinity",
+  {
+   "test": "runs everything when they passed more than 30 hours ago"
+  }
+ ],
+ [
+  "nothing is written before the tests start",
+  "  // Without its end, this run has proved nothing about what it had to run.\n  yield* keep();\n",
+  "",
+  {
+   "test": "repeats what a run had to test when something stopped it midway"
+  }
+ ],
+ [
+  "passes on another system count",
+  "      record.system === content.system &&\n      record.inputs",
+  "      record.inputs",
+  {
+   "test": "runs everything when the tests passed on another system"
+  }
+ ],
+ [
+  "passes with other inputs count",
+  "      record.inputs === content.inputs &&\n",
+  "",
+  {
+   "test": "runs everything when what the tests read outside the checkout changed"
+  }
+ ],
+ [
+  "lost runs are ignored",
+  ".map((sha) => ({ head: sha, names: wanted }))",
+  ".map((sha) => ({ head: sha, names: [] }))",
+  {
+   "test": "runs everything after a failed run that left no record, until it has passed"
+  }
+ ],
+ [
+  "a carried pass counts as a run on this content",
+  "  const passed = new Set(same);",
+  "  const passed = new Set([...same, ...carried.keys()]);",
+  {
+   "test": "runs what changed since each test last passed"
+  }
+ ],
+ [
+  "what still holds isn't passed on",
+  "      return pass === undefined ? [] : [[name, pass] as const];",
+  "      return [];",
+  {
+   "test": "runs what changed since each test last passed"
+  }
+ ],
+ [
+  "a skipped test keeps its file from holding",
+  "yield* passesNow(now.filter((file) => !first.failed.includes(file)));",
+  "yield* passesNow(first.passed);",
+  {
+   "test": "leaves out a file with a skipped test, because the same computer skips it again"
+  }
+ ]
+]
