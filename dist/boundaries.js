@@ -2,6 +2,34 @@
 import * as path3 from "node:path";
 import { Effect as Effect3, Predicate as Predicate3, Result as Result3, Schema as Schema2 } from "effect";
 
+// oxlint/anti-slop/effect/shared/effect-callbacks.ts
+var EFFECT_BODY_METHODS = new Set([
+  "gen",
+  "fn",
+  "fnUntraced",
+  "sync",
+  "suspend",
+  "map",
+  "flatMap",
+  "andThen",
+  "tap"
+]);
+var EFFECT_TRY_METHODS = new Set([
+  "try",
+  "tryPromise"
+]);
+var EFFECT_MODULES = new Set([
+  "Channel",
+  "Effect",
+  "Layer",
+  "Ref",
+  "Schedule",
+  "Sink",
+  "Stream",
+  "SubscriptionRef",
+  "SynchronizedRef"
+]);
+
 // src/fs.ts
 import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
@@ -669,18 +697,6 @@ var SKIP_DIRS = new Set([
 var SOURCE_FILE_RE = /\.(?:[cm]?[tj]s|[tj]sx)$/u;
 var DECL_FILE_RE = /\.d\.[cm]?ts$/u;
 var TEST_FILE_RE = /\.(?:test|spec)\.(?:[cm]?[tj]sx?)$/u;
-var EFFECT_BODY_METHODS = new Set([
-  "gen",
-  "fn",
-  "fnUntraced",
-  "sync",
-  "suspend",
-  "map",
-  "flatMap",
-  "andThen",
-  "tap"
-]);
-var EFFECT_TRY_METHODS = new Set(["try", "tryPromise"]);
 var EFFECT_RUN_METHODS = new Set(["runPromise", "runSync"]);
 var NATIVE_ERROR_NAMES = new Set([
   "Error",

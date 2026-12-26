@@ -20,10 +20,6 @@
       {
         "name": "@effect/language-service",
         "diagnostics": false,
-        "includeSuggestionsInTsc": false,
-        "diagnosticSeverity": {
-          "floatingEffect": "error"
-        },
         "allowedUnstableApis": [
           "effect/encoding",
           "effect/http",

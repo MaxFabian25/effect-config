@@ -1,5 +1,9 @@
 import * as path from "node:path";
 import { Effect, Predicate, Result, Schema } from "effect";
+import {
+  EFFECT_BODY_METHODS,
+  EFFECT_TRY_METHODS,
+} from "../oxlint/anti-slop/effect/shared/effect-callbacks.ts";
 import { DoctorFileSystem } from "./fs.ts";
 import type { DirEntry } from "./fs.ts";
 import { parseJsonc } from "./jsonc.ts";
@@ -81,18 +85,6 @@ const SOURCE_FILE_RE = /\.(?:[cm]?[tj]s|[tj]sx)$/u;
 const DECL_FILE_RE = /\.d\.[cm]?ts$/u;
 const TEST_FILE_RE = /\.(?:test|spec)\.(?:[cm]?[tj]sx?)$/u;
 
-const EFFECT_BODY_METHODS = new Set<string>([
-  "gen",
-  "fn",
-  "fnUntraced",
-  "sync",
-  "suspend",
-  "map",
-  "flatMap",
-  "andThen",
-  "tap",
-]);
-const EFFECT_TRY_METHODS = new Set<string>(["try", "tryPromise"]);
 const EFFECT_RUN_METHODS = new Set<string>(["runPromise", "runSync"]);
 const NATIVE_ERROR_NAMES = new Set<string>([
   "Error",

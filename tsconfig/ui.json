@@ -6,10 +6,6 @@
       {
         "name": "@effect/language-service",
         "diagnostics": false,
-        "includeSuggestionsInTsc": false,
-        "diagnosticSeverity": {
-          "floatingEffect": "error"
-        },
         "allowedExperimentalApis": ["effect/ui", "@effect/ui-devtools"],
         "allowedUnstableApis": [
           "effect/encoding",

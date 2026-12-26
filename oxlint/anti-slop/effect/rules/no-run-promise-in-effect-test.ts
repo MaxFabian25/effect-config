@@ -83,7 +83,6 @@ export const noRunPromiseInEffectTestRule = defineRule({
         for (const stmt of program.body) {
           if (
             stmt.type === "ImportDeclaration" &&
-            typeof stmt.source.value === "string" &&
             VITEST_SOURCES.has(stmt.source.value)
           ) {
             hasVitestImport = true;

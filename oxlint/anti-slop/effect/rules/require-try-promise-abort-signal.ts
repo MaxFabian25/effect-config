@@ -1,4 +1,5 @@
 import { defineRule } from "@oxlint/plugins";
+import { getEffectMemberName } from "../shared/effect-callbacks.ts";
 
 import type { ESTree } from "@oxlint/plugins";
 
@@ -21,20 +22,11 @@ const INTERRUPTING: ReadonlySet<string> = new Set([
   "timeoutOrElse",
 ]);
 
-/** The `name` in a plain `Effect.name`. */
-function effectMember(node: ESTree.Node): string | undefined {
-  return node.type === "MemberExpression" &&
-    !node.computed &&
-    node.object.type === "Identifier" &&
-    node.object.name === "Effect" &&
-    node.property.type === "Identifier"
-    ? node.property.name
-    : undefined;
-}
-
 /** The `name` in a step written as `Effect.name` or `Effect.name(...)`. */
 function stepName(step: ESTree.Node): string | undefined {
-  return effectMember(step.type === "CallExpression" ? step.callee : step);
+  return getEffectMemberName(
+    step.type === "CallExpression" ? step.callee : step,
+  );
 }
 
 /** Whether `callee` runs its arguments one after another: `x.pipe`, `pipe`, `flow`, `Effect.fn` or `Effect.fn("name")`. */
@@ -60,7 +52,7 @@ function stepsAfter(
 ): ReadonlyArray<string | undefined> {
   // An options object, as in `Effect.timeoutOrElse({ orElse })`, holds work that runs beside the step.
   const around =
-    child.type === "ObjectExpression" ? [] : [effectMember(call.callee)];
+    child.type === "ObjectExpression" ? [] : [getEffectMemberName(call.callee)];
   if (!isPipeline(call.callee)) return around;
   const position = call.arguments.findIndex((argument) => argument === child);
   return call.arguments.slice(position + 1).map(stepName);
@@ -197,7 +189,7 @@ export const requireTryPromiseAbortSignalRule = defineRule({
   createOnce(context) {
     return {
       CallExpression(node) {
-        if (effectMember(node.callee) !== "tryPromise") return;
+        if (getEffectMemberName(node.callee) !== "tryPromise") return;
         if (isUninterruptible(node)) return;
 
         const fn = extractTryFunction(node);

@@ -7,7 +7,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Console, Effect, Match, Schema } from "effect";
+import { Console, Effect, Schema } from "effect";
 import basePreset from "../oxlint/base.json" with { type: "json" };
 import strictPreset from "../oxlint/strict-boundaries.json" with { type: "json" };
 import { dependencies } from "../package.json" with { type: "json" };
@@ -29,19 +29,41 @@ interface CommandResult {
   readonly output: string;
 }
 
-interface PlantCase {
+const KINDS = [
+  "oxlint",
+  "tsgo",
+  "doctor",
+  "docs",
+  "boundaries",
+  "module-boundaries",
+] as const;
+type Kind = (typeof KINDS)[number];
+
+type PlantCase = {
   readonly id: string;
-  readonly kind:
-    "oxlint" | "tsgo" | "doctor" | "docs" | "boundaries" | "module-boundaries";
-  readonly targetFile: string;
-  readonly find: string;
-  readonly replace: string;
-  readonly addFile?: { readonly path: string; readonly content: string };
-  readonly addFiles?: ReadonlyArray<{
-    readonly path: string;
-    readonly content: string;
-  }>;
+  readonly kind: Kind;
   readonly expectedSubstring: string;
+} & (
+  | {
+      readonly addFiles: ReadonlyArray<{
+        readonly path: string;
+        readonly content: string;
+      }>;
+    }
+  | {
+      readonly targetFile: string;
+      readonly find: string;
+      readonly replace: string;
+    }
+);
+
+function commandFor(kind: Kind, dir: string): ReadonlyArray<string> {
+  if (kind === "oxlint") {
+    return [EFFECT_TSGO_BIN, "oxlint", "--type-aware", "src/app.ts"];
+  }
+  if (kind === "tsgo") return [EFFECT_TSGO_BIN, "tsc", "--noEmit"];
+  const subcommand = kind === "doctor" ? [] : [kind];
+  return ["bun", DOCTOR_BIN, ...subcommand, "--strict", dir];
 }
 
 const runCmd = Effect.fn("runCmd")(function* (
@@ -146,17 +168,7 @@ function baseFixtureFiles(): Readonly<Record<string, string>> {
     ),
     ".oxlintrc.json": JSON.stringify(
       {
-        extends: [
-          path.join(
-            ROOT,
-            "node_modules",
-            "@effect",
-            "tsgo",
-            "oxlint-presets",
-            "recommended.json",
-          ),
-          "./effect-config/oxlint/strict-boundaries.json",
-        ],
+        extends: ["./effect-config/oxlint/strict-boundaries.json"],
       },
       null,
       2,
@@ -302,9 +314,6 @@ const PLANTS: ReadonlyArray<PlantCase> = [
   {
     id: "doctor-self-hosted-rust-in-action",
     kind: "doctor",
-    targetFile: ".github/workflows/native.yml",
-    find: "",
-    replace: "",
     addFiles: [
       {
         path: ".github/workflows/native.yml",
@@ -430,46 +439,40 @@ const PLANTS: ReadonlyArray<PlantCase> = [
   {
     id: "docs-disallowed-wiki",
     kind: "docs",
-    targetFile: "AGENTS.md",
-    find: "Read `node_modules/effect/AGENTS.md`",
-    replace: "Read `node_modules/effect/AGENTS.md`",
-    addFile: { path: "docs/wiki/stale.md", content: "# Stale wiki\n" },
+    addFiles: [{ path: "docs/wiki/stale.md", content: "# Stale wiki\n" }],
     expectedSubstring: "docs-disallowed-wiki",
   },
   {
     id: "docs-skill-missing-entrypoint",
     kind: "docs",
-    targetFile: "AGENTS.md",
-    find: "Read `node_modules/effect/AGENTS.md`",
-    replace: "Read `node_modules/effect/AGENTS.md`",
-    addFile: {
-      path: ".agents/skills/retired-lane/notes.md",
-      content: "# Leftover\n",
-    },
+    addFiles: [
+      {
+        path: ".agents/skills/retired-lane/notes.md",
+        content: "# Leftover\n",
+      },
+    ],
     expectedSubstring: "docs-skill-missing-entrypoint",
   },
   {
     id: "docs-shadow-codex-skills",
     kind: "docs",
-    targetFile: "AGENTS.md",
-    find: "Read `node_modules/effect/AGENTS.md`",
-    replace: "Read `node_modules/effect/AGENTS.md`",
-    addFile: {
-      path: ".codex/skills/legacy-helper/SKILL.md",
-      content: "---\nname: legacy-helper\n---\n",
-    },
+    addFiles: [
+      {
+        path: ".codex/skills/legacy-helper/SKILL.md",
+        content: "---\nname: legacy-helper\n---\n",
+      },
+    ],
     expectedSubstring: "docs-shadow-codex-skills",
   },
   {
     id: "docs-wip-research",
     kind: "docs",
-    targetFile: "AGENTS.md",
-    find: "Read `node_modules/effect/AGENTS.md`",
-    replace: "Read `node_modules/effect/AGENTS.md`",
-    addFile: {
-      path: "docs/billing-research.md",
-      content: "# Billing research\n",
-    },
+    addFiles: [
+      {
+        path: "docs/billing-research.md",
+        content: "# Billing research\n",
+      },
+    ],
     expectedSubstring: "docs-wip-research-file",
   },
   {
@@ -493,9 +496,6 @@ const PLANTS: ReadonlyArray<PlantCase> = [
   {
     id: "docs-repeated-sentence",
     kind: "docs",
-    targetFile: "AGENTS.md",
-    find: "Read `node_modules/effect/AGENTS.md`",
-    replace: "Read `node_modules/effect/AGENTS.md`",
     addFiles: ["README.md", "packages/app/README.md"].map((file) => ({
       path: file,
       content:
@@ -506,9 +506,6 @@ const PLANTS: ReadonlyArray<PlantCase> = [
   {
     id: "docs-temporary-target",
     kind: "docs",
-    targetFile: "AGENTS.md",
-    find: "Read `node_modules/effect/AGENTS.md`",
-    replace: "Read `node_modules/effect/AGENTS.md`",
     addFiles: [
       { path: ".effect-docs.json", content: '{ "temporaryPaths": ["tasks"] }' },
       {
@@ -555,9 +552,6 @@ const PLANTS: ReadonlyArray<PlantCase> = [
   {
     id: "module-boundaries-circular-dependency",
     kind: "module-boundaries",
-    targetFile: "AGENTS.md",
-    find: "Read `node_modules/effect/AGENTS.md`",
-    replace: "Read `node_modules/effect/AGENTS.md`",
     addFiles: [
       {
         path: "src/cyc-a.ts",
@@ -685,12 +679,10 @@ const missedLintPlants = Effect.gen(function* () {
 /** Plants one fault in a fixture of its own. Says what went wrong unless the aimed check catches it. */
 const missedPlant = Effect.fn("missedPlant")(function* (plant: PlantCase) {
   const files: Record<string, string> = { ...baseFixtureFiles() };
-  if (plant.addFiles !== undefined) {
+  if ("addFiles" in plant) {
     for (const extra of plant.addFiles) {
       files[extra.path] = extra.content;
     }
-  } else if (plant.addFile !== undefined) {
-    files[plant.addFile.path] = plant.addFile.content;
   } else {
     const original = files[plant.targetFile];
     if (original === undefined || !original.includes(plant.find)) {
@@ -705,39 +697,7 @@ const missedPlant = Effect.fn("missedPlant")(function* (plant: PlantCase) {
 
   const plantDir = yield* createTempFixture(files);
   try {
-    const cmd = Match.value(plant.kind).pipe(
-      Match.when("oxlint", () => [
-        EFFECT_TSGO_BIN,
-        "oxlint",
-        "--type-aware",
-        "src/app.ts",
-      ]),
-      Match.when("tsgo", () => [EFFECT_TSGO_BIN, "tsc", "--noEmit"]),
-      Match.when("doctor", () => ["bun", DOCTOR_BIN, "--strict", plantDir]),
-      Match.when("docs", () => [
-        "bun",
-        DOCTOR_BIN,
-        "docs",
-        "--strict",
-        plantDir,
-      ]),
-      Match.when("boundaries", () => [
-        "bun",
-        DOCTOR_BIN,
-        "boundaries",
-        "--strict",
-        plantDir,
-      ]),
-      Match.when("module-boundaries", () => [
-        "bun",
-        DOCTOR_BIN,
-        "module-boundaries",
-        "--strict",
-        plantDir,
-      ]),
-      Match.exhaustive,
-    );
-    const res = yield* runCmd(cmd, plantDir);
+    const res = yield* runCmd(commandFor(plant.kind, plantDir), plantDir);
     return res.exitCode !== 0 && res.output.includes(plant.expectedSubstring)
       ? undefined
       : `${plant.id}: MISSED (exit=${String(res.exitCode)}, expected "${plant.expectedSubstring}")\n${res.output.slice(0, 400)}`;
@@ -749,57 +709,14 @@ const missedPlant = Effect.fn("missedPlant")(function* (plant: PlantCase) {
 const main = Effect.gen(function* () {
   const cleanDir = yield* createTempFixture(baseFixtureFiles());
   try {
-    const cleanOxlint = yield* runCmd(
-      [EFFECT_TSGO_BIN, "oxlint", "--type-aware", "src/app.ts"],
-      cleanDir,
-    );
-    if (cleanOxlint.exitCode !== 0) {
-      yield* Console.error(`CLEAN OXLINT FAILED:\n${cleanOxlint.output}`);
-      return 1;
-    }
-    const cleanTsgo = yield* runCmd(
-      [EFFECT_TSGO_BIN, "tsc", "--noEmit"],
-      cleanDir,
-    );
-    if (cleanTsgo.exitCode !== 0) {
-      yield* Console.error(`CLEAN TSGO FAILED:\n${cleanTsgo.output}`);
-      return 1;
-    }
-    const cleanDoctor = yield* runCmd(
-      ["bun", DOCTOR_BIN, "--strict", cleanDir],
-      cleanDir,
-    );
-    if (cleanDoctor.exitCode !== 0) {
-      yield* Console.error(`CLEAN DOCTOR FAILED:\n${cleanDoctor.output}`);
-      return 1;
-    }
-    const cleanDocs = yield* runCmd(
-      ["bun", DOCTOR_BIN, "docs", "--strict", cleanDir],
-      cleanDir,
-    );
-    if (cleanDocs.exitCode !== 0) {
-      yield* Console.error(`CLEAN DOCS FAILED:\n${cleanDocs.output}`);
-      return 1;
-    }
-    const cleanBoundaries = yield* runCmd(
-      ["bun", DOCTOR_BIN, "boundaries", "--strict", cleanDir],
-      cleanDir,
-    );
-    if (cleanBoundaries.exitCode !== 0) {
-      yield* Console.error(
-        `CLEAN BOUNDARIES FAILED:\n${cleanBoundaries.output}`,
-      );
-      return 1;
-    }
-    const cleanModBoundaries = yield* runCmd(
-      ["bun", DOCTOR_BIN, "module-boundaries", "--strict", cleanDir],
-      cleanDir,
-    );
-    if (cleanModBoundaries.exitCode !== 0) {
-      yield* Console.error(
-        `CLEAN MODULE-BOUNDARIES FAILED:\n${cleanModBoundaries.output}`,
-      );
-      return 1;
+    for (const kind of KINDS) {
+      const res = yield* runCmd(commandFor(kind, cleanDir), cleanDir);
+      if (res.exitCode !== 0) {
+        yield* Console.error(
+          `CLEAN ${kind.toUpperCase()} FAILED:\n${res.output}`,
+        );
+        return 1;
+      }
     }
   } finally {
     yield* removeDir(cleanDir);

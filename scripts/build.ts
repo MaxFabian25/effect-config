@@ -6,7 +6,6 @@ import { Console, Effect, Schema } from "effect";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const DIST = path.join(ROOT, "dist");
-const doctorExternals = ["effect"];
 
 class BuildError extends Schema.TaggedError<
   BuildError,
@@ -27,24 +26,50 @@ function toBuildError(error: unknown): BuildError {
   });
 }
 
-const buildEntry = Effect.fn("buildEntry")(function* (options: {
+interface Entry {
   readonly entrypoint: string;
-  readonly outdir: string;
-  readonly external: ReadonlyArray<string>;
+  readonly outdir?: string;
+  readonly external?: ReadonlyArray<string>;
   readonly executable?: boolean;
   readonly format?: "esm" | "cjs";
   readonly naming?: string;
-}) {
+}
+
+const ENTRIES: ReadonlyArray<Entry> = [
+  {
+    entrypoint: "oxlint/anti-slop/index.ts",
+    outdir: "anti-slop",
+    external: [],
+  },
+  { entrypoint: "src/bin.ts", executable: true },
+  { entrypoint: "src/doctor.ts" },
+  { entrypoint: "src/boundaries.ts" },
+  { entrypoint: "src/module-boundaries.ts" },
+  { entrypoint: "src/module-boundaries-bin.ts", executable: true },
+  { entrypoint: "src/docs.ts" },
+  { entrypoint: "src/github.ts" },
+  { entrypoint: "src/vitest.ts", external: ["vite-plus"] },
+  { entrypoint: "src/run-tests.ts", external: [], executable: true },
+  { entrypoint: "src/effect-tsgo.ts", external: [], executable: true },
+  {
+    entrypoint: "src/effect-tsgo-guard.ts",
+    external: [],
+    format: "cjs",
+    naming: "[name].cjs",
+  },
+];
+
+const buildEntry = Effect.fn("buildEntry")(function* (options: Entry) {
   const result = yield* Effect.tryPromise({
     // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- Bun.build accepts no AbortSignal
     try: () =>
       Bun.build({
         entrypoints: [path.join(ROOT, options.entrypoint)],
-        outdir: path.join(DIST, options.outdir),
+        outdir: path.join(DIST, options.outdir ?? "."),
         target: "node",
         format: options.format ?? "esm",
         ...(options.naming !== undefined ? { naming: options.naming } : {}),
-        external: [...options.external],
+        external: [...(options.external ?? ["effect"])],
         minify: false,
         sourcemap: "none",
       }),
@@ -85,71 +110,9 @@ const main = Effect.gen(function* () {
     try: () => fs.rm(DIST, { recursive: true, force: true }),
     catch: toBuildError,
   });
-  yield* buildEntry({
-    entrypoint: "oxlint/anti-slop/index.ts",
-    outdir: "anti-slop",
-    external: [],
-  });
-  yield* buildEntry({
-    entrypoint: "src/bin.ts",
-    outdir: ".",
-    external: doctorExternals,
-    executable: true,
-  });
-  yield* buildEntry({
-    entrypoint: "src/doctor.ts",
-    outdir: ".",
-    external: doctorExternals,
-  });
-  yield* buildEntry({
-    entrypoint: "src/boundaries.ts",
-    outdir: ".",
-    external: ["effect"],
-  });
-  yield* buildEntry({
-    entrypoint: "src/module-boundaries.ts",
-    outdir: ".",
-    external: ["effect"],
-  });
-  yield* buildEntry({
-    entrypoint: "src/module-boundaries-bin.ts",
-    outdir: ".",
-    external: ["effect"],
-    executable: true,
-  });
-  yield* buildEntry({
-    entrypoint: "src/docs.ts",
-    outdir: ".",
-    external: ["effect"],
-  });
-  yield* buildEntry({
-    entrypoint: "src/github.ts",
-    outdir: ".",
-    external: ["effect"],
-  });
-  yield* buildEntry({
-    entrypoint: "src/vitest.ts",
-    outdir: ".",
-    external: ["vite-plus", "vite-plus/test/node"],
-  });
-  yield* buildEntry({
-    entrypoint: "src/run-tests.ts",
-    outdir: ".",
-    external: [],
-    executable: true,
-  });
-  yield* buildEntry({
-    entrypoint: "src/effect-tsgo.ts",
-    outdir: ".",
-    external: [],
-    executable: true,
-  });
-  yield* buildEntry({
-    entrypoint: "src/effect-tsgo-guard.ts",
-    outdir: ".",
-    external: [],
-    format: "cjs",
-    naming: "[name].cjs",
+  yield* Effect.forEach(ENTRIES, buildEntry, {
+    concurrency: 1,
+    discard: true,
   });
   const requireFromHere = createRequire(import.meta.url);
   const tsgoDir = path.dirname(

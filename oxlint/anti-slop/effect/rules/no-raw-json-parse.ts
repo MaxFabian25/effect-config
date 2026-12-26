@@ -1,40 +1,8 @@
-import * as path from "node:path";
 import { defineRule } from "@oxlint/plugins";
 import { isInsideAnyEffectCallback } from "../shared/effect-callbacks.ts";
+import { isInSrc } from "../../shared/in-src.ts";
 
 import type { ESTree } from "@oxlint/plugins";
-
-const DEFAULT_SCOPED_DIRS = ["src"] as const;
-
-function toRepoRelativePath(cwd: string, filename: string): string {
-  const rel =
-    cwd.length > 0 && path.isAbsolute(filename)
-      ? path.relative(cwd, filename)
-      : filename;
-  return rel.replaceAll("\\", "/");
-}
-
-function isInsideScopedDir(
-  cwd: string,
-  filename: string,
-  scopedDirs: readonly string[],
-): boolean {
-  const normalized = toRepoRelativePath(cwd, filename);
-  if (normalized.startsWith("../") || normalized === "..") {
-    return false;
-  }
-  for (const dir of scopedDirs) {
-    const clean = dir.replaceAll(/^\/+|\/+$/gu, "");
-    if (clean.length === 0) continue;
-    if (
-      normalized.startsWith(`${clean}/`) ||
-      normalized.includes(`/${clean}/`)
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
 
 function isJsonParseCall(node: ESTree.CallExpression): boolean {
   const callee = node.callee;
@@ -69,12 +37,12 @@ export const noRawJsonParseRule = defineRule({
     return {
       CallExpression(node) {
         if (!isJsonParseCall(node)) return;
-        const inSrc = isInsideScopedDir(
-          context.cwd,
-          context.filename,
-          DEFAULT_SCOPED_DIRS,
-        );
-        if (!inSrc && !isInsideAnyEffectCallback(node)) return;
+        if (
+          !isInSrc(context.cwd, context.filename) &&
+          !isInsideAnyEffectCallback(node)
+        ) {
+          return;
+        }
         context.report({
           node,
           messageId: "rawJsonParse",

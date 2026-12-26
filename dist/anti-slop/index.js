@@ -224,8 +224,14 @@ var noChainedTypeAssertionsRule = defineRule({
   }
 });
 
-// oxlint/anti-slop/rules/no-cloud-sdk-in-src.ts
+// oxlint/anti-slop/shared/in-src.ts
 import * as path from "node:path";
+function isInSrc(cwd, filename) {
+  const relative2 = (cwd.length > 0 && path.isAbsolute(filename) ? path.relative(cwd, filename) : filename).replaceAll("\\", "/");
+  return !relative2.startsWith("../") && (relative2.startsWith("src/") || relative2.includes("/src/"));
+}
+
+// oxlint/anti-slop/rules/no-cloud-sdk-in-src.ts
 var DEFAULT_VENDOR_PREFIXES = [
   "@aws-sdk/",
   "@azure/",
@@ -238,26 +244,6 @@ var DEFAULT_VENDOR_PREFIXES = [
   "alchemy/"
 ];
 var DEFAULT_VENDOR_EXACT = new Set(["alchemy"]);
-var DEFAULT_SCOPED_DIRS = ["src"];
-function toRepoRelativePath(cwd, filename) {
-  const rel = cwd.length > 0 && path.isAbsolute(filename) ? path.relative(cwd, filename) : filename;
-  return rel.replaceAll("\\", "/");
-}
-function isInsideScopedDir(cwd, filename, scopedDirs) {
-  const normalized = toRepoRelativePath(cwd, filename);
-  if (normalized.startsWith("../") || normalized === "..") {
-    return false;
-  }
-  for (const dir of scopedDirs) {
-    const clean = dir.replaceAll(/^\/+|\/+$/gu, "");
-    if (clean.length === 0)
-      continue;
-    if (normalized.startsWith(`${clean}/`) || normalized.includes(`/${clean}/`)) {
-      return true;
-    }
-  }
-  return false;
-}
 function isVendorSpecifier(specifier) {
   if (DEFAULT_VENDOR_EXACT.has(specifier))
     return true;
@@ -279,9 +265,8 @@ var noCloudSdkInSrcRule = defineRule({
   },
   createOnce(context) {
     const checkSource = (node, specifier) => {
-      if (!isInsideScopedDir(context.cwd, context.filename, DEFAULT_SCOPED_DIRS)) {
+      if (!isInSrc(context.cwd, context.filename))
         return;
-      }
       if (!isVendorSpecifier(specifier))
         return;
       context.report({
@@ -292,19 +277,15 @@ var noCloudSdkInSrcRule = defineRule({
     };
     return {
       ImportDeclaration(node) {
-        if (typeof node.source.value === "string") {
-          checkSource(node.source, node.source.value);
-        }
+        checkSource(node.source, node.source.value);
       },
       ExportNamedDeclaration(node) {
-        if (node.source !== null && typeof node.source.value === "string") {
+        if (node.source !== null) {
           checkSource(node.source, node.source.value);
         }
       },
       ExportAllDeclaration(node) {
-        if (typeof node.source.value === "string") {
-          checkSource(node.source, node.source.value);
-        }
+        checkSource(node.source, node.source.value);
       },
       ImportExpression(node) {
         if (node.source.type === "Literal" && typeof node.source.value === "string") {
@@ -543,9 +524,6 @@ var noManualTaggedConstructionRule = defineRule({
   }
 });
 
-// oxlint/anti-slop/effect/rules/no-raw-json-parse.ts
-import * as path2 from "node:path";
-
 // oxlint/anti-slop/effect/shared/effect-callbacks.ts
 var EFFECT_BODY_METHODS = new Set([
   "gen",
@@ -717,26 +695,6 @@ function getEnclosingEffectBodyForThrow(node) {
 }
 
 // oxlint/anti-slop/effect/rules/no-raw-json-parse.ts
-var DEFAULT_SCOPED_DIRS2 = ["src"];
-function toRepoRelativePath2(cwd, filename) {
-  const rel = cwd.length > 0 && path2.isAbsolute(filename) ? path2.relative(cwd, filename) : filename;
-  return rel.replaceAll("\\", "/");
-}
-function isInsideScopedDir2(cwd, filename, scopedDirs) {
-  const normalized = toRepoRelativePath2(cwd, filename);
-  if (normalized.startsWith("../") || normalized === "..") {
-    return false;
-  }
-  for (const dir of scopedDirs) {
-    const clean = dir.replaceAll(/^\/+|\/+$/gu, "");
-    if (clean.length === 0)
-      continue;
-    if (normalized.startsWith(`${clean}/`) || normalized.includes(`/${clean}/`)) {
-      return true;
-    }
-  }
-  return false;
-}
 function isJsonParseCall(node) {
   const callee = node.callee;
   if (callee.type !== "MemberExpression")
@@ -764,9 +722,9 @@ var noRawJsonParseRule = defineRule({
       CallExpression(node) {
         if (!isJsonParseCall(node))
           return;
-        const inSrc = isInsideScopedDir2(context.cwd, context.filename, DEFAULT_SCOPED_DIRS2);
-        if (!inSrc && !isInsideAnyEffectCallback(node))
+        if (!isInSrc(context.cwd, context.filename) && !isInsideAnyEffectCallback(node)) {
           return;
+        }
         context.report({
           node,
           messageId: "rawJsonParse"
@@ -843,7 +801,7 @@ var noRunPromiseInEffectTestRule = defineRule({
       Program(program) {
         hasVitestImport = false;
         for (const stmt of program.body) {
-          if (stmt.type === "ImportDeclaration" && typeof stmt.source.value === "string" && VITEST_SOURCES.has(stmt.source.value)) {
+          if (stmt.type === "ImportDeclaration" && VITEST_SOURCES.has(stmt.source.value)) {
             hasVitestImport = true;
             break;
           }
@@ -1583,11 +1541,8 @@ var INTERRUPTING = new Set([
   "timeoutOption",
   "timeoutOrElse"
 ]);
-function effectMember(node) {
-  return node.type === "MemberExpression" && !node.computed && node.object.type === "Identifier" && node.object.name === "Effect" && node.property.type === "Identifier" ? node.property.name : undefined;
-}
 function stepName(step) {
-  return effectMember(step.type === "CallExpression" ? step.callee : step);
+  return getEffectMemberName(step.type === "CallExpression" ? step.callee : step);
 }
 function isPipeline(callee) {
   if (callee.type === "Identifier") {
@@ -1597,7 +1552,7 @@ function isPipeline(callee) {
   return name === "fn" || name === "fnUntraced" || callee.type === "MemberExpression" && !callee.computed && callee.property.type === "Identifier" && callee.property.name === "pipe";
 }
 function stepsAfter(call, child) {
-  const around = child.type === "ObjectExpression" ? [] : [effectMember(call.callee)];
+  const around = child.type === "ObjectExpression" ? [] : [getEffectMemberName(call.callee)];
   if (!isPipeline(call.callee))
     return around;
   const position = call.arguments.findIndex((argument) => argument === child);
@@ -1705,7 +1660,7 @@ var requireTryPromiseAbortSignalRule = defineRule({
   createOnce(context) {
     return {
       CallExpression(node) {
-        if (effectMember(node.callee) !== "tryPromise")
+        if (getEffectMemberName(node.callee) !== "tryPromise")
           return;
         if (isUninterruptible(node))
           return;
