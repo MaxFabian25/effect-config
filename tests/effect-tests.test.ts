@@ -170,8 +170,11 @@ describe("main after a pull request", () => {
 });
 
 describe("a later push to a pull request", () => {
-  const start = (first: Readonly<Record<string, string>>) => {
-    const box = repository();
+  const start = (
+    first: Readonly<Record<string, string>>,
+    config: object = {},
+  ) => {
+    const box = repository({}, config);
     const base = box.git("rev-parse", "HEAD");
     const runs = new Runs(box);
     const before = runs.start(box.pullRequest(first));
@@ -209,6 +212,25 @@ describe("a later push to a pull request", () => {
     const shared = box.commit();
     const again = runs.start(runs.pushAgain(shared, { "docs/b.md": "x" }));
     expect(again.files).toEqual(["a", "b"]);
+  });
+
+  test("runs what select names for a change outside the checkout, if it can", () => {
+    const { box, base, runs } = start(
+      { "src/a.txt": "x", "src/b.txt": "x" },
+      {
+        inputs: 'echo "${OTHER_REPOSITORY:-first}"',
+        selectInputs: true,
+        select: `if [ "$BASE_INPUTS" = first ]; then echo '["${A}"]'; else bash select.sh; fi`,
+      },
+    );
+    using _ = box;
+    const env = {
+      ...runs.pushAgain(base, {}),
+      OTHER_REPOSITORY: "second",
+    };
+    expect(runs.start(env)).toMatchObject({ files: ["a"], passed: [A] });
+    // Without a push, this content passed with the other repository of now.
+    expect(runs.start(env).files).toEqual([]);
   });
 
   test("runs everything it selected when the earlier content can't be made again", () => {

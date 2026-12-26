@@ -2,7 +2,7 @@ import { describe, expect, test, vi } from "vite-plus/test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Sandbox } from "./sandbox.ts";
-import { B, CONFIG, repository, Runs } from "./test-runs.ts";
+import { A, B, CONFIG, repository, Runs } from "./test-runs.ts";
 
 // These start processes, which a busy computer slows down.
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
@@ -169,6 +169,25 @@ describe("a push to main with the records of its earlier commits", () => {
     expect(main.merge({ "docs/a.md": "x" }).files).toEqual([]);
     box.write({ ".git/other": "2" });
     expect(main.merge({ "docs/a.md": "y" }).files).toEqual(EVERYTHING);
+  });
+
+  test("runs what select names for a change outside the checkout, if it can", () => {
+    const { box, main } = start(HIDDEN, {
+      inputs: "cat .git/other || echo 1",
+      selectInputs: true,
+      // Only test a reads the other repository.
+      select: `if [ "$BASE_INPUTS" = 1 ]; then echo '["${A}"]'; else bash select.sh; fi`,
+    });
+    using _ = box;
+    expect(main.merge({ "docs/a.md": "x" }).files).toEqual([]);
+    box.write({ ".git/other": "2" });
+    expect(main.merge({ "docs/a.md": "y" }).files).toEqual(["a"]);
+    expect(main.merge({ "docs/a.md": "z" }).files).toEqual([]);
+    box.write({ ".git/other": "3", "docs/a.md": "x" });
+    box.commit();
+    // `select` knows nothing about the checks before the tests.
+    const other = { EFFECT_TESTS_SETTINGS: "2", GITHUB_EVENT_NAME: "push" };
+    expect(main.start(other).files).toEqual(EVERYTHING);
   });
 
   test("repeats what failed until it passes, although no change reaches it", () => {
