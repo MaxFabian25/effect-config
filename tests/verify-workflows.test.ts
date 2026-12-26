@@ -322,6 +322,30 @@ describe("the checks whose paths changed", () => {
   });
 });
 
+test.each([
+  ["Linux", "actionlint_1.7.12_linux_arm64.tar.gz"],
+  ["Darwin", "run-actionlint: false"],
+])("a %s runner without actionlint gets %s", (system, expected) => {
+  const step = readStep(
+    "effect-verify.yml",
+    "effect-verify",
+    "Validate GitHub Actions workflows with actionlint",
+  );
+  using box = new Sandbox({
+    "bin/uname": `#!/bin/sh\n[ "$1" = -s ] && echo ${system} || echo arm64\n`,
+    "bin/curl": "#!/bin/sh\necho curl $*\nexit 1\n",
+  });
+  fs.chmodSync(`${box.root}/bin/uname`, 0o755);
+  fs.chmodSync(`${box.root}/bin/curl`, 0o755);
+  const bash = Bun.which("bash") ?? "bash";
+  const ran = box.run([bash, "-e", "-c", step.run ?? ""], {
+    PATH: `${box.root}/bin`,
+  });
+  expect(ran.exitCode).toBe(1);
+  expect(ran.output).toContain(expected);
+  expect(ran.output.includes("curl")).toBe(system === "Linux");
+});
+
 describe("the check that a pull request adds no code outside Effect", () => {
   const step = readStep(
     "effect-verify.yml",

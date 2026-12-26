@@ -191,6 +191,10 @@ jobs:
         working-directory: .
         run: |
           if ! command -v actionlint >/dev/null 2>&1; then
+            if [ "$(uname -s)" != Linux ]; then
+              echo "This step downloads actionlint for Linux only. Install actionlint on the runner or set \`run-actionlint: false\`." >&2
+              exit 1
+            fi
             arch="$(uname -m)"
             case "$arch" in
               x86_64|amd64) al_arch="amd64" al_sum="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8" ;;
