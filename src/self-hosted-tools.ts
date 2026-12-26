@@ -92,7 +92,7 @@ function describeRust(words: ReadonlyArray<string>): string | undefined {
   if (DOWNLOADERS.has(name) && args.some((arg) => RUST_DOWNLOAD_RE.test(arg))) {
     return "the Rust installer";
   }
-  const installs = /^(?:install|add|use|-Sy?)$/u;
+  const installs = /^(?:install|add|use|-S[yu]*)$/u;
   return describeInstall(words, SYSTEM_MANAGERS, installs, RUST_PACKAGE_RE);
 }
 

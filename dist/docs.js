@@ -1,6 +1,6 @@
 // src/docs.ts
 import * as path2 from "node:path";
-import { Effect as Effect2, Predicate, Result, Schema as Schema2 } from "effect";
+import { Effect as Effect2, Predicate, Result as Result2, Schema as Schema2 } from "effect";
 
 // src/fs.ts
 import { spawn } from "node:child_process";
@@ -91,6 +91,13 @@ class DoctorFileSystem extends Context.Service()("effect-config/fs/DoctorFileSys
     })),
     resolve: (...segments) => path.resolve(...segments)
   }));
+}
+
+// src/jsonc.ts
+import { Result } from "effect";
+import { Jsonc } from "effect/encoding";
+function parseJsonc(input) {
+  return Result.mapError(Jsonc.parse(input, { allowTrailingComma: true }), (error) => error.message);
 }
 
 // src/repeated-sentences.ts
@@ -229,8 +236,9 @@ var BUILD_IGNORED_DIRS = new Set([
 var WIP_FILENAME_RE = /(?:^|\/)(?:.*-(?:research|plan|transition)\.md)$/iu;
 var WIP_SUBDIRS = new Set(["research", "setup-evidence", "reviews"]);
 var URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
-var MARKDOWN_LINK_RE = /!?\[(?:[^[\]]|\[[^\]]*\])*\]\(([^)]+)\)/gu;
-var MARKDOWN_REF_DEF_RE = /^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>\n]*>|\S+)/gmu;
+var MARKDOWN_LINK_RE = /!?\[(?:[^[\]]|\[[^\]]*\])*\]\((\s*(?:<[^>\n]*>|(?:\([^()\s]*\)|[^()\s])*)[^)]*)\)/gu;
+var MARKDOWN_REF_DEF_RE = /^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>\n]*>|\S+)(?=[ \t]*$|[ \t]+["'(].*["')][ \t]*$)/gmu;
+var CODE_OR_COMMENT_RE = /`[^`\n]+`|<!--[\s\S]*?-->/gu;
 var SCRIPT_REF_RE = /`(bun|npm|pnpm|yarn)\s+run\s+([A-Za-z0-9:._/-]+)(?:\s[^`]*)?`/gu;
 var CODE_MARK_RE = /`([^`\n]+)`/gu;
 var HOME_OR_ROOT_RE = /^(?:~|\$HOME|\$\{HOME\})?\//u;
@@ -249,7 +257,7 @@ function stripCodeFences(markdown) {
   for (const line of lines) {
     const trimmed = line.trimStart();
     if (fenceChar === undefined) {
-      const open = /^(`{3,}|~{3,})/u.exec(trimmed);
+      const open = /^(`{3,}(?!.*`)|~{3,})/u.exec(trimmed);
       if (open !== null && open[1] !== undefined) {
         fenceChar = open[1][0];
         fenceLen = open[1].length;
@@ -284,8 +292,8 @@ function cleanLinkTarget(raw) {
   return spaceIndex === -1 ? trimmed : trimmed.slice(0, spaceIndex);
 }
 function extractMarkdownLinks(markdown) {
-  const withoutFences = stripCodeFences(markdown);
-  const body = stripInlineCode(withoutFences);
+  const withoutComments = stripCodeFences(markdown).replace(CODE_OR_COMMENT_RE, (match) => match.startsWith("`") ? match : "");
+  const body = stripInlineCode(withoutComments);
   const targets = [];
   const pushTarget = (raw) => {
     if (raw === undefined)
@@ -304,7 +312,7 @@ function extractMarkdownLinks(markdown) {
   for (const match of body.matchAll(MARKDOWN_LINK_RE)) {
     pushTarget(match[1]);
   }
-  for (const match of withoutFences.matchAll(MARKDOWN_REF_DEF_RE)) {
+  for (const match of withoutComments.matchAll(MARKDOWN_REF_DEF_RE)) {
     pushTarget(match[1]);
   }
   return targets;
@@ -413,7 +421,7 @@ var walkRepo = Effect2.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
       break;
     const absDir = relDir.length === 0 ? repoDir : path2.join(repoDir, relDir);
     const entriesResult = yield* Effect2.result(fsSvc.readDirEntries(absDir));
-    if (Result.isFailure(entriesResult))
+    if (Result2.isFailure(entriesResult))
       continue;
     if (relDir.length > 0 && entriesResult.success.some((entry) => entry.name === ".git")) {
       continue;
@@ -466,26 +474,26 @@ function decodeURIComponentSafe(value) {
 var decodeJsonUnknown = Schema2.decodeUnknownResult(Schema2.fromJsonString(Schema2.Unknown), { onExcessProperty: "error" });
 function parseJsonSafe(text) {
   const parsed = decodeJsonUnknown(text);
-  return Result.isSuccess(parsed) ? { ok: true, value: parsed.success } : { ok: false, message: parsed.failure.message };
+  return Result2.isSuccess(parsed) ? { ok: true, value: parsed.success } : { ok: false, message: parsed.failure.message };
 }
 var loadPackageScripts = Effect2.fn("loadPackageScripts")(function* (pkgJsonPath) {
   const fsSvc = yield* DoctorFileSystem;
   const textResult = yield* Effect2.result(fsSvc.readText(pkgJsonPath));
-  if (Result.isFailure(textResult))
+  if (Result2.isFailure(textResult))
     return;
-  const parsed = parseJsonSafe(textResult.success);
-  if (!parsed.ok)
+  const parsed = parseJsonc(textResult.success);
+  if (Result2.isFailure(parsed))
     return;
-  if (!isRecord(parsed.value) || !isRecord(parsed.value["scripts"])) {
+  if (!isRecord(parsed.success) || !isRecord(parsed.success["scripts"])) {
     return new Set;
   }
-  return new Set(Object.keys(parsed.value["scripts"]));
+  return new Set(Object.keys(parsed.success["scripts"]));
 });
 var loadRepoName = Effect2.fn("loadRepoName")(function* (repoDir) {
   const fsSvc = yield* DoctorFileSystem;
   const pkgPath = path2.join(repoDir, "package.json");
   const textResult = yield* Effect2.result(fsSvc.readText(pkgPath));
-  if (Result.isSuccess(textResult)) {
+  if (Result2.isSuccess(textResult)) {
     const parsed = parseJsonSafe(textResult.success);
     if (parsed.ok && isRecord(parsed.value) && Predicate.isString(parsed.value["name"]) && parsed.value["name"].length > 0) {
       return parsed.value["name"];
@@ -501,7 +509,7 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
     findings.push({ code, severity, message, file });
   };
   const rootCheck = yield* Effect2.result(fsSvc.readDirEntries(repoDir));
-  if (Result.isFailure(rootCheck)) {
+  if (Result2.isFailure(rootCheck)) {
     pushFinding("docs-dir-missing", "error", `Target directory ${repoDir} does not exist or cannot be read: ${rootCheck.failure.message}`);
     return findings;
   }
@@ -509,7 +517,7 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
   const configPath = path2.join(repoDir, DOCS_CONFIG_FILENAME);
   if (yield* fsSvc.exists(configPath)) {
     const configText = yield* Effect2.result(fsSvc.readText(configPath));
-    if (Result.isFailure(configText)) {
+    if (Result2.isFailure(configText)) {
       pushFinding("docs-config-invalid", "error", `Failed to read ${DOCS_CONFIG_FILENAME}: ${configText.failure.message}`, DOCS_CONFIG_FILENAME);
     } else {
       const parsed = parseJsonSafe(configText.success);
@@ -519,7 +527,7 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
         const decoded = Schema2.decodeUnknownResult(DocsConfigSchema, {
           onExcessProperty: "error"
         })(parsed.value);
-        if (Result.isFailure(decoded)) {
+        if (Result2.isFailure(decoded)) {
           pushFinding("docs-config-invalid", "error", `${DOCS_CONFIG_FILENAME} failed schema validation: ${String(decoded.failure)}`, DOCS_CONFIG_FILENAME);
         } else {
           config = decoded.success;
@@ -554,7 +562,7 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
     if (existing !== undefined)
       return existing;
     const res = yield* Effect2.result(fsSvc.readText(path2.join(repoDir, rel)));
-    if (Result.isFailure(res))
+    if (Result2.isFailure(res))
       return;
     textCache.set(rel, res.success);
     return res.success;

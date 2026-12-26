@@ -558,8 +558,12 @@ function extractModuleImports(src, relPath) {
       const nxt = tokens[i + 1];
       if (isPunct(nxt, "(")) {
         const specifier = fixedPath(tokens, i + 1);
-        if (specifier !== undefined)
-          add(specifier, "dynamic-import");
+        const end = closingBracket(tokens, i + 2);
+        const member = tokens[end + 2];
+        const isType = isIdent(tokens[i - 1], "typeof") || isPunct(tokens[end + 1], ".") && member?.kind === "ident" && !["then", "catch", "finally"].includes(member.value);
+        if (specifier !== undefined) {
+          add(specifier, isType ? "import-type" : "dynamic-import");
+        }
         continue;
       }
       if (nxt?.kind === "string") {
@@ -915,7 +919,7 @@ var resolveTsconfigExtendsPath = Effect3.fn("resolveTsconfigExtendsPath")(functi
   const nameLength = specifier.startsWith("@") ? 2 : 1;
   const inner = parts.slice(nameLength).join("/");
   let searchDir = fromDir;
-  for (let depth = 0;depth < 8; depth += 1) {
+  for (;; ) {
     const pkgDir = path3.join(searchDir, "node_modules", ...parts.slice(0, nameLength));
     const pkgRaw = yield* readJsoncFile(path3.join(pkgDir, "package.json")).pipe(Effect3.orElseSucceed(() => {
       return;
@@ -929,10 +933,9 @@ var resolveTsconfigExtendsPath = Effect3.fn("resolveTsconfigExtendsPath")(functi
     }
     const parent = path3.dirname(searchDir);
     if (parent === searchDir)
-      break;
+      return;
     searchDir = parent;
   }
-  return;
 });
 var CONFIG_DIR = "${configDir}";
 function withAbsoluteFolders(options, dir) {
@@ -1048,7 +1051,7 @@ var decodeBoundaryConfig = Schema3.decodeUnknownResult(BoundaryConfigSchema, {
 var decodeBaselineFile = Schema3.decodeUnknownResult(BaselineFileSchema, {
   onExcessProperty: "error"
 });
-var NODE_BUILTINS = new Set(builtinModules.flatMap((m) => m.startsWith("node:") ? [m, m.slice("node:".length)] : [m]));
+var NODE_BUILTINS = new Set(builtinModules);
 var SOURCE_FILE_RE = /\.(?:[cm]?[tj]s|[tj]sx)$/u;
 var TEST_OR_DECL_RE = /(?:\.(?:test|spec)\.(?:[cm]?[tj]s|[tj]sx)|\.d\.[cm]?ts)$/u;
 var DEFAULT_EXCLUDED_DIRS = new Set([

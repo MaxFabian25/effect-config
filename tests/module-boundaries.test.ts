@@ -116,6 +116,17 @@ describe("effect-boundaries / module-boundaries", () => {
       'import { type as as } from "./a";',
       "import-statement",
     ],
+    [
+      "a type from an import call",
+      'type A = import("./a", { with: { "resolution-mode": "import" } }).A;',
+      "import-type",
+    ],
+    [
+      "the type of a module",
+      'const a = (b: typeof import("./a")) => b;',
+      "import-type",
+    ],
+    ["a promise", 'import("./a").then(start);', "dynamic-import"],
     ["a trailing comma", 'const a = require("./a",);', "require-call"],
     ["an optional call", 'const a = require?.("./a");', "require-call"],
     ["extra brackets", 'const a = import(("./a"));', "dynamic-import"],
@@ -882,6 +893,26 @@ describe("effect-boundaries / module-boundaries", () => {
     );
   });
 
+  it.effect("finds a preset that lies many folders above tsconfig.json", () => {
+    const deep = "src/1/2/3/4/5/6/7/8";
+    return withFixture(
+      {
+        "node_modules/preset/tsconfig.json": JSON.stringify({
+          compilerOptions: { paths: { "@/*": ["${configDir}/*"] } },
+        }),
+        [`${deep}/tsconfig.json`]: JSON.stringify({ extends: "preset" }),
+        [`${deep}/a.ts`]: 'import "./b.ts";\n',
+        [`${deep}/b.ts`]: 'import "@/a";\n',
+      },
+      (dir) =>
+        Effect.gen(function* () {
+          expect(keysOf(yield* checkModuleBoundaries(dir)).cycles).toEqual([
+            `${deep}/a.ts -> ${deep}/b.ts -> ${deep}/a.ts`,
+          ]);
+        }),
+    );
+  });
+
   it.effect("lets an alias that leads out of the root win over a package", () =>
     withFixture(
       {
@@ -1053,7 +1084,7 @@ describe("effect-boundaries / module-boundaries", () => {
               },
             }),
             "packages/app/src/index.ts":
-              'import "module-only";\nimport "index-only";\nimport "@built";\nimport "@plain";\nimport "@typed";\n',
+              'import "module-only";\nimport "index-only";\nimport "sqlite";\nimport "@built";\nimport "@plain";\nimport "@typed";\n',
             "packages/module-only/package.json": JSON.stringify({
               name: "module-only",
               module: "./src/index.ts",
@@ -1063,6 +1094,9 @@ describe("effect-boundaries / module-boundaries", () => {
               name: "index-only",
             }),
             "packages/index-only/index.ts": "export const a = 1;\n",
+            // Only `node:sqlite` is built in.
+            "packages/sqlite/package.json": JSON.stringify({ name: "sqlite" }),
+            "packages/sqlite/index.ts": "export const a = 1;\n",
             "packages/built/package.json": JSON.stringify({
               name: "built",
               main: "./dist/index.js",
@@ -1091,6 +1125,7 @@ describe("effect-boundaries / module-boundaries", () => {
           expect(report.violations.map((violation) => violation.key)).toEqual([
             "[no-cross-seam-leak] packages/app/src/index.ts -> packages/index-only/index.ts (index-only)",
             "[no-cross-seam-leak] packages/app/src/index.ts -> packages/module-only/src/index.ts (module-only)",
+            "[no-cross-seam-leak] packages/app/src/index.ts -> packages/sqlite/index.ts (sqlite)",
           ]);
         } finally {
           yield* Effect.promise(() =>

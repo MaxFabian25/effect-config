@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Option, Result, Schema } from "effect";
+import { gitEnvironment } from "./git-env.ts";
 import { parseJsonc } from "./jsonc.ts";
 
 export class CiError extends Schema.TaggedError<
@@ -33,6 +34,7 @@ export function git(
 ): Result.Result<string, string> {
   const run = spawnSync("git", [...args], {
     cwd: place.cwd,
+    env: gitEnvironment(place.env),
     encoding: "utf8",
     maxBuffer: 256 * 1024 * 1024,
   });
