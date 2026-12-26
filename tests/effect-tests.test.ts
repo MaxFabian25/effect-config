@@ -1,127 +1,13 @@
 import { describe, expect, test, vi } from "vite-plus/test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Result, Schema } from "effect";
+import { Result } from "effect";
 import { readJunit } from "../src/junit.ts";
-import { Sandbox } from "./sandbox.ts";
+import type { Sandbox } from "./sandbox.ts";
+import { A, B, C, CONFIG, repository, Runs, testFile } from "./test-runs.ts";
 
 // These start processes, which a busy computer slows down.
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
-
-/** Writes its name down each time it runs. */
-const testFile = (name: string, body = "") =>
-  `import { test } from "bun:test";
-import { appendFileSync, readFileSync } from "node:fs";
-test("${name}", () => {
-  appendFileSync(".git/ran", "${name}\\n");
-  readFileSync("src/${name}.txt");
-  ${body}
-});
-`;
-
-/** src/a.txt belongs to tests/a.test.ts, and "shared" to every test. */
-const SELECT = `if ! git diff --quiet "$BASE_SHA" -- shared; then echo '{"everything":"shared changed"}'; exit; fi
-names="$(git diff --name-only "$BASE_SHA" -- src tests | sed 's#^src/\\(.*\\).txt$#tests/\\1.test.ts#' | sort -u | sed 's/.*/"&"/')"
-if ! git diff --quiet "$BASE_SHA" -- plants; then names="$names"$'\\n"plants"'; fi
-printf '[%s]' "$(sed '/^$/d' <<< "$names" | paste -sd,)"
-`;
-
-const CONFIG = {
-  files: ["tests/*.test.ts"],
-  run: "bun --no-env-file test --parallel=2",
-  select: "bash select.sh",
-  also: { plants: "echo plants >> .git/ran; test ! -e plants/broken" },
-};
-
-const repository = (
-  bodies: Readonly<Record<string, string>> = {},
-  config: object = {},
-) => {
-  const box = new Sandbox({
-    ".effect-tests.json": JSON.stringify({ ...CONFIG, ...config }),
-    "select.sh": SELECT,
-    shared: "",
-    "plants/list": "",
-    ...Object.fromEntries(
-      ["a", "b", "c"].flatMap((name) => [
-        [`src/${name}.txt`, ""],
-        [`tests/${name}.test.ts`, testFile(name, bodies[name])],
-      ]),
-    ),
-  });
-  box.commit();
-  return box;
-};
-
-/** What a workflow passes on. Each record is the newest one until the next. */
-class Runs {
-  readonly box: Sandbox;
-  #records = 0;
-
-  constructor(box: Sandbox) {
-    this.box = box;
-  }
-
-  start(env: Readonly<Record<string, string>>, ...args: ReadonlyArray<string>) {
-    const { box } = this;
-    fs.rmSync(path.join(box.root, ".git/ran"), { force: true });
-    const record = path.join(box.root, ".git/record.json");
-    fs.rmSync(record, { force: true });
-    const ran = box.cli(["tests", ...args], {
-      EFFECT_TESTS_EARLIER: path.join(box.root, ".git/earlier"),
-      EFFECT_TESTS_RECORD: record,
-      GITHUB_STEP_SUMMARY: path.join(box.root, ".git/summary"),
-      ...env,
-    });
-    const text = box.read(".git/record.json");
-    this.#records += 1;
-    if (text !== "") {
-      box.write({ [`.git/earlier/${1000 - this.#records}.json`]: text });
-    }
-    return {
-      ...ran,
-      files: box.read(".git/ran").split("\n").filter(Boolean).sort(),
-      passed: text === "" ? undefined : decodeRecord(text).passed,
-      record: text,
-    };
-  }
-
-  push = (...args: ReadonlyArray<string>) =>
-    this.start({ GITHUB_EVENT_NAME: "push" }, ...args);
-
-  /** Another push to the pull request, which GitHub merges into `base` again. */
-  pushAgain(
-    base: string,
-    files: Readonly<Record<string, string>>,
-  ): Readonly<Record<string, string>> {
-    const { box } = this;
-    box.git("switch", "-q", "topic");
-    box.write(files);
-    const sha = box.commit();
-    box.git("switch", "-q", "-C", "main", base);
-    box.git("merge", "-q", "--no-ff", "--no-edit", "topic");
-    const event = path.join(box.root, ".git", "event.json");
-    fs.writeFileSync(
-      event,
-      JSON.stringify({ pull_request: { head: { sha } } }),
-    );
-    return {
-      GITHUB_ACTIONS: "true",
-      GITHUB_EVENT_NAME: "pull_request",
-      GITHUB_EVENT_PATH: event,
-    };
-  }
-}
-
-// oxlint-disable-next-line anti-slop/require-excess-property-error -- the tests look at one key of the record
-const decodeRecord = Schema.decodeUnknownSync(
-  Schema.fromJsonString(Schema.Struct({ passed: Schema.Array(Schema.String) })),
-  { onExcessProperty: "ignore" },
-);
-
-const A = "tests/a.test.ts";
-const B = "tests/b.test.ts";
-const C = "tests/c.test.ts";
 
 describe("what runs", () => {
   test("is everything on a push, and what the change affects on a pull request", () => {

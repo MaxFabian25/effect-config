@@ -3,9 +3,10 @@ import * as fs from "node:fs";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import * as path from "node:path";
-import { crc32, deflateRawSync } from "node:zlib";
+import { gzipSync } from "node:zlib";
 import { Predicate } from "effect";
 import { Sandbox } from "./sandbox.ts";
+import { repository, Runs } from "./test-runs.ts";
 import { evaluate, readAction, readStep, readWorkflow } from "./workflow.ts";
 
 // These start processes, which a busy computer slows down.
@@ -52,11 +53,15 @@ describe("the two jobs of effect-verify.yml", () => {
       actions: "read",
       contents: "write",
       issues: "write",
+      "pull-requests": "read",
     });
-    expect(main?.env).toEqual({ REPORTS: "${{ inputs.report }}" });
-    expect(
-      readWorkflow(WORKFLOW).on.workflow_call?.inputs?.["report"]?.default,
-    ).toBe(true);
+    expect(main?.env).toEqual({
+      MAIN_AFFECTED_ONLY: "${{ inputs.main-affected-only }}",
+      REPORTS: "${{ inputs.report }}",
+    });
+    const inputs = readWorkflow(WORKFLOW).on.workflow_call?.inputs;
+    expect(inputs?.["report"]?.default).toBe(true);
+    expect(inputs?.["main-affected-only"]?.default).toBe(false);
     expect(pullRequest?.env).toBeUndefined();
   });
 
@@ -124,8 +129,10 @@ describe("the two jobs of effect-verify.yml", () => {
     const own = main?.steps?.slice(-3) ?? [];
     expect(checkout).toEqual({ ...own[0], if: undefined });
     expect(report?.uses).toBe(own[2]?.uses);
+    // This job chose no tests.
     expect(report?.with).toEqual({
       ...own[2]?.with,
+      "chosen-at": undefined,
       results: "${{ toJSON(needs) }}",
     });
   });
@@ -166,11 +173,10 @@ describe("the two jobs of effect-verify.yml", () => {
     expect(starts(faults, "push", { "run-faults": false })).toBe("false");
   });
 
-  test("nothing hides a failure, except of the file for later runs", () => {
-    const hiding = main?.steps?.filter(
-      (one) => one["continue-on-error"] !== undefined,
-    );
-    expect(hiding?.map(({ name }) => name)).toEqual(["Keep what has passed"]);
+  test("nothing hides a failure", () => {
+    for (const one of main?.steps ?? []) {
+      expect(one["continue-on-error"], one.name).toBeUndefined();
+    }
   });
 });
 
@@ -225,61 +231,32 @@ describe("the merge into the newest main", () => {
   });
 });
 
-/** A zip as GitHub serves it: written as a stream, so only its directory holds the sizes. */
-function zip(text: string, packed: boolean): Uint8Array {
-  const plain = Buffer.from(text);
-  const data = packed ? deflateRawSync(plain) : plain;
-  const name = Buffer.from("passed.json");
-  const local = Buffer.alloc(30);
-  local.writeUInt32LE(0x04034b50, 0);
-  local.writeUInt16LE(8, 6);
-  local.writeUInt16LE(packed ? 8 : 0, 8);
-  local.writeUInt16LE(name.length, 26);
-  local.writeUInt16LE(4, 28);
-  const sizes = Buffer.alloc(16);
-  sizes.writeUInt32LE(0x08074b50, 0);
-  sizes.writeUInt32LE(crc32(plain), 4);
-  sizes.writeUInt32LE(data.length, 8);
-  sizes.writeUInt32LE(plain.length, 12);
-  const entry = Buffer.alloc(46);
-  entry.writeUInt32LE(0x02014b50, 0);
-  entry.writeUInt16LE(packed ? 8 : 0, 10);
-  entry.writeUInt32LE(crc32(plain), 16);
-  entry.writeUInt32LE(data.length, 20);
-  entry.writeUInt32LE(plain.length, 24);
-  entry.writeUInt16LE(name.length, 28);
-  const start = local.length + name.length + 4 + data.length + sizes.length;
-  const end = Buffer.alloc(22);
-  end.writeUInt32LE(0x06054b50, 0);
-  end.writeUInt16LE(1, 10);
-  end.writeUInt32LE(entry.length + name.length, 12);
-  end.writeUInt32LE(start, 16);
-  return Buffer.concat([
-    local,
-    name,
-    Buffer.alloc(4),
-    data,
-    sizes,
-    entry,
-    name,
-    end,
-  ]);
-}
-
 type Script = (...args: ReadonlyArray<unknown>) => Promise<void>;
 const isScript = (value: unknown): value is { readonly default: Script } =>
   Predicate.hasProperty(value, "default") &&
   Predicate.isFunction(value.default);
 
-interface Artifact {
+/** One try of a job, as GitHub lists it. */
+interface Job {
+  readonly name?: string;
+  readonly conclusion?: string | null;
+  /** How the step with the tests ended. */
+  readonly tests?: string | null;
+  /** It never had a runner. */
+  readonly waited?: boolean;
+  /** Nothing, when GitHub no longer has it or not yet. */
+  readonly log?: string;
+}
+
+interface Run {
   readonly id: number;
-  readonly name: string;
-  readonly run: number;
-  readonly expired?: boolean;
+  readonly branch?: string;
+  readonly event?: string;
+  readonly conclusion?: string | null;
+  readonly run_attempt?: number;
+  /** The repository that it came from. */
   readonly from?: number;
-  /** The repository that the run belongs to. */
-  readonly into?: number;
-  readonly text: string;
+  readonly jobs: ReadonlyArray<Job>;
 }
 
 describe("the search for what has passed before", () => {
@@ -287,74 +264,188 @@ describe("the search for what has passed before", () => {
   const system = `${process.platform}-${process.arch}`;
   const hash = (settings: string) =>
     createHash("sha256").update(settings).digest("hex").slice(0, 12);
-  const own = `passed---${system}-${hash("docs off")}-${TREE}`;
-  const record = (tree = TREE, on = system) =>
-    JSON.stringify({ tree, system: on, passed: [] });
+  const record = (
+    label: string,
+    { on = system, settings = "docs off", tree = "b".repeat(40) } = {},
+  ) =>
+    JSON.stringify({
+      label,
+      tree,
+      system: on,
+      inputs: `${hash(settings)}\n`,
+    });
+  const line = (text: string) => `2026-01-01T00:00:00.0000000Z ${text}\n`;
+  /** The stand-in puts the number of the run in place of RUN. */
+  const log = (text: string, folder = "-", run = "RUN") =>
+    line("the tests") +
+    line(
+      `effect-tests-record ${folder}:${run} ${gzipSync(text).toString("base64")}`,
+    ) +
+    line("the end");
+
+  const pageOf = (page = 1): [number, number] => [(page - 1) * 100, page * 100];
 
   const search = async (
     event: string,
-    artifacts: ReadonlyArray<Artifact>,
-    { broken = false, folder = ".", packed = true, settings = "docs off" } = {},
+    runs: ReadonlyArray<Run>,
+    {
+      affected = "",
+      broken = "",
+      folder = ".",
+    }: {
+      readonly affected?: string;
+      /** The call that GitHub gives no answer to. */
+      readonly broken?: string;
+      readonly folder?: string;
+    } = {},
   ) => {
     using box = new Sandbox({});
     const outputs: Record<string, string> = {};
     const env: Record<string, string> = {};
     const said: Array<string> = [];
     const asked: Array<string> = [];
-    const list = (found: ReadonlyArray<Artifact>) => ({
-      data: {
-        artifacts: found.map(
-          ({ expired = false, from = 1, id, into = 1, name, run }) => ({
-            id,
-            name,
-            expired,
-            workflow_run: {
-              id: run,
-              repository_id: into,
-              head_repository_id: from,
-            },
-          }),
-        ),
-      },
-    });
     const answer = <A>(name: string, value: A): Promise<A> => {
       asked.push(name);
-      return broken
+      return name === broken
         ? Promise.reject(new Error("Bad gateway"))
         : Promise.resolve(value);
     };
+    // A job's number tells its place: the third job of run 7 is 7002.
+    const logOf = (id: number) => {
+      const run = Math.floor(id / 1000);
+      const { jobs = [] } = runs.find((one) => one.id === run) ?? {};
+      return jobs[id % 1000]?.log?.replaceAll(":RUN ", `:${run} `);
+    };
     const github = {
+      paginate: async (
+        list: (wanted: object) => Promise<{
+          data: { jobs: ReadonlyArray<object> };
+        }>,
+        wanted: object,
+      ) => {
+        const all: Array<object> = [];
+        for (let page = 1; ; page += 1) {
+          const { jobs } = (await list({ ...wanted, page })).data;
+          all.push(...jobs);
+          if (jobs.length < 100) return all;
+        }
+      },
       rest: {
         actions: {
-          listArtifactsForRepo: ({ name }: { name: string }) =>
-            answer("same", list(artifacts.filter((one) => one.name === name))),
           getWorkflowRun: () => answer("run", { data: { workflow_id: 7 } }),
-          listWorkflowRuns: ({ branch }: { branch: string }) =>
-            answer(`runs of ${branch}`, {
-              data: { workflow_runs: [9, 8, 7].map((id) => ({ id })) },
+          listWorkflowRuns: (wanted: {
+            branch: string;
+            event?: string;
+            page?: number;
+          }) =>
+            answer(`runs of ${wanted.branch}`, {
+              data: {
+                workflow_runs: runs
+                  .map(
+                    ({
+                      branch = "main",
+                      conclusion = "success",
+                      event = "push",
+                      from = 1,
+                      id,
+                      run_attempt = 1,
+                    }) => ({
+                      id,
+                      branch,
+                      conclusion,
+                      event,
+                      run_attempt,
+                      head_sha: `commit${id}`,
+                      head_repository: { id: from },
+                    }),
+                  )
+                  .filter(
+                    (run) =>
+                      run.branch === wanted.branch &&
+                      (wanted.event ?? run.event) === run.event,
+                  )
+                  .slice(...pageOf(wanted.page)),
+              },
             }),
-          listWorkflowRunArtifacts: ({ run_id }: { run_id: number }) =>
-            answer(
-              `run ${run_id}`,
-              list(artifacts.filter(({ run }) => run === run_id)),
-            ),
-          downloadArtifact: ({ artifact_id }: { artifact_id: number }) => {
-            const text =
-              artifacts.find(({ id }) => id === artifact_id)?.text ?? "";
-            const bytes = zip(text, packed);
-            return answer("download", {
-              data: bytes.buffer.slice(
-                bytes.byteOffset,
-                bytes.byteOffset + bytes.byteLength,
-              ),
-            });
+          listJobsForWorkflowRun: (wanted: {
+            run_id: number;
+            filter: string;
+            page: number;
+          }) =>
+            answer(`jobs of ${wanted.run_id}`, {
+              data: {
+                jobs: (runs.find(({ id }) => id === wanted.run_id)?.jobs ?? [])
+                  // Without this filter, GitHub names only the newest try.
+                  .slice(wanted.filter === "all" ? 0 : -1)
+                  .map(
+                    (
+                      {
+                        conclusion = "success",
+                        name = "verify / Effect verify on main",
+                        tests = "success",
+                        waited = false,
+                      },
+                      index,
+                    ) => ({
+                      id: wanted.run_id * 1000 + index,
+                      name,
+                      conclusion,
+                      completed_at: new Date(
+                        Date.UTC(2026, 0, 1, wanted.run_id, index),
+                      ).toISOString(),
+                      steps: waited
+                        ? []
+                        : [
+                            { name: "Set up", conclusion: "success" },
+                            {
+                              name: "Run the tests that have to run",
+                              conclusion: tests,
+                            },
+                          ],
+                    }),
+                  )
+                  .slice(...pageOf(wanted.page)),
+              },
+            }),
+          downloadJobLogsForWorkflowRun: ({
+            headers,
+            job_id,
+          }: {
+            headers: { range: string };
+            job_id: number;
+          }) => {
+            expect(headers.range).toBe("bytes=0-0");
+            const size = logOf(job_id)?.length;
+            return size === undefined
+              ? Promise.reject(new Error("Not found"))
+              : answer(`log ${job_id}`, {
+                  headers: { "content-range": `bytes 0-0/${size}` },
+                  url: `https://logs/${job_id}`,
+                });
           },
         },
+        repos: {
+          listPullRequestsAssociatedWithCommit: ({
+            commit_sha,
+          }: {
+            commit_sha: string;
+          }) =>
+            answer(`pulls of ${commit_sha}`, {
+              data: [{ head: { ref: "topic" } }],
+            }),
+        },
       },
+    };
+    const get = (url: string, { headers }: { headers: { range: string } }) => {
+      const from = Number(/^bytes=(\d+)-$/u.exec(headers.range)?.[1]);
+      asked.push(`from ${from}`);
+      const text = logOf(Number(url.split("/").at(-1))) ?? "";
+      return Promise.resolve(new Response(text.slice(from)));
     };
     const context = {
       repo: { owner: "owner", repo: "app" },
       runId: 9,
+      sha: "commit9",
       eventName: event,
       payload: {
         repository: { id: 1 },
@@ -366,7 +457,7 @@ describe("the search for what has passed before", () => {
     const core = {
       setOutput: (name: string, value: string) => (outputs[name] = value),
       exportVariable: (name: string, value: string) => (env[name] = value),
-      info: (line: string) => said.push(line),
+      info: (text: string) => said.push(text),
     };
     const exec = {
       getExecOutput: () => Promise.resolve({ stdout: `${TREE}\n` }),
@@ -374,7 +465,7 @@ describe("the search for what has passed before", () => {
     const code = String(step("Find what has passed before").with?.["script"]);
     const loaded: unknown = await import(
       `data:text/javascript;base64,${Buffer.from(
-        `export default async (github, context, core, exec, require, process) => {${code}\n}`,
+        `export default async (github, context, core, exec, require, process, fetch) => {${code}\n}`,
       ).toString("base64")}`
     );
     if (!isScript(loaded)) throw new Error("the script did not load");
@@ -387,97 +478,180 @@ describe("the search for what has passed before", () => {
       {
         platform: process.platform,
         arch: process.arch,
-        env: { FOLDER: folder, RUNNER_TEMP: box.root, SETTINGS: settings },
+        env: {
+          BRANCH: "main",
+          FOLDER: folder,
+          MAIN_AFFECTED_ONLY: affected,
+          RUNNER_TEMP: box.root,
+          SETTINGS: "docs off",
+        },
       },
+      get,
     );
     const earlier = env["EFFECT_TESTS_EARLIER"] ?? "";
-    const files = fs
-      .readdirSync(earlier)
-      .sort()
-      .map((name) => fs.readFileSync(path.join(earlier, name), "utf8"));
-    return { outputs, env, files, said: said.join("\n"), asked };
+    /** The records in a folder by their labels, and the text of another file. */
+    const read = (inside: string) =>
+      fs
+        .readdirSync(path.join(earlier, inside), { withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map(({ name }) => name)
+        .sort((a, b) => a.localeCompare(b, "en", { numeric: true }))
+        .map((name) => {
+          const text = fs.readFileSync(
+            path.join(earlier, inside, name),
+            "utf8",
+          );
+          return /"label":"([^"]*)"/u.exec(text)?.[1] ?? text;
+        });
+    return {
+      outputs,
+      env,
+      files: read(""),
+      onMain: fs.existsSync(path.join(earlier, "main"))
+        ? read("main")
+        : undefined,
+      said: said.join("\n"),
+      asked,
+    };
   };
+  const ofPull = (id: number, jobs: ReadonlyArray<Job>, more = {}): Run => ({
+    id,
+    branch: "topic",
+    event: "pull_request",
+    jobs: jobs.map((job) => ({ name: "verify / Effect verify", ...job })),
+    ...more,
+  });
 
-  test.each([true, false])(
-    "finds the record of this very content for main (packed: %s)",
-    async (packed) => {
-      const artifacts = [{ id: 1, run: 3, name: own, text: record() }];
-      const { asked, env, files, outputs } = await search("push", artifacts, {
-        packed,
-      });
-      expect(outputs).toEqual({ name: own, same: "true" });
-      expect(files).toEqual([record()]);
-      expect(asked).toEqual(["same", "download"]);
-      // The command reads the folder's files, and must not take the new record for an earlier one.
-      const [folder = "", next = ""] = [
-        env["EFFECT_TESTS_EARLIER"],
-        env["EFFECT_TESTS_RECORD"],
-      ];
-      expect(path.dirname(path.dirname(next))).toBe(folder);
+  test("finds for main what the pull request of its commit passed on this content", async () => {
+    const { asked, env, files, outputs } = await search("push", [
+      ofPull(3, [{ log: log(record("pull", { tree: TREE })) }]),
+      { id: 2, jobs: [{ log: log(record("main")) }] },
+    ]);
+    expect(asked).toContain("pulls of commit9");
+    expect(files).toEqual(["pull"]);
+    expect(outputs).toEqual({ same: "true" });
+    // The names that `effect-config tests` reads.
+    expect(Object.keys(env)).toHaveLength(3);
+    expect(env["EFFECT_TESTS_EARLIER"]).toMatch(/\/effect-tests$/u);
+    expect(env["EFFECT_TESTS_RECORD"]).toBe("-:9");
+    expect(env["EFFECT_TESTS_SETTINGS"]).toBe(hash("docs off"));
+  });
+
+  test("finds the pushes and tries of a pull request, the newest first, each once", async () => {
+    const { files, onMain, outputs } = await search("pull_request", [
+      ofPull(9, [
+        { log: log(record("first try")) },
+        { log: log(record("second try")) },
+        { conclusion: null, waited: true },
+      ]),
+      ofPull(8, [{ log: log(record("newer")) }]),
+      ofPull(7, [
+        { log: log(record("older")) },
+        // Other jobs of the caller.
+        { name: "deploy", log: log(record("no")) },
+        { name: "verify / Report a run that didn't", log: log(record("no")) },
+      ]),
+      { id: 6, jobs: [{ log: log(record("main")) }] },
+    ]);
+    expect(files).toEqual(["second try", "first try", "newer", "older"]);
+    expect(outputs).toEqual({ same: "false" });
+    expect(onMain).toBeUndefined();
+  });
+
+  test("takes nothing from a fork, or from a call for another folder", async () => {
+    const runs = [
+      ofPull(3, [{ log: log(record("fork")) }], { from: 2 }),
+      ofPull(4, [
+        { log: log(record("root")) },
+        { log: log(record("web"), "apps-web") },
+      ]),
+    ];
+    const { env, files } = await search("push", runs, { folder: "apps/web" });
+    expect(files).toEqual(["web"]);
+    expect(env["EFFECT_TESTS_RECORD"]).toBe("apps-web:9");
+    expect((await search("push", runs)).files).toEqual(["root"]);
+  });
+
+  test("takes the last record in a log, and never the text of a test", async () => {
+    const text = line(
+      `(fail) effect-tests-record -:RUN ${gzipSync(record("test")).toString("base64")}`,
+    );
+    const { files } = await search("push", [
+      ofPull(3, [{ log: log(record("early")) + log(record("last")) + text }]),
+    ]);
+    expect(files).toEqual(["last"]);
+    // A test of this package prints such a line for a folder of its own, and a copied log can hold one for this folder.
+    for (const other of [
+      log(record("copy"), "sandbox", "8"),
+      log(record("copy"), "-", "8"),
+    ]) {
+      const ran = await search("push", [
+        ofPull(3, [{ log: log(record("own")) + other }]),
+      ]);
+      expect(ran.files).toEqual(["own"]);
+    }
+  });
+
+  test("reads only the end of a long log, unless the record stands before it", async () => {
+    const long = line("x".repeat(99)).repeat(4_000);
+    const near = await search("push", [
+      ofPull(3, [{ log: long + log(record("near")) }]),
+    ]);
+    expect(near.files).toEqual(["near"]);
+    const [from = "", ...others] = near.asked.filter((one) =>
+      one.startsWith("from"),
+    );
+    expect(others).toEqual([]);
+    expect(Number(from.slice(5))).toBeGreaterThan(200_000);
+    const far = await search("push", [
+      ofPull(3, [{ log: log(record("far")) + long }]),
+    ]);
+    expect(far.files).toEqual(["far"]);
+  });
+
+  test("reads what the command writes", async () => {
+    using box = repository();
+    const ran = new Runs(box).push();
+    const written = ran.output
+      .replaceAll("-record sandbox ", "-record sandbox:RUN ")
+      .split("\n")
+      .map(line)
+      .join("");
+    const { files } = await search("push", [ofPull(3, [{ log: written }])], {
+      folder: "sandbox",
+    });
+    expect(ran.record).not.toBe("");
+    expect(files).toEqual([ran.record]);
+  });
+
+  test("asks nothing for a run by hand, which still writes its own record", async () => {
+    const { asked, env, outputs } = await search("workflow_dispatch", []);
+    expect(asked).toEqual([]);
+    expect(outputs).toEqual({});
+    expect(env["EFFECT_TESTS_RECORD"]).toBe("-:9");
+  });
+
+  test.each(["run", "pulls of commit9", "runs of topic", "jobs of 3"])(
+    "lets everything run when GitHub gives no answer for: %s",
+    async (broken) => {
+      const runs = [ofPull(3, [{ log: log(record("", { tree: TREE })) }])];
+      const { files, outputs, said } = await search("push", runs, { broken });
+      expect(files).toEqual([]);
+      expect(outputs).toEqual({});
+      expect(said).toContain("so more tests run");
     },
   );
 
-  test("adds the earlier pushes and tries of a pull request, the newest first, each once", async () => {
-    const name = own.replace(TREE, "b".repeat(40));
-    const artifacts = [
-      { id: 1, run: 7, name, text: record("old") },
-      { id: 2, run: 8, name: own, text: record() },
-      { id: 3, run: 8, name: "screenshots", text: "no" },
-      { id: 4, run: 8, name: name.replace(system, "other-x64"), text: "no" },
-      { id: 5, run: 9, name, text: record("first try") },
-    ];
-    const found = await search("pull_request", artifacts);
-    expect(found.files).toEqual([record(), record("first try"), record("old")]);
-    expect(found.outputs["same"]).toBe("true");
-    expect(found.asked).toContain("runs of topic");
-    const others = await search("pull_request", artifacts.slice(0, 1));
-    expect(others.outputs["same"]).toBe("false");
-    expect(others.files).toEqual([record("old")]);
-  });
-
-  test("takes nothing from a fork or that has expired", async () => {
-    const text = record();
-    const { files, outputs } = await search("push", [
-      { id: 1, run: 3, name: own, text, from: 2 },
-      { id: 2, run: 4, name: own, text, expired: true },
-      { id: 3, run: 5, name: own, text, into: 2 },
-    ]);
-    expect(files).toEqual([]);
-    expect(outputs["same"]).toBe("false");
-  });
-
-  test("asks nothing for a run by hand, which still names its own record", async () => {
-    const artifacts = [{ id: 1, run: 3, name: own, text: record() }];
-    const { asked, outputs } = await search("workflow_dispatch", artifacts);
-    expect(asked).toEqual([]);
-    expect(outputs).toEqual({ name: own });
-  });
-
-  test.each([
-    ["GitHub gives no answer", { broken: true }, record()],
-    ["a record is broken", {}, "{"],
-  ])("lets everything run when %s", async (_, options, text) => {
-    const artifacts = [{ id: 1, run: 3, name: own, text }];
-    const { outputs, said } = await search("push", artifacts, options);
-    expect(outputs).toEqual({ name: own });
-    expect(said).toContain("nothing is left out");
-  });
-
-  test("keeps the records of two folders apart", async () => {
-    const { outputs } = await search("push", [], { folder: "apps/web" });
-    expect(outputs["name"]).toBe(
-      `passed-apps-web-${system}-${hash("docs off")}-${TREE}`,
-    );
-  });
-
-  test("takes nothing from a run with other checks, such as a rerun with an older CI file", async () => {
-    const artifacts = [{ id: 1, run: 9, name: own, text: record() }];
-    for (const event of ["push", "pull_request"]) {
-      const { files, outputs } = await search(event, artifacts, {
-        settings: "docs on",
-      });
-      expect(files).toEqual([]);
-      expect(outputs["same"]).toBe("false");
+  test("counts the content as passed only with the same system and checks", async () => {
+    for (const other of [
+      { on: "other-x64" },
+      { settings: "docs on" },
+      { tree: "c".repeat(40) },
+    ]) {
+      const { outputs } = await search("push", [
+        ofPull(3, [{ log: log(record("", { tree: TREE, ...other })) }]),
+      ]);
+      expect(outputs).toEqual({ same: "false" });
     }
     // Each setting of a step that the same content leaves out, and what those steps need.
     const settings =
@@ -498,18 +672,174 @@ describe("the search for what has passed before", () => {
     }
   });
 
-  test("hands over the name and the file that the command writes", () => {
+  test("goes by the name of the step that runs the tests", () => {
     const find = step("Find what has passed before");
-    const keep = step("Keep what has passed");
     expect(find.if).toBe(step("Run the tests that have to run").if);
-    expect(keep.with).toMatchObject({
-      name: `\${{ steps.${find.id}.outputs.name }}`,
-      path: "${{ env.EFFECT_TESTS_RECORD }}",
-      "if-no-files-found": "ignore",
-      overwrite: true,
+    const report = step("Open, update or close the issue");
+    expect(report.with?.["chosen-at"]).toBe("${{ env.TESTS_CHOSEN_AT }}");
+  });
+
+  describe("on main, when a push may leave out what no change reaches", () => {
+    const passed = (id: number): Run => ({
+      id,
+      jobs: [{ log: log(record(String(id))) }],
     });
-    // A failed run's passes count for the next push too.
-    expect(keep.if).toMatch(/^\$\{\{ always\(\) && /u);
+
+    test("hands over the records of main, the newest first", async () => {
+      const { env, files, onMain } = await search(
+        "push",
+        [
+          {
+            id: 9,
+            conclusion: null,
+            jobs: [{ conclusion: null, waited: true }],
+          },
+          // GitHub gives no log for a moment after a job.
+          { id: 8, jobs: [{}] },
+          passed(7),
+          { ...passed(6), event: "schedule" },
+          { ...passed(5), event: "pull_request" },
+          passed(4),
+        ],
+        { affected: "true" },
+      );
+      expect(files).toEqual([]);
+      expect(onMain).toEqual(["7", "6", "4", ""]);
+      expect(Date.parse(env["TESTS_CHOSEN_AT"] ?? "")).toBeGreaterThan(
+        Date.now() - 60_000,
+      );
+    });
+
+    test.each<[string, boolean, Job]>([
+      ["failed and left no log", true, { conclusion: "failure" }],
+      [
+        "failed and left no record",
+        true,
+        { conclusion: "failure", log: line("the end") },
+      ],
+      [
+        "failed with a damaged record",
+        true,
+        {
+          conclusion: "failure",
+          log: line("effect-tests-record -:RUN H4sIAAAA"),
+        },
+      ],
+      [
+        "was stopped in its tests",
+        true,
+        { conclusion: "cancelled", tests: "cancelled", log: "" },
+      ],
+      [
+        "lost its runner in its tests",
+        true,
+        { conclusion: "failure", tests: null, log: "" },
+      ],
+      [
+        "failed before its tests",
+        false,
+        { conclusion: "failure", tests: "skipped", log: "" },
+      ],
+      [
+        "was another job",
+        false,
+        { conclusion: "failure", name: "deploy", log: "" },
+      ],
+      [
+        "tested another folder",
+        false,
+        { conclusion: "failure", log: log(record(""), "apps-web") },
+      ],
+      ["passed", false, {}],
+    ])("names the commit of a job that %s: %s", async (_, expected, job) => {
+      const { onMain } = await search(
+        "push",
+        // Its second try passed, which hides nothing.
+        [{ id: 5, run_attempt: 2, jobs: [job, ...passed(5).jobs] }],
+        { affected: "true" },
+      );
+      expect(onMain).toEqual(["5", expected ? "commit5\n" : ""]);
+    });
+
+    test("leaves out a run that a newer one replaced while it waited", async () => {
+      const waited: Job = { conclusion: "cancelled", waited: true };
+      const { onMain } = await search(
+        "push",
+        [{ id: 5, conclusion: "cancelled", jobs: [waited] }],
+        { affected: "true" },
+      );
+      expect(onMain).toEqual([""]);
+    });
+
+    test("names the commit of a failed job after the first hundred of its run", async () => {
+      const others = Array.from({ length: 100 }, () => ({ name: "other" }));
+      const { onMain } = await search(
+        "push",
+        [{ id: 5, jobs: [...others, { conclusion: "failure" }] }],
+        { affected: "true" },
+      );
+      expect(onMain).toEqual(["commit5\n"]);
+    });
+
+    test("reads the newest twenty runs, each other one of the newest hundred that didn't pass, and each rerun", async () => {
+      const runs = Array.from({ length: 130 }, (_, index) => ({
+        ...passed(140 - index),
+        ...(index === 24 && { conclusion: "failure" }),
+        ...(index === 25 && { conclusion: "timed_out" }),
+        ...(index === 26 && { run_attempt: 2 }),
+        ...(index === 27 && { conclusion: "cancelled" }),
+        // One that still runs can hold a job that has failed.
+        ...(index === 28 && { conclusion: null }),
+        // The pushes since know what it failed.
+        ...(index === 110 && { conclusion: "failure" }),
+        ...(index === 120 && { run_attempt: 2 }),
+      }));
+      const { onMain } = await search("push", runs, { affected: "true" });
+      expect(onMain).toEqual([
+        ...Array.from({ length: 20 }, (_, index) => String(140 - index)),
+        "116",
+        "115",
+        "114",
+        "113",
+        "112",
+        "20",
+        "",
+      ]);
+    });
+
+    test("leaves its list of commits away when GitHub gives no whole answer", async () => {
+      for (const broken of ["runs of main", "jobs of 2"]) {
+        const { onMain, outputs, said } = await search(
+          "push",
+          [passed(3), passed(2)],
+          { affected: "true", broken },
+        );
+        expect(onMain ?? []).not.toContain("");
+        expect(outputs).toEqual({ same: "false" });
+        expect(said).toContain("so more tests run");
+      }
+    });
+
+    test("asks nothing for a daily run, which still names the time", async () => {
+      const options = { affected: "true" };
+      const { asked, env, onMain } = await search(
+        "schedule",
+        [passed(3)],
+        options,
+      );
+      expect(asked).toEqual([]);
+      expect(onMain).toBeUndefined();
+      expect(env["TESTS_CHOSEN_AT"]).toBeDefined();
+    });
+
+    test("does none of this when it is off", async () => {
+      const { asked, env, onMain } = await search("push", [passed(3)], {
+        affected: "false",
+      });
+      expect(asked).not.toContain("runs of main");
+      expect(onMain).toBeUndefined();
+      expect(env["TESTS_CHOSEN_AT"]).toBeUndefined();
+    });
   });
 });
 

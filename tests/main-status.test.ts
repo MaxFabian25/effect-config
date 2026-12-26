@@ -93,6 +93,7 @@ type Script = (
   core: unknown,
   process: unknown,
   setTimeout: (done: () => void) => void,
+  Date: new () => Date,
 ) => Promise<void>;
 
 /** A repository whose commit N is tested by run N. */
@@ -114,6 +115,8 @@ class GitHub {
   runnerAvailable = false;
   failureNote = "";
   issueLabels = "";
+  chosenAt = "";
+  now = "2026-01-01T12:00:00Z";
   /** Of the newest issue. */
   labels: ReadonlyArray<string> = [];
   ref = "refs/heads/main";
@@ -321,6 +324,7 @@ class GitHub {
     };
     const context = {
       repo: REPO,
+      eventName: run.event,
       ref: this.ref,
       runId: run.number,
       sha: `commit${run.number}`,
@@ -349,16 +353,24 @@ class GitHub {
       UNAVAILABLE_JOB: this.unavailableJob,
       FAILURE_NOTE: this.failureNote,
       ISSUE_LABELS: this.issueLabels,
+      CHOSEN_AT: this.chosenAt,
     };
     const execute = async (code: string) => {
-      const source = `export default async (github, context, core, process, setTimeout) => {${code}\n}`;
+      const { now } = this;
+      class Clock extends Date {
+        constructor() {
+          super(now);
+        }
+      }
+      const source = `export default async (github, context, core, process, setTimeout, Date) => {${code}\n}`;
       const loaded: unknown = await import(
         `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`
       );
       if (!isScript(loaded)) throw new Error("the script did not load");
-      await loaded.default(github, context, core, { env }, (done) => {
+      const wait = (done: () => void) => {
         this.waiting.push(done);
-      });
+      };
+      await loaded.default(github, context, core, { env }, wait, Clock);
     };
     if (job === "issue") {
       const inputs = {
@@ -599,6 +611,44 @@ describe("the issue about a failing main", () => {
     github.addRun("pull_request");
     await github.settle(github.execute("issue", run));
     expect(github.open()).toHaveLength(1);
+  });
+
+  test.each([
+    ["schedule", "failure", "2026-01-01T11:00:00Z", true],
+    ["workflow_dispatch", "failure", "2026-01-01T11:00:00Z", true],
+    // The newer push has the changes of this one and what affects them.
+    ["push", "failure", "2026-01-01T11:00:00Z", false],
+    ["schedule", "cancelled", "2026-01-01T11:00:00Z", false],
+    // Where each push runs everything, the newer one finds the same failure.
+    ["schedule", "failure", "", false],
+  ] as const)(
+    "a %s that ends with %s (chosen at %j) speaks beside a newer push: %s",
+    async (event, verdict, chosenAt, speaks) => {
+      const github = new GitHub();
+      github.chosenAt = chosenAt;
+      const run = github.addRun(event);
+      run.verdict = verdict;
+      github.addRun();
+      await github.settle(github.execute("issue", run));
+      expect(github.open()).toHaveLength(speaks ? 1 : 0);
+    },
+  );
+
+  test.each([
+    ["before the newest failure was known leaves the issue open", "12:09", 1],
+    ["afterwards closes it", "12:11", 0],
+  ])("a push that chose its tests %s", async (_, time, open) => {
+    const github = new GitHub();
+    for (const now of ["12:00", "12:10"]) {
+      github.now = `2026-01-01T${now}:00Z`;
+      const failed = github.addRun();
+      failed.verdict = "failure";
+      await github.settle(github.execute("issue", failed));
+    }
+    expect(github.open()).toHaveLength(1);
+    github.chosenAt = `2026-01-01T${time}:00Z`;
+    await github.settle(github.execute("issue", github.addRun()));
+    expect(github.open()).toHaveLength(open);
   });
 
   test("a diagnostic dispatch cannot hide a failure or its recovery", async () => {
@@ -1031,13 +1081,14 @@ describe("the permissions of main-status.yml", () => {
     expect(ACTIONS.tested.inputs).not.toContain(input);
   });
 
-  test("both jobs pass their action nothing that it doesn't take", () => {
+  test("both jobs pass their action all that it takes, except when the tests were chosen", () => {
     for (const [step, action] of [
       [incident, ACTIONS.issue],
       [move, ACTIONS.tested],
     ] as const) {
+      // Each run that this workflow reports on is a full one.
       expect(Object.keys(step.with ?? {}).sort()).toEqual(
-        [...action.inputs].sort(),
+        action.inputs.filter((name) => name !== "chosen-at").sort(),
       );
       for (const input of ["results", "branch"]) {
         expect(step.with?.[input]).toBe(`\${{ inputs.${input} }}`);
