@@ -7913,13 +7913,12 @@ function isFileSync(absPath) {
     return false;
   }
 }
-function isDirSync(absPath) {
-  try {
-    return fs8.statSync(absPath).isDirectory();
-  } catch {
-    return false;
+var isReadableFolder = (absPath) => Effect14.tryPromise({
+  try: () => fsp2.readdir(absPath),
+  catch: () => {
+    return;
   }
-}
+}).pipe(Effect14.as(true), Effect14.orElseSucceed(() => false));
 function quoted(names) {
   return [...names].map((name) => `"${name}"`).join(", ");
 }
@@ -8455,10 +8454,15 @@ var checkModuleBoundaries = Effect14.fn("checkModuleBoundaries")(function* (root
     ...ownRoots,
     ...workspaces.map((w) => w.dirRel).filter((dirRel) => !isInNestedCheckout(root, dirRel))
   ] : ["src", "packages", "apps", "lib"]);
-  const noFolders = (config.scanRoots ?? []).filter((scanRoot) => !isDirSync(path15.join(root, scanRoot)));
-  if (noFolders.length > 0) {
+  const unreadable = [];
+  for (const scanRoot of config.scanRoots ?? []) {
+    if (!(yield* isReadableFolder(path15.join(root, scanRoot)))) {
+      unreadable.push(scanRoot);
+    }
+  }
+  if (unreadable.length > 0) {
     return yield* new ModuleBoundaryError({
-      message: `"scanRoots" names what is no folder in ${root}: ${quoted(noFolders)}`
+      message: `"scanRoots" names what is missing or no readable folder in ${root}: ${quoted(unreadable)}`
     });
   }
   const excludeDirs = new Set([

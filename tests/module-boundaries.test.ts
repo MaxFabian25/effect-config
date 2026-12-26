@@ -1301,7 +1301,7 @@ describe("effect-boundaries / module-boundaries", () => {
       ),
   );
 
-  it.effect("fails when scanRoots names something that is no folder", () =>
+  it.effect("fails when scanRoots names a missing folder or a file", () =>
     withFixture({ "src/a.ts": "" }, (dir) =>
       Effect.gen(function* () {
         const error = yield* Effect.flip(
@@ -1310,7 +1310,7 @@ describe("effect-boundaries / module-boundaries", () => {
           }),
         );
         expect(error.message).toBe(
-          `"scanRoots" names what is no folder in ${dir}: "scr", "src/a.ts"`,
+          `"scanRoots" names what is missing or no readable folder in ${dir}: "scr", "src/a.ts"`,
         );
       }),
     ),
