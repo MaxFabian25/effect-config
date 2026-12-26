@@ -3,7 +3,7 @@ import { defineRule } from "@oxlint/plugins";
 const DISABLE_DIRECTIVE_RE =
   /^\s*(oxlint|eslint)-disable(?:-next-line|-line)?(?:\s+([\s\S]*))?$/u;
 
-const REASON_SEPARATOR_RE = /\s--\s+\S/u;
+const REASON_SEPARATOR_RE = /(?:^|\s)--\s+\S/u;
 
 /** Require every lint-disable directive comment to include a `-- <reason>` justification. */
 export const requireDisableCommentReasonRule = defineRule({

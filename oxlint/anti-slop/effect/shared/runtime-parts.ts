@@ -195,7 +195,7 @@ const MODULES: Readonly<Record<string, Part>> = {
 
 // Built-in modules that code also imports without `node:`.
 const BARE =
-  /^(?:assert(?:\/strict)?|child_process|cluster|dgram|dns(?:\/promises)?|https|http2|inspector|module|net|perf_hooks|readline(?:\/promises)?|repl|stream(?:\/.+)?|timers(?:\/promises)?|tls|tty|v8|vm|worker_threads|zlib)$/u;
+  /^(?:assert(?:\/strict)?|child_process|cluster|console|constants|dgram|diagnostics_channel|dns(?:\/promises)?|domain|https|http2|inspector(?:\/promises)?|module|net|perf_hooks|readline(?:\/promises)?|repl|stream(?:\/.+)?|sys|timers(?:\/promises)?|tls|trace_events|tty|v8|vm|wasi|worker_threads|zlib)$/u;
 
 /** A module of the runtime, or undefined for another module. */
 export function runtimeModule(source: string | undefined): Part | undefined {

@@ -239,10 +239,20 @@ export const e = () => heapStats();
 export const d = (text: string) => stripANSI(Bun.escapeHTML(text));`,
   ],
   "bare-names": [
-    2,
+    10,
     `import * as net from "net";
 import { gzipSync } from "zlib";
-export const a = () => [net.connect(1), gzipSync("a")];`,
+import { log } from "console";
+import { R_OK } from "constants";
+import { channel } from "diagnostics_channel";
+import { create } from "domain";
+import { Session } from "inspector/promises";
+import { inspect } from "sys";
+import { getEnabledCategories } from "trace_events";
+import { WASI } from "wasi";
+export const a = () => [net.connect(1), gzipSync("a")];
+export const b = () => [log("a"), R_OK, channel("a"), create(), new Session()];
+export const c = () => [inspect(1), getEnabledCategories(), new WASI({ version: "preview1" })];`,
   ],
   globals: [
     7,
