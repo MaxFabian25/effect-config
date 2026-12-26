@@ -189,6 +189,7 @@ jobs:
       # what they allow it to leave out. Without an answer from GitHub, all runs.
       - name: Find what has passed before
         id: passed
+        if: ${{ hashFiles(format('{0}/.effect-tests.json', inputs.working-directory)) != '' }}
         timeout-minutes: 5
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
@@ -229,7 +230,7 @@ jobs:
                 const runs = (await actions.listWorkflowRuns({
                   ...repo, workflow_id, branch: payload.pull_request.head.ref, event: "pull_request", per_page: 10,
                 })).data.workflow_runs;
-                const lists = await Promise.all(runs.filter(({ id }) => id !== runId).map(async ({ id }) =>
+                const lists = await Promise.all(runs.map(async ({ id }) =>
                   (await actions.listWorkflowRunArtifacts({ ...repo, run_id: id, per_page: 100 })).data.artifacts));
                 found.push(...lists.flat());
               }

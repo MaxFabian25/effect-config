@@ -400,8 +400,8 @@ describe("a test file that fails", () => {
   test.each([
     ["ends its process", "process.exit(0);"],
     [
-      "throws after its test",
-      'setTimeout(() => { throw new Error("late"); });',
+      "fails after its test",
+      '}); require("bun:test").afterAll(() => { throw new Error("late");',
     ],
   ])("because it %s never counts as passed", (_, body) => {
     using box = repository({ a: body });

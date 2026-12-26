@@ -343,19 +343,19 @@ describe("the search for what has passed before", () => {
     },
   );
 
-  test("adds the earlier pushes of a pull request, the newest first, each once", async () => {
+  test("adds the earlier pushes and tries of a pull request, the newest first, each once", async () => {
     const name = own.replace(TREE, "b".repeat(40));
     const artifacts = [
       { id: 1, run: 7, name, text: record("old") },
       { id: 2, run: 8, name: own, text: record() },
       { id: 3, run: 8, name: "screenshots", text: "no" },
       { id: 4, run: 8, name: name.replace(system, "other-x64"), text: "no" },
+      { id: 5, run: 9, name, text: record("first try") },
     ];
     const found = await search("pull_request", artifacts);
-    expect(found.files).toEqual([record(), record("old")]);
+    expect(found.files).toEqual([record(), record("first try"), record("old")]);
     expect(found.outputs["same"]).toBe("true");
     expect(found.asked).toContain("runs of topic");
-    expect(found.asked).not.toContain("run 9");
     const others = await search("pull_request", artifacts.slice(0, 1));
     expect(others.outputs["same"]).toBe("false");
     expect(others.files).toEqual([record("old")]);
@@ -394,9 +394,11 @@ describe("the search for what has passed before", () => {
   });
 
   test("hands over the name and the file that the command writes", () => {
+    const find = step("Find what has passed before");
     const keep = step("Keep what has passed");
+    expect(find.if).toBe(step("Run the tests that have to run").if);
     expect(keep.with).toMatchObject({
-      name: `\${{ steps.${step("Find what has passed before").id}.outputs.name }}`,
+      name: `\${{ steps.${find.id}.outputs.name }}`,
       path: "${{ env.EFFECT_TESTS_RECORD }}",
       "if-no-files-found": "ignore",
       overwrite: true,
