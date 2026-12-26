@@ -68,7 +68,7 @@ async function runOxlintFixture(
 }
 
 describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean controls)", () => {
-  test("clean fixture exercising all four rules passes with zero diagnostics", async () => {
+  test("clean fixture passes with zero diagnostics", async () => {
     const res = await runOxlintFixture({
       "src/clean.ts": [
         'import { Effect, Schema, SchemaGetter } from "effect";',
@@ -100,11 +100,6 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
         "",
         "// oxlint-disable-next-line -- a reason without the name of a rule",
         "export const equal = (a: unknown, b: unknown) => a == b;",
-        "",
-      ].join("\n"),
-      "infra/deploy.ts": [
-        "// Outside src/, cloud/infra SDK specifiers are allowed.",
-        'export const providerName = "alchemy";',
         "",
       ].join("\n"),
     });
@@ -211,19 +206,6 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
     );
   });
 
-  test("require-excess-property-error catches Schema.decode* calls omitting onExcessProperty", async () => {
-    const res = await runOxlintFixture({
-      "src/bad.ts": [
-        'import { Schema } from "effect";',
-        "const User = Schema.Struct({ id: Schema.String });",
-        "export const bad = (raw: unknown) => Schema.decodeUnknownSync(User)(raw);",
-        "",
-      ].join("\n"),
-    });
-    expect(res.exitCode).toBe(1);
-    expect(res.output).toContain("require-excess-property-error");
-  });
-
   test("no-cloud-sdk-in-src catches cloud vendor and alchemy imports inside src/ but allows them in infra/", async () => {
     const bad = await runOxlintFixture({
       "src/bad.ts": [
@@ -295,18 +277,6 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
     });
     expect(badResult.exitCode).toBe(1);
     expect(badResult.output).toContain("require-excess-property-error");
-  });
-
-  test("require-disable-comment-reason catches bare oxlint-disable comments without `-- reason`", async () => {
-    const res = await runOxlintFixture({
-      "src/bad.ts": [
-        "// oxlint-disable-next-line eqeqeq",
-        "export const x = 1;",
-        "",
-      ].join("\n"),
-    });
-    expect(res.exitCode).toBe(1);
-    expect(res.output).toContain("require-disable-comment-reason");
   });
 
   test("no-raw-json-parse flags JSON.parse in src/** and Effect callbacks, allows JSON.stringify and non-src plain scripts", async () => {

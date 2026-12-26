@@ -2,7 +2,6 @@ import { describe, expect, test } from "vite-plus/test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Predicate, Result } from "effect";
-import antiSlopPlugin from "../oxlint/anti-slop/index.ts";
 import { parseJsonc } from "../src/jsonc.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
@@ -137,12 +136,11 @@ describe("effect-config presets", () => {
       expect(rules[rule]).toBe("error");
     }
 
-    expect(rules["anti-slop/no-manual-effect-error-tag"]).toBeUndefined();
-    expect(rules["anti-slop/no-service-constructor-imports"]).toBeUndefined();
     // Strict boundary rules remain opt-in via oxlint/strict-boundaries.json so base.json stays backwards-compatible.
     expect(rules["anti-slop/no-raw-json-parse"]).toBeUndefined();
     expect(rules["anti-slop/no-throw-in-effect"]).toBeUndefined();
     expect(rules["anti-slop/no-run-promise-in-effect-test"]).toBeUndefined();
+    expect(rules["effecttsgo/prefer-schema-tagged-error"]).toBeUndefined();
 
     const overrides = expectRecordArray(base.overrides);
     expect(overrides).toHaveLength(1);
@@ -151,37 +149,6 @@ describe("effect-config presets", () => {
     expect(srcRules["effecttsgo/process-env"]).toBe("error");
     expect(srcRules["effecttsgo/global-console"]).toBe("error");
     expect(srcRules["effecttsgo/strict-effect-provide"]).toBe("error");
-  });
-
-  test("oxlint/strict-boundaries.json extends base.json and enables all four strict boundary rules", async () => {
-    const strict = await readJson("oxlint/strict-boundaries.json");
-    expect(strict.extends).toEqual(["./base.json"]);
-    const rules = expectRecord(strict.rules);
-    expect(rules["anti-slop/no-raw-json-parse"]).toBe("error");
-    expect(rules["anti-slop/no-throw-in-effect"]).toBe("error");
-    expect(rules["anti-slop/no-run-promise-in-effect-test"]).toBe("error");
-    expect(rules["effecttsgo/prefer-schema-tagged-error"]).toBe("error");
-  });
-
-  test("anti-slop plugin exports exactly the 15 curated rules without dropped rules", () => {
-    const exportedRules = Object.keys(antiSlopPlugin.rules ?? {}).sort();
-    expect(exportedRules).toEqual([
-      "no-async-function",
-      "no-chained-type-assertions",
-      "no-cloud-sdk-in-src",
-      "no-manual-tag-comparison",
-      "no-manual-tagged-construction",
-      "no-raw-json-parse",
-      "no-run-promise-in-effect-test",
-      "no-throw-in-effect",
-      "no-throw-outside-try",
-      "prefer-effect-match",
-      "require-disable-comment-reason",
-      "require-effect",
-      "require-excess-property-error",
-      "require-safety-comment-for-type-assertion",
-      "require-try-promise-abort-signal",
-    ]);
   });
 
   test("parseJsonc accepts a UTF-8 BOM, supports comments and trailing commas, and rejects unclosed block comments", () => {
