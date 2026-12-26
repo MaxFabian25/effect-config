@@ -63,8 +63,12 @@ const answers = new Map<string, string>();
  * Evaluates a GitHub expression as JavaScript. GitHub ignores case when
  * comparing strings, so test ref spelling in the job scripts themselves.
  */
-export function evaluate(expression: string, context: object): string {
-  const key = JSON.stringify([expression, context]);
+export function evaluate(
+  expression: string,
+  context: object,
+  cancelled = false,
+): string {
+  const key = JSON.stringify([expression, context, cancelled]);
   const known = answers.get(key);
   if (known !== undefined) return known;
   const source = expression
@@ -72,6 +76,7 @@ export function evaluate(expression: string, context: object): string {
     .replaceAll(/\.([a-z]+(?:-[a-z]+)+)/gu, '["$1"]');
   const functions = {
     always: () => true,
+    cancelled: () => cancelled,
     format: (text: string, ...values: ReadonlyArray<string>) =>
       text.replaceAll(/\{(\d)\}/gu, (_, index) => values[Number(index)] ?? ""),
     startsWith: (text: string, start: string) => text.startsWith(start),

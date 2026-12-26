@@ -523,11 +523,12 @@ jobs:
       reported: ${{ steps.report.outcome == 'success' }}
     steps: *steps
 
-  # A job that never gets its runner, or loses it, can't report on itself.
+  # A job that never gets its runner, or loses it, can't report on itself. Who cancels a run knows it, and a report would
+  # wait for a runner again and hold back the next run on the main branch.
   issue:
     name: Report a run that didn't
     needs: main
-    if: ${{ always() && inputs.report && needs.main.result != 'skipped' && needs.main.outputs.reported != 'true' }}
+    if: ${{ !cancelled() && inputs.report && needs.main.result != 'skipped' && needs.main.outputs.reported != 'true' }}
     permissions:
       actions: read
       issues: write
