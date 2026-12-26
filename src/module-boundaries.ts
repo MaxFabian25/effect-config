@@ -225,13 +225,15 @@ function isFileSync(absPath: string): boolean {
   }
 }
 
-function isDirSync(absPath: string): boolean {
-  try {
-    return fs.statSync(absPath).isDirectory();
-  } catch {
-    return false;
-  }
-}
+const isReadableFolder = (absPath: string): Effect.Effect<boolean> =>
+  Effect.tryPromise({
+    // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- fs.readdir accepts no AbortSignal
+    try: () => fsp.readdir(absPath),
+    catch: () => undefined,
+  }).pipe(
+    Effect.as(true),
+    Effect.orElseSucceed(() => false),
+  );
 
 /** These names in quotes, for a message. */
 function quoted(names: Iterable<string>): string {
@@ -926,12 +928,15 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
               .filter((dirRel) => !isInNestedCheckout(root, dirRel)),
           ]
         : ["src", "packages", "apps", "lib"]);
-    const noFolders = (config.scanRoots ?? []).filter(
-      (scanRoot) => !isDirSync(path.join(root, scanRoot)),
-    );
-    if (noFolders.length > 0) {
+    const unreadable: Array<string> = [];
+    for (const scanRoot of config.scanRoots ?? []) {
+      if (!(yield* isReadableFolder(path.join(root, scanRoot)))) {
+        unreadable.push(scanRoot);
+      }
+    }
+    if (unreadable.length > 0) {
       return yield* new ModuleBoundaryError({
-        message: `"scanRoots" names what is no folder in ${root}: ${quoted(noFolders)}`,
+        message: `"scanRoots" names what is missing or no readable folder in ${root}: ${quoted(unreadable)}`,
       });
     }
     const excludeDirs = new Set<string>([

@@ -44,7 +44,7 @@ Version 0.6.0 asks for these changes when you come from 0.5.0 and call `effect-v
 
 Version 0.6.0 also changes `effect-boundaries`:
 
-- It stops with exit code 2 when `scanRoots` in `boundaries.config.json` names something that is no folder, or when `forbidden` names neither a zone nor a package. Correct the name or take it out.
+- It stops with exit code 2 when `scanRoots` in `boundaries.config.json` names a folder that is missing or can't be read, or when `forbidden` names neither a zone nor a package. Correct the name or take it out.
 - A name of another package now leads to its source in more cases, so it can find cycles that it missed before. An entry of `exports` can also lead to another file than before, mostly to the source instead of a file in `dist`. If you keep a baseline, look at what it newly reports, and then write the file again with `--write-baseline`.
 
 For repositories that also install `vite-plus` (hosted web apps), keep `overrides` for `oxlint` and `@oxlint/plugins` matching `effect-config` when `vite-plus` pins a newer `oxlint` than `@effect/tsgo` supports.
@@ -649,7 +649,7 @@ Where an alias or an entry of `exports` names several files, the first source th
 
 An import of a folder leads to the file that the folder's `package.json` names in `main` or `module`, to its `index` file or to the file in `types`. When several of these exist, a TypeScript source comes before a script, a script before a declaration file, and a file in a build output such as `dist` comes last. The checker doesn't follow an import with a computed path, such as `import(file)`.
 
-The checker fails before it reads any code when `scanRoots` names something that is no folder, or when `forbidden` names something other than a zone, a package of the workspace or `other`, which is every file outside both. It warns on stderr, and under `warnings` with `--json`, but still passes in two cases:
+The checker fails before it reads any code when `scanRoots` names a folder that is missing or can't be read, or when `forbidden` names something other than a zone, a package of the workspace or `other`, which is every file outside both. It warns on stderr, and under `warnings` with `--json`, but still passes in two cases:
 
 - A `tsconfig.json`, or a config that it extends, can't be read. The aliases from there are then unknown, for example because the dependencies aren't installed yet.
 - No source file was found at all.
