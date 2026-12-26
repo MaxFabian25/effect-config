@@ -3,11 +3,12 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Effect } from "effect";
+import { Console, Effect, Schema } from "effect";
 import {
   canonicalizeCycle,
   checkModuleBoundaries,
   extractModuleImports,
+  runModuleBoundariesCli,
 } from "../src/module-boundaries.ts";
 import type { ModuleBoundaryReport } from "../src/module-boundaries.ts";
 
@@ -34,6 +35,316 @@ const withFixture = <A, E>(
     use,
     (dir) => Effect.promise(() => fs.rm(dir, { recursive: true, force: true })),
   );
+
+const BASELINE = "baseline.json";
+
+/** Runs the CLI, and returns its exit code with everything that it printed. */
+const runCli = Effect.fnUntraced(function* (...argv: ReadonlyArray<string>) {
+  const printed: Array<string> = [];
+  const print = (text: string) => {
+    printed.push(text);
+  };
+  const recorder: Console.Console = { ...console, log: print, error: print };
+  const status = yield* runModuleBoundariesCli(argv).pipe(
+    Effect.provideService(Console.Console, recorder),
+  );
+  return { status, output: printed.join("\n") };
+});
+
+/** Files `src/f1.ts` to `src/f<size>.ts` that all import each other, except for the imports in `without`. */
+const mesh = (
+  size: number,
+  without: ReadonlyArray<string> = [],
+): Record<string, string> => {
+  const names = Array.from({ length: size }, (_, i) => `f${String(i + 1)}`);
+  return Object.fromEntries(
+    names.map((from) => [
+      `src/${from}.ts`,
+      names
+        .filter((to) => to !== from && !without.includes(`${from} -> ${to}`))
+        .map((to) => `import "./${to}.ts";\n`)
+        .join(""),
+    ]),
+  );
+};
+
+const writeFiles = (dir: string, files: Readonly<Record<string, string>>) =>
+  Effect.promise(async () => {
+    for (const [rel, content] of Object.entries(files)) {
+      await fs.writeFile(path.join(dir, rel), content, "utf8");
+    }
+  });
+
+const readBaseline = (dir: string) =>
+  Effect.promise(() => fs.readFile(path.join(dir, BASELINE), "utf8"));
+
+const decodeBaseline = Schema.decodeUnknownSync(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
+  { onExcessProperty: "error" },
+);
+
+/** Leaves out the imports, which is the file that a version before `imports` wrote. */
+const makeBaselineOld = Effect.fnUntraced(function* (dir: string) {
+  const { imports, ...old } = decodeBaseline(yield* readBaseline(dir));
+  expect(imports).toBeInstanceOf(Array);
+  expect(old.cycles).toHaveLength(250);
+  yield* writeFiles(dir, { [BASELINE]: JSON.stringify(old) });
+});
+
+/** Writes a baseline for `before`, changes the files to `after` and checks them. */
+const ratchetMesh = <E>(
+  before: Readonly<Record<string, string>>,
+  after: Readonly<Record<string, string>>,
+  use: (
+    check: {
+      readonly status: number;
+      readonly output: string;
+    },
+    dir: string,
+    baseline: string,
+  ) => Effect.Effect<void, E>,
+  prepare: (dir: string) => Effect.Effect<void> = () => Effect.void,
+) =>
+  withFixture(
+    { "package.json": JSON.stringify({ name: "mesh" }), ...before },
+    (dir) =>
+      Effect.gen(function* () {
+        const baseline = path.join(dir, BASELINE);
+        yield* runCli("--write-baseline", baseline, dir);
+        yield* prepare(dir);
+        yield* writeFiles(dir, after);
+        yield* use(yield* runCli("--baseline", baseline, dir), dir, baseline);
+      }),
+  );
+
+describe("a baseline for a group with more cycles than the list holds", () => {
+  it.effect("passes without a change, and says that the list was cut", () =>
+    ratchetMesh(mesh(7), {}, ({ status, output }) =>
+      Effect.sync(() => {
+        expect(status, output).toBe(0);
+        expect(output).toContain("PASS");
+        expect(output).toContain(
+          "INFO the list of cycles stops at 250 for a group of 7 files, the first of which is src/f1.ts. A baseline compares the group's 42 imports instead.",
+        );
+        expect(output).not.toContain("tightened");
+        expect(output).not.toContain("may be new");
+      }),
+    ),
+  );
+
+  it.effect("fails on a new import, and names only that import", () =>
+    ratchetMesh(
+      // The search finds 250 cycles that start with `f1 -> f2`, so none through this import.
+      mesh(7, ["f1 -> f7"]),
+      mesh(7),
+      Effect.fnUntraced(function* ({ status, output }, dir, baseline) {
+        expect(status, output).toBe(1);
+        expect(output.match(/^FAIL.*$/gmu)).toEqual([
+          "FAIL [no-circular-dependency] src/f1.ts -> src/f7.ts (this new import closes a cycle)",
+        ]);
+        const before = yield* readBaseline(dir);
+        const update = yield* runCli("--update-baseline", baseline, dir);
+        expect(update.status).toBe(1);
+        expect(yield* readBaseline(dir)).toBe(before);
+      }),
+    ),
+  );
+
+  it.effect("calls no cycle resolved when a new import fills the list", () =>
+    ratchetMesh(
+      // With this import, the search finds 250 other cycles first. The old ones all remain.
+      mesh(7, ["f1 -> f2"]),
+      mesh(7),
+      ({ status, output }) =>
+        Effect.sync(() => {
+          expect(status).toBe(1);
+          expect(output).not.toContain("tightened");
+        }),
+    ),
+  );
+
+  it.effect("passes when an import goes, and then keeps it out", () =>
+    ratchetMesh(
+      mesh(7),
+      mesh(7, ["f1 -> f2"]),
+      Effect.fnUntraced(function* ({ status, output }, dir, baseline) {
+        expect(status, output).toBe(0);
+        expect(output).toContain("1 resolved import(s)) via --update-baseline");
+        const update = yield* runCli("--update-baseline", baseline, dir);
+        expect(update.status, update.output).toBe(0);
+        expect(update.output).toContain("the list of cycles stops at 250");
+        const again = yield* runCli("--baseline", baseline, dir);
+        expect(again.output).not.toContain("tightened");
+        yield* writeFiles(dir, mesh(7));
+        const back = yield* runCli("--baseline", baseline, dir);
+        expect(back.status).toBe(1);
+        expect(back.output).toContain("src/f1.ts -> src/f2.ts");
+      }),
+    ),
+  );
+
+  it.effect("fails when another file joins the group", () =>
+    ratchetMesh(
+      mesh(7),
+      {
+        "src/f7.ts": `${mesh(7)["src/f7.ts"] ?? ""}import "./g.ts";\n`,
+        "src/g.ts": 'import "./f1.ts";\n',
+      },
+      ({ status, output }) =>
+        Effect.sync(() => {
+          expect(status).toBe(1);
+          expect(output.match(/^FAIL.*$/gmu)).toEqual([
+            expect.stringContaining("src/f7.ts -> src/g.ts"),
+            expect.stringContaining("src/g.ts -> src/f1.ts"),
+          ]);
+        }),
+    ),
+  );
+
+  it.effect("passes when the group gets small enough for a full list", () =>
+    ratchetMesh(
+      mesh(7),
+      { ...mesh(4), "src/f5.ts": "", "src/f6.ts": "", "src/f7.ts": "" },
+      Effect.fnUntraced(function* ({ status, output }, dir, baseline) {
+        expect(status, output).toBe(0);
+        expect(output).not.toContain("stops at 250");
+        const update = yield* runCli("--update-baseline", baseline, dir);
+        expect(update.status, update.output).toBe(0);
+        const { imports, cycles } = decodeBaseline(yield* readBaseline(dir));
+        expect(imports).toBeUndefined();
+        // Four files that all import each other have 6 cycles of two, 8 of three and 6 of four.
+        expect(cycles).toHaveLength(20);
+      }),
+    ),
+  );
+
+  it.effect("names the imports that make a listed group too large", () =>
+    ratchetMesh(
+      { ...mesh(4), "src/f5.ts": "", "src/f6.ts": "", "src/f7.ts": "" },
+      mesh(7),
+      ({ status, output }) =>
+        Effect.sync(() => {
+          expect(status).toBe(1);
+          // All 42 imports of the seven files, less the 12 between the first four.
+          expect(output.match(/^FAIL.*$/gmu)).toHaveLength(30);
+          expect(output).not.toContain(
+            "src/f1.ts -> src/f2.ts (this new import",
+          );
+        }),
+    ),
+  );
+
+  it.effect("fails on a new cycle in another group", () =>
+    ratchetMesh(
+      mesh(7),
+      { "src/x.ts": 'import "./y.ts";\n', "src/y.ts": 'import "./x.ts";\n' },
+      ({ status, output }) =>
+        Effect.sync(() => {
+          expect(status).toBe(1);
+          expect(output.match(/^FAIL.*$/gmu)).toEqual([
+            "FAIL [no-circular-dependency] src/x.ts -> src/y.ts -> src/x.ts",
+          ]);
+        }),
+    ),
+  );
+
+  it.effect("says without a baseline that the list was cut", () =>
+    withFixture(
+      { "package.json": JSON.stringify({ name: "mesh" }), ...mesh(7) },
+      Effect.fnUntraced(function* (dir) {
+        const { status, output } = yield* runCli(dir);
+        expect(status).toBe(1);
+        expect(output.match(/^FAIL.*$/gmu)).toHaveLength(250);
+        expect(output).toContain("INFO the list of cycles stops at 250");
+        const write = yield* runCli(
+          "--write-baseline",
+          path.join(dir, BASELINE),
+          dir,
+        );
+        expect(write.output).toContain("INFO the list of cycles stops at 250");
+      }),
+    ),
+  );
+});
+
+describe("a baseline that an earlier version cut without its imports", () => {
+  it.effect("still passes without a change, and an update completes it", () =>
+    ratchetMesh(
+      mesh(7),
+      {},
+      Effect.fnUntraced(function* ({ status, output }, dir, baseline) {
+        expect(status, output).toBe(0);
+        expect(output).toMatch(/INFO \d+ import\(s\) may be new/u);
+        const update = yield* runCli("--update-baseline", baseline, dir);
+        expect(update.status, update.output).toBe(0);
+        expect(update.output).toContain("may be new");
+        const again = yield* runCli("--baseline", baseline, dir);
+        expect(again.status, again.output).toBe(0);
+        expect(again.output).not.toContain("may be new");
+      }),
+      makeBaselineOld,
+    ),
+  );
+
+  it.effect("passes when an import goes", () =>
+    ratchetMesh(
+      mesh(7),
+      mesh(7, ["f1 -> f2"]),
+      ({ status, output }) =>
+        Effect.sync(() => {
+          expect(status, output).toBe(0);
+        }),
+      makeBaselineOld,
+    ),
+  );
+
+  it.effect("passes when the group gets small enough for a full list", () =>
+    ratchetMesh(
+      mesh(7),
+      // The old list holds only cycles through `f1`, so none of those that are left.
+      { "src/f1.ts": "", "src/f2.ts": "", "src/f3.ts": "" },
+      ({ status, output }) =>
+        Effect.sync(() => {
+          expect(status, output).toBe(0);
+        }),
+      makeBaselineOld,
+    ),
+  );
+
+  it.effect("points to an import that may be new", () =>
+    ratchetMesh(
+      mesh(7, ["f1 -> f7"]),
+      mesh(7),
+      Effect.fnUntraced(function* ({ status, output }, dir, baseline) {
+        expect(status, output).toBe(0);
+        expect(output).toContain("may be new");
+        const report = yield* checkModuleBoundaries(dir, {
+          baselinePath: baseline,
+        });
+        expect(report.ratchet?.uncheckedImports).toContain(
+          "src/f1.ts -> src/f7.ts",
+        );
+      }),
+      makeBaselineOld,
+    ),
+  );
+
+  it.effect("fails when another file joins the group", () =>
+    ratchetMesh(
+      mesh(7),
+      {
+        "src/f7.ts": `${mesh(7)["src/f7.ts"] ?? ""}import "./g.ts";\n`,
+        "src/g.ts": 'import "./f1.ts";\n',
+      },
+      ({ status, output }) =>
+        Effect.sync(() => {
+          expect(status).toBe(1);
+          expect(output.match(/^FAIL.*$/gmu)).toHaveLength(2);
+        }),
+      makeBaselineOld,
+    ),
+  );
+});
 
 describe("effect-boundaries / module-boundaries", () => {
   test("canonicalizeCycle starts from lexicographically smallest node regardless of rotation", () => {
