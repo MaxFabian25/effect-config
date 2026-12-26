@@ -315,11 +315,11 @@ describe("a later push to a pull request", () => {
     using _ = box;
     const file = ".git/earlier/999.json";
     const text = box.read(file);
-    const tree = /"tree":"(\w+)"/u.exec(text)?.[1] ?? "";
-    box.write({
-      [file]: text.replace(tree, box.git("rev-parse", `${base}^{tree}`)),
-    });
-    const env = runs.pushAgain(base, { "src/b.txt": "y" });
+    const other = text.replace(/"head":"\w+"/u, `"head":"${base}"`);
+    expect(other).not.toBe(text);
+    box.write({ [file]: other });
+    // Nothing that a test reads has changed since, so only the doubt runs them.
+    const env = runs.pushAgain(base, { "docs/a.md": "x" });
     expect(runs.start(env).files).toEqual(["a", "b"]);
   });
 
@@ -393,7 +393,11 @@ describe("a test file that fails", () => {
       a: `require("node:fs").writeFileSync("new.snap", ""); ${flaky(1)}`,
     });
     const ran = new Runs(box).push();
-    expect(ran).toMatchObject({ exitCode: 1, files: ["a", "b", "c"] });
+    expect(ran).toMatchObject({
+      exitCode: 1,
+      files: ["a", "b", "c"],
+      passed: [B, C],
+    });
     expect(ran.output).toContain("the checkout now holds other files");
   });
 

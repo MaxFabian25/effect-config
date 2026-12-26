@@ -443,11 +443,6 @@ export const runTests = Effect.fn("runTests")(function* (
   );
   if (options.list) return 0;
 
-  const env = {
-    ...place.env,
-    BASE_SHA: "everything" in selection ? "" : Result.getOrElse(base, () => ""),
-  };
-  const there: Place = { ...place, env };
   const passed = new Set(same);
   const keep = Effect.fnUntraced(function* () {
     const file = place.env[RECORD] ?? "";
@@ -468,7 +463,7 @@ export const runTests = Effect.fn("runTests")(function* (
   const now = run.filter((name) => files.includes(name));
   if (now.length > 0) {
     const before = git(place, "status", "--porcelain");
-    const first = yield* runFiles(there, config, now);
+    const first = yield* runFiles(place, config, now);
     for (const file of first.passed) if (known.has(file)) passed.add(file);
     yield* keep();
     if (first.exitCode !== 0) {
@@ -481,7 +476,7 @@ export const runTests = Effect.fn("runTests")(function* (
       yield* Console.log(
         `::notice::${again.length} test file(s) failed and run once more: ${again.join(", ")}`,
       );
-      const second = yield* runFiles(there, config, again);
+      const second = yield* runFiles(place, config, again);
       for (const file of second.passed) if (known.has(file)) passed.add(file);
       yield* keep();
       if (second.exitCode !== 0) return second.exitCode;
@@ -496,7 +491,7 @@ export const runTests = Effect.fn("runTests")(function* (
   for (const [name, command] of also) {
     if (!run.includes(name)) continue;
     yield* Console.log(`\n${name}: ${command}`);
-    const exitCode = runShell(there, command);
+    const exitCode = runShell(place, command);
     if (exitCode !== 0) {
       yield* Console.error(`${name} failed.`);
       return exitCode;

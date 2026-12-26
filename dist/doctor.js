@@ -2460,11 +2460,6 @@ var runTests = Effect5.fn("runTests")(function* (place, options) {
   yield* Console2.log(`${run.length} of ${known.size} to run, ${wanted.length - run.length} passed before, ${known.size - wanted.length} not affected.`);
   if (options.list)
     return 0;
-  const env = {
-    ...place.env,
-    BASE_SHA: "everything" in selection ? "" : Result8.getOrElse(base, () => "")
-  };
-  const there = { ...place, env };
   const passed = new Set(same);
   const keep = Effect5.fnUntraced(function* () {
     const file = place.env[RECORD] ?? "";
@@ -2486,7 +2481,7 @@ var runTests = Effect5.fn("runTests")(function* (place, options) {
   const now = run.filter((name) => files.includes(name));
   if (now.length > 0) {
     const before = git(place, "status", "--porcelain");
-    const first = yield* runFiles(there, config, now);
+    const first = yield* runFiles(place, config, now);
     for (const file of first.passed)
       if (known.has(file))
         passed.add(file);
@@ -2499,7 +2494,7 @@ var runTests = Effect5.fn("runTests")(function* (place, options) {
         return first.exitCode;
       }
       yield* Console2.log(`::notice::${again.length} test file(s) failed and run once more: ${again.join(", ")}`);
-      const second = yield* runFiles(there, config, again);
+      const second = yield* runFiles(place, config, again);
       for (const file of second.passed)
         if (known.has(file))
           passed.add(file);
@@ -2517,7 +2512,7 @@ var runTests = Effect5.fn("runTests")(function* (place, options) {
       continue;
     yield* Console2.log(`
 ${name}: ${command}`);
-    const exitCode = runShell(there, command);
+    const exitCode = runShell(place, command);
     if (exitCode !== 0) {
       yield* Console2.error(`${name} failed.`);
       return exitCode;
