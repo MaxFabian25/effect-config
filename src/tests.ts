@@ -311,8 +311,21 @@ function carry(
 ): ReadonlyMap<string, Passed> {
   const carried = new Map<string, Passed>();
   const left = new Set(wanted);
+  const refused: Array<{
+    readonly head: string;
+    readonly names: ReadonlySet<string>;
+  }> = [];
   for (const { commit, names, record } of sources) {
-    const open = names.filter((name) => left.has(name));
+    // What changed since a commit has also changed since the ones before it. Records come in the order in which their runs ended.
+    const later = refused.filter(({ head }) =>
+      Result.isSuccess(
+        git(place, "merge-base", "--is-ancestor", record.head, head),
+      ),
+    );
+    const open = names.filter(
+      (name) =>
+        left.has(name) && !later.some((refusal) => refusal.names.has(name)),
+    );
     if (open.length === 0) continue;
     const from = commit();
     if (Result.isFailure(from)) continue;
@@ -326,10 +339,11 @@ function carry(
         : record.inputs.slice(record.inputs.indexOf("\n") + 1),
     );
     const affected = "everything" in since ? known : new Set(since);
+    refused.push({ head: record.head, names: affected });
     for (const name of open) {
-      // What changed since this pass has also changed since an older one, so don't ask `select` again.
+      if (affected.has(name)) continue;
+      carried.set(name, record);
       left.delete(name);
-      if (!affected.has(name)) carried.set(name, record);
     }
   }
   return carried;

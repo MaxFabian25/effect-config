@@ -2355,8 +2355,10 @@ function rebuild(place, { base, head, tree }) {
 function carry(place, config, wanted, known, { inputs }, sources) {
   const carried = new Map;
   const left = new Set(wanted);
+  const refused = [];
   for (const { commit, names, record } of sources) {
-    const open = names.filter((name) => left.has(name));
+    const later = refused.filter(({ head }) => Result8.isSuccess(git(place, "merge-base", "--is-ancestor", record.head, head)));
+    const open = names.filter((name) => left.has(name) && !later.some((refusal) => refusal.names.has(name)));
     if (open.length === 0)
       continue;
     const from = commit();
@@ -2365,10 +2367,12 @@ function carry(place, config, wanted, known, { inputs }, sources) {
     const since = select(place, config.select, from.success, known, record.inputs === inputs ? "" : record.inputs.slice(record.inputs.indexOf(`
 `) + 1));
     const affected = "everything" in since ? known : new Set(since);
+    refused.push({ head: record.head, names: affected });
     for (const name of open) {
+      if (affected.has(name))
+        continue;
+      carried.set(name, record);
       left.delete(name);
-      if (!affected.has(name))
-        carried.set(name, record);
     }
   }
   return carried;

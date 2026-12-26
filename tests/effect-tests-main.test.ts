@@ -210,6 +210,15 @@ describe("a push to main with the records of its earlier commits", () => {
     expect(box.read(".git/asked")).toBe("asked\n".repeat(3));
   });
 
+  test("asks about a newer commit too when an older one's run ended last", () => {
+    const { box, main } = start();
+    using _ = box;
+    const older = box.git("rev-parse", "HEAD");
+    expect(main.merge({ shared: "x" }).files).toEqual(EVERYTHING);
+    expect(main.at(older, "schedule").exitCode).toBe(0);
+    expect(main.merge({ "docs/a.md": "x" }).files).toEqual([]);
+  });
+
   test("repeats what failed until it passes, although no change reaches it", () => {
     const { box, main } = start();
     using _ = box;
