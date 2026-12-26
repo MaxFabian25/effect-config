@@ -1,4 +1,4 @@
-import { describe, expect, test, vi } from "vite-plus/test";
+import { afterEach, describe, expect, test, vi } from "vite-plus/test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Effect } from "effect";
@@ -8,6 +8,9 @@ import { makeMemoryFs } from "./memory-fs.ts";
 import { Sandbox } from "./sandbox.ts";
 
 vi.setConfig({ testTimeout: 60_000 });
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 interface Failure {
   readonly status: number;
@@ -19,7 +22,7 @@ type Answer = Failure | { readonly body: unknown };
 const GH = `#!/usr/bin/env bun
 import { readFileSync } from "node:fs";
 const args = process.argv.slice(2);
-const answers = JSON.parse(readFileSync("gh.json", "utf8"));
+const answers = JSON.parse(readFileSync(import.meta.dir + "/gh.json", "utf8"));
 const url = new URL(args.at(-1), "https://api.github.com/");
 const answer = args[0] === "api" ? answers[url.pathname.slice(1)] : undefined;
 const { status, message, body } =
@@ -58,19 +61,40 @@ interface Setup {
   readonly rules?: Answer;
   /** Other addresses below the repository's own. */
   readonly answers?: Readonly<Record<string, Answer>>;
-  readonly workflows?: Readonly<Record<string, string>>;
 }
 
-/** What `effect-config --github` reports about GitHub. */
-function audit(setup: Setup): string {
-  const { branch = "main", workflows = {}, answers = {} } = setup;
+/** What the doctor finds out about GitHub in a repository with these workflows. */
+const inspect = (workflows: Readonly<Record<string, string>>) =>
+  inspectRepository("/app", { github: true }).pipe(
+    Effect.map(({ findings }) =>
+      findings
+        .filter(({ code }) => code.startsWith("github-"))
+        .map(({ code, message }) => `[${code}] ${message}`)
+        .join("\n"),
+    ),
+    Effect.provideService(
+      DoctorFileSystem,
+      makeMemoryFs({
+        "/app/package.json": JSON.stringify({
+          name: "app",
+          repository: "github:example/app",
+        }),
+        ...Object.fromEntries(
+          Object.entries(workflows).map(([file, text]) => [
+            `/app/.github/workflows/${file}`,
+            text,
+          ]),
+        ),
+      }),
+    ),
+  );
+
+/** What the doctor reports when `gh` gives these answers. */
+async function audit(setup: Setup): Promise<string> {
+  const { branch = "main", answers = {} } = setup;
   const name = encodeURIComponent(branch);
   using sandbox = new Sandbox({
-    "package.json": JSON.stringify({
-      name: "app",
-      repository: "github:example/app",
-    }),
-    "bin/gh": GH,
+    gh: GH,
     "gh.json": JSON.stringify({
       [REPO]: { body: { default_branch: branch } },
       [`${REPO}/branches/${name}/protection`]:
@@ -83,49 +107,26 @@ function audit(setup: Setup): string {
         ]),
       ),
     }),
-    ...Object.fromEntries(
-      Object.entries(workflows).map(([file, text]) => [
-        `.github/workflows/${file}`,
-        text,
-      ]),
+  });
+  fs.chmodSync(path.join(sandbox.root, "gh"), 0o755);
+  vi.stubEnv(
+    "PATH",
+    [sandbox.root, path.dirname(process.execPath), sandbox.env["PATH"]].join(
+      path.delimiter,
     ),
-  });
-  fs.chmodSync(path.join(sandbox.root, "bin/gh"), 0o755);
-  const { output } = sandbox.cli(["--github", "."], {
-    PATH: [
-      path.join(sandbox.root, "bin"),
-      path.dirname(process.execPath),
-      sandbox.env["PATH"],
-    ].join(path.delimiter),
-  });
-  // Without its summary, the doctor broke off.
-  expect(output).toContain("Summary: 1 repo(s)");
-  return output
-    .split("\n")
-    .filter((line) => line.includes("[github-"))
-    .join("\n");
+  );
+  return await Effect.runPromise(
+    inspect({}).pipe(Effect.provide(DoctorGitHub.live)),
+  );
 }
 
 /** What the doctor reports when these checks are required and these workflows run. */
-function auditChecks(
+const auditChecks = (
   required: ReadonlyArray<string>,
   workflows: Readonly<Record<string, string>>,
-): string {
-  const files = Object.entries(workflows).map(
-    ([file, text]) => [`/app/.github/workflows/${file}`, text] as const,
-  );
-  const summary = Effect.runSync(
-    inspectRepository("/app", { github: true }).pipe(
-      Effect.provideService(
-        DoctorFileSystem,
-        makeMemoryFs({
-          "/app/package.json": JSON.stringify({
-            name: "app",
-            repository: "github:example/app",
-          }),
-          ...Object.fromEntries(files),
-        }),
-      ),
+): string =>
+  Effect.runSync(
+    inspect(workflows).pipe(
       Effect.provideService(
         DoctorGitHub,
         DoctorGitHub.of({
@@ -140,11 +141,6 @@ function auditChecks(
       ),
     ),
   );
-  return summary.findings
-    .filter(({ code }) => code.startsWith("github-"))
-    .map(({ message }) => message)
-    .join("\n");
-}
 const missing = (...names: ReadonlyArray<string>) =>
   `omit TypeScript/Effect CI job(s): ${names.join(", ")}.`;
 
@@ -159,8 +155,8 @@ const workflow = (
 const RUNS = "runs-on: ubuntu-latest";
 
 describe("the rules for the default branch", () => {
-  test("a ruleset for another branch protects nothing here", () => {
-    const report = audit({
+  test("a ruleset for another branch protects nothing here", async () => {
+    const report = await audit({
       answers: {
         rulesets: {
           body: [{ id: 1, target: "branch", enforcement: "active" }],
@@ -176,38 +172,38 @@ describe("the rules for the default branch", () => {
     expect(report).toContain("[github-ruleset-missing]");
   });
 
-  test("a ruleset for this branch counts, also on a later page", () => {
+  test("a ruleset for this branch counts, also on a later page", async () => {
     const rules = [
       ...Array.from({ length: 100 }, () => ({ type: "deletion" })),
       PULL_REQUEST,
       requireChecks("Test"),
     ];
-    expect(audit({ rules: { body: rules } })).toBe("");
-    const report = audit({ rules: { body: rules.slice(0, 100) } });
+    expect(await audit({ rules: { body: rules } })).toBe("");
+    const report = await audit({ rules: { body: rules.slice(0, 100) } });
     expect(report).toContain("[github-ruleset-no-pr-rule]");
     expect(report).toContain("[github-ruleset-no-status-checks]");
   });
 
-  test("a default branch with a slash in its name has rules, too", () => {
+  test("a default branch with a slash in its name has rules, too", async () => {
     const rules = { body: [PULL_REQUEST, requireChecks("Test")] };
-    expect(audit({ branch: "release/next", rules })).toBe("");
+    expect(await audit({ branch: "release/next", rules })).toBe("");
   });
 
-  test("classic protection counts", () => {
+  test("classic protection counts", async () => {
     const protection = {
       body: {
         required_pull_request_reviews: {},
         required_status_checks: { contexts: ["Test"], checks: [] },
       },
     };
-    expect(audit({ protection })).toBe("");
-    expect(audit({ protection: { body: {} } })).toContain(
+    expect(await audit({ protection })).toBe("");
+    expect(await audit({ protection: { body: {} } })).toContain(
       "[github-ruleset-no-pr-rule]",
     );
   });
 
-  test("the plan of a private repository stands in a note", () => {
-    const report = audit({ protection: PLAN, rules: PLAN });
+  test("the plan of a private repository stands in a note", async () => {
+    const report = await audit({ protection: PLAN, rules: PLAN });
     expect(report).toContain("[github-ruleset-missing]");
     expect(report).toContain("HTTP 403 (plan does not enable rulesets");
   });
@@ -224,8 +220,8 @@ describe("an answer that says nothing about the branch", () => {
     ["protection", { protection: BAD_GATEWAY }, "Bad Gateway"],
     ["a rate limit", { rules: RATE_LIMIT }, "rate limit"],
     ["another form", { rules: { body: { odd: true } } }, "unexpected answer"],
-  ] as const)("%s", (_, setup, reason) => {
-    const report = audit(setup);
+  ] as const)("%s", async (_, setup, reason) => {
+    const report = await audit(setup);
     expect(report).toContain("[github-audit-failed]");
     expect(report).toContain(reason);
     expect(report).not.toContain("[github-ruleset");
@@ -240,19 +236,22 @@ describe("an answer that says nothing about the branch", () => {
     },
   });
 
-  test("classic protection that only an administrator can read", () => {
-    const hidden = audit({ protection: HIDDEN, answers: branch(true, "Test") });
+  test("classic protection that only an administrator can read", async () => {
+    const hidden = await audit({
+      protection: HIDDEN,
+      answers: branch(true, "Test"),
+    });
     expect(hidden).toContain("[github-audit-failed]");
     expect(hidden).toContain("administrator");
     expect(hidden).not.toContain("[github-ruleset");
     // The rules answer what the hidden part would.
     const rules = { body: [PULL_REQUEST] };
     expect(
-      audit({ protection: HIDDEN, answers: branch(true, "Test"), rules }),
+      await audit({ protection: HIDDEN, answers: branch(true, "Test"), rules }),
     ).toBe("");
-    expect(audit({ protection: HIDDEN, answers: branch(false) })).toContain(
-      "[github-ruleset-missing]",
-    );
+    expect(
+      await audit({ protection: HIDDEN, answers: branch(false) }),
+    ).toContain("[github-ruleset-missing]");
   });
 });
 
