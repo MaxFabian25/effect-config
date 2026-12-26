@@ -165,7 +165,7 @@ describe("what runs", () => {
     expect(ran.output).toContain("0 of 4 to run");
   });
 
-  test("is an error of the configuration's own command when it prints no inputs", () => {
+  test('is everything, each time, when "inputs" prints nothing', () => {
     using box = repository({}, { inputs: "true" });
     const runs = new Runs(box);
     for (const _ of ["first", "on the same content"]) {
@@ -185,18 +185,21 @@ describe("what runs", () => {
   });
 
   test.each([
-    ["no configuration", undefined],
-    ["an unknown key", JSON.stringify({ ...CONFIG, extra: 1 })],
+    ["no configuration", undefined, "ENOENT"],
+    ["an unknown key", JSON.stringify({ ...CONFIG, extra: 1 }), "extra"],
     [
       "patterns that match nothing",
       JSON.stringify({ ...CONFIG, files: ["x"] }),
+      "matches no file",
     ],
-  ])("is an error with %s", (_, text) => {
+  ])("is an error with %s", (_, text, said) => {
     using box = repository();
     if (text === undefined) {
       fs.rmSync(path.join(box.root, ".effect-tests.json"));
     } else box.write({ ".effect-tests.json": text });
-    expect(new Runs(box).push()).toMatchObject({ exitCode: 2, files: [] });
+    const ran = new Runs(box).push();
+    expect(ran).toMatchObject({ exitCode: 2, files: [] });
+    expect(ran.output).toContain(said);
   });
 });
 
@@ -561,6 +564,14 @@ describe("the report of Vitest", () => {
     );
     expect(read(xml)).toEqual(
       Result.succeed({ failed: ["src/b.test.ts"], passed: ["src/a.test.ts"] }),
+    );
+  });
+
+  test("takes a failed test at its word when the suite counts none", () => {
+    const failed =
+      '<testcase name="z"><failure message="no">no</failure></testcase>';
+    expect(read(report(0, suite("a.test.ts", 0, failed)))).toEqual(
+      Result.succeed({ failed: ["a.test.ts"], passed: [] }),
     );
   });
 
