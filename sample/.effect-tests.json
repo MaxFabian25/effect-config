@@ -1,0 +1,6 @@
+{
+  "files": ["tests/*.test.ts"],
+  "run": "bun --no-env-file test --parallel=2",
+  "select": "bun --no-env-file select.ts",
+  "also": { "last": "echo last ran" }
+}

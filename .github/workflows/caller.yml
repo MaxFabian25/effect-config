@@ -1,0 +1,31 @@
+# Temporary: runs the shared workflow of pull request 101 for real. This branch goes afterwards.
+name: caller
+on:
+  push:
+    branches: [scratch/main-2232]
+  pull_request:
+    branches: [scratch/main-2232]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: caller-${{ github.ref }}
+jobs:
+  verify:
+    permissions:
+      actions: read
+      contents: write
+      issues: write
+      pull-requests: read
+    uses: MaxFabian25/effect-config/.github/workflows/effect-verify.yml@5c6c954a6d276c1e47c8527f8422d3e866cffd84
+    with:
+      branch: scratch/main-2232
+      main-affected-only: true
+      report: false
+      working-directory: sample
+      check-command: "true"
+      run-doctor: false
+      run-format: false
+      run-actionlint: false
+      run-ratchet: false
+      run-audit: false
