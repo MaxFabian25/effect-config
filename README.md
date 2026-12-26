@@ -307,7 +307,7 @@ runner-available: ${{ vars.MACOS_RUNNER != '' }}
 
 When the runner is missing, GitHub can skip that job and report incomplete coverage in the summary. Every other job must pass, with at least one passing job. The summary names the skipped job. The workflow leaves `tested` and the issue unchanged.
 
-If runs overlap, the latest failure or full pass decides whether the issue stays open. For example, a failed Linux test still opens an issue if a newer run passes Linux and skips the Mac. A cancellation or an unexpected skip counts as a failure.
+If runs overlap, the latest failure or full pass decides whether the issue stays open. For example, a failed Linux test still opens an issue if a newer run passes Linux and skips the Mac. A cancellation or an unexpected skip counts as a failure. With `effect-verify.yml`, a run that somebody cancels while it still waits for a machine says nothing, and an older run that fails then opens the issue.
 
 If you offer manual diagnostics, reserve a distinct `run-name` for them and skip the `main` job on those runs. On full runs, pass that name as `diagnostic-title` to `main-status.yml`. A newer `workflow_dispatch` run with that exact title then leaves the full run in charge of the issue. Pushes still count even with the same title. By default, all manual runs count.
 

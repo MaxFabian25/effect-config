@@ -107,19 +107,28 @@ describe("the two jobs of effect-verify.yml", () => {
 
   test("report from a job of its own when the run on main never got to its end", () => {
     const issue = jobs["issue"];
-    const runs = (result: string, reported = "", report = true) =>
-      evaluate(issue?.if ?? "", {
-        inputs: { report },
-        needs: { main: { result, outputs: { reported } } },
-      });
+    const runs = (
+      result: string,
+      { reported = "", report = true, cancelled = false } = {},
+    ) =>
+      evaluate(
+        issue?.if ?? "",
+        {
+          inputs: { report },
+          needs: { main: { result, outputs: { reported } } },
+        },
+        cancelled,
+      );
     expect(issue?.needs).toBe("main");
-    // Without `always()`, a failed job would skip it.
-    expect(issue?.if).toMatch(/^\$\{\{ always\(\) && /u);
+    // Without `cancelled()` or a function like it, a failed job would skip it.
+    expect(issue?.if).toMatch(/^\$\{\{ !cancelled\(\) && /u);
     for (const result of ["failure", "cancelled", "success"]) {
       expect(runs(result), result).toBe("true");
-      expect(runs(result, "true"), result).toBe("false");
-      expect(runs(result, "", false), result).toBe("false");
+      expect(runs(result, { reported: "true" }), result).toBe("false");
+      expect(runs(result, { report: false }), result).toBe("false");
     }
+    // Somebody cancelled the run.
+    expect(runs("cancelled", { cancelled: true })).toBe("false");
     // On a pull request.
     expect(runs("skipped")).toBe("false");
     expect(issue?.permissions).toEqual({ actions: "read", issues: "write" });

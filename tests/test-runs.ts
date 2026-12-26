@@ -16,10 +16,12 @@ test("${name}", () => {
 `;
 
 /** src/a.txt belongs to tests/a.test.ts, and "shared" to every test. */
-const SELECT = `if ! git diff --quiet "$BASE_SHA" -- shared; then echo '{"everything":"shared changed"}'; exit; fi
+const SELECT = `set -euo pipefail
+if ! git diff --quiet "$BASE_SHA" -- shared; then echo '{"everything":"shared changed"}'; exit; fi
 names="$(git diff --name-only "$BASE_SHA" -- src tests | sed 's#^src/\\(.*\\).txt$#tests/\\1.test.ts#' | sort -u | sed 's/.*/"&"/')"
 if ! git diff --quiet "$BASE_SHA" -- plants; then names="$names"$'\\n"plants"'; fi
-printf '[%s]' "$(sed '/^$/d' <<< "$names" | paste -sd,)"
+list="$(sed '/^$/d' <<< "$names" | paste -sd, -)"
+printf '[%s]' "$list"
 `;
 
 export const CONFIG = {
