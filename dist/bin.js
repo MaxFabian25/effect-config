@@ -2867,24 +2867,16 @@ class DoctorGitHub extends Context2.Service()("effect-config/github/DoctorGitHub
     inspectDefaultBranchProtection: (target) => inspectGitHubViaGh(target)
   }));
 }
-var HTTPS_REPO_RE = /^(?:git\+)?https?:\/\/([^/]+)\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/u;
-var SSH_REPO_RE = /^git@([^:]+):([^/]+)\/([^/]+?)(?:\.git)?$/u;
+var REPO_URL_RES = [
+  /^(?:git\+)?https?:\/\/([^/]+)\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/u,
+  /^(?:git\+)?ssh:\/\/git@([^/:]+)(?::\d+)?\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/u,
+  /^git@([^:]+):([^/]+)\/([^/]+?)(?:\.git)?$/u
+];
+var SHORT_REPO_RE = /^(?:github:)?(\w[\w-]*)\/([\w.-]+)$/u;
 function parseGitHubRepositoryUrl(rawUrl) {
-  const trimmed = rawUrl.trim();
-  const httpsMatch = HTTPS_REPO_RE.exec(trimmed);
-  if (httpsMatch !== null) {
-    const host = httpsMatch[1];
-    const owner = httpsMatch[2];
-    const repo = httpsMatch[3];
-    if (host !== undefined && owner !== undefined && repo !== undefined) {
-      return { host, owner, repo };
-    }
-  }
-  const sshMatch = SSH_REPO_RE.exec(trimmed);
-  if (sshMatch !== null) {
-    const host = sshMatch[1];
-    const owner = sshMatch[2];
-    const repo = sshMatch[3];
+  const trimmed = rawUrl.trim().replace(SHORT_REPO_RE, "git@github.com:$1/$2");
+  for (const pattern of REPO_URL_RES) {
+    const [, host, owner, repo] = pattern.exec(trimmed) ?? [];
     if (host !== undefined && owner !== undefined && repo !== undefined) {
       return { host, owner, repo };
     }
@@ -3046,6 +3038,238 @@ function findMissingTypeScriptStatusChecks(state, workflowJobNames) {
     }
   }
   return missing;
+}
+
+// src/import-reader.ts
+function parseNamedSpecifiers(tokens, openIdx) {
+  if (!isPunct(tokens[openIdx], "{"))
+    return;
+  let j = openIdx + 1;
+  let specifierCount = 0;
+  let typeOnlyCount = 0;
+  while (j < tokens.length) {
+    const tok = tokens[j];
+    if (isPunct(tok, "}")) {
+      return {
+        next: j + 1,
+        allTypeOnly: specifierCount > 0 && specifierCount === typeOnlyCount
+      };
+    }
+    if (isPunct(tok, ",")) {
+      j += 1;
+      continue;
+    }
+    let isInlineType = false;
+    if (isIdent(tok, "type") && (tokens[j + 1]?.kind === "ident" || tokens[j + 1]?.kind === "string") && (!isIdent(tokens[j + 1], "as") || tokens[j + 2]?.kind === "punct" || isIdent(tokens[j + 2], "as") && tokens[j + 3]?.kind !== "punct")) {
+      isInlineType = true;
+      j += 1;
+    }
+    const nameTok = tokens[j];
+    if (nameTok?.kind !== "ident" && nameTok?.kind !== "string") {
+      return;
+    }
+    j += 1;
+    if (isIdent(tokens[j], "as")) {
+      const aliasTok = tokens[j + 1];
+      if (aliasTok?.kind !== "ident" && aliasTok?.kind !== "string") {
+        return;
+      }
+      j += 2;
+    }
+    specifierCount += 1;
+    if (isInlineType)
+      typeOnlyCount += 1;
+  }
+  return;
+}
+function isRuntimeKind(kind) {
+  return kind !== "import-type" && kind !== "export-type";
+}
+function kindRank(kind) {
+  if (!isRuntimeKind(kind))
+    return 0;
+  return kind === "unknown-form" ? 1 : 2;
+}
+function closingBracket(tokens, start) {
+  let depth = 0;
+  let j = start;
+  for (;j < tokens.length; j += 1) {
+    if (opensBracket(tokens[j]))
+      depth += 1;
+    else if (isPunct(tokens[j], ")")) {
+      if (depth === 0)
+        break;
+      depth -= 1;
+    }
+  }
+  return j;
+}
+function fixedPath(tokens, openIdx) {
+  let j = openIdx;
+  while (isPunct(tokens[j], "("))
+    j += 1;
+  const arg = tokens[j];
+  if (j === openIdx || arg?.kind !== "string")
+    return;
+  const isCast = (tok) => isIdent(tok, "as") || isIdent(tok, "satisfies");
+  for (let inner = j - openIdx - 1;inner > 0; inner -= 1) {
+    j += 1;
+    if (isCast(tokens[j]))
+      j = closingBracket(tokens, j);
+    if (!isPunct(tokens[j], ")"))
+      return;
+  }
+  const next = tokens[j + 1];
+  const ends = isPunct(next, ")") || isPunct(next, ",") || isCast(next);
+  return ends ? arg.value : undefined;
+}
+function unknownFormSpecifier(tokens, start) {
+  for (let j = start + 1;j < tokens.length; j += 1) {
+    const tok = tokens[j];
+    const next = tokens[j + 1];
+    if (isIdent(tok, "from") && next?.kind === "string")
+      return next.value;
+    if (isIdent(tok, "import") || isIdent(tok, "export"))
+      return;
+    if (tok?.kind === "ident")
+      continue;
+    if (tok?.kind !== "punct" || !"{},*".includes(tok.value))
+      return;
+  }
+  return;
+}
+function extractModuleImports(src, relPath) {
+  const tokens = readTokens(src, relPath);
+  const bySpecifier = new Map;
+  const add = (specifier, kind) => {
+    const prev = bySpecifier.get(specifier);
+    if (prev === undefined) {
+      bySpecifier.set(specifier, kind);
+      return;
+    }
+    if (kindRank(kind) > kindRank(prev)) {
+      bySpecifier.set(specifier, kind);
+    }
+  };
+  for (let i = 0;i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (isMemberName(tokens, i))
+      continue;
+    if (isIdent(tok, "require")) {
+      const optional = isPunct(tokens[i + 1], "?") && isPunct(tokens[i + 2], ".");
+      const specifier = fixedPath(tokens, i + (optional ? 3 : 1));
+      if (specifier !== undefined)
+        add(specifier, "require-call");
+      continue;
+    }
+    if (isIdent(tok, "import")) {
+      const nxt = tokens[i + 1];
+      if (isPunct(nxt, "(")) {
+        const specifier = fixedPath(tokens, i + 1);
+        if (specifier !== undefined)
+          add(specifier, "dynamic-import");
+        continue;
+      }
+      if (nxt?.kind === "string") {
+        add(nxt.value, "import-statement");
+        continue;
+      }
+      if (isPunct(nxt, ".")) {
+        const specifier = fixedPath(tokens, i + 3);
+        const known = isIdent(tokens[i + 2], "defer") || isIdent(tokens[i + 2], "source");
+        if (specifier !== undefined) {
+          add(specifier, known ? "dynamic-import" : "unknown-form");
+        }
+        continue;
+      }
+      let j = i + 1;
+      let statementTypeOnly = false;
+      if (isIdent(tokens[j], "defer") && isPunct(tokens[j + 1], "*") || isIdent(tokens[j], "source") && isIdent(tokens[j + 1]) && isIdent(tokens[j + 2], "from")) {
+        j += 1;
+      } else if (isIdent(tokens[j], "type") && (isPunct(tokens[j + 1], "{") || isPunct(tokens[j + 1], "*") || isIdent(tokens[j + 1]) && (!isIdent(tokens[j + 1], "from") || isIdent(tokens[j + 2], "from")))) {
+        statementTypeOnly = true;
+        j += 1;
+      }
+      let ok = false;
+      let allTypeOnly = statementTypeOnly;
+      if (isPunct(tokens[j], "*") && isIdent(tokens[j + 1], "as") && isIdent(tokens[j + 2])) {
+        j += 3;
+        ok = true;
+      } else if (isPunct(tokens[j], "{")) {
+        const parsed = parseNamedSpecifiers(tokens, j);
+        if (parsed !== undefined) {
+          j = parsed.next;
+          allTypeOnly = statementTypeOnly || parsed.allTypeOnly;
+          ok = true;
+        }
+      } else if (isIdent(tokens[j])) {
+        j += 1;
+        ok = true;
+        if (isPunct(tokens[j], ",")) {
+          j += 1;
+          if (isPunct(tokens[j], "*") && isIdent(tokens[j + 1], "as") && isIdent(tokens[j + 2])) {
+            j += 3;
+          } else if (isPunct(tokens[j], "{")) {
+            const parsed = parseNamedSpecifiers(tokens, j);
+            if (parsed !== undefined) {
+              j = parsed.next;
+            } else {
+              ok = false;
+            }
+          } else {
+            ok = false;
+          }
+        }
+      }
+      const specTok = tokens[j + 1];
+      if (ok && isIdent(tokens[j], "from") && specTok?.kind === "string") {
+        add(specTok.value, allTypeOnly ? "import-type" : "import-statement");
+        i = j + 1;
+        continue;
+      }
+      const unknown = unknownFormSpecifier(tokens, i);
+      if (unknown !== undefined)
+        add(unknown, "unknown-form");
+      continue;
+    }
+    if (isIdent(tok, "export")) {
+      let j = i + 1;
+      let statementTypeOnly = false;
+      if (isIdent(tokens[j], "type") && (isPunct(tokens[j + 1], "*") || isPunct(tokens[j + 1], "{"))) {
+        statementTypeOnly = true;
+        j += 1;
+      }
+      let ok = false;
+      let allTypeOnly = statementTypeOnly;
+      if (isPunct(tokens[j], "*")) {
+        j += 1;
+        if (isIdent(tokens[j], "as") && (tokens[j + 1]?.kind === "ident" || tokens[j + 1]?.kind === "string")) {
+          j += 2;
+        }
+        ok = true;
+      } else if (isPunct(tokens[j], "{")) {
+        const parsed = parseNamedSpecifiers(tokens, j);
+        if (parsed !== undefined) {
+          j = parsed.next;
+          allTypeOnly = statementTypeOnly || parsed.allTypeOnly;
+          ok = true;
+        }
+      }
+      const specTok = tokens[j + 1];
+      if (ok && isIdent(tokens[j], "from") && specTok?.kind === "string") {
+        add(specTok.value, allTypeOnly ? "export-type" : "export-from");
+        i = j + 1;
+        continue;
+      }
+      const unknown = unknownFormSpecifier(tokens, i);
+      if (unknown !== undefined)
+        add(unknown, "unknown-form");
+    }
+  }
+  return [...bySpecifier.entries()].map(([specifier, kind]) => ({
+    specifier,
+    kind
+  }));
 }
 
 // src/toml.ts
@@ -3247,7 +3471,7 @@ function describeRust(words) {
   if (DOWNLOADERS.has(name) && args.some((arg) => RUST_DOWNLOAD_RE.test(arg))) {
     return "the Rust installer";
   }
-  const installs = /^(?:install|add|use|-Sy?)$/u;
+  const installs = /^(?:install|add|use|-S[yu]*)$/u;
   return describeInstall(words, SYSTEM_MANAGERS, installs, RUST_PACKAGE_RE);
 }
 var RUST = {
@@ -5178,6 +5402,12 @@ var RETIRED_EFFECT_UI_PACKAGES = new Set([
   "@effect/ui",
   "@effect/ui-kit"
 ]);
+var LINT_TOOLCHAIN_PACKAGES = new Set([
+  "@effect/tsgo",
+  "oxlint",
+  "oxlint-tsgolint",
+  "@oxlint/plugins"
+]);
 var KNOWN_TSGO_TSGOLINT_COMPAT = {
   "0.73.7": ["7.0.2006", "7.0.2008"],
   "0.74.0": ["7.0.2009"],
@@ -5189,7 +5419,7 @@ var KNOWN_TSGO_TSGOLINT_COMPAT = {
 var EXACT_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u;
 var EXACT_BUN_PM_RE = /^bun@(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/u;
 var DOCKERFILE_ARG_RE = /^\s*ARG\s+([A-Za-z_][A-Za-z0-9_]*)=(.+?)\s*$/u;
-var DOCKERFILE_FROM_BUN_RE = /^\s*FROM\s+(?:--\S+\s+)*(?:docker\.io\/)?oven\/bun:([^\s@]+)/iu;
+var DOCKERFILE_FROM_BUN_RE = /^\s*FROM\s+(?:--\S+\s+)*(?:docker\.io\/)?oven\/bun(?::([^\s@]+)|(?=\s|$))/iu;
 var BUN_IMAGE_TAG_SEMVER_RE = /^(\d+\.\d+\.\d+)(?:-(?:slim|debian|alpine|distroless))?$/u;
 var RETIRED_EFFECT_UI_TARBALL_RE = /pkg\.pr\.new\/Effect-TS\/ui\b/u;
 var RETIRED_EFFECT_UI_AGENTS_MD_RE = /node_modules\/@effect\/ui(?:-kit)?\/AGENTS\.md\b/u;
@@ -5227,9 +5457,9 @@ function extractDockerfileBunVersions(dockerfileText) {
       continue;
     }
     const fromMatch = DOCKERFILE_FROM_BUN_RE.exec(trimmed);
-    if (fromMatch?.[1] === undefined)
+    if (fromMatch === null)
       continue;
-    const resolved = fromMatch[1].replace(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/gu, (full, name) => args.get(name) ?? full);
+    const resolved = (fromMatch[1] ?? "latest").replace(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/gu, (full, name) => args.get(name) ?? full);
     if (resolved.includes("$"))
       continue;
     const semverMatch = BUN_IMAGE_TAG_SEMVER_RE.exec(resolved);
@@ -5266,13 +5496,8 @@ function isCoReleasedEffectPackage(pkgName) {
   return !INDEPENDENT_EFFECT_PACKAGES.has(pkgName);
 }
 function isRuleDisabled(value) {
-  if (value === "off" || value === 0)
-    return true;
-  if (Array.isArray(value) && value.length > 0) {
-    const first = value[0];
-    return first === "off" || first === 0;
-  }
-  return false;
+  const level = Array.isArray(value) ? value[0] : value;
+  return level === "off" || level === "allow" || level === 0;
 }
 var JS_ONLY_EXTENSIONS = new Set(["js", "jsx", "mjs", "cjs"]);
 function isJsBoundaryGlob(glob) {
@@ -5331,6 +5556,19 @@ var readPackageJson = Effect10.fn("readPackageJson")(function* (filePath) {
   } else if (isRecord5(raw.workspaces)) {
     workspaces = getStringArray(raw.workspaces.packages);
   }
+  const catalogs = new Map;
+  for (const holder of [raw, raw.workspaces]) {
+    if (!isRecord5(holder))
+      continue;
+    if (isRecord5(holder.catalog)) {
+      catalogs.set("catalog:", getStringMap(holder.catalog));
+    }
+    if (isRecord5(holder.catalogs)) {
+      for (const [name, versions] of Object.entries(holder.catalogs)) {
+        catalogs.set(`catalog:${name}`, getStringMap(versions));
+      }
+    }
+  }
   let repositoryUrl;
   if (Predicate9.isString(raw.repository)) {
     repositoryUrl = raw.repository;
@@ -5345,10 +5583,22 @@ var readPackageJson = Effect10.fn("readPackageJson")(function* (filePath) {
     dependencies: getStringMap(raw.dependencies),
     devDependencies: getStringMap(raw.devDependencies),
     scripts: getStringMap(raw.scripts),
-    workspaces
+    workspaces,
+    catalogs
   };
   return info;
 });
+function resolveCatalogs(pkg, catalogs) {
+  const resolve = (deps) => Object.fromEntries(Object.entries(deps).map(([name, spec]) => [
+    name,
+    catalogs.get(spec.trim())?.[name] ?? spec
+  ]));
+  return {
+    ...pkg,
+    dependencies: resolve(pkg.dependencies),
+    devDependencies: resolve(pkg.devDependencies)
+  };
+}
 var collectWorkspacePackageJsons = Effect10.fn("collectWorkspacePackageJsons")(function* (repoDir, workspaces) {
   const fsSvc = yield* DoctorFileSystem;
   const results = [];
@@ -5485,137 +5735,8 @@ function isEffectUiDevtoolsSpecifier(specifier) {
 function isViteBoundarySpecifier(specifier) {
   return VITE_BOUNDARY_EXACT_SPECIFIERS.has(specifier) || specifier.startsWith("vite/") || specifier.startsWith("virtual:") || specifier.startsWith("@tailwindcss/vite/");
 }
-function tokenizeForImports(source) {
-  const tokens = [];
-  const len = source.length;
-  let i = 0;
-  while (i < len) {
-    const ch = source[i];
-    if (ch === undefined)
-      break;
-    if (ch === " " || ch === "\t" || ch === "\r" || ch === `
-`) {
-      i += 1;
-      continue;
-    }
-    if (ch === "/" && source[i + 1] === "/") {
-      i += 2;
-      while (i < len && source[i] !== `
-`) {
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === "/" && source[i + 1] === "*") {
-      i += 2;
-      while (i < len && !(source[i] === "*" && source[i + 1] === "/")) {
-        i += 1;
-      }
-      i += 2;
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === "`") {
-      const quote = ch;
-      i += 1;
-      let value = "";
-      let hasInterpolation = false;
-      while (i < len) {
-        const c = source[i];
-        if (c === undefined)
-          break;
-        if (c === "\\") {
-          const next = source[i + 1];
-          if (next !== undefined) {
-            value += next;
-            i += 2;
-            continue;
-          }
-          i += 1;
-          break;
-        }
-        if (quote === "`" && c === "$" && source[i + 1] === "{") {
-          hasInterpolation = true;
-          i += 2;
-          let depth = 1;
-          while (i < len && depth > 0) {
-            const inner = source[i];
-            if (inner === "{")
-              depth += 1;
-            else if (inner === "}")
-              depth -= 1;
-            i += 1;
-          }
-          continue;
-        }
-        if (c === quote) {
-          i += 1;
-          break;
-        }
-        value += c;
-        i += 1;
-      }
-      if (!hasInterpolation) {
-        tokens.push({ kind: "string", value });
-      } else {
-        tokens.push({ kind: "punct", value: "`" });
-      }
-      continue;
-    }
-    if (/[A-Za-z_$]/u.test(ch)) {
-      let end = i + 1;
-      while (end < len) {
-        const next = source[end];
-        if (next === undefined || !/[A-Za-z0-9_$]/u.test(next))
-          break;
-        end += 1;
-      }
-      tokens.push({ kind: "ident", value: source.slice(i, end) });
-      i = end;
-      continue;
-    }
-    tokens.push({ kind: "punct", value: ch });
-    i += 1;
-  }
-  return tokens;
-}
-function extractImportedSpecifiers(source) {
-  const tokens = tokenizeForImports(source);
-  const specifiers = [];
-  const seen = new Set;
-  const add = (value) => {
-    if (!seen.has(value)) {
-      seen.add(value);
-      specifiers.push(value);
-    }
-  };
-  for (let i = 0;i < tokens.length; i += 1) {
-    const tok = tokens[i];
-    if (tok === undefined || tok.kind !== "ident")
-      continue;
-    const prev = tokens[i - 1];
-    if (prev !== undefined && prev.kind === "punct" && prev.value === ".") {
-      continue;
-    }
-    const next = tokens[i + 1];
-    if (next === undefined)
-      continue;
-    if (tok.value === "from" && next.kind === "string") {
-      add(next.value);
-      continue;
-    }
-    if (tok.value === "import") {
-      if (next.kind === "string") {
-        add(next.value);
-        continue;
-      }
-      const arg = tokens[i + 2];
-      const afterArg = tokens[i + 3];
-      if (next.kind === "punct" && next.value === "(" && arg !== undefined && arg.kind === "string" && afterArg !== undefined && afterArg.kind === "punct" && (afterArg.value === ")" || afterArg.value === ",")) {
-        add(arg.value);
-      }
-    }
-  }
-  return specifiers;
+function extractImportedSpecifiers(source, file = "source.ts") {
+  return extractModuleImports(source, file).map(({ specifier }) => specifier);
 }
 var findSourceFilesForViteBoundary = Effect10.fn("findSourceFilesForViteBoundary")(function* (pkgDir) {
   const fsSvc = yield* DoctorFileSystem;
@@ -5624,17 +5745,17 @@ var findSourceFilesForViteBoundary = Effect10.fn("findSourceFilesForViteBoundary
     if (depth > 6)
       return;
     const emptyEntries = [];
-    const entries = yield* fsSvc.listDir(currentDir).pipe(Effect10.orElseSucceed(() => emptyEntries));
-    for (const entry of entries) {
+    const entries = yield* fsSvc.readDirEntries(currentDir).pipe(Effect10.orElseSucceed(() => emptyEntries));
+    for (const { name: entry, isDirectory, isSymbolicLink } of entries) {
       if (entry === "node_modules" || entry === "dist" || entry.startsWith("dist-") || entry === "out" || entry === "build" || entry === "tests" || entry === "test" || entry === "__tests__" || entry.startsWith(".")) {
         continue;
       }
       const fullPath = path10.join(currentDir, entry);
-      if (SOURCE_FILE_EXT_RE.test(entry)) {
+      if (!isDirectory && SOURCE_FILE_EXT_RE.test(entry)) {
         if (!TEST_OR_DTS_FILE_RE.test(entry)) {
           found.push(fullPath);
         }
-      } else if (!entry.includes(".")) {
+      } else if (isDirectory || isSymbolicLink) {
         yield* walk(fullPath, depth + 1);
       }
     }
@@ -5644,8 +5765,11 @@ var findSourceFilesForViteBoundary = Effect10.fn("findSourceFilesForViteBoundary
   }
   return found.sort();
 });
+function removeCommentLines(text) {
+  return text.replace(/^[ \t]*#.*\n?/gmu, "");
+}
 function findProductionBunInstallsWithoutIgnoreScripts(text) {
-  const unfolded = text.replace(/\\\r?\n/gu, " ");
+  const unfolded = removeCommentLines(text).replace(/\\\r?\n/gu, " ");
   for (const segment of unfolded.split(/\r?\n|&&|\|\||;/u)) {
     if (PRODUCTION_BUN_INSTALL_RE.test(segment) && !/--ignore-scripts\b/u.test(segment)) {
       return true;
@@ -5660,17 +5784,17 @@ var findDockerfiles = Effect10.fn("findDockerfiles")(function* (rootDir) {
     if (depth > 3)
       return;
     const emptyEntries = [];
-    const entries = yield* fsSvc.listDir(currentDir).pipe(Effect10.orElseSucceed(() => emptyEntries));
-    if (depth > 0 && entries.includes(".git"))
+    const entries = yield* fsSvc.readDirEntries(currentDir).pipe(Effect10.orElseSucceed(() => emptyEntries));
+    if (depth > 0 && entries.some(({ name }) => name === ".git"))
       return;
-    for (const entry of entries) {
+    for (const { name: entry, isDirectory, isSymbolicLink } of entries) {
       if (entry === "node_modules" || entry === "dist" || entry === "out" || entry.startsWith(".")) {
         continue;
       }
       const fullPath = path10.join(currentDir, entry);
-      if (entry === "Dockerfile" || entry.startsWith("Dockerfile.")) {
+      if (!isDirectory && (entry === "Dockerfile" || entry.startsWith("Dockerfile."))) {
         found.push(fullPath);
-      } else if (!entry.includes(".")) {
+      } else if (isDirectory || isSymbolicLink) {
         yield* walk(fullPath, depth + 1);
       }
     }
@@ -5685,14 +5809,14 @@ var findUntypedJsTests = Effect10.fn("findUntypedJsTests")(function* (repoDir) {
     if (depth > 4)
       return;
     const emptyEntries = [];
-    const entries = yield* fsSvc.listDir(currentDir).pipe(Effect10.orElseSucceed(() => emptyEntries));
-    for (const entry of entries) {
+    const entries = yield* fsSvc.readDirEntries(currentDir).pipe(Effect10.orElseSucceed(() => emptyEntries));
+    for (const { name: entry, isDirectory, isSymbolicLink } of entries) {
       if (entry === "node_modules" || entry.startsWith("."))
         continue;
       const fullPath = path10.join(currentDir, entry);
-      if (UNTYPED_JS_TEST_RE.test(entry)) {
+      if (!isDirectory && UNTYPED_JS_TEST_RE.test(entry)) {
         found.push(path10.relative(repoDir, fullPath));
-      } else if (!entry.includes(".")) {
+      } else if (isDirectory || isSymbolicLink) {
         yield* walk(fullPath, depth + 1);
       }
     }
@@ -5773,18 +5897,14 @@ function extractWorkflowJobNames(yamlText) {
 var GIT_ORIGIN_URL_RE = /\[remote\s+"origin"\][\s\S]*?^\s*url\s*=\s*(\S+)\s*$/mu;
 var readGitOriginUrl = Effect10.fn("readGitOriginUrl")(function* (repoDir) {
   const fsSvc = yield* DoctorFileSystem;
-  const candidates = [
-    path10.join(repoDir, ".git", "config"),
-    path10.join(path10.dirname(repoDir), ".git", "config")
-  ];
-  for (const candidate of candidates) {
-    if (yield* fsSvc.exists(candidate)) {
-      const text = yield* fsSvc.readText(candidate).pipe(Effect10.orElseSucceed(() => ""));
-      const match = GIT_ORIGIN_URL_RE.exec(text);
-      if (match !== null && match[1] !== undefined) {
-        return match[1];
-      }
-    }
+  const read = (...segments) => fsSvc.readText(path10.resolve(...segments)).pipe(Effect10.orElseSucceed(() => ""));
+  for (const dir of [repoDir, path10.dirname(repoDir)]) {
+    const link = /^gitdir:\s*(.+)/u.exec(yield* read(dir, ".git"));
+    const gitDir = path10.resolve(dir, link?.[1]?.trim() ?? ".git");
+    const commonDir = (yield* read(gitDir, "commondir")).trim();
+    const match = GIT_ORIGIN_URL_RE.exec(yield* read(gitDir, commonDir, "config"));
+    if (match?.[1] !== undefined)
+      return match[1];
   }
   return;
 });
@@ -5817,8 +5937,9 @@ var inspectRepository = Effect10.fn("inspectRepository")(function* (rawDir, opti
       warnCount: 0
     };
   }
-  const rootPkg = rootPkgResult.success;
-  const workspacePkgs = yield* collectWorkspacePackageJsons(repoDir, rootPkg.workspaces);
+  const { catalogs } = rootPkgResult.success;
+  const rootPkg = resolveCatalogs(rootPkgResult.success, catalogs);
+  const workspacePkgs = (yield* collectWorkspacePackageJsons(repoDir, rootPkg.workspaces)).map((pkg) => resolveCatalogs(pkg, catalogs));
   const allPkgs = [rootPkg, ...workspacePkgs];
   const effectVersions = new Map;
   const allDepsFlat = {};
@@ -5839,6 +5960,9 @@ var inspectRepository = Effect10.fn("inspectRepository")(function* (rawDir, opti
         pushFinding("effect-ui-retired-tarball", "error", `${depName} uses archived pkg.pr.new tarball "${spec}". Effect-TS/ui was merged into effect@4.2.0; pin ${depName} to an exact npm version matching \`effect\`.`, relFile);
         continue;
       }
+      if (LINT_TOOLCHAIN_PACKAGES.has(depName) && !isExactSemver(spec)) {
+        pushFinding("lint-pin-range", "error", `${depName} uses "${spec}"; pin lint/compiler toolchain packages to exact versions.`, relFile);
+      }
       if (isCoReleasedEffectPackage(depName)) {
         if (!isExactSemver(spec)) {
           pushFinding("effect-pin-range", "error", `${depName} is pinned to "${spec}"; pin effect and co-released @effect/* packages to an exact version.`, relFile);
@@ -5856,18 +5980,6 @@ var inspectRepository = Effect10.fn("inspectRepository")(function* (rawDir, opti
   } else if (effectVersions.size > 1) {
     const summary = [...effectVersions.entries()].map(([ver, items]) => `${ver} (${items.map((item) => item.pkg).join(", ")})`).join("; ");
     pushFinding("effect-version-parity", "error", `Co-released Effect packages disagree on version: ${summary}. Pin them to one exact version.`, "package.json");
-  }
-  const lintToolchainPackages = [
-    "@effect/tsgo",
-    "oxlint",
-    "oxlint-tsgolint",
-    "@oxlint/plugins"
-  ];
-  for (const toolPkg of lintToolchainPackages) {
-    const spec = allDepsFlat[toolPkg];
-    if (spec !== undefined && !isExactSemver(spec)) {
-      pushFinding("lint-pin-range", "error", `${toolPkg} uses "${spec}"; pin lint/compiler toolchain packages to exact versions.`, "package.json");
-    }
   }
   const oxlintVersion = allDepsFlat.oxlint;
   const oxlintPluginsVersion = allDepsFlat["@oxlint/plugins"];
@@ -5938,14 +6050,14 @@ var inspectRepository = Effect10.fn("inspectRepository")(function* (rawDir, opti
         break;
       }
     }
-    const viteConfigSpecifiers = viteConfigPath !== undefined ? extractImportedSpecifiers(yield* fsSvc.readText(viteConfigPath).pipe(Effect10.orElseSucceed(() => ""))) : [];
+    const viteConfigSpecifiers = viteConfigPath !== undefined ? extractImportedSpecifiers(yield* fsSvc.readText(viteConfigPath).pipe(Effect10.orElseSucceed(() => "")), viteConfigPath) : [];
     const sourceFilePaths = yield* findSourceFilesForViteBoundary(pkgDir);
     const sourceFiles = [];
     for (const fullPath of sourceFilePaths) {
       const sourceText = yield* fsSvc.readText(fullPath).pipe(Effect10.orElseSucceed(() => ""));
       sourceFiles.push({
         fullPath,
-        specifiers: extractImportedSpecifiers(sourceText)
+        specifiers: extractImportedSpecifiers(sourceText, fullPath)
       });
     }
     pkgImportScans.set(pkg.filePath, {
@@ -6041,7 +6153,7 @@ var inspectRepository = Effect10.fn("inspectRepository")(function* (rawDir, opti
           const disallowed = files.filter((glob) => !isJsBoundaryGlob(glob));
           if (disallowed.length > 0) {
             const overrideRules = isRecord5(override.rules) ? Object.values(override.rules) : [];
-            const disablesAnyRule = overrideRules.length === 0 || overrideRules.some((value) => isRuleDisabled(value));
+            const disablesAnyRule = overrideRules.some((value) => isRuleDisabled(value));
             if (disablesAnyRule) {
               pushFinding("oxlint-grandfathering-override", "error", `Per-file or TypeScript grandfathering override detected in .oxlintrc.json (${disallowed.join(", ")}). Only narrow JS/MJS language-boundary overrides or tightening-only overrides are allowed.`, ".oxlintrc.json");
             }
@@ -6194,7 +6306,7 @@ ${text}`;
     for (const wfName of workflowFiles) {
       const wfText = yield* fsSvc.readText(path10.join(workflowsRoot, wfName)).pipe(Effect10.orElseSucceed(() => ""));
       combinedWorkflowText += `
-${wfText}`;
+${removeCommentLines(wfText)}`;
       workflowTexts.set(wfName, wfText);
       if (/\bpull_request\b|\bmerge_group\b/u.test(wfText)) {
         for (const jobName of extractWorkflowJobNames(wfText)) {
@@ -6334,8 +6446,7 @@ ${allScriptsText}`);
   if (options?.github === true) {
     const githubSvcOption = yield* Effect10.serviceOption(DoctorGitHub);
     if (Option4.isSome(githubSvcOption)) {
-      const rawRepoUrl = rootPkg.repositoryUrl ?? (yield* readGitOriginUrl(repoDir));
-      const repoRef = rawRepoUrl !== undefined ? parseGitHubRepositoryUrl(rawRepoUrl) : undefined;
+      const repoRef = parseGitHubRepositoryUrl(rootPkg.repositoryUrl ?? "") ?? parseGitHubRepositoryUrl((yield* readGitOriginUrl(repoDir)) ?? "");
       if (repoRef === undefined) {
         pushFinding("github-repository-url-missing", "warn", "Cannot audit GitHub rulesets because neither package.json `repository.url` nor `.git/config` origin URL could be parsed.", "package.json");
       } else {
@@ -6763,240 +6874,6 @@ import { builtinModules } from "node:module";
 import * as path12 from "node:path";
 import { Console as Console3, Effect as Effect12, Predicate as Predicate11, Result as Result14, Schema as Schema12 } from "effect";
 import * as Yaml2 from "effect/encoding/Yaml";
-
-// src/import-reader.ts
-function parseNamedSpecifiers(tokens, openIdx) {
-  if (!isPunct(tokens[openIdx], "{"))
-    return;
-  let j = openIdx + 1;
-  let specifierCount = 0;
-  let typeOnlyCount = 0;
-  while (j < tokens.length) {
-    const tok = tokens[j];
-    if (isPunct(tok, "}")) {
-      return {
-        next: j + 1,
-        allTypeOnly: specifierCount > 0 && specifierCount === typeOnlyCount
-      };
-    }
-    if (isPunct(tok, ",")) {
-      j += 1;
-      continue;
-    }
-    let isInlineType = false;
-    if (isIdent(tok, "type") && (tokens[j + 1]?.kind === "ident" || tokens[j + 1]?.kind === "string") && (!isIdent(tokens[j + 1], "as") || tokens[j + 2]?.kind === "punct" || isIdent(tokens[j + 2], "as") && tokens[j + 3]?.kind !== "punct")) {
-      isInlineType = true;
-      j += 1;
-    }
-    const nameTok = tokens[j];
-    if (nameTok?.kind !== "ident" && nameTok?.kind !== "string") {
-      return;
-    }
-    j += 1;
-    if (isIdent(tokens[j], "as")) {
-      const aliasTok = tokens[j + 1];
-      if (aliasTok?.kind !== "ident" && aliasTok?.kind !== "string") {
-        return;
-      }
-      j += 2;
-    }
-    specifierCount += 1;
-    if (isInlineType)
-      typeOnlyCount += 1;
-  }
-  return;
-}
-function isRuntimeKind(kind) {
-  return kind !== "import-type" && kind !== "export-type";
-}
-function kindRank(kind) {
-  if (!isRuntimeKind(kind))
-    return 0;
-  return kind === "unknown-form" ? 1 : 2;
-}
-function closingBracket(tokens, start) {
-  let depth = 0;
-  let j = start;
-  for (;j < tokens.length; j += 1) {
-    if (opensBracket(tokens[j]))
-      depth += 1;
-    else if (isPunct(tokens[j], ")")) {
-      if (depth === 0)
-        break;
-      depth -= 1;
-    }
-  }
-  return j;
-}
-function fixedPath(tokens, openIdx) {
-  let j = openIdx;
-  while (isPunct(tokens[j], "("))
-    j += 1;
-  const arg = tokens[j];
-  if (j === openIdx || arg?.kind !== "string")
-    return;
-  const isCast = (tok) => isIdent(tok, "as") || isIdent(tok, "satisfies");
-  for (let inner = j - openIdx - 1;inner > 0; inner -= 1) {
-    j += 1;
-    if (isCast(tokens[j]))
-      j = closingBracket(tokens, j);
-    if (!isPunct(tokens[j], ")"))
-      return;
-  }
-  const next = tokens[j + 1];
-  const ends = isPunct(next, ")") || isPunct(next, ",") || isCast(next);
-  return ends ? arg.value : undefined;
-}
-function unknownFormSpecifier(tokens, start) {
-  for (let j = start + 1;j < tokens.length; j += 1) {
-    const tok = tokens[j];
-    const next = tokens[j + 1];
-    if (isIdent(tok, "from") && next?.kind === "string")
-      return next.value;
-    if (isIdent(tok, "import") || isIdent(tok, "export"))
-      return;
-    if (tok?.kind === "ident")
-      continue;
-    if (tok?.kind !== "punct" || !"{},*".includes(tok.value))
-      return;
-  }
-  return;
-}
-function extractModuleImports(src, relPath) {
-  const tokens = readTokens(src, relPath);
-  const bySpecifier = new Map;
-  const add = (specifier, kind) => {
-    const prev = bySpecifier.get(specifier);
-    if (prev === undefined) {
-      bySpecifier.set(specifier, kind);
-      return;
-    }
-    if (kindRank(kind) > kindRank(prev)) {
-      bySpecifier.set(specifier, kind);
-    }
-  };
-  for (let i = 0;i < tokens.length; i += 1) {
-    const tok = tokens[i];
-    if (isMemberName(tokens, i))
-      continue;
-    if (isIdent(tok, "require")) {
-      const optional = isPunct(tokens[i + 1], "?") && isPunct(tokens[i + 2], ".");
-      const specifier = fixedPath(tokens, i + (optional ? 3 : 1));
-      if (specifier !== undefined)
-        add(specifier, "require-call");
-      continue;
-    }
-    if (isIdent(tok, "import")) {
-      const nxt = tokens[i + 1];
-      if (isPunct(nxt, "(")) {
-        const specifier = fixedPath(tokens, i + 1);
-        if (specifier !== undefined)
-          add(specifier, "dynamic-import");
-        continue;
-      }
-      if (nxt?.kind === "string") {
-        add(nxt.value, "import-statement");
-        continue;
-      }
-      if (isPunct(nxt, ".")) {
-        const specifier = fixedPath(tokens, i + 3);
-        const known = isIdent(tokens[i + 2], "defer") || isIdent(tokens[i + 2], "source");
-        if (specifier !== undefined) {
-          add(specifier, known ? "dynamic-import" : "unknown-form");
-        }
-        continue;
-      }
-      let j = i + 1;
-      let statementTypeOnly = false;
-      if (isIdent(tokens[j], "defer") && isPunct(tokens[j + 1], "*") || isIdent(tokens[j], "source") && isIdent(tokens[j + 1]) && isIdent(tokens[j + 2], "from")) {
-        j += 1;
-      } else if (isIdent(tokens[j], "type") && (isPunct(tokens[j + 1], "{") || isPunct(tokens[j + 1], "*") || isIdent(tokens[j + 1]) && (!isIdent(tokens[j + 1], "from") || isIdent(tokens[j + 2], "from")))) {
-        statementTypeOnly = true;
-        j += 1;
-      }
-      let ok = false;
-      let allTypeOnly = statementTypeOnly;
-      if (isPunct(tokens[j], "*") && isIdent(tokens[j + 1], "as") && isIdent(tokens[j + 2])) {
-        j += 3;
-        ok = true;
-      } else if (isPunct(tokens[j], "{")) {
-        const parsed = parseNamedSpecifiers(tokens, j);
-        if (parsed !== undefined) {
-          j = parsed.next;
-          allTypeOnly = statementTypeOnly || parsed.allTypeOnly;
-          ok = true;
-        }
-      } else if (isIdent(tokens[j])) {
-        j += 1;
-        ok = true;
-        if (isPunct(tokens[j], ",")) {
-          j += 1;
-          if (isPunct(tokens[j], "*") && isIdent(tokens[j + 1], "as") && isIdent(tokens[j + 2])) {
-            j += 3;
-          } else if (isPunct(tokens[j], "{")) {
-            const parsed = parseNamedSpecifiers(tokens, j);
-            if (parsed !== undefined) {
-              j = parsed.next;
-            } else {
-              ok = false;
-            }
-          } else {
-            ok = false;
-          }
-        }
-      }
-      const specTok = tokens[j + 1];
-      if (ok && isIdent(tokens[j], "from") && specTok?.kind === "string") {
-        add(specTok.value, allTypeOnly ? "import-type" : "import-statement");
-        i = j + 1;
-        continue;
-      }
-      const unknown = unknownFormSpecifier(tokens, i);
-      if (unknown !== undefined)
-        add(unknown, "unknown-form");
-      continue;
-    }
-    if (isIdent(tok, "export")) {
-      let j = i + 1;
-      let statementTypeOnly = false;
-      if (isIdent(tokens[j], "type") && (isPunct(tokens[j + 1], "*") || isPunct(tokens[j + 1], "{"))) {
-        statementTypeOnly = true;
-        j += 1;
-      }
-      let ok = false;
-      let allTypeOnly = statementTypeOnly;
-      if (isPunct(tokens[j], "*")) {
-        j += 1;
-        if (isIdent(tokens[j], "as") && (tokens[j + 1]?.kind === "ident" || tokens[j + 1]?.kind === "string")) {
-          j += 2;
-        }
-        ok = true;
-      } else if (isPunct(tokens[j], "{")) {
-        const parsed = parseNamedSpecifiers(tokens, j);
-        if (parsed !== undefined) {
-          j = parsed.next;
-          allTypeOnly = statementTypeOnly || parsed.allTypeOnly;
-          ok = true;
-        }
-      }
-      const specTok = tokens[j + 1];
-      if (ok && isIdent(tokens[j], "from") && specTok?.kind === "string") {
-        add(specTok.value, allTypeOnly ? "export-type" : "export-from");
-        i = j + 1;
-        continue;
-      }
-      const unknown = unknownFormSpecifier(tokens, i);
-      if (unknown !== undefined)
-        add(unknown, "unknown-form");
-    }
-  }
-  return [...bySpecifier.entries()].map(([specifier, kind]) => ({
-    specifier,
-    kind
-  }));
-}
-
-// src/module-boundaries.ts
 class ModuleBoundaryError extends Schema12.TaggedError()("ModuleBoundaryError", {
   message: Schema12.String
 }) {

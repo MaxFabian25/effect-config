@@ -16,7 +16,8 @@ import {
   parseExactBunPackageManager,
 } from "../src/doctor.ts";
 import { DoctorGitHub, parseGitHubRepositoryUrl } from "../src/github.ts";
-import type { GitHubProtectionState } from "../src/github.ts";
+import type { GitHubProtectionState, GitHubRepoRef } from "../src/github.ts";
+import { Sandbox } from "./sandbox.ts";
 
 function makeMemoryFs(files: Readonly<Record<string, string>>) {
   const normalized = new Map<string, string>();
@@ -1023,11 +1024,15 @@ ${extra}
             "FROM docker.io/oven/bun:1.4.5-distroless@sha256:def456",
             "FROM oven/bun:latest",
             "FROM oven/bun:${UNRESOLVED_ARG}",
+            "FROM oven/bun AS untagged",
+            "FROM oven/bun@sha256:abc123",
+            "FROM oven/bunny",
           ].join("\n"),
         ),
       ).toEqual([
         { raw: "1.5.0-slim", version: "1.5.0" },
         { raw: "1.4.5-distroless", version: "1.4.5" },
+        { raw: "latest", version: undefined },
         { raw: "latest", version: undefined },
       ]);
 
@@ -1498,6 +1503,247 @@ ${extra}
   ].join("\n");
   const SETUP = ".github/actions/setup/action.yml";
 
+  /** A workspace whose root takes `effect` and `oxlint` from its catalogs. */
+  const withCatalogs = (effect: string) =>
+    (makeCleanRepoFiles("/repo")["/repo/package.json"] ?? "")
+      .replace('"effect":"4.2.0"', '"effect":"catalog:"')
+      .replace('"oxlint":"1.95.0"', '"oxlint":"catalog:lint"')
+      .replace(
+        "{",
+        `{"workspaces":{"packages":["packages/*"],"catalog":{"effect":"${effect}","@types/bun":"1.4.5"},"catalogs":{"lint":{"oxlint":"1.95.0"}}},`,
+      );
+  const OXLINT_BASE = "./node_modules/effect-config/oxlint/base.json";
+  const IMPORT_VITE = 'export const load = () => import("vite");\n';
+
+  it.effect.each<
+    readonly [
+      name: string,
+      files: Readonly<Record<string, string>>,
+      expected: ReadonlyArray<string>,
+    ]
+  >([
+    [
+      "a Vite import after a regular expression with a quote",
+      {
+        "src/a.ts": `export const quote = (s: string) => s.replace(/"/g, "&quot;");\n${IMPORT_VITE}`,
+      },
+      ["vite-import-outside-entry src/a.ts"],
+    ],
+    [
+      "a Vite import after an apostrophe in JSX",
+      { "src/a.tsx": `export const A = () => <p>don't</p>;\n${IMPORT_VITE}` },
+      ["vite-import-outside-entry src/a.tsx"],
+    ],
+    [
+      "files in folders with a dot in their names",
+      {
+        "deploy/v1.2/Dockerfile": "FROM oven/bun:1.4.4",
+        "src/api/v1.2/a.ts": IMPORT_VITE,
+        "src/next.js/a.ts": IMPORT_VITE,
+        "tests/v1.2/a.test.mjs": "export {};",
+      },
+      [
+        "bun-dockerfile-mismatch deploy/v1.2/Dockerfile",
+        "untyped-js-tests tests/v1.2/a.test.mjs",
+        "vite-import-outside-entry src/api/v1.2/a.ts",
+        "vite-import-outside-entry src/next.js/a.ts",
+      ],
+    ],
+    [
+      "rules that `allow` turns off",
+      {
+        ".oxlintrc.json": JSON.stringify({
+          extends: [OXLINT_BASE],
+          rules: { "effecttsgo/unstable-api-usage": "allow" },
+          overrides: [{ files: ["src/a.ts"], rules: { eqeqeq: ["allow"] } }],
+        }),
+      },
+      [
+        "oxlint-disabled-unstable-api .oxlintrc.json",
+        "oxlint-grandfathering-override .oxlintrc.json",
+      ],
+    ],
+    [
+      "an override without rules",
+      {
+        ".oxlintrc.json": JSON.stringify({
+          extends: [OXLINT_BASE],
+          overrides: [{ files: ["tests/**"], globals: { Bun: "readonly" } }],
+        }),
+      },
+      [],
+    ],
+    [
+      "CI steps in comments",
+      {
+        ".github/workflows/ci.yml": job(
+          "ubuntu-latest",
+          "- run: bun run check && bun run verify:faults",
+          "# - run: bun fmt --check\n# - run: bun audit\n# - run: actionlint",
+        ),
+      },
+      [
+        "ci-missing-format-check .github/workflows",
+        "ci-missing-bun-audit .github/workflows",
+        "ci-missing-actionlint .github/workflows",
+      ],
+    ],
+    [
+      "comments about a production install",
+      {
+        Dockerfile:
+          "FROM oven/bun:1.4.5\n# bun install --production would run prepare.\nRUN bun install --production \\\n  # so it gets a flag\n  --ignore-scripts\n",
+      },
+      [],
+    ],
+    [
+      "exact versions in catalogs",
+      {
+        "package.json": withCatalogs("4.2.0"),
+        "packages/a/package.json":
+          '{ "devDependencies": { "effect": "catalog:", "@types/bun": "catalog:" } }',
+      },
+      [],
+    ],
+    [
+      "ranges in catalogs and a version that no catalog has",
+      {
+        "package.json": withCatalogs("^4.2.0"),
+        "packages/a/package.json":
+          '{ "devDependencies": { "oxlint": "catalog:none" } }',
+      },
+      [
+        "effect-pin-range package.json",
+        "lint-pin-range packages/a/package.json",
+      ],
+    ],
+    [
+      "a lint tool's range in one package of a workspace",
+      {
+        "package.json": withCatalogs("4.2.0"),
+        "packages/a/package.json":
+          '{ "devDependencies": { "oxlint": "^1.95.0" } }',
+      },
+      ["lint-pin-range packages/a/package.json"],
+    ],
+  ])("inspects %s", ([, files, expected]) =>
+    Effect.gen(function* () {
+      const { findings } = yield* inspectWith(files);
+      expect(findings.map(({ code, file }) => `${code} ${file}`)).toEqual(
+        expected,
+      );
+    }),
+  );
+
+  it.effect("follows linked folders", () =>
+    Effect.gen(function* () {
+      using sandbox = new Sandbox({
+        "package.json": '{ "packageManager": "bun@1.4.5" }',
+        "shared/a.ts": IMPORT_VITE,
+        "shared/a.test.mjs": "export {};",
+        "shared/Dockerfile": "FROM oven/bun:1.4.4",
+        "src/b.ts": "export {};",
+        "tests/b.ts": "export {};",
+      });
+      for (const link of ["src/linked", "tests/linked"]) {
+        expect(sandbox.run(["ln", "-s", "../shared", link]).exitCode).toBe(0);
+      }
+      expect(sandbox.run(["ln", "-s", "shared", "linked"]).exitCode).toBe(0);
+      const { findings } = yield* inspectRepository(sandbox.root);
+      expect(findings.map(({ file }) => file)).toEqual(
+        expect.arrayContaining([
+          "linked/Dockerfile",
+          "src/linked/a.ts",
+          "tests/linked/a.test.mjs",
+        ]),
+      );
+    }).pipe(Effect.provide(DoctorFileSystem.live)),
+  );
+
+  test.each([
+    "https://github.com/o/r.git",
+    "git@github.com:o/r.git",
+    "ssh://git@github.com/o/r.git",
+    "ssh://git@github.com:22/o/r",
+    "git+ssh://git@github.com/o/r.git",
+    "github:o/r",
+    "o/r",
+  ])("reads the repository address %s", (address) => {
+    const expected = { host: "github.com", owner: "o", repo: "r" };
+    expect(parseGitHubRepositoryUrl(address)).toEqual(expected);
+  });
+
+  test.each(["", "gitlab:o/r", "../r", "/srv/o/r", "r"])(
+    "reads no repository from the address '%s'",
+    (address) => {
+      expect(parseGitHubRepositoryUrl(address)).toBeUndefined();
+    },
+  );
+
+  const ORIGIN = '[remote "origin"]\n\turl = git@github.com:origin/r.git\n';
+  it.effect.each<
+    readonly [
+      name: string,
+      repository: string | undefined,
+      files: Readonly<Record<string, string>>,
+      owner: string,
+    ]
+  >([
+    ["the short form", "github:short/r", { ".git/config": ORIGIN }, "short"],
+    [
+      "Git where package.json names another host",
+      "gitlab:other/r",
+      { ".git/config": ORIGIN },
+      "origin",
+    ],
+    [
+      "Git in a worktree",
+      undefined,
+      {
+        ".git": "gitdir: /main/.git/worktrees/repo\n",
+        "../main/.git/worktrees/repo/commondir": "../..\n",
+        "../main/.git/config": ORIGIN,
+      },
+      "origin",
+    ],
+    [
+      "Git in a submodule",
+      undefined,
+      {
+        ".git": "gitdir: ../main/.git/modules/repo\n",
+        "../main/.git/modules/repo/config": ORIGIN,
+      },
+      "origin",
+    ],
+  ])("audits the repository from %s", ([, repository, files, owner]) =>
+    Effect.gen(function* () {
+      const audited: Array<GitHubRepoRef> = [];
+      const all = makeCleanRepoFiles("/repo");
+      all["/repo/package.json"] = JSON.stringify({ name: "app", repository });
+      for (const [file, text] of Object.entries(files)) {
+        all[`/repo/${file}`] = text;
+      }
+      yield* inspectRepository("/repo", { github: true }).pipe(
+        Effect.provideService(DoctorFileSystem, makeMemoryFs(all)),
+        Effect.provideService(
+          DoctorGitHub,
+          DoctorGitHub.of({
+            inspectDefaultBranchProtection: (target) => {
+              audited.push(target);
+              return Effect.succeed({
+                defaultBranch: "main",
+                hasProtectionOrRuleset: false,
+                requiresPullRequest: false,
+                requiredStatusChecks: [],
+              });
+            },
+          }),
+        ),
+      );
+      expect(audited).toEqual([{ host: "github.com", owner, repo: "r" }]);
+    }),
+  );
+
   it.effect.each<
     readonly [
       name: string,
@@ -1544,6 +1790,11 @@ ${extra}
       "a package",
       { [RUST]: run("sudo apt-get install -y gcc cargo") },
       ["`apt-get install cargo`"],
+    ],
+    [
+      "a package with a full upgrade",
+      { [RUST]: run("sudo pacman -Syu --noconfirm rust") },
+      ["`pacman -Syu rust`"],
     ],
     [
       "a command inside others",
@@ -1710,6 +1961,7 @@ ${extra}
             "      cargo|rustc) echo no ;;",
             "    esac",
             "    tools=(cargo rustc)",
+            "    pacman -Ss rust",
             "    cat <<'EOF'",
             "    cargo build",
             "    EOF",
