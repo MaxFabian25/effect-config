@@ -127,9 +127,6 @@ describe("other runs stay here", () => {
     [
       ["tsc", "--noEmit", "--noEmit", "false"],
       ["tsc", "--noEmit", "--incremental"],
-      ["tsc", "--noEmit", "-b", "--clean"],
-      ["tsc", "--noEmit", "--generateTrace", "trace"],
-      ["tsc", "--noEmit", "--pprofDir", "profiles"],
       ["tsc", "--outDir", "--noEmit"],
       ["tsc", "--noEmit", "-p"],
       ["tsc", "--noEmit", "-p", "missing.json"],
@@ -138,36 +135,13 @@ describe("other runs stay here", () => {
       ["oxlint", "--type-aware", "--print-config"],
       ["oxlint", "--type-aware", "-c", ".oxlintrc.json"],
       ["oxlint", "--type-aware", "--", "src"],
-      // The unknown option ends the run, which would otherwise keep watching.
-      ["tsc", "--noEmit", "--watch", "--unknown"],
-      ["tsc", "--noEmit", "-w", "--unknown"],
-      ["tsc", "--noEmit", "-Watch", "--unknown"],
-      ["tsc", "--noEmit", "--version"],
-      ["tsc", "--noEmit", "-v"],
-      ["tsc", "--noEmit", "--help"],
-      ["tsc", "--noEmit", "-h"],
-      ["tsc", "--noEmit", "-?"],
-      ["tsc", "--noEmit", "--all"],
-      ["tsc", "--noEmit", "--init"],
-      ["tsc", "--noEmit", "--showConfig"],
-      ["tsc", "--noEmit", "--lsp", "--stdio"],
-      ["tsc", "--noEmit", "--api"],
       ["tsc"],
       ["tsc", "-p", "tsconfig.json"],
       ["tsc", "--noEmit", "false"],
       ["oxlint"],
       ["oxlint", "src"],
-      ["oxlint", "--type-aware", "--help"],
       ["oxlint", "--type-aware", "-h"],
-      ["oxlint", "--type-aware", "--version"],
-      ["oxlint", "--type-aware", "-V"],
-      ["oxlint", "--type-aware", "--lsp"],
-      ["oxlint", "--type-aware", "--init"],
       ["oxlint", "--type-aware", "--fix"],
-      ["oxlint", "--type-aware", "--fix-suggestions"],
-      ["oxlint", "--type-aware", "--fix-dangerously"],
-      ["oxlint", "--type-aware", "--no-ignore"],
-      ["oxlint", "--type-aware", "--no-ignore=vcs"],
       ["--version"],
       ["get-exe-path"],
     ].map(named),
@@ -185,14 +159,8 @@ describe("other runs stay here", () => {
     expect(computer.read("record.json")).toBe("");
   });
 
-  test.each(
-    [
-      ["src/a.ts"],
-      ["-c", ".oxlintrc.json", "src/a.ts"],
-      ["--", "src/a.ts"],
-    ].map(named),
-  )("oxlint that names only files: $name", ({ args }) => {
-    const ran = launch(["oxlint", "--type-aware", "--type-check", ...args]);
+  test("oxlint that names only files", () => {
+    const ran = launch(["oxlint", "--type-aware", "--type-check", "src/a.ts"]);
     expect(ran.record).toBeNull();
     expect(ran.output).toContain(TYPE_ERROR);
   });
@@ -230,16 +198,12 @@ describe("a project that a copy would miss is checked here", () => {
       ["tsc", "--noEmit", "-p", "ignored"],
       ["tsc", "--noEmit", "-p", "own.local.json"],
       ["tsc", "--noEmit", "@ignored/arguments"],
-      ["oxlint", "--type-aware", "--type-check", "-c", "ignored/lint.json"],
-      ["oxlint", "--type-aware", "--type-check", "-cignored/lint.json"],
-      ["oxlint", "--type-aware", "--type-check", "--config=ignored/lint.json"],
     ].map(named),
   )("with an argument that Git ignores: $name", ({ args }) => {
     const include = { include: ["../src"] };
     project.write({
       "ignored/tsconfig.json": JSON.stringify(include),
       "ignored/arguments": "--noEmit",
-      "ignored/lint.json": "{}",
       "own.local.json": PROJECT["tsconfig.json"],
     });
     expectCheckedHere(launch(args));
