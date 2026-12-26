@@ -34,6 +34,8 @@ describe("the two jobs of effect-verify.yml", () => {
       ["pull_request", "refs/pull/7/merge", false],
       // The ref that a merged pull request's `closed` event has.
       ["pull_request", "refs/heads/main", false],
+      // This event always has the branch that the pull request goes into.
+      ["pull_request_target", "refs/heads/main", false],
     ] as const) {
       expect(runs(main, event, ref), `${event} ${ref}`).toBe(String(onMain));
       expect(runs(pullRequest, event, ref)).toBe(String(!onMain));

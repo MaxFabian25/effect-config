@@ -493,6 +493,25 @@ test("a file with a skipped test passes, and runs again on the same content", ()
   expect(runs.push()).toMatchObject({ exitCode: 0, files: ["a"] });
 });
 
+test("a file that registers no test passes, and runs again on the same content", () => {
+  using box = repository();
+  box.write({
+    "tests/a.test.ts": `import { test } from "bun:test";
+import { appendFileSync } from "node:fs";
+appendFileSync(".git/ran", "a\\n");
+if (process.env.TOOL) test("a", () => {});
+`,
+  });
+  box.commit();
+  const runs = new Runs(box);
+  expect(runs.push()).toMatchObject({
+    exitCode: 0,
+    files: ["a", "b", "c", "plants"],
+    passed: ["plants", B, C],
+  });
+  expect(runs.push()).toMatchObject({ exitCode: 0, files: ["a"] });
+});
+
 describe("a test command that hides something", () => {
   test.each([
     ["the exit code", '"$@" || true'],

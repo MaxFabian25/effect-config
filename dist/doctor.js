@@ -2175,6 +2175,7 @@ function readJunit(text, cwd) {
   const seen = new Set;
   const failed = new Set;
   const skipped = new Set;
+  const tested = new Set;
   const open = [];
   let total = 0;
   for (const [, closes, tag = "", attributes = "", empty] of xml.matchAll(TAG)) {
@@ -2198,6 +2199,8 @@ function readJunit(text, cwd) {
     const file = named === undefined ? undefined : path5.posix.normalize(path5.isAbsolute(named) ? path5.relative(cwd, named) : named);
     if (file !== undefined) {
       seen.add(file);
+      if (tag === "testcase")
+        tested.add(file);
       if (tag === "testsuite" && failures(attributes) > 0)
         failed.add(file);
     }
@@ -2210,7 +2213,7 @@ function readJunit(text, cwd) {
   return Result7.succeed({
     passed: new Set([...seen].filter((file) => !failed.has(file))),
     failed,
-    skipped
+    incomplete: skipped.union(seen.difference(tested))
   });
 }
 
@@ -2394,7 +2397,7 @@ var runFiles = Effect5.fnUntraced(function* (place, config, files) {
     yield* Console2.error(`::error::After the tests: ${results.failure}.`);
     return unexplained;
   }
-  const { passed, skipped } = results.success;
+  const { incomplete, passed } = results.success;
   const failed = files.filter((file) => !passed.has(file));
   if (exitCode === 0 && failed.length > 0) {
     yield* Console2.error(`::error::The test command ended with 0, but its report shows no pass for ${failed.join(", ")}.`);
@@ -2403,7 +2406,7 @@ var runFiles = Effect5.fnUntraced(function* (place, config, files) {
   if (exitCode !== 0 && (failed.length === 0 || config.runner === "vitest")) {
     return unexplained;
   }
-  return { passed: passed.difference(skipped), failed, exitCode };
+  return { passed: passed.difference(incomplete), failed, exitCode };
 }, Effect5.scoped);
 function whyNoSecondTry(place, base, failed, before) {
   const after = git(place, "status", "--porcelain");

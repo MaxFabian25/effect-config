@@ -112,7 +112,7 @@ env:
 jobs:
   effect-verify:
     name: Effect verify
-    if: ${{ github.event_name == 'pull_request' || github.ref != format('refs/heads/{0}', inputs.branch) }}
+    if: ${{ startsWith(github.event_name, 'pull_request') || github.ref != format('refs/heads/{0}', inputs.branch) }}
     permissions:
       actions: read # for what earlier runs have passed
       contents: read
@@ -482,7 +482,7 @@ jobs:
 
   main:
     name: Effect verify on main
-    if: ${{ github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', inputs.branch) }}
+    if: ${{ !startsWith(github.event_name, 'pull_request') && github.ref == format('refs/heads/{0}', inputs.branch) }}
     permissions:
       actions: read
       contents: write # to move `tested`
