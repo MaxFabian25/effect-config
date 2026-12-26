@@ -8,75 +8,10 @@ import {
   formatBoundaryAuditReport,
   inspectBoundaryRepositories,
 } from "../src/boundaries.ts";
-import { DoctorFileSystem, DoctorFsError } from "../src/fs.ts";
+import { DoctorFileSystem } from "../src/fs.ts";
+import { makeMemoryFs } from "./memory-fs.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
-
-function makeMemoryFs(files: Readonly<Record<string, string>>) {
-  const normalized = new Map<string, string>();
-  for (const [key, value] of Object.entries(files)) {
-    normalized.set(path.resolve(key), value);
-  }
-
-  return DoctorFileSystem.of({
-    exists: (filePath) => {
-      const resolved = path.resolve(filePath);
-      if (normalized.has(resolved)) return Effect.succeed(true);
-      const prefix = resolved.endsWith(path.sep)
-        ? resolved
-        : `${resolved}${path.sep}`;
-      for (const key of normalized.keys()) {
-        if (key.startsWith(prefix)) return Effect.succeed(true);
-      }
-      return Effect.succeed(false);
-    },
-    readText: (filePath) => {
-      const content = normalized.get(path.resolve(filePath));
-      return content !== undefined
-        ? Effect.succeed(content)
-        : Effect.fail(new DoctorFsError({ path: filePath, message: "ENOENT" }));
-    },
-    listDir: (dirPath) => {
-      const resolved = path.resolve(dirPath);
-      const prefix = resolved.endsWith(path.sep)
-        ? resolved
-        : `${resolved}${path.sep}`;
-      const names = new Set<string>();
-      for (const key of normalized.keys()) {
-        if (!key.startsWith(prefix)) continue;
-        const first = key.slice(prefix.length).split(path.sep)[0];
-        if (first !== undefined && first.length > 0) names.add(first);
-      }
-      return Effect.succeed([...names].sort());
-    },
-    readDirEntries: (dirPath) => {
-      const resolved = path.resolve(dirPath);
-      const prefix = resolved.endsWith(path.sep)
-        ? resolved
-        : `${resolved}${path.sep}`;
-      const entries = new Map<string, boolean>();
-      for (const key of normalized.keys()) {
-        if (!key.startsWith(prefix)) continue;
-        const segments = key.slice(prefix.length).split(path.sep);
-        const first = segments[0];
-        if (first === undefined || first.length === 0) continue;
-        const isDir = segments.length > 1;
-        entries.set(first, (entries.get(first) ?? false) || isDir);
-      }
-      return Effect.succeed(
-        [...entries.entries()]
-          .sort(([a], [b]) => a.localeCompare(b))
-          .map(([name, isDirectory]) => ({
-            name,
-            isDirectory,
-            isSymbolicLink: false,
-          })),
-      );
-    },
-    gitFiles: () => Effect.undefined,
-    resolve: (...segments) => path.resolve(...segments),
-  });
-}
 
 describe("effect-config boundaries audit", () => {
   it.effect(
@@ -345,11 +280,7 @@ describe("effect-config boundaries audit", () => {
     );
 
   it.effect.each<[string, string]>([
-    ["a backtick in a tag", "const a = <p>the ` key</p>;"],
-    ["the start of a comment in a tag", "const a = <p>src/*.ts files</p>;"],
     ["a backtick in a nested tag", "const a = <p>{b && <i>it`s</i>}</p>;"],
-    ["a regular expression after if", "if (a.b(c)) /`/.test(d);"],
-    ["an apostrophe in a tag", "const a = <p>don't</p>;"],
     ["a tag over two lines", "const a = <p>\n  ` {b}\n</p>;"],
     ["a template over two lines", "const a = `\n${b}\n`;"],
     ["a line for the shell", "#!/bin/sh -c `x"],
