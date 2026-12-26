@@ -239,6 +239,20 @@ describe("a push to main with the records of its earlier commits", () => {
     expect(main.merge({ "docs/a.md": "y" }).files).toEqual([]);
   });
 
+  test("remembers over a reused pass that the test has run since the failure", () => {
+    const { box, main } = start();
+    using _ = box;
+    main.merge({ hidden: "broken" });
+    expect(main.start({ GITHUB_EVENT_NAME: "schedule" }).exitCode).toBe(1);
+    expect(main.merge({ hidden: "" }).files).toEqual(["a", "plants"]);
+    expect(main.mergePassed({ "src/a.txt": "x" }).files).toEqual([]);
+    // Of the older runs, the workflow hands over only the one that failed.
+    for (const old of [999, 998, 996]) {
+      fs.rmSync(path.join(box.root, `.git/earlier/main/${old}.json`));
+    }
+    expect(main.merge({ "docs/a.md": "x" }).files).toEqual([]);
+  });
+
   test("repeats what failed in a run with another version of the workflow", () => {
     const { box, main } = start();
     using _ = box;

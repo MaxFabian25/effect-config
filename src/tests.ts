@@ -62,12 +62,16 @@ const decodeSelection = Schema.decodeUnknownResult(Selection, {
   onExcessProperty: "error",
 });
 
-/** The newest commit of main on which a name passed, and when, in milliseconds. */
+/** The newest commit of main that a name counts as passed on, and since when, in milliseconds. */
 const Kept = Schema.Struct({
   head: Schema.String,
   at: Schema.Finite,
-  /** It didn't run there, because it had passed on the same content. That may have been before a failure that a revert brings back. */
-  reused: Schema.optional(Schema.Boolean),
+  /**
+   * The newest commit of main on which it ran and passed. Only that answers a
+   * failure: a pass that it reused on `head` can be older than the failure,
+   * when a revert brings back the content.
+   */
+  ran: Schema.optional(Schema.String),
 });
 
 /** What ran and passed on one content. `base` is there for a pull request. */
@@ -329,9 +333,9 @@ const readMain = Effect.fnUntraced(function* (
       contains(content.head, record.head),
   );
   const passes = usable.flatMap(({ kept = {} }) =>
-    Object.entries(kept)
-      .filter(([, { reused }]) => reused !== true)
-      .map(([name, { head }]) => ({ name, head })),
+    Object.entries(kept).flatMap(([name, { ran }]) =>
+      ran === undefined ? [] : [{ name, head: ran }],
+    ),
   );
   for (const { head, names } of [
     ...all.map((record) => ({ head: record.head, names: record.failed ?? [] })),
@@ -366,8 +370,8 @@ const readMain = Effect.fnUntraced(function* (
 
 interface Plan {
   readonly run: ReadonlyArray<string>;
-  /** Names that ran and passed on this very content. */
-  readonly same: ReadonlySet<string>;
+  /** Names that ran and passed on this very content, each with the newest commit of main on which it ran. */
+  readonly same: ReadonlyMap<string, string | undefined>;
   /** Names that passed for an earlier push and that the change since can't affect. */
   readonly carried: ReadonlyMap<string, Passed>;
   /** Names that failed on main and have not passed on a later commit. */
@@ -389,7 +393,7 @@ const plan = Effect.fnUntraced(function* (
   if (!reuses || folder === "" || Result.isFailure(content)) {
     return {
       run: wanted,
-      same: new Set(),
+      same: new Map(),
       carried: new Map(),
       failed: new Set(),
     };
@@ -421,7 +425,14 @@ const plan = Effect.fnUntraced(function* (
         content.success,
         wanted,
       );
-  const same = passed.difference(failed);
+  const same = new Map(
+    [...passed.difference(failed)].map((name) => [
+      name,
+      sources
+        .map(({ record }) => record.kept?.[name]?.ran)
+        .find((ran) => ran !== undefined),
+    ]),
+  );
   const carried = carry(
     place,
     config,
@@ -592,7 +603,7 @@ export const runTests = Effect.fn("runTests")(function* (
   );
   if (options.list) return 0;
 
-  const passed = new Set(same);
+  const passed = new Set(same.keys());
   const kept = new Map(
     [...carried].flatMap(([name, record]) => {
       const pass = record.kept?.[name];
@@ -602,17 +613,16 @@ export const runTests = Effect.fn("runTests")(function* (
   /** Files in which a test was skipped count here too, because the runs on main see the same computer. */
   const passesNow = Effect.fnUntraced(function* (
     names: Iterable<string>,
-    reused?: true,
+    reused?: Plan["same"],
   ) {
     if (Result.isFailure(content)) return;
-    const pass = {
-      head: content.success.head,
-      at: yield* Clock.currentTimeMillis,
-      reused,
-    };
-    for (const name of names) kept.set(name, pass);
+    const { head } = content.success;
+    const at = yield* Clock.currentTimeMillis;
+    for (const name of names) {
+      kept.set(name, { head, at, ran: reused ? reused.get(name) : head });
+    }
   });
-  yield* passesNow(same, true);
+  yield* passesNow(same.keys(), same);
   const keep = Effect.fnUntraced(function* () {
     const file = place.env[RECORD] ?? "";
     if (file === "" || Result.isFailure(content)) return;
