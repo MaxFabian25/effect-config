@@ -190,6 +190,26 @@ describe("a push to main with the records of its earlier commits", () => {
     expect(main.start(other).files).toEqual(EVERYTHING);
   });
 
+  test("runs everything when the repository starts to name what lies outside", () => {
+    const { box, main } = start();
+    using _ = box;
+    const config = { ...CONFIG, inputs: "echo 1", selectInputs: true };
+    expect(
+      main.merge({ ".effect-tests.json": JSON.stringify(config) }).files,
+    ).toEqual(EVERYTHING);
+  });
+
+  test("asks select once, however often a test has changed", () => {
+    const { box, main } = start(HIDDEN, {
+      select: "echo asked >> .git/asked; bash select.sh",
+    });
+    using _ = box;
+    for (const text of ["x", "y", "z"]) {
+      expect(main.merge({ "src/a.txt": text }).files).toEqual(["a"]);
+    }
+    expect(box.read(".git/asked")).toBe("asked\n".repeat(3));
+  });
+
   test("repeats what failed until it passes, although no change reaches it", () => {
     const { box, main } = start();
     using _ = box;

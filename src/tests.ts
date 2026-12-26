@@ -198,13 +198,17 @@ interface Content {
   readonly inputs: string;
 }
 
-/** Whether a pass of the record can count for this content, if `select` says so. */
+/**
+ * Whether a pass of the record can count for this content, if `select` says so.
+ * One from before `inputs` existed can't, because nothing says what it read.
+ */
 const comparable =
   ({ selectInputs = false }: TestsConfig, { inputs, system }: Content) =>
   (record: Passed): boolean =>
     record.system === system &&
     (record.inputs === inputs ||
       (selectInputs &&
+        !record.inputs.endsWith("\n") &&
         record.inputs.split("\n", 1)[0] === inputs.split("\n", 1)[0]));
 
 /** Names what the tests see, or says why it has no name. */
@@ -321,12 +325,11 @@ function carry(
         ? ""
         : record.inputs.slice(record.inputs.indexOf("\n") + 1),
     );
-    if ("everything" in since) continue;
-    const affected = new Set(since);
+    const affected = "everything" in since ? known : new Set(since);
     for (const name of open) {
-      if (affected.has(name)) continue;
-      carried.set(name, record);
+      // What changed since this pass has also changed since an older one, so don't ask `select` again.
       left.delete(name);
+      if (!affected.has(name)) carried.set(name, record);
     }
   }
   return carried;
