@@ -776,6 +776,23 @@ describe("the issue about a failing main", () => {
     },
   );
 
+  test("an older pass leaves the issue of a newer run whose main-status.yml reported", async () => {
+    const github = new GitHub();
+    const [older, newer] = [github.addRun(), github.addRun()];
+    newer.verdict = "failure";
+    await github.settle(github.execute("issue", newer));
+    newer.jobs = [
+      { name: tests, conclusion: "cancelled", runner_id: 0 },
+      {
+        name: `main / ${reporting?.name}`,
+        conclusion: "success",
+        runner_id: 5,
+      },
+    ];
+    await github.settle(github.execute("issue", older));
+    expect(github.open()).toHaveLength(1);
+  });
+
   test("a newer run that was cancelled while it tested speaks for main", async () => {
     const github = new GitHub();
     const [older, newer] = [github.addRun(), github.addRun()];

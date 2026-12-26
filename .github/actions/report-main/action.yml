@@ -52,7 +52,7 @@ runs:
               const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, { ...options, per_page: 100 });
               const named = (...names) => jobs.filter(job => names.includes(job.name.split(" / ").at(-1)) && job.conclusion !== "skipped");
               if (named("Effect verify on main").length === 0) return jobs.length > 0;
-              return named("Effect verify on main", "Report a run that didn't").some(job => job.runner_id > 0);
+              return named("Effect verify on main", "Report a run that didn't", "Report a failing main").some(job => job.runner_id > 0);
             }
             // Reports run one at a time. A newer run may still turn out to
             // be partial, so only a completed issue step takes precedence.
