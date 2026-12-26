@@ -1812,7 +1812,8 @@ var inspectRepoDocs = Effect4.fn("inspectRepoDocs")(function* (rawDir, options) 
   }
   for (const dirRel of [...dirs].sort()) {
     if (/^\.agents\/skills\/[^/]+$/u.test(dirRel)) {
-      if (!(yield* fsSvc.exists(path5.join(repoDir, dirRel, "SKILL.md")))) {
+      const groupsSkills = files.some((rel) => rel.startsWith(`${dirRel}/`) && rel.endsWith("/SKILL.md"));
+      if (!groupsSkills && !(yield* fsSvc.exists(path5.join(repoDir, dirRel, "SKILL.md")))) {
         pushFinding("docs-skill-missing-entrypoint", "warn", `${dirRel} is missing SKILL.md. Remove retired skill folders or restore ${dirRel}/SKILL.md.`, dirRel);
       }
     } else if (/^\.codex\/skills\/[^/]+$/u.test(dirRel)) {
@@ -2548,7 +2549,8 @@ var inspectRepoDocs2 = Effect5.fn("inspectRepoDocs")(function* (rawDir, options)
   }
   for (const dirRel of [...dirs].sort()) {
     if (/^\.agents\/skills\/[^/]+$/u.test(dirRel)) {
-      if (!(yield* fsSvc.exists(path6.join(repoDir, dirRel, "SKILL.md")))) {
+      const groupsSkills = files.some((rel) => rel.startsWith(`${dirRel}/`) && rel.endsWith("/SKILL.md"));
+      if (!groupsSkills && !(yield* fsSvc.exists(path6.join(repoDir, dirRel, "SKILL.md")))) {
         pushFinding("docs-skill-missing-entrypoint", "warn", `${dirRel} is missing SKILL.md. Remove retired skill folders or restore ${dirRel}/SKILL.md.`, dirRel);
       }
     } else if (/^\.codex\/skills\/[^/]+$/u.test(dirRel)) {
