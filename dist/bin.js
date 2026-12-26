@@ -3824,7 +3824,8 @@ function select(place, command, base, known, baseInputs = "") {
   const unknown = names.find((name) => !known.has(name));
   return unknown === undefined ? names : { everything: `the selection names ${unknown}, which is no test here` };
 }
-var comparable = ({ selectInputs = false }, { inputs, system }) => (record) => record.system === system && (record.inputs === inputs || selectInputs && record.inputs.split(`
+var comparable = ({ selectInputs = false }, { inputs, system }) => (record) => record.system === system && (record.inputs === inputs || selectInputs && !record.inputs.endsWith(`
+`) && record.inputs.split(`
 `, 1)[0] === inputs.split(`
 `, 1)[0]);
 function nameContent(place, config) {
@@ -3879,14 +3880,11 @@ function carry(place, config, wanted, known, { inputs }, sources) {
       continue;
     const since = select(place, config.select, from.success, known, record.inputs === inputs ? "" : record.inputs.slice(record.inputs.indexOf(`
 `) + 1));
-    if ("everything" in since)
-      continue;
-    const affected = new Set(since);
+    const affected = "everything" in since ? known : new Set(since);
     for (const name of open) {
-      if (affected.has(name))
-        continue;
-      carried.set(name, record);
       left.delete(name);
+      if (!affected.has(name))
+        carried.set(name, record);
     }
   }
   return carried;
@@ -8507,7 +8505,8 @@ function select2(place, command, base, known, baseInputs = "") {
   const unknown = names.find((name) => !known.has(name));
   return unknown === undefined ? names : { everything: `the selection names ${unknown}, which is no test here` };
 }
-var comparable2 = ({ selectInputs = false }, { inputs, system }) => (record) => record.system === system && (record.inputs === inputs || selectInputs && record.inputs.split(`
+var comparable2 = ({ selectInputs = false }, { inputs, system }) => (record) => record.system === system && (record.inputs === inputs || selectInputs && !record.inputs.endsWith(`
+`) && record.inputs.split(`
 `, 1)[0] === inputs.split(`
 `, 1)[0]);
 function nameContent2(place, config) {
@@ -8562,14 +8561,11 @@ function carry2(place, config, wanted, known, { inputs }, sources) {
       continue;
     const since = select2(place, config.select, from.success, known, record.inputs === inputs ? "" : record.inputs.slice(record.inputs.indexOf(`
 `) + 1));
-    if ("everything" in since)
-      continue;
-    const affected = new Set(since);
+    const affected = "everything" in since ? known : new Set(since);
     for (const name of open) {
-      if (affected.has(name))
-        continue;
-      carried.set(name, record);
       left.delete(name);
+      if (!affected.has(name))
+        carried.set(name, record);
     }
   }
   return carried;
