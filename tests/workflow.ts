@@ -20,7 +20,6 @@ const Job = Schema.Struct({
   name: Schema.optional(Schema.String),
   if: Schema.optional(Schema.String),
   needs: Schema.optional(Schema.Unknown),
-  uses: Schema.optional(Schema.String),
   permissions: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   concurrency: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
   outputs: Schema.optional(Schema.Record(Schema.String, Schema.String)),
