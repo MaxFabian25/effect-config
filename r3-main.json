@@ -1,0 +1,8 @@
+[["a reused pass answers a failure","ran: reused ? reused.get(name) : head","ran: head"],
+ ["a reused pass forgets the last run on main","ran: reused ? reused.get(name) : head","ran: reused ? undefined : head"],
+ ["a pass on the same content counts although it failed since","[...passed.difference(failed)]","[...passed]"],
+ ["a record without failures counts","Option.filter((record) => record.failed !== undefined)","Option.filter(() => true)"],
+ ["another version's passes count","inputs: `${place.env[SETTINGS] ?? \"\"}\\n${inputs}`","inputs"],
+ ["a pull request writes an empty record first","if (now.length === 0 || !isPullRequest(place)) yield* keep();","yield* keep();"],
+ ["a stopped run on main leaves nothing","if (now.length === 0 || !isPullRequest(place)) yield* keep();","if (now.length === 0) yield* keep();"],
+ ["what the same content passed isn't passed on","  yield* passesNow(same.keys(), same);\n",""]]
