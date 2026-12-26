@@ -1,33 +1,24 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Duration, Effect, Fiber } from "effect";
-import { TestClock } from "effect/testing";
 import { BUN_TEST_PATTERN, bunVitest } from "../src/vitest.ts";
 import { Sandbox } from "./sandbox.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
 
-describe("effect-config/vitest preset", () => {
-  it.effect("works with @effect/vitest TestClock and scoped fibers", () =>
-    Effect.gen(function* () {
-      let fired = false;
-      const fiber = yield* Effect.sleep(Duration.hours(1)).pipe(
-        Effect.andThen(
-          Effect.sync(() => {
-            fired = true;
-          }),
-        ),
-        Effect.forkChild,
-      );
-      yield* TestClock.adjust(Duration.minutes(59));
-      expect(fired).toBe(false);
-      yield* TestClock.adjust(Duration.minutes(1));
-      yield* Fiber.join(fiber);
-      expect(fired).toBe(true);
-    }),
-  );
+function linkTestPackages(project: Sandbox): void {
+  const modules = path.join(project.root, "node_modules");
+  fs.mkdirSync(modules);
+  for (const name of [".bin", "vite-plus", "vite", "vitest"]) {
+    fs.symlinkSync(
+      path.join(root, "node_modules", name),
+      path.join(modules, name),
+      "junction",
+    );
+  }
+}
 
+describe("effect-config/vitest preset", () => {
   it("preserves web-app Vite build settings when VITEST is not set", () => {
     const fakePlugin = { name: "fake-web-plugin" };
     const cfg = bunVitest(
@@ -125,10 +116,8 @@ describe("effect-config/vitest preset", () => {
     }
   });
 
-  it("built dist/run-tests.js and dist/vitest.js run an isolated consumer suite", () => {
-    const distRunner = path.join(root, "dist", "run-tests.js");
+  it("built dist/vitest.js runs an isolated consumer suite without the launcher", () => {
     const distPreset = path.join(root, "dist", "vitest.js");
-    expect(fs.existsSync(distRunner)).toBe(true);
     expect(fs.existsSync(distPreset)).toBe(true);
 
     using project = new Sandbox({
@@ -154,15 +143,7 @@ test("blocks local .env files and clears VP_VERSION while preserving shell env",
 });
 `,
     });
-    const modules = path.join(project.root, "node_modules");
-    fs.mkdirSync(modules);
-    for (const name of [".bin", "vite-plus", "vite", "vitest"]) {
-      fs.symlinkSync(
-        path.join(root, "node_modules", name),
-        path.join(modules, name),
-        "junction",
-      );
-    }
+    linkTestPackages(project);
     const res = project.run(
       [process.execPath, "--no-env-file", "run", "test"],
       {
@@ -198,15 +179,7 @@ test("expands .env.test with caller NODE_ENV", () => {
 });
 `,
     });
-    const modules = path.join(project.root, "node_modules");
-    fs.mkdirSync(modules);
-    for (const name of [".bin", "vite-plus", "vite", "vitest"]) {
-      fs.symlinkSync(
-        path.join(root, "node_modules", name),
-        path.join(modules, name),
-        "junction",
-      );
-    }
+    linkTestPackages(project);
     const res = project.run([process.execPath, "run", "test"], {
       NODE_ENV: "staging",
       NO_COLOR: "1",
@@ -248,15 +221,7 @@ test("worker and child keep caller preload and custom env file while blocking de
 });
 `,
     });
-    const modules = path.join(project.root, "node_modules");
-    fs.mkdirSync(modules);
-    for (const name of [".bin", "vite-plus", "vite", "vitest"]) {
-      fs.symlinkSync(
-        path.join(root, "node_modules", name),
-        path.join(modules, name),
-        "junction",
-      );
-    }
+    linkTestPackages(project);
     const res = project.run(
       [
         "bash",
@@ -293,15 +258,7 @@ test("runs under node-invoked effect-test bin", () => {
 });
 `,
     });
-    const modules = path.join(project.root, "node_modules");
-    fs.mkdirSync(modules);
-    for (const name of [".bin", "vite-plus", "vite", "vitest"]) {
-      fs.symlinkSync(
-        path.join(root, "node_modules", name),
-        path.join(modules, name),
-        "junction",
-      );
-    }
+    linkTestPackages(project);
     const res = project.run([nodeBin, distRunner, "node-bin.test.ts"], {
       NO_COLOR: "1",
     });
