@@ -86,7 +86,7 @@ describe("the checks that a pull request runs", () => {
   });
 
   test("are all of them when the configuration changes", () => {
-    const config = JSON.stringify({ ...CONFIG, ignore: ["src/**", "*.md"] });
+    const config = JSON.stringify({ ...CONFIG, ignore: ["src/**", ".*.json"] });
     const all = selected(() => ({ ".effect-checks.json": config }));
     expect(all).toEqual(["rust", "python", "ios"]);
   });
