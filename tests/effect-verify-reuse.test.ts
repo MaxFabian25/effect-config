@@ -275,10 +275,15 @@ describe("the search for what has passed before", () => {
       inputs: `${hash(settings)}\n`,
     });
   const line = (text: string) => `2026-01-01T00:00:00.0000000Z ${text}\n`;
-  const log = (text: string, folder = "-") =>
+  /** The stand-in puts the number of the run in place of RUN. */
+  const log = (text: string, folder = "-", run = "RUN") =>
     line("the tests") +
-    line(`effect-tests-record ${folder} ${gzipSync(text).toString("base64")}`) +
+    line(
+      `effect-tests-record ${folder}:${run} ${gzipSync(text).toString("base64")}`,
+    ) +
     line("the end");
+
+  const pageOf = (page = 1): [number, number] => [(page - 1) * 100, page * 100];
 
   const search = async (
     event: string,
@@ -305,14 +310,34 @@ describe("the search for what has passed before", () => {
         ? Promise.reject(new Error("Bad gateway"))
         : Promise.resolve(value);
     };
-    // A job's number tells its place: the third job of run 7 is 702.
-    const jobOf = (id: number) =>
-      runs.find((run) => run.id === Math.floor(id / 100))?.jobs[id % 100];
+    // A job's number tells its place: the third job of run 7 is 7002.
+    const logOf = (id: number) => {
+      const run = Math.floor(id / 1000);
+      const { jobs = [] } = runs.find((one) => one.id === run) ?? {};
+      return jobs[id % 1000]?.log?.replaceAll(":RUN ", `:${run} `);
+    };
     const github = {
+      paginate: async (
+        list: (wanted: object) => Promise<{
+          data: { jobs: ReadonlyArray<object> };
+        }>,
+        wanted: object,
+      ) => {
+        const all: Array<object> = [];
+        for (let page = 1; ; page += 1) {
+          const { jobs } = (await list({ ...wanted, page })).data;
+          all.push(...jobs);
+          if (jobs.length < 100) return all;
+        }
+      },
       rest: {
         actions: {
           getWorkflowRun: () => answer("run", { data: { workflow_id: 7 } }),
-          listWorkflowRuns: (wanted: { branch: string; event?: string }) =>
+          listWorkflowRuns: (wanted: {
+            branch: string;
+            event?: string;
+            page?: number;
+          }) =>
             answer(`runs of ${wanted.branch}`, {
               data: {
                 workflow_runs: runs
@@ -338,12 +363,14 @@ describe("the search for what has passed before", () => {
                     (run) =>
                       run.branch === wanted.branch &&
                       (wanted.event ?? run.event) === run.event,
-                  ),
+                  )
+                  .slice(...pageOf(wanted.page)),
               },
             }),
           listJobsForWorkflowRun: (wanted: {
             run_id: number;
             filter: string;
+            page: number;
           }) =>
             answer(`jobs of ${wanted.run_id}`, {
               data: {
@@ -360,7 +387,7 @@ describe("the search for what has passed before", () => {
                       },
                       index,
                     ) => ({
-                      id: wanted.run_id * 100 + index,
+                      id: wanted.run_id * 1000 + index,
                       name,
                       conclusion,
                       completed_at: new Date(
@@ -376,7 +403,8 @@ describe("the search for what has passed before", () => {
                             },
                           ],
                     }),
-                  ),
+                  )
+                  .slice(...pageOf(wanted.page)),
               },
             }),
           downloadJobLogsForWorkflowRun: ({
@@ -387,7 +415,7 @@ describe("the search for what has passed before", () => {
             job_id: number;
           }) => {
             expect(headers.range).toBe("bytes=0-0");
-            const size = jobOf(job_id)?.log?.length;
+            const size = logOf(job_id)?.length;
             return size === undefined
               ? Promise.reject(new Error("Not found"))
               : answer(`log ${job_id}`, {
@@ -411,7 +439,7 @@ describe("the search for what has passed before", () => {
     const get = (url: string, { headers }: { headers: { range: string } }) => {
       const from = Number(/^bytes=(\d+)-$/u.exec(headers.range)?.[1]);
       asked.push(`from ${from}`);
-      const text = jobOf(Number(url.split("/").at(-1)))?.log ?? "";
+      const text = logOf(Number(url.split("/").at(-1))) ?? "";
       return Promise.resolve(new Response(text.slice(from)));
     };
     const context = {
@@ -505,7 +533,7 @@ describe("the search for what has passed before", () => {
     // The names that `effect-config tests` reads.
     expect(Object.keys(env)).toHaveLength(3);
     expect(env["EFFECT_TESTS_EARLIER"]).toMatch(/\/effect-tests$/u);
-    expect(env["EFFECT_TESTS_RECORD"]).toBe("-");
+    expect(env["EFFECT_TESTS_RECORD"]).toBe("-:9");
     expect(env["EFFECT_TESTS_SETTINGS"]).toBe(hash("docs off"));
   });
 
@@ -540,18 +568,28 @@ describe("the search for what has passed before", () => {
     ];
     const { env, files } = await search("push", runs, { folder: "apps/web" });
     expect(files).toEqual(["web"]);
-    expect(env["EFFECT_TESTS_RECORD"]).toBe("apps-web");
+    expect(env["EFFECT_TESTS_RECORD"]).toBe("apps-web:9");
     expect((await search("push", runs)).files).toEqual(["root"]);
   });
 
   test("takes the last record in a log, and never the text of a test", async () => {
     const text = line(
-      `(fail) effect-tests-record - ${gzipSync(record("test")).toString("base64")}`,
+      `(fail) effect-tests-record -:RUN ${gzipSync(record("test")).toString("base64")}`,
     );
     const { files } = await search("push", [
       ofPull(3, [{ log: log(record("early")) + log(record("last")) + text }]),
     ]);
     expect(files).toEqual(["last"]);
+    // A test of this package prints such a line for a folder of its own, and a copied log can hold one for this folder.
+    for (const other of [
+      log(record("copy"), "sandbox", "8"),
+      log(record("copy"), "-", "8"),
+    ]) {
+      const ran = await search("push", [
+        ofPull(3, [{ log: log(record("own")) + other }]),
+      ]);
+      expect(ran.files).toEqual(["own"]);
+    }
   });
 
   test("reads only the end of a long log, unless the record stands before it", async () => {
@@ -574,7 +612,11 @@ describe("the search for what has passed before", () => {
   test("reads what the command writes", async () => {
     using box = repository();
     const ran = new Runs(box).push();
-    const written = ran.output.split("\n").map(line).join("");
+    const written = ran.output
+      .replaceAll("-record sandbox ", "-record sandbox:RUN ")
+      .split("\n")
+      .map(line)
+      .join("");
     const { files } = await search("push", [ofPull(3, [{ log: written }])], {
       folder: "sandbox",
     });
@@ -586,7 +628,7 @@ describe("the search for what has passed before", () => {
     const { asked, env, outputs } = await search("workflow_dispatch", []);
     expect(asked).toEqual([]);
     expect(outputs).toEqual({});
-    expect(env["EFFECT_TESTS_RECORD"]).toBe("-");
+    expect(env["EFFECT_TESTS_RECORD"]).toBe("-:9");
   });
 
   test.each(["run", "pulls of commit9", "runs of topic", "jobs of 3"])(
@@ -680,7 +722,7 @@ describe("the search for what has passed before", () => {
         true,
         {
           conclusion: "failure",
-          log: line("effect-tests-record - H4sIAAAA"),
+          log: line("effect-tests-record -:RUN H4sIAAAA"),
         },
       ],
       [
@@ -729,19 +771,38 @@ describe("the search for what has passed before", () => {
       expect(onMain).toEqual([""]);
     });
 
-    test("reads the newest twenty runs, and each older one that failed or ran again", async () => {
-      const runs = Array.from({ length: 30 }, (_, index) => ({
-        ...passed(40 - index),
+    test("names the commit of a failed job after the first hundred of its run", async () => {
+      const others = Array.from({ length: 100 }, () => ({ name: "other" }));
+      const { onMain } = await search(
+        "push",
+        [{ id: 5, jobs: [...others, { conclusion: "failure" }] }],
+        { affected: "true" },
+      );
+      expect(onMain).toEqual(["commit5\n"]);
+    });
+
+    test("reads the newest twenty runs, each other one of the newest hundred that didn't pass, and each rerun", async () => {
+      const runs = Array.from({ length: 130 }, (_, index) => ({
+        ...passed(140 - index),
         ...(index === 24 && { conclusion: "failure" }),
         ...(index === 25 && { conclusion: "timed_out" }),
         ...(index === 26 && { run_attempt: 2 }),
+        ...(index === 27 && { conclusion: "cancelled" }),
+        // One that still runs can hold a job that has failed.
+        ...(index === 28 && { conclusion: null }),
+        // The pushes since know what it failed.
+        ...(index === 110 && { conclusion: "failure" }),
+        ...(index === 120 && { run_attempt: 2 }),
       }));
       const { onMain } = await search("push", runs, { affected: "true" });
       expect(onMain).toEqual([
-        ...Array.from({ length: 20 }, (_, index) => String(40 - index)),
-        "16",
-        "15",
-        "14",
+        ...Array.from({ length: 20 }, (_, index) => String(140 - index)),
+        "116",
+        "115",
+        "114",
+        "113",
+        "112",
+        "20",
         "",
       ]);
     });

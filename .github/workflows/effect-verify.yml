@@ -215,7 +215,6 @@ jobs:
             mkdirSync(earlier, { recursive: true });
             core.exportVariable("EFFECT_TESTS_EARLIER", earlier);
             const folder = FOLDER.replaceAll(/[^\w-]+/g, "-");
-            core.exportVariable("EFFECT_TESTS_RECORD", folder);
             const { stdout } = await exec.getExecOutput("git", ["rev-parse", "--verify", "HEAD^{tree}"], { silent: true });
             const tree = stdout.trim();
             const system = `${process.platform}-${process.arch}`;
@@ -224,17 +223,20 @@ jobs:
             const onMain = MAIN_AFFECTED_ONLY === "true";
             if (onMain) core.exportVariable("TESTS_CHOSEN_AT", new Date().toISOString());
             const { eventName, payload, repo, runId, sha } = context;
+            // With the run's number, because a test's output can hold the line of another run.
+            core.exportVariable("EFFECT_TESTS_RECORD", `${folder}:${runId}`);
             // Someone who starts a run by hand wants to see every test run.
             if (eventName !== "pull_request" && eventName !== "push") return;
             const { actions, repos } = github.rest;
 
-            /** The last record in a job's log, with the folder that it is for. It is near the end, unless something stopped the run. */
-            async function readLog(job_id) {
+            /** The last record of this run in a job's log, with the folder that it is for. It is near the end, unless something stopped the run. */
+            async function readLog(job_id, run_id) {
+              const line = new RegExp(`^\\S+ effect-tests-record (\\S+):${run_id} ([\\w+/=]+)\\r?$`, "gmu");
               const { headers, url } = await actions.downloadJobLogsForWorkflowRun({ ...repo, job_id, headers: { range: "bytes=0-0" } });
               const size = Number(headers["content-range"].split("/")[1]);
               for (const from of [Math.max(0, size - 300_000), 0]) {
                 const log = await (await fetch(url, { headers: { range: `bytes=${from}-` } })).text();
-                const last = [...log.matchAll(/^\S+ effect-tests-record (\S+) ([\w+/=]+)\r?$/gmu)].at(-1);
+                const last = [...log.matchAll(line)].at(-1);
                 if (last) return { place: last[1], text: gunzipSync(Buffer.from(last[2], "base64")).toString("utf8") };
               }
               return {};
@@ -242,13 +244,13 @@ jobs:
 
             /** What the jobs of a run left, also those of its earlier tries. */
             async function readRun({ head_sha, id }) {
-              const { jobs } = (await actions.listJobsForWorkflowRun({ ...repo, run_id: id, filter: "all", per_page: 100 })).data;
+              const jobs = await github.paginate(actions.listJobsForWorkflowRun, { ...repo, run_id: id, filter: "all", per_page: 100 });
               return Promise.all(jobs
                 // One that ended before its tests, or while it waited for a runner, says nothing about them.
                 .filter(({ conclusion, name, steps }) => conclusion && /(^| \/ )Effect verify( on main)?$/u.test(name) &&
                   steps.some((step) => step.name === "Run the tests that have to run" && step.conclusion !== "skipped"))
                 .map(async ({ completed_at, conclusion, id: job_id }) => {
-                  const { place = folder, text } = await readLog(job_id).catch(() => ({}));
+                  const { place = folder, text } = await readLog(job_id, id).catch(() => ({}));
                   const lost = text === undefined && conclusion !== "success";
                   return { at: Date.parse(completed_at), place, text, lost: lost ? [head_sha] : [] };
                 }));
@@ -280,9 +282,11 @@ jobs:
               core.setOutput("same", String(same));
               if (!onMain) return;
 
-              const runs = (await listRuns({ branch: BRANCH, per_page: 100 })).filter(({ event }) => !event.startsWith("pull_request"));
+              const pages = await Promise.all([1, 2].map((page) => listRuns({ branch: BRANCH, per_page: 100, page })));
+              const runs = pages.flat().filter(({ event }) => !event.startsWith("pull_request"));
+              // A stopped run can have failed too. Of the older hundred, only a rerun can hold a failure that no newer run knows.
               const main = await handOver(runs.filter(({ conclusion, run_attempt }, index) =>
-                index < 20 || run_attempt > 1 || ["failure", "timed_out"].includes(conclusion)), `${earlier}/main`);
+                index < 20 || run_attempt > 1 || (index < 100 && conclusion !== "success")), `${earlier}/main`);
               // The command trusts none of them without this file, so it comes last.
               writeFileSync(`${earlier}/main/lost`, main.lost.map((head_sha) => `${head_sha}\n`).join(""));
               core.info(`${main.texts.length} earlier results of ${BRANCH}, and ${main.lost.length} commits with a failed run without one.`);
