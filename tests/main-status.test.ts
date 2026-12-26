@@ -40,6 +40,7 @@ interface Issue {
   readonly number: number;
   readonly title: string;
   readonly user: { readonly login: string };
+  readonly created_at: string;
   body: string;
   state: "open" | "closed";
 }
@@ -114,6 +115,9 @@ class GitHub {
   runnerAvailable = false;
   failureNote = "";
   issueLabels = "";
+  chosenAt = "";
+  /** The time of each new issue. */
+  now = "2026-01-01T12:00:00Z";
   /** Of the newest issue. */
   labels: ReadonlyArray<string> = [];
   ref = "refs/heads/main";
@@ -264,7 +268,14 @@ class GitHub {
               this.labels = labels;
               const number = this.issues.length + 1;
               const user = { login: BOT };
-              this.issues.push({ number, title, user, body, state: "open" });
+              this.issues.push({
+                number,
+                title,
+                user,
+                created_at: this.now,
+                body,
+                state: "open",
+              });
             }),
           createComment: () => call(() => undefined),
           update: (change: {
@@ -321,6 +332,7 @@ class GitHub {
     };
     const context = {
       repo: REPO,
+      eventName: run.event,
       ref: this.ref,
       runId: run.number,
       sha: `commit${run.number}`,
@@ -349,6 +361,7 @@ class GitHub {
       UNAVAILABLE_JOB: this.unavailableJob,
       FAILURE_NOTE: this.failureNote,
       ISSUE_LABELS: this.issueLabels,
+      CHOSEN_AT: this.chosenAt,
     };
     const execute = async (code: string) => {
       const source = `export default async (github, context, core, process, setTimeout) => {${code}\n}`;
@@ -585,6 +598,7 @@ describe("the issue about a failing main", () => {
       number: 1,
       title: "?",
       user: { login },
+      created_at: github.now,
       body,
       state: "open",
     });
@@ -599,6 +613,40 @@ describe("the issue about a failing main", () => {
     github.addRun("pull_request");
     await github.settle(github.execute("issue", run));
     expect(github.open()).toHaveLength(1);
+  });
+
+  test.each([
+    ["schedule", "failure", "2026-01-01T11:00:00Z", true],
+    ["workflow_dispatch", "failure", "2026-01-01T11:00:00Z", true],
+    // The newer push has the changes of this one and what affects them.
+    ["push", "failure", "2026-01-01T11:00:00Z", false],
+    ["schedule", "cancelled", "2026-01-01T11:00:00Z", false],
+    // Where each push runs everything, the newer one finds the same failure.
+    ["schedule", "failure", "", false],
+  ] as const)(
+    "a %s that ends with %s (chosen at %j) speaks beside a newer push: %s",
+    async (event, verdict, chosenAt, speaks) => {
+      const github = new GitHub();
+      github.chosenAt = chosenAt;
+      const run = github.addRun(event);
+      run.verdict = verdict;
+      github.addRun();
+      await github.settle(github.execute("issue", run));
+      expect(github.open()).toHaveLength(speaks ? 1 : 0);
+    },
+  );
+
+  test.each([
+    ["before the failure was known leaves the issue open", "11:59:59", 1],
+    ["afterwards closes it", "12:00:01", 0],
+  ])("a push that chose its tests %s", async (_, time, open) => {
+    const github = new GitHub();
+    const failed = github.addRun();
+    failed.verdict = "failure";
+    await github.settle(github.execute("issue", failed));
+    github.chosenAt = `2026-01-01T${time}Z`;
+    await github.settle(github.execute("issue", github.addRun()));
+    expect(github.open()).toHaveLength(open);
   });
 
   test("a diagnostic dispatch cannot hide a failure or its recovery", async () => {
@@ -1031,13 +1079,14 @@ describe("the permissions of main-status.yml", () => {
     expect(ACTIONS.tested.inputs).not.toContain(input);
   });
 
-  test("both jobs pass their action nothing that it doesn't take", () => {
+  test("both jobs pass their action all that it takes, except when the tests were chosen", () => {
     for (const [step, action] of [
       [incident, ACTIONS.issue],
       [move, ACTIONS.tested],
     ] as const) {
+      // Each run that this workflow reports on is a full one.
       expect(Object.keys(step.with ?? {}).sort()).toEqual(
-        [...action.inputs].sort(),
+        action.inputs.filter((name) => name !== "chosen-at").sort(),
       );
       for (const input of ["results", "branch"]) {
         expect(step.with?.[input]).toBe(`\${{ inputs.${input} }}`);

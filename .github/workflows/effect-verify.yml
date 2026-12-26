@@ -85,6 +85,10 @@ on:
         description: "The tests that a pull request can affect, compared with $BASE_SHA. Empty runs test-command"
         type: string
         default: ""
+      main-affected-only:
+        description: "After a push to the main branch, leave out the tests of .effect-tests.json that passed there and that no change since can affect. Give the calling workflow a daily `schedule` too, which runs everything"
+        type: boolean
+        default: false
       report:
         description: "On the main branch, move `tested` and keep the issue. Turn it off when the full run has other jobs, and let main-status.yml report on all of them"
         type: boolean
@@ -188,12 +192,15 @@ jobs:
       # the content they ran on. This step fetches those with this very content and,
       # on a pull request, those of its earlier pushes. `effect-config tests` decides
       # what they allow it to leave out. Without an answer from GitHub, all runs.
+      # With main-affected-only, each run on main also leaves its file under a name
+      # that says nothing about the content, and a push fetches the newest of those.
       - name: Find what has passed before
         id: passed
         if: ${{ hashFiles(format('{0}/.effect-tests.json', inputs.working-directory)) != '' }}
         timeout-minutes: 5
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
+          BRANCH: ${{ inputs.branch }}
           FOLDER: ${{ inputs.working-directory }}
           # A rerun keeps the CI file of its first try and still merges into the
           # newest main, so a record also names the checks that ran before it.
@@ -203,7 +210,8 @@ jobs:
             const { createHash } = require("node:crypto");
             const { mkdirSync, rmSync, writeFileSync } = require("node:fs");
             const { inflateRawSync } = require("node:zlib");
-            const { FOLDER, RUNNER_TEMP, SETTINGS } = process.env;
+            const { BRANCH, FOLDER, MAIN_AFFECTED_ONLY, RUNNER_TEMP, SETTINGS } = process.env;
+            const DAY = 24 * 60 * 60 * 1000; // as long as GitHub keeps the files
             const earlier = `${RUNNER_TEMP}/effect-tests`.replaceAll("\\", "/");
             rmSync(earlier, { recursive: true, force: true });
             mkdirSync(earlier, { recursive: true });
@@ -213,8 +221,14 @@ jobs:
             const tree = stdout.trim();
             const system = `${process.platform}-${process.arch}`;
             const settings = createHash("sha256").update(SETTINGS).digest("hex").slice(0, 12);
-            const place = `passed-${FOLDER.replaceAll(/[^\w-]+/g, "-")}-${system}-${settings}-`;
+            const folder = FOLDER.replaceAll(/[^\w-]+/g, "-");
+            const place = `passed-${folder}-${system}-${settings}-`;
             core.setOutput("name", place + tree);
+            const onMain = MAIN_AFFECTED_ONLY === "true" ? `main-${folder}-${settings}` : "";
+            if (onMain) {
+              core.setOutput("main", onMain);
+              core.exportVariable("TESTS_CHOSEN_AT", new Date().toISOString());
+            }
             const { eventName, payload, repo, runId } = context;
             // Someone who starts a run by hand wants to see every test run.
             if (eventName !== "pull_request" && eventName !== "push") return;
@@ -228,8 +242,36 @@ jobs:
               const data = zip.subarray(start, start + zip.readUInt32LE(entry + 20));
               return (zip.readUInt16LE(entry + 10) === 0 ? data : inflateRawSync(data)).toString("utf8");
             };
+            const { actions } = github.rest;
+            const download = async ({ id }) =>
+              unzip(Buffer.from((await actions.downloadArtifact({ ...repo, artifact_id: id, archive_format: "zip" })).data));
+            // A fork's run must not say what has passed here.
+            const isOurs = ({ expired, workflow_run: run }) =>
+              !expired && run?.repository_id === payload.repository.id && run.head_repository_id === payload.repository.id;
+
+            async function findMain() {
+              const { workflow_id } = (await actions.getWorkflowRun({ ...repo, run_id: runId })).data;
+              const [{ data: { workflow_runs } }, { data: { artifacts } }] = await Promise.all([
+                actions.listWorkflowRuns({ ...repo, workflow_id, branch: BRANCH, per_page: 100 }),
+                actions.listArtifactsForRepo({ ...repo, name: onMain, per_page: 100 }),
+              ]);
+              const records = artifacts
+                .filter((one) => isOurs(one) && one.workflow_run.head_branch === BRANCH)
+                .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+              // A rerun hides how its last try ended.
+              const lost = workflow_runs.filter(({ conclusion, event, id, run_attempt, updated_at }) =>
+                !event.startsWith("pull_request") &&
+                (["failure", "timed_out"].includes(conclusion) || (conclusion === null && run_attempt > 1)) &&
+                Date.now() - Date.parse(updated_at) < DAY && !records.some(({ workflow_run: run }) => run.id === id));
+              const texts = await Promise.all(records.slice(0, 10).map(download));
+              mkdirSync(`${earlier}/main`);
+              for (const [index, text] of texts.entries()) writeFileSync(`${earlier}/main/${index + 1}.json`, text);
+              // The command trusts none of them without this file, so it comes last.
+              writeFileSync(`${earlier}/main/lost`, lost.map(({ head_sha }) => `${head_sha}\n`).join(""));
+              core.info(`${texts.length} earlier results of ${BRANCH}, and ${lost.length} failed runs without one.`);
+            }
+
             try {
-              const { actions } = github.rest;
               const found = (await actions.listArtifactsForRepo({ ...repo, name: place + tree, per_page: 10 })).data.artifacts;
               if (payload.pull_request) {
                 const { workflow_id } = (await actions.getWorkflowRun({ ...repo, run_id: runId })).data;
@@ -240,14 +282,11 @@ jobs:
                   (await actions.listWorkflowRunArtifacts({ ...repo, run_id: id, per_page: 100 })).data.artifacts));
                 found.push(...lists.flat());
               }
-              // A fork's run must not say what has passed here.
-              const own = found.filter(({ expired, id, name, workflow_run: run }, index) =>
-                !expired && name.startsWith(place) && run?.repository_id === payload.repository.id &&
-                run.head_repository_id === payload.repository.id && found.findIndex((other) => other.id === id) === index);
+              const own = found.filter((one, index) =>
+                isOurs(one) && one.name.startsWith(place) && found.findIndex((other) => other.id === one.id) === index);
               let same = false;
-              for (const [index, { id }] of own.slice(0, 5).entries()) {
-                const { data } = await actions.downloadArtifact({ ...repo, artifact_id: id, archive_format: "zip" });
-                const text = unzip(Buffer.from(data));
+              for (const [index, one] of own.slice(0, 5).entries()) {
+                const text = await download(one);
                 const record = JSON.parse(text);
                 writeFileSync(`${earlier}/${index + 1}.json`, text);
                 same ||= record.tree === tree && record.system === system;
@@ -255,8 +294,9 @@ jobs:
               core.info(`${Math.min(own.length, 5)} earlier results${same ? ", one of them for this very content" : ""}.`);
               // A run writes its record after the steps before the tests have passed.
               core.setOutput("same", String(same));
+              if (onMain) await findMain();
             } catch (error) {
-              core.info(`Earlier results can't be read, so nothing is left out: ${error.message}`);
+              core.info(`Earlier results can't be read, so more tests run: ${error.message}`);
             }
 
       - name: Run the repository's own type check and lint
@@ -442,6 +482,19 @@ jobs:
           overwrite: true
           retention-days: 1
 
+      - name: Keep what holds on main
+        if: ${{ always() && steps.passed.outputs.main != '' }}
+        timeout-minutes: 5
+        # A failed run without this file makes the next push run every test.
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.passed.outputs.main }}
+          path: ${{ env.EFFECT_TESTS_RECORD }}
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 1
+
       - name: Run the last command of a pull request
         if: ${{ !cancelled() && github.event_name == 'pull_request' && inputs.pull-request-command != '' }}
         timeout-minutes: 15
@@ -479,6 +532,7 @@ jobs:
           branch: ${{ inputs.branch }}
           failure-note: ${{ inputs.failure-note }}
           issue-labels: ${{ inputs.issue-labels }}
+          chosen-at: ${{ env.TESTS_CHOSEN_AT }}
 
   main:
     name: Effect verify on main
@@ -490,6 +544,7 @@ jobs:
     runs-on: ${{ inputs.main-runs-on || inputs.runs-on || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     env:
+      MAIN_AFFECTED_ONLY: ${{ inputs.main-affected-only }}
       REPORTS: ${{ inputs.report }}
     defaults: *defaults
     outputs:

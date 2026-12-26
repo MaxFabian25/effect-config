@@ -220,7 +220,7 @@ If tests must ignore local `.env` files, pass `{ envMode: "isolated" }` as the s
 ## One CI pattern for every repository
 
 1. A pull request runs the quick checks and the tests that its change can affect, merged into the newest `main`.
-2. On `main` every test runs, on exactly the content that `main` holds. A test that a pull request passed on that same content counts and doesn't run twice. Manual runs run every test again.
+2. On `main` every test runs, on exactly the content that `main` holds. A test that a pull request passed on that same content counts and doesn't run twice. Manual runs run every test again. A repository can [run less there, and everything once a day](#run-less-on-main-and-everything-once-a-day).
 3. While the newest full run on `main` fails, one open issue says so. It closes when `main` passes.
 4. Nothing installs, releases or deploys a commit of `main` before its full run has passed.
 
@@ -339,12 +339,40 @@ By default a pull request runs the full `test-command`. List the test files in `
 
 The command runs each test only when it has to:
 
-- **On `main`,** it leaves out the files that ran and passed in a pull request on exactly the same content, system and `inputs`. When one file differs, everything runs. That full run is what finds a test that `select` misses. A file with a skipped test or without any test runs again, because the other machine may have what those tests need. The type check, lint, format, setup and workflow checks also run once per content. A pass counts only for a run with the same version of the workflow and the same settings of these checks, so give the workflow the same settings for every event.
+- **On `main`,** it leaves out the files that ran and passed in a pull request on exactly the same content, system and `inputs`. When one file differs, everything runs. That full run is what finds a test that `select` misses. A file with a skipped test or without any test runs again, because the other machine may have what those tests need. Skip a single test with `test.skipIf(!hasTool)`, because no report shows a test that an `if` around it left out. The type check, lint, format, setup and workflow checks also run once per content. A pass counts only for a run with the same version of the workflow and the same settings of these checks, so give the workflow the same settings for every event.
 - **On a later push to a pull request,** it also leaves out the files that passed for an earlier push, when `select` doesn't name them for the difference between the two.
 - **A failed file** runs once more by itself, unless the pull request changes that file. If it then passes, the run passes with a warning called "Unreliable test". When the report doesn't explain the failure, as after an uncaught error in Vitest, every file of the run counts as failed.
 - **A run by hand** runs everything.
 
 Each run keeps the names of the files that passed for one day as a small artifact. The run fails when the report and the exit code disagree or when a chosen file is missing from the report, so a broken test launcher can't hide a failure.
+
+#### Run less on `main`, and everything once a day
+
+After a merge, `main` runs every test that has not passed on the same content. When your changes wait for the machine that runs them, let a push to `main` leave out the tests that no change can reach. Turn on the daily run in the same step:
+
+```yaml
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "37 4 * * *"
+  workflow_dispatch:
+jobs:
+  verify:
+    # The rights and `uses` stay the same.
+    with:
+      main-affected-only: true
+```
+
+The price is that `tested` can move to a commit with a fault that `select` missed, until the daily run finds it. Leave this off where such a fault must not get that far.
+
+- **A push** runs the tests that `select` names for the changes since the last run on `main`. It also runs those that last passed there more than 30 hours ago, so a daily run that stops can't go unnoticed.
+- **The daily run** and a run by hand run everything. When one of them fails, the issue opens even if a newer push has passed.
+- **A failed test** runs on each push until it passes on a later commit. The same holds for a test that a stopped run didn't get to. After a failed run that left no results, the next push runs everything.
+- **Everything runs** when `select` fails or asks for it, when `inputs` prints something new, and after a change to the version or the settings of the workflow.
+
+`select` can name more tests on `main` than for a pull request, because only the daily run comes after it. `$GITHUB_EVENT_NAME` is `push` there.
 
 To select tests with a command of your own, compare with `$BASE_SHA`, the commit that GitHub merged the pull request into:
 

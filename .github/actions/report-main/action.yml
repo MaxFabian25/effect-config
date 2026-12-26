@@ -1,5 +1,5 @@
 name: Report on main
-description: "Keep one issue open while the newest full run on the branch fails. It needs the rights `actions: read` and `issues: write`."
+description: "Keep one issue open while the newest run on the branch fails. It needs the rights `actions: read` and `issues: write`."
 inputs:
   results:
     description: "`toJSON(needs)`, or the same form for one job"
@@ -15,6 +15,9 @@ inputs:
   issue-labels:
     description: "Labels for a new issue, with commas between them"
     default: ""
+  chosen-at:
+    description: "When this run chose its tests, if a push on this branch may leave some out"
+    default: ""
 runs:
   using: composite
   steps:
@@ -26,15 +29,18 @@ runs:
         UNAVAILABLE_JOB: ${{ inputs.unavailable-job }}
         FAILURE_NOTE: ${{ inputs.failure-note }}
         ISSUE_LABELS: ${{ inputs.issue-labels }}
+        CHOSEN_AT: ${{ inputs.chosen-at }}
       with:
         script: |
-          const { RESULTS, BRANCH, DIAGNOSTIC_TITLE, UNAVAILABLE_JOB, FAILURE_NOTE, ISSUE_LABELS } = process.env;
+          const { RESULTS, BRANCH, DIAGNOSTIC_TITLE, UNAVAILABLE_JOB, FAILURE_NOTE, ISSUE_LABELS, CHOSEN_AT } = process.env;
           // Actions expressions compare branch names without regard to case.
           if (context.ref !== `refs/heads/${BRANCH}`) return;
           const jobs = Object.entries(JSON.parse(RESULTS));
           if (jobs.length === 0) throw new Error("results must be toJSON(needs) with at least one job");
           // A job at its time limit ends as cancelled, and a skipped one tested nothing.
           const bad = jobs.filter(([, job]) => job.result !== "success");
+          // A newer push may have left out the test that a daily run or a run by hand finds broken.
+          const foundMore = CHOSEN_AT && context.eventName !== "push" && bad.some(([, job]) => job.result === "failure");
           const { repo, runId, sha } = context;
           const url = `${context.serverUrl}/${repo.owner}/${repo.repo}/actions/runs/${runId}`;
 
@@ -60,7 +66,7 @@ runs:
             const run = (await github.rest.actions.getWorkflowRun({ ...repo, run_id: runId })).data;
             // GitHub limits a branch search to 1,000 runs. Filter each page here instead.
             const pageSize = 100;
-            for (let page = 1; ; page += 1) {
+            for (let page = 1; !foundMore; page += 1) {
               const runs = (await github.rest.actions.listWorkflowRuns({
                 ...repo, workflow_id: run.workflow_id, page, per_page: pageSize,
               })).data.workflow_runs;
@@ -85,14 +91,19 @@ runs:
             };
 
             if (bad.length === 0) {
-              for (const issue of issues) await close(issue, `${sha} passed: ${url}`);
+              for (const issue of issues) {
+                // This run chose its tests before that failure was known, so it may have left the test out.
+                if (CHOSEN_AT && Date.parse(issue.created_at) > Date.parse(CHOSEN_AT)) {
+                  core.info(`#${issue.number} is newer than the choice of the tests, so the next push decides.`);
+                } else await close(issue, `${sha} passed: ${url}`);
+              }
               return core.info(`${BRANCH} passes.`);
             }
             const labels = (ISSUE_LABELS ?? "").split(",").map((label) => label.trim()).filter(Boolean);
             const meaning = FAILURE_NOTE.trim() || "This report left `tested` where it was.";
             const body = [
               marker,
-              `The full run on \`${BRANCH}\` did not pass at ${sha}: ${url}`,
+              `The run on \`${BRANCH}\` did not pass at ${sha}: ${url}`,
               "",
               ...bad.map(([name, job]) => `- ${name}: ${job.result}`),
               "",

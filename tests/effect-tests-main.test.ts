@@ -1,0 +1,254 @@
+import { describe, expect, test, vi } from "vite-plus/test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import type { Sandbox } from "./sandbox.ts";
+import { B, CONFIG, repository, Runs } from "./test-runs.ts";
+
+// These start processes, which a busy computer slows down.
+vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
+
+describe("a push to main with the records of its earlier commits", () => {
+  class Main extends Runs {
+    /** The commits whose run failed without a record. */
+    lost: ReadonlyArray<string> = [];
+    /** Changes what the workflow hands over to the next run. */
+    change = () => {};
+    #count = 0;
+
+    override start(
+      env: Readonly<Record<string, string>>,
+      ...args: ReadonlyArray<string>
+    ) {
+      const { box } = this;
+      // Each run here has a content of its own, so only the records of main count.
+      const folder = path.join(box.root, ".git/earlier");
+      for (const name of fs.existsSync(folder) ? fs.readdirSync(folder) : []) {
+        if (name !== "main") fs.rmSync(path.join(folder, name));
+      }
+      box.write({
+        ".git/earlier/main/lost": this.lost.map((sha) => `${sha}\n`).join(""),
+      });
+      this.change();
+      const ran = super.start(env, ...args);
+      this.#count += 1;
+      if (ran.record !== "") {
+        box.write({
+          [`.git/earlier/main/${1000 - this.#count}.json`]: ran.record,
+        });
+      }
+      return ran;
+    }
+
+    merge(files: Readonly<Record<string, string>>) {
+      this.box.write(files);
+      this.box.commit();
+      return this.push();
+    }
+
+    /** Runs an older commit, and then goes back to main. */
+    at(commit: string, event: string) {
+      const { box } = this;
+      box.git("checkout", "-q", "--detach", commit);
+      const ran = this.start({ GITHUB_EVENT_NAME: event });
+      box.git("switch", "-q", "main");
+      return ran;
+    }
+  }
+  const EVERYTHING = ["a", "b", "c", "plants"];
+  const FIRST = ".git/earlier/main/999.json";
+  /** Test a also reads a file that the selection knows nothing about. */
+  const HIDDEN =
+    'if (readFileSync("hidden", "utf8") === "broken") throw new Error("broken");';
+  const start = (a = HIDDEN, config: object = {}) => {
+    const box = repository({ a }, config);
+    box.write({ hidden: "" });
+    box.commit();
+    const main = new Main(box);
+    expect(main.push()).toMatchObject({ exitCode: 0, files: EVERYTHING });
+    return { box, main };
+  };
+
+  test("runs what changed since each test last passed", () => {
+    const { box, main } = start();
+    using _ = box;
+    expect(main.merge({ "src/b.txt": "x" })).toMatchObject({
+      exitCode: 0,
+      files: ["b"],
+      // The others didn't run on this content, so no other run may rely on it.
+      passed: [B],
+    });
+    expect(main.merge({ "docs/a.md": "x" }).files).toEqual([]);
+    expect(main.merge({ "src/a.txt": "x", "plants/list": "x" }).files).toEqual([
+      "a",
+      "plants",
+    ]);
+    expect(main.merge({ "docs/a.md": "y" }).files).toEqual([]);
+    expect(main.merge({ shared: "x" }).files).toEqual(EVERYTHING);
+  });
+
+  test("runs everything daily and by hand", () => {
+    const { box, main } = start();
+    using _ = box;
+    for (const event of ["schedule", "workflow_dispatch"]) {
+      const ran = main.start({ GITHUB_EVENT_NAME: event });
+      expect(ran.files).toEqual(EVERYTHING);
+    }
+  });
+
+  test("leaves out a file with a skipped test, because the same computer skips it again", () => {
+    const { box, main } = start('}); test.skip("needs a tool", () => {');
+    using _ = box;
+    expect(main.merge({ "docs/a.md": "x" }).files).toEqual([]);
+  });
+
+  test.each<[string, (box: Sandbox) => void]>([
+    [
+      "GitHub's answer has no end",
+      (box) => fs.rmSync(path.join(box.root, ".git/earlier/main/lost")),
+    ],
+    [
+      "one of the records can't be read",
+      (box) => box.write({ ".git/earlier/main/1.json": '{"tree":"' }),
+    ],
+    [
+      "the tests passed on another system",
+      (box) =>
+        box.write({
+          [FIRST]: box.read(FIRST).replace(process.platform, "another"),
+        }),
+    ],
+    [
+      "they passed more than 30 hours ago",
+      (box) =>
+        box.write({
+          [FIRST]: box
+            .read(FIRST)
+            .replaceAll(
+              /"at":(\d+)/gu,
+              (_, at) => `"at":${Number(at) - 30 * 60 * 60 * 1000}`,
+            ),
+        }),
+    ],
+  ])("runs everything when %s", (_, change) => {
+    const { box, main } = start();
+    using _box = box;
+    main.change = () => change(box);
+    const ran = main.merge({ "docs/a.md": "x" });
+    expect(ran).toMatchObject({ exitCode: 0, files: EVERYTHING });
+  });
+
+  test("runs everything when what the tests read outside the checkout changed", () => {
+    const { box, main } = start(HIDDEN, { inputs: "cat .git/other || echo 1" });
+    using _ = box;
+    expect(main.merge({ "docs/a.md": "x" }).files).toEqual([]);
+    box.write({ ".git/other": "2" });
+    expect(main.merge({ "docs/a.md": "y" }).files).toEqual(EVERYTHING);
+  });
+
+  test("repeats what failed until it passes, although no change reaches it", () => {
+    const { box, main } = start();
+    using _ = box;
+    // The daily run is what finds this.
+    expect(main.merge({ hidden: "broken" })).toMatchObject({
+      exitCode: 0,
+      files: [],
+    });
+    const daily = main.start({ GITHUB_EVENT_NAME: "schedule" });
+    expect(daily).toMatchObject({ exitCode: 1, files: ["a", "a", "b", "c"] });
+    // The planted errors come after the tests, so they have not run either.
+    for (const text of ["x", "y"]) {
+      expect(main.merge({ "docs/a.md": text })).toMatchObject({
+        exitCode: 1,
+        files: ["a", "a"],
+      });
+    }
+    expect(main.merge({ hidden: "" })).toMatchObject({
+      exitCode: 0,
+      files: ["a", "plants"],
+    });
+    expect(main.merge({ "docs/a.md": "z" }).files).toEqual([]);
+  });
+
+  test("repeats a failed command after the tests", () => {
+    const { box, main } = start();
+    using _ = box;
+    expect(main.merge({ "plants/broken": "" }).exitCode).toBe(1);
+    expect(main.merge({ "docs/a.md": "x" })).toMatchObject({
+      exitCode: 1,
+      files: ["plants"],
+    });
+  });
+
+  test("repeats what an older commit failed after newer ones had passed", () => {
+    const { box, main } = start();
+    using _ = box;
+    main.merge({ hidden: "broken" });
+    const older = box.git("rev-parse", "HEAD");
+    expect(main.merge({ "docs/a.md": "x" })).toMatchObject({
+      exitCode: 0,
+      files: [],
+    });
+    expect(main.at(older, "schedule").exitCode).toBe(1);
+    expect(main.merge({ "docs/a.md": "y" })).toMatchObject({
+      exitCode: 1,
+      files: ["a", "a"],
+    });
+  });
+
+  test("forgets an older commit's failure once the test has passed on a newer one", () => {
+    const { box, main } = start();
+    using _ = box;
+    main.merge({ hidden: "broken" });
+    const older = box.git("rev-parse", "HEAD");
+    expect(main.merge({ hidden: "", "src/a.txt": "x" }).files).toEqual(["a"]);
+    // Its run ends last.
+    expect(main.at(older, "schedule").exitCode).toBe(1);
+    expect(main.merge({ "docs/a.md": "x" })).toMatchObject({
+      exitCode: 0,
+      files: ["plants"],
+    });
+  });
+
+  test("repeats a test that both passed and failed on one commit", () => {
+    const { box, main } = start(
+      'if (process.env.UNRELIABLE) throw new Error("now and then");',
+    );
+    using _ = box;
+    const env = { GITHUB_EVENT_NAME: "schedule" };
+    expect(main.start({ ...env, UNRELIABLE: "1" }).exitCode).toBe(1);
+    expect(main.start(env).exitCode).toBe(0);
+    expect(main.merge({ "docs/a.md": "x" }).files).toEqual(["a", "plants"]);
+    expect(main.merge({ "docs/a.md": "y" }).files).toEqual([]);
+  });
+
+  test("takes nothing from a newer commit when an older one runs again", () => {
+    const { box, main } = start();
+    using _ = box;
+    main.merge({ "src/b.txt": "x" });
+    const older = box.git("rev-parse", "HEAD");
+    main.merge({ "src/b.txt": "y" });
+    fs.rmSync(path.join(box.root, FIRST));
+    fs.rmSync(path.join(box.root, ".git/earlier/main/998.json"));
+    expect(main.at(older, "push").files).toEqual(EVERYTHING);
+  });
+
+  test("runs everything after a failed run that left no record, until it has passed", () => {
+    const { box, main } = start();
+    using _ = box;
+    main.lost = [box.git("rev-parse", "HEAD")];
+    expect(main.merge({ "docs/a.md": "x" }).files).toEqual(EVERYTHING);
+    expect(main.merge({ "docs/a.md": "y" }).files).toEqual([]);
+  });
+
+  test("repeats what a run had to test when something stopped it midway", () => {
+    const { box, main } = start(HIDDEN, {
+      run: `if [ -e .git/stop ]; then kill -9 "$PPID"; exit 1; fi; ${CONFIG.run}`,
+    });
+    using _ = box;
+    box.write({ ".git/stop": "" });
+    const daily = main.start({ GITHUB_EVENT_NAME: "schedule" });
+    expect(daily).toMatchObject({ exitCode: -1, files: [], passed: [] });
+    fs.rmSync(path.join(box.root, ".git/stop"));
+    expect(main.merge({ "docs/a.md": "x" }).files).toEqual(EVERYTHING);
+  });
+});
