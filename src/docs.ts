@@ -2,6 +2,7 @@ import * as path from "node:path";
 import { Effect, Predicate, Result, Schema } from "effect";
 import { DoctorFileSystem } from "./fs.ts";
 import type { DoctorReport, Finding, RepoSummary, Severity } from "./fs.ts";
+import { parseJsonc } from "./jsonc.ts";
 import { findRepeatedSentences } from "./repeated-sentences.ts";
 
 export const DEFAULT_MAX_AGENTS_BYTES = 6_144;
@@ -52,9 +53,13 @@ const WIP_FILENAME_RE = /(?:^|\/)(?:.*-(?:research|plan|transition)\.md)$/iu;
 const WIP_SUBDIRS = new Set<string>(["research", "setup-evidence", "reviews"]);
 
 const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
-const MARKDOWN_LINK_RE = /!?\[(?:[^[\]]|\[[^\]]*\])*\]\(([^)]+)\)/gu;
+/** A target can hold pairs of brackets, such as `app/(auth)/page.tsx`. */
+const MARKDOWN_LINK_RE =
+  /!?\[(?:[^[\]]|\[[^\]]*\])*\]\((\s*(?:<[^>\n]*>|(?:\([^()\s]*\)|[^()\s])*)[^)]*)\)/gu;
+/** Only a title can follow the target. Otherwise the line is text that starts with a label. */
 const MARKDOWN_REF_DEF_RE =
-  /^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>\n]*>|\S+)/gmu;
+  /^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>\n]*>|\S+)(?=[ \t]*$|[ \t]+["'(].*["')][ \t]*$)/gmu;
+const CODE_OR_COMMENT_RE = /`[^`\n]+`|<!--[\s\S]*?-->/gu;
 const SCRIPT_REF_RE =
   /`(bun|npm|pnpm|yarn)\s+run\s+([A-Za-z0-9:._/-]+)(?:\s[^`]*)?`/gu;
 
@@ -84,7 +89,8 @@ export function stripCodeFences(markdown: string): string {
   for (const line of lines) {
     const trimmed = line.trimStart();
     if (fenceChar === undefined) {
-      const open = /^(`{3,}|~{3,})/u.exec(trimmed);
+      // With another backtick after it, the mark opens inline code.
+      const open = /^(`{3,}(?!.*`)|~{3,})/u.exec(trimmed);
       if (open !== null && open[1] !== undefined) {
         fenceChar = open[1][0];
         fenceLen = open[1].length;
@@ -125,8 +131,12 @@ function cleanLinkTarget(raw: string): string {
 }
 
 export function extractMarkdownLinks(markdown: string): ReadonlyArray<string> {
-  const withoutFences = stripCodeFences(markdown);
-  const body = stripInlineCode(withoutFences);
+  // The pattern matches inline code too, because that can show the marks of a comment.
+  const withoutComments = stripCodeFences(markdown).replace(
+    CODE_OR_COMMENT_RE,
+    (match) => (match.startsWith("`") ? match : ""),
+  );
+  const body = stripInlineCode(withoutComments);
   const targets: Array<string> = [];
   const pushTarget = (raw: string | undefined) => {
     if (raw === undefined) return;
@@ -140,7 +150,7 @@ export function extractMarkdownLinks(markdown: string): ReadonlyArray<string> {
   for (const match of body.matchAll(MARKDOWN_LINK_RE)) {
     pushTarget(match[1]);
   }
-  for (const match of withoutFences.matchAll(MARKDOWN_REF_DEF_RE)) {
+  for (const match of withoutComments.matchAll(MARKDOWN_REF_DEF_RE)) {
     pushTarget(match[1]);
   }
   return targets;
@@ -375,12 +385,12 @@ const loadPackageScripts = Effect.fn("loadPackageScripts")(function* (
   const fsSvc = yield* DoctorFileSystem;
   const textResult = yield* Effect.result(fsSvc.readText(pkgJsonPath));
   if (Result.isFailure(textResult)) return undefined;
-  const parsed = parseJsonSafe(textResult.success);
-  if (!parsed.ok) return undefined;
-  if (!isRecord(parsed.value) || !isRecord(parsed.value["scripts"])) {
+  const parsed = parseJsonc(textResult.success);
+  if (Result.isFailure(parsed)) return undefined;
+  if (!isRecord(parsed.success) || !isRecord(parsed.success["scripts"])) {
     return new Set<string>();
   }
-  return new Set<string>(Object.keys(parsed.value["scripts"]));
+  return new Set<string>(Object.keys(parsed.success["scripts"]));
 });
 
 const loadRepoName = Effect.fn("loadRepoName")(function* (repoDir: string) {

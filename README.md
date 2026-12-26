@@ -458,7 +458,7 @@ In a Git repository, the checks read the files that Git tracks and new files tha
 1. `AGENTS.md` byte budget (default 6,144 bytes) and `package.json` script verification for backticked `bun run` / `npm run` / `pnpm run` commands.
 2. Strict `docs/` taxonomy: allows `docs/adr/`, `docs/reference/`, and optional `docs/guide/` (with `--allow-public-guides` or `.effect-docs.json`); rejects `docs/wiki/`, `*-research.md`, `*-plan.md`, `*-transition.md`, and uncategorised root `docs/*.md` files.
 3. Duplicate product truth detection: rejects static `docs/<name>.md` files that shadow live-verified `.agents/skills/verify-*/features/<name>.md` files.
-4. Broken relative Markdown link detection across every `AGENTS.md` and `README.md`, `docs/**`, and `.agents/skills/**` (ignoring fenced code blocks and external URIs).
+4. Broken relative Markdown link detection across every `AGENTS.md` and `README.md`, `docs/**`, and `.agents/skills/**` (ignoring fenced code blocks and external URIs). None of the doc checks follows a link in an HTML comment.
 5. Orphan detection for `docs/**` files unreachable from `AGENTS.md` or `README.md`, and unindexed files in `.agents/skills/verify-*/features/`.
 6. Provenance frontmatter (`source` or `source_url` plus `captured_at` or `captured`) on `docs/reference/` files or their ancestor `README.md`.
 7. Project skill folders: a `SKILL.md` byte budget (default 15,000 bytes), and no folder directly below `.agents/skills/` without a `SKILL.md` in it or in one of its subfolders. So `.agents/skills/workflows/finance/invoice/SKILL.md` passes, and a folder with only leftover notes doesn't. The byte budget covers skills directly below `.agents/skills/`.

@@ -176,7 +176,17 @@ export function extractModuleImports(
       const nxt = tokens[i + 1];
       if (isPunct(nxt, "(")) {
         const specifier = fixedPath(tokens, i + 1);
-        if (specifier !== undefined) add(specifier, "dynamic-import");
+        const end = closingBracket(tokens, i + 2);
+        const member = tokens[end + 2];
+        // A promise has only these members, so any other name is a type's.
+        const isType =
+          isIdent(tokens[i - 1], "typeof") ||
+          (isPunct(tokens[end + 1], ".") &&
+            member?.kind === "ident" &&
+            !["then", "catch", "finally"].includes(member.value));
+        if (specifier !== undefined) {
+          add(specifier, isType ? "import-type" : "dynamic-import");
+        }
         continue;
       }
       if (nxt?.kind === "string") {

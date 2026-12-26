@@ -257,10 +257,9 @@ describe("effect-doctor docs", () => {
         Effect.provideService(
           DoctorFileSystem,
           makeMemoryFs({
-            "/virtual/bun-run/package.json": JSON.stringify({
-              name: "bun-run-app",
-              scripts: { test: "bun test" },
-            }),
+            // Bun reads comments and trailing commas in this file.
+            "/virtual/bun-run/package.json":
+              '{ "scripts": { "test": "bun test", } } // Checks\n',
             "/virtual/bun-run/index.ts": "export const ok = true;\n",
             "/virtual/bun-run/node_modules/.bin/oxlint": "#!/bin/sh\n",
             "/virtual/bun-run/node_modules/.bin/tsc": "#!/bin/sh\n",
@@ -305,6 +304,50 @@ describe("effect-doctor docs", () => {
           }),
         ),
       ),
+  );
+
+  it.effect.each<[string, string, ReadonlyArray<string>]>([
+    [
+      "brackets in a target",
+      '[Login](app/(auth)/login.tsx), [a](a.md "A (title"), [b](<b (c).md>)',
+      ["a.md", "b (c).md"],
+    ],
+    [
+      "inline code that starts a line with three backticks",
+      "```bun run x``` starts it.\n\n[a](a.md)",
+      ["a.md"],
+    ],
+    ["an HTML comment", "<!-- [a](a.md)\n[b]: b.md -->\n\n[c]: c.md", ["c.md"]],
+    [
+      "the marks of an HTML comment in inline code",
+      "`<!--` opens it, [a](a.md) shows it.\n\n[b]: b.md\n\n`-->` closes it.",
+      ["a.md", "b.md"],
+    ],
+    [
+      "a paragraph that starts with a label",
+      "[Note]: this only works on macOS.\n\n[Careful]: don't run it.\n\n[Bun]: version (1.5.0) has it.",
+      [],
+    ],
+    [
+      "a link definition with a title",
+      "[a]: a.md \"A 'title'\"\n[b]: <b c.md> (B)\n[c]:\n  c.md",
+      ["a.md", "b c.md", "c.md"],
+    ],
+  ])("reads links in a text with %s", ([_name, text, broken]) =>
+    Effect.gen(function* () {
+      const findings = yield* inspectRepoDocs("/virtual/link-forms");
+      expect(
+        findings.map((f) => [f.code, /`(.+?)`/u.exec(f.message)?.[1]]),
+      ).toEqual(broken.map((target) => ["docs-broken-link", target]));
+    }).pipe(
+      Effect.provideService(
+        DoctorFileSystem,
+        makeMemoryFs({
+          "/virtual/link-forms/README.md": text,
+          "/virtual/link-forms/app/(auth)/login.tsx": "",
+        }),
+      ),
+    ),
   );
 
   it.effect(

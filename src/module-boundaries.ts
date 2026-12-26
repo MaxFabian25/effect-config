@@ -157,11 +157,7 @@ const decodeBaselineFile = Schema.decodeUnknownResult(BaselineFileSchema, {
   onExcessProperty: "error",
 });
 
-const NODE_BUILTINS = new Set<string>(
-  builtinModules.flatMap((m) =>
-    m.startsWith("node:") ? [m, m.slice("node:".length)] : [m],
-  ),
-);
+const NODE_BUILTINS = new Set<string>(builtinModules);
 
 const SOURCE_FILE_RE = /\.(?:[cm]?[tj]s|[tj]sx)$/u;
 const TEST_OR_DECL_RE =

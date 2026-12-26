@@ -1117,6 +1117,7 @@ function runShell(place, command) {
 function git(place, ...args) {
   const run = spawnSync("git", [...args], {
     cwd: place.cwd,
+    env: gitEnvironment(place.env),
     encoding: "utf8",
     maxBuffer: 256 * 1024 * 1024
   });
@@ -1420,8 +1421,9 @@ var BUILD_IGNORED_DIRS = new Set([
 var WIP_FILENAME_RE = /(?:^|\/)(?:.*-(?:research|plan|transition)\.md)$/iu;
 var WIP_SUBDIRS = new Set(["research", "setup-evidence", "reviews"]);
 var URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
-var MARKDOWN_LINK_RE = /!?\[(?:[^[\]]|\[[^\]]*\])*\]\(([^)]+)\)/gu;
-var MARKDOWN_REF_DEF_RE = /^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>\n]*>|\S+)/gmu;
+var MARKDOWN_LINK_RE = /!?\[(?:[^[\]]|\[[^\]]*\])*\]\((\s*(?:<[^>\n]*>|(?:\([^()\s]*\)|[^()\s])*)[^)]*)\)/gu;
+var MARKDOWN_REF_DEF_RE = /^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>\n]*>|\S+)(?=[ \t]*$|[ \t]+["'(].*["')][ \t]*$)/gmu;
+var CODE_OR_COMMENT_RE = /`[^`\n]+`|<!--[\s\S]*?-->/gu;
 var SCRIPT_REF_RE = /`(bun|npm|pnpm|yarn)\s+run\s+([A-Za-z0-9:._/-]+)(?:\s[^`]*)?`/gu;
 var CODE_MARK_RE = /`([^`\n]+)`/gu;
 var HOME_OR_ROOT_RE = /^(?:~|\$HOME|\$\{HOME\})?\//u;
@@ -1440,7 +1442,7 @@ function stripCodeFences(markdown) {
   for (const line of lines) {
     const trimmed = line.trimStart();
     if (fenceChar === undefined) {
-      const open = /^(`{3,}|~{3,})/u.exec(trimmed);
+      const open = /^(`{3,}(?!.*`)|~{3,})/u.exec(trimmed);
       if (open !== null && open[1] !== undefined) {
         fenceChar = open[1][0];
         fenceLen = open[1].length;
@@ -1475,8 +1477,8 @@ function cleanLinkTarget(raw) {
   return spaceIndex === -1 ? trimmed : trimmed.slice(0, spaceIndex);
 }
 function extractMarkdownLinks(markdown) {
-  const withoutFences = stripCodeFences(markdown);
-  const body = stripInlineCode(withoutFences);
+  const withoutComments = stripCodeFences(markdown).replace(CODE_OR_COMMENT_RE, (match) => match.startsWith("`") ? match : "");
+  const body = stripInlineCode(withoutComments);
   const targets = [];
   const pushTarget = (raw) => {
     if (raw === undefined)
@@ -1495,7 +1497,7 @@ function extractMarkdownLinks(markdown) {
   for (const match of body.matchAll(MARKDOWN_LINK_RE)) {
     pushTarget(match[1]);
   }
-  for (const match of withoutFences.matchAll(MARKDOWN_REF_DEF_RE)) {
+  for (const match of withoutComments.matchAll(MARKDOWN_REF_DEF_RE)) {
     pushTarget(match[1]);
   }
   return targets;
@@ -1664,13 +1666,13 @@ var loadPackageScripts = Effect4.fn("loadPackageScripts")(function* (pkgJsonPath
   const textResult = yield* Effect4.result(fsSvc.readText(pkgJsonPath));
   if (Result5.isFailure(textResult))
     return;
-  const parsed = parseJsonSafe(textResult.success);
-  if (!parsed.ok)
+  const parsed = parseJsonc(textResult.success);
+  if (Result5.isFailure(parsed))
     return;
-  if (!isRecord2(parsed.value) || !isRecord2(parsed.value["scripts"])) {
+  if (!isRecord2(parsed.success) || !isRecord2(parsed.success["scripts"])) {
     return new Set;
   }
-  return new Set(Object.keys(parsed.value["scripts"]));
+  return new Set(Object.keys(parsed.success["scripts"]));
 });
 var loadRepoName2 = Effect4.fn("loadRepoName")(function* (repoDir) {
   const fsSvc = yield* DoctorFileSystem;
@@ -2157,8 +2159,9 @@ var BUILD_IGNORED_DIRS2 = new Set([
 var WIP_FILENAME_RE2 = /(?:^|\/)(?:.*-(?:research|plan|transition)\.md)$/iu;
 var WIP_SUBDIRS2 = new Set(["research", "setup-evidence", "reviews"]);
 var URI_SCHEME_RE2 = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
-var MARKDOWN_LINK_RE2 = /!?\[(?:[^[\]]|\[[^\]]*\])*\]\(([^)]+)\)/gu;
-var MARKDOWN_REF_DEF_RE2 = /^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>\n]*>|\S+)/gmu;
+var MARKDOWN_LINK_RE2 = /!?\[(?:[^[\]]|\[[^\]]*\])*\]\((\s*(?:<[^>\n]*>|(?:\([^()\s]*\)|[^()\s])*)[^)]*)\)/gu;
+var MARKDOWN_REF_DEF_RE2 = /^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>\n]*>|\S+)(?=[ \t]*$|[ \t]+["'(].*["')][ \t]*$)/gmu;
+var CODE_OR_COMMENT_RE2 = /`[^`\n]+`|<!--[\s\S]*?-->/gu;
 var SCRIPT_REF_RE2 = /`(bun|npm|pnpm|yarn)\s+run\s+([A-Za-z0-9:._/-]+)(?:\s[^`]*)?`/gu;
 var CODE_MARK_RE2 = /`([^`\n]+)`/gu;
 var HOME_OR_ROOT_RE2 = /^(?:~|\$HOME|\$\{HOME\})?\//u;
@@ -2177,7 +2180,7 @@ function stripCodeFences2(markdown) {
   for (const line of lines) {
     const trimmed = line.trimStart();
     if (fenceChar === undefined) {
-      const open = /^(`{3,}|~{3,})/u.exec(trimmed);
+      const open = /^(`{3,}(?!.*`)|~{3,})/u.exec(trimmed);
       if (open !== null && open[1] !== undefined) {
         fenceChar = open[1][0];
         fenceLen = open[1].length;
@@ -2212,8 +2215,8 @@ function cleanLinkTarget2(raw) {
   return spaceIndex === -1 ? trimmed : trimmed.slice(0, spaceIndex);
 }
 function extractMarkdownLinks2(markdown) {
-  const withoutFences = stripCodeFences2(markdown);
-  const body = stripInlineCode2(withoutFences);
+  const withoutComments = stripCodeFences2(markdown).replace(CODE_OR_COMMENT_RE2, (match) => match.startsWith("`") ? match : "");
+  const body = stripInlineCode2(withoutComments);
   const targets = [];
   const pushTarget = (raw) => {
     if (raw === undefined)
@@ -2232,7 +2235,7 @@ function extractMarkdownLinks2(markdown) {
   for (const match of body.matchAll(MARKDOWN_LINK_RE2)) {
     pushTarget(match[1]);
   }
-  for (const match of withoutFences.matchAll(MARKDOWN_REF_DEF_RE2)) {
+  for (const match of withoutComments.matchAll(MARKDOWN_REF_DEF_RE2)) {
     pushTarget(match[1]);
   }
   return targets;
@@ -2401,13 +2404,13 @@ var loadPackageScripts2 = Effect5.fn("loadPackageScripts")(function* (pkgJsonPat
   const textResult = yield* Effect5.result(fsSvc.readText(pkgJsonPath));
   if (Result6.isFailure(textResult))
     return;
-  const parsed = parseJsonSafe2(textResult.success);
-  if (!parsed.ok)
+  const parsed = parseJsonc(textResult.success);
+  if (Result6.isFailure(parsed))
     return;
-  if (!isRecord3(parsed.value) || !isRecord3(parsed.value["scripts"])) {
+  if (!isRecord3(parsed.success) || !isRecord3(parsed.success["scripts"])) {
     return new Set;
   }
-  return new Set(Object.keys(parsed.value["scripts"]));
+  return new Set(Object.keys(parsed.success["scripts"]));
 });
 var loadRepoName3 = Effect5.fn("loadRepoName")(function* (repoDir) {
   const fsSvc = yield* DoctorFileSystem;
@@ -3166,8 +3169,12 @@ function extractModuleImports(src, relPath) {
       const nxt = tokens[i + 1];
       if (isPunct(nxt, "(")) {
         const specifier = fixedPath(tokens, i + 1);
-        if (specifier !== undefined)
-          add(specifier, "dynamic-import");
+        const end = closingBracket(tokens, i + 2);
+        const member = tokens[end + 2];
+        const isType = isIdent(tokens[i - 1], "typeof") || isPunct(tokens[end + 1], ".") && member?.kind === "ident" && !["then", "catch", "finally"].includes(member.value);
+        if (specifier !== undefined) {
+          add(specifier, isType ? "import-type" : "dynamic-import");
+        }
         continue;
       }
       if (nxt?.kind === "string") {
@@ -4589,7 +4596,7 @@ var resolveTsconfigExtendsPath = Effect8.fn("resolveTsconfigExtendsPath")(functi
   const nameLength = specifier.startsWith("@") ? 2 : 1;
   const inner = parts.slice(nameLength).join("/");
   let searchDir = fromDir;
-  for (let depth = 0;depth < 8; depth += 1) {
+  for (;; ) {
     const pkgDir = path8.join(searchDir, "node_modules", ...parts.slice(0, nameLength));
     const pkgRaw = yield* readJsoncFile(path8.join(pkgDir, "package.json")).pipe(Effect8.orElseSucceed(() => {
       return;
@@ -4603,10 +4610,9 @@ var resolveTsconfigExtendsPath = Effect8.fn("resolveTsconfigExtendsPath")(functi
     }
     const parent = path8.dirname(searchDir);
     if (parent === searchDir)
-      break;
+      return;
     searchDir = parent;
   }
-  return;
 });
 var CONFIG_DIR = "${configDir}";
 function withAbsoluteFolders(options, dir) {
@@ -6906,7 +6912,7 @@ var decodeBoundaryConfig = Schema12.decodeUnknownResult(BoundaryConfigSchema, {
 var decodeBaselineFile = Schema12.decodeUnknownResult(BaselineFileSchema, {
   onExcessProperty: "error"
 });
-var NODE_BUILTINS = new Set(builtinModules.flatMap((m) => m.startsWith("node:") ? [m, m.slice("node:".length)] : [m]));
+var NODE_BUILTINS = new Set(builtinModules);
 var SOURCE_FILE_RE2 = /\.(?:[cm]?[tj]s|[tj]sx)$/u;
 var TEST_OR_DECL_RE = /(?:\.(?:test|spec)\.(?:[cm]?[tj]s|[tj]sx)|\.d\.[cm]?ts)$/u;
 var DEFAULT_EXCLUDED_DIRS = new Set([
