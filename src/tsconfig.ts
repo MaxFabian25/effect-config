@@ -102,7 +102,7 @@ const resolveTsconfigExtendsPath = Effect.fn("resolveTsconfigExtendsPath")(
     const nameLength = specifier.startsWith("@") ? 2 : 1;
     const inner = parts.slice(nameLength).join("/");
     let searchDir = fromDir;
-    for (let depth = 0; depth < 8; depth += 1) {
+    for (;;) {
       const pkgDir = path.join(
         searchDir,
         "node_modules",
@@ -129,11 +129,9 @@ const resolveTsconfigExtendsPath = Effect.fn("resolveTsconfigExtendsPath")(
       }
 
       const parent = path.dirname(searchDir);
-      if (parent === searchDir) break;
+      if (parent === searchDir) return undefined;
       searchDir = parent;
     }
-
-    return undefined;
   },
 );
 
