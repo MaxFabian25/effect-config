@@ -11,7 +11,13 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Console, Effect, Result, Schema } from "effect";
 import { branchBase } from "./checks.ts";
-import { changedFiles, git, isPullRequest, pullRequestBase } from "./ci.ts";
+import {
+  changedFiles,
+  git,
+  isPullRequest,
+  listFiles,
+  pullRequestBase,
+} from "./ci.ts";
 import type { Place as Project } from "./ci.ts";
 import { bundledEffectTsgo } from "./effect-tsgo-env.ts";
 import { parseJsonc } from "./jsonc.ts";
@@ -323,18 +329,8 @@ export const runRatchet = Effect.fn("runRatchet")(function* (
     CODE.test(file) && settings.exempt?.[file] === undefined;
 
   if (all) {
-    const listed = yield* orFail(
-      git(
-        project,
-        "ls-files",
-        "-z",
-        "--cached",
-        "--others",
-        "--exclude-standard",
-      ),
-      "Cannot list the files",
-    );
-    const files = [...new Set(listed.split("\0"))].filter(counts);
+    const listed = yield* orFail(listFiles(project), "Cannot list the files");
+    const files = [...new Set(listed)].filter(counts);
     const { found, unreadable } = yield* lint(
       yield* readNow(root, files),
       settings,

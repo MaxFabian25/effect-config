@@ -94,6 +94,18 @@ export function pullRequestBase(place: Place): Result.Result<string, string> {
   });
 }
 
+const splitNames = (output: string): ReadonlyArray<string> =>
+  output.split("\0").filter((name) => name !== "");
+
+/** The files that Git tracks or would add, also those that are gone from disk. */
+export const listFiles = (
+  place: Place,
+): Result.Result<ReadonlyArray<string>, string> =>
+  Result.map(
+    git(place, "ls-files", "-z", "--cached", "--others", "--exclude-standard"),
+    splitNames,
+  );
+
 /** Every path that differs from `base`, relative to the folder, with new files. */
 export function changedFiles(
   place: Place,
@@ -123,20 +135,15 @@ export function changedFiles(
       "-z",
       ":/",
     );
-    const files = `${differ}${added}`.split("\0").filter((file) => file !== "");
-    return [...new Set(files)]
+    return [...new Set(splitNames(`${differ}${added}`))]
       .map((file) => path.relative(here, path.join(root, file)))
       .sort();
   });
 }
 
-/** Adds to a file that GitHub Actions reads, such as the job summary. */
-export function appendToActions(
-  place: Place,
-  name: "GITHUB_STEP_SUMMARY" | "GITHUB_OUTPUT",
-  text: string,
-): void {
-  const file = Option.fromNullishOr(place.env[name]);
+/** Adds to the file where GitHub Actions reads the outputs of a step. */
+export function appendToActions(place: Place, text: string): void {
+  const file = Option.fromNullishOr(place.env["GITHUB_OUTPUT"]);
   if (Option.isSome(file) && file.value !== "") {
     fs.appendFileSync(file.value, `${text}\n`);
   }
