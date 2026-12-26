@@ -1,2 +1,2 @@
 { "name": "sample", "private": true, "type": "module", "packageManager": "bun@1.5.0",
-  "devDependencies": { "effect-config": "github:MaxFabian25/effect-config#5c6c954a6d276c1e47c8527f8422d3e866cffd84" } }
+  "devDependencies": { "effect-config": "github:MaxFabian25/effect-config#2bc6d9e3962c2cf3cd63b8e61cf120dde1e8f0cd" } }
