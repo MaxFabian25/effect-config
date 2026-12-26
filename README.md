@@ -35,6 +35,13 @@ Version 0.4.0 asks for these changes when you come from 0.3.0:
 
 Version 0.5.0 asks for one change when you come from 0.4.0. Move every job that uses Rust or Playwright to a GitHub-hosted runner, or take them out of it, because the doctor now reports [Rust or Playwright on a self-hosted runner](#rust-or-playwright-on-a-self-hosted-runner). A repository that can't do that yet stays on 0.4.0.
 
+Version 0.6.0 asks for these changes when you come from 0.5.0 and call `effect-verify.yml`:
+
+- Give the calling job the four rights that [the example](#add-it-to-a-repository) names. Without them GitHub refuses to start the workflow.
+- Move `branch`, `failure-note` and `issue-labels` from the job that calls `main-status.yml` to `effect-verify.yml`. Without `branch: master`, a repository on `master` no longer reports or moves `tested`. Then delete that job, because `effect-verify.yml` reports by itself now. Keep the job when your full run has other jobs too, and pass `report: false` to `effect-verify.yml`. Otherwise `tested` would move before the other jobs have passed.
+- Require the check `verify / Effect verify` for a pull request, as before. On `main` the check is called `verify / Effect verify on main`.
+- Copy the new `concurrency` lines, so that a push to `main` replaces an older one that still waits.
+
 For repositories that also install `vite-plus` (hosted web apps), keep `overrides` for `oxlint` and `@oxlint/plugins` matching `effect-config` when `vite-plus` pins a newer `oxlint` than `@effect/tsgo` supports.
 
 ## TypeScript presets and TS 7 editor setup
@@ -212,14 +219,14 @@ If tests must ignore local `.env` files, pass `{ envMode: "isolated" }` as the s
 
 ## One CI pattern for every repository
 
-1. A pull request runs the quick checks and the tests that its change can affect.
-2. CI checks everything on each push to `main`. Manual runs do the same unless you request a diagnostic.
+1. A pull request runs the quick checks and the tests that its change can affect, merged into the newest `main`.
+2. On `main` every test runs, on exactly the content that `main` holds. A test that a pull request passed on that same content counts and doesn't run twice. Manual runs run every test again.
 3. While the newest full run on `main` fails, one open issue says so. It closes when `main` passes.
 4. Nothing installs, releases or deploys a commit of `main` before its full run has passed.
 
 ### Add it to a repository
 
-A Bun repository with `effect-config` in `devDependencies` needs this file, `.github/workflows/ci.yml`. Pin both workflows and the dependency (`github:MaxFabian25/effect-config#<sha>`) to one commit.
+A Bun repository with `effect-config` in `devDependencies` needs this file, `.github/workflows/ci.yml`. Pin the workflow and the dependency (`github:MaxFabian25/effect-config#<sha>`) to one commit.
 
 ```yaml
 name: CI
@@ -231,13 +238,32 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.ref || github.run_id }}
+  group: ci-${{ github.run_attempt == 1 && (github.event_name == 'pull_request' || github.event_name == 'push') && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 jobs:
   verify:
+    permissions:
+      actions: read
+      contents: write
+      issues: write
+      pull-requests: read
     uses: MaxFabian25/effect-config/.github/workflows/effect-verify.yml@<sha>
     with:
       test-command: bun run test
+```
+
+Two settings matter besides the file. Issues have to be turned on, or a failing `main` can't open one. And a repository whose branch is called `master` names it twice: under `push`, and as `branch: master` for the shared workflow. Without the second one, nothing reports and `tested` never moves.
+
+First attempts on the same branch or pull request share a `concurrency` group. A new push cancels an older check of a pull request. On `main` it lets the running check finish and replaces one that still waits, because the newest commit contains the older ones. Each manual run and rerun gets its own group, so that it can't replace the newest push.
+
+The calling job grants four rights, because GitHub compares them with what the workflow can ask for in any run. The job for a pull request can only read. The job for `main` can write, and only its last steps, which report, get the token. They run after your code on the same machine, so code that wants to can still reach it. When your tests run code that you don't trust, pass `report: false` and report with `main-status.yml`, which has jobs of its own and waits for a runner again.
+
+`effect-verify.yml` reads Bun's version from `packageManager` in `<working-directory>/package.json` by default (failing closed if missing or mismatched; pass `bun-version` only to override), checks types, lint, format, dependencies, the repository's setup and its workflows, and then runs the tests. Set `combined-type-check: true` only after verifying that Oxlint covers every file included by `tsconfig.json`. Set `run-docs: true` to check the Markdown too, and `run-faults: true` to run `verify:faults` every time. The setup check fails in a repository without a `verify:faults` script, which plants errors and proves that the tests notice them. `run-doctor: false` leaves that check out. On a pull request it also runs [the ratchet](#move-existing-code-to-effect-with-a-count-that-only-falls-effect-config-ratchet), which `run-ratchet: false` leaves out.
+
+In a repository with another language, or with several jobs, use `run-tests.yml` or jobs of your own, and report with `main-status.yml`:
+
+```yaml
+jobs:
   main:
     needs: verify
     if: always()
@@ -250,13 +276,7 @@ jobs:
       results: ${{ toJSON(needs) }}
 ```
 
-Two settings matter besides the file. Issues have to be turned on, or a failing `main` can't open one. And a repository whose branch is called `master` names it twice: under `push`, and as `branch: master` for `main-status.yml`. Without the second one, nothing reports and `tested` never moves.
-
-Only first attempts on the same pull request share a `concurrency` group, so a new push can cancel an older check. Each push to `main`, manual run and rerun gets its own group. Otherwise GitHub could drop a waiting run when another joins the queue.
-
-`effect-verify.yml` reads Bun's version from `packageManager` in `<working-directory>/package.json` by default (failing closed if missing or mismatched; pass `bun-version` only to override), checks types, lint, format, dependencies, the repository's setup and its workflows, and then runs the tests. Set `combined-type-check: true` only after verifying that Oxlint covers every file included by `tsconfig.json`. Set `run-docs: true` to check the Markdown too, and `run-faults: true` to run `verify:faults`. The setup check fails in a repository without a `verify:faults` script, which plants errors and proves that the tests notice them. `run-doctor: false` leaves that check out. On a pull request it also runs [the ratchet](#move-existing-code-to-effect-with-a-count-that-only-falls-effect-config-ratchet), which `run-ratchet: false` leaves out.
-
-In a repository with another language, only the `verify` job differs. This is one for Python and one for Swift:
+This is the `verify` job for Python and one for Swift:
 
 ```yaml
 verify:
@@ -299,7 +319,34 @@ failure-note: "When only `deploy-check` failed, this commit may already be live.
 
 ### Choose the tests of a pull request
 
-By default a pull request runs the full `test-command`. To select tests yourself, compare with `$BASE_SHA`, the commit that GitHub merged the pull request into:
+By default a pull request runs the full `test-command`. List the test files in `.effect-tests.json`, and `effect-verify.yml` runs `effect-config tests` instead:
+
+```json
+{
+  "files": ["src/**/*.test.ts", "tests/**/*.test.ts"],
+  "run": "bun test --parallel=3 --timeout 30000",
+  "select": "bun scripts/affected.ts",
+  "also": { "verify:faults": "bun run verify:faults" }
+}
+```
+
+- **`run`** gets the options for a report and the chosen files added at its end. It may fail only because of a test, so put a coverage limit or another check under `also`. Set `"runner": "vitest"` when it starts Vitest. With `bun test`, keep `--parallel`, because Bun writes no report when a test ends its process without it.
+- **`select`** prints a JSON list of the test files that the difference between `$BASE_SHA` and the checkout can affect, or `{ "everything": "the reason" }`. Without it, every test runs.
+- **`also`** holds commands that run after the test files. `select` can name them too. Name `verify:faults` here and leave out `run-faults`, so that it runs once per content.
+- **`inputs`** is a command that prints what the tests read from outside the checkout, such as the commit of another repository. A pass counts later only when it prints the same.
+
+`bunx --no-install effect-config tests` runs the same choice on your computer, and `--list` only names it.
+
+The command runs each test only when it has to:
+
+- **On `main`,** it leaves out the files that ran and passed in a pull request on exactly the same content, system and `inputs`. When one file differs, everything runs. That full run is what finds a test that `select` misses. A file with a skipped test runs again, because the other machine may have what that test needs. The type check, lint, format, setup and workflow checks also run once per content, so give the workflow the same settings for every event.
+- **On a later push to a pull request,** it also leaves out the files that passed for an earlier push, when `select` doesn't name them for the difference between the two.
+- **A failed file** runs once more by itself, unless the pull request changes that file. If it then passes, the run passes with a warning called "Unreliable test". When the report doesn't explain the failure, as after an uncaught error in Vitest, every file of the run counts as failed.
+- **A run by hand** runs everything.
+
+Each run keeps the names of the files that passed for one day as a small artifact. The run fails when the report and the exit code disagree or when a chosen file is missing from the report, so a broken test launcher can't hide a failure.
+
+To select tests with a command of your own, compare with `$BASE_SHA`, the commit that GitHub merged the pull request into:
 
 ```yaml
 with:
@@ -355,10 +402,10 @@ List them in `.effect-checks.json`. `effect-verify.yml` runs them before the tes
 
 ### Use what has passed
 
-`main-status.yml` moves the branch `tested` to each commit whose full run passed, and only forward. It creates the branch the first time.
+`effect-verify.yml` and `main-status.yml` move the branch `tested` to each commit whose full run passed, and only forward. It creates the branch the first time.
 
 - **Outside GitHub Actions**, let the installer or the host read `tested` instead of `main`.
-- **In GitHub Actions**, put the release or deployment in the same workflow, with `needs: main` and `if: needs.main.outputs.tested == 'true'`. A workflow on `push` to `tested` never starts, because GitHub starts none for a push that a workflow makes.
+- **In GitHub Actions**, put the release or deployment in the same workflow, with `needs: verify` and `if: needs.verify.outputs.tested == 'true'` (or `main`, if that job reports). A workflow on `push` to `tested` never starts, because GitHub starts none for a push that a workflow makes.
 
 For a separate release workflow triggered by a tag or by hand, check out the
 release and use [require-tested](.github/actions/require-tested/action.yml)
@@ -369,7 +416,7 @@ is still in progress, wait for it to pass and rerun the release.
 
 ### Unreliable tests
 
-One unreliable test on `main` would hold back every deployment. So when a test command or a check fails, both workflows run the same command once more, unchanged. If it passes, the step passes with a warning called "Unreliable test". If it fails again, the step fails. This works for a command in any language.
+One unreliable test on `main` would hold back every deployment. So when a test command or a check fails, both workflows run the same command once more, unchanged. (`effect-config tests` repeats only the files that failed, as described above.) If it passes, the step passes with a warning called "Unreliable test". If it fails again, the step fails. This works for a command in any language.
 
 There is no second try in these cases, and the log says which one it was:
 
@@ -382,7 +429,7 @@ Both tries share the step's time limit. The second one starts in the same checko
 
 - **Runner:** the workflows use the runner that the repository variable `CI_RUNNER` names. Without it they use `ubuntu-latest`, which costs paid minutes in a private repository and nothing in a public one. The input `runs-on` overrides both. A fork's pull request never uses `CI_RUNNER`. A repository with another owner can use these workflows on GitHub's runners only, so it leaves `CI_RUNNER` empty. `effect-verify.yml` downloads actionlint on Linux only, so install it yourself on a runner that isn't Linux or set `run-actionlint: false`.
 - **Time limits:** time in GitHub's queue doesn't count towards a job's limit. When several runners share one computer and a runner takes a job before its turn, that wait does count. So the job gets 240 minutes (`timeout-minutes`), each step that runs tests or your setup gets 45 (`test-timeout-minutes`), which has to hold both tries, and each step that installs or downloads tools gets 15. The checkout has only the job's limit. A run that never gets its turn on the runner can't open an issue when the reporting job waits for the same runner. `tested` stays where it is, and the next push to `main` tests everything again.
-- **Permissions:** the jobs that run your code can only read. One job may write issues and another may move `tested`. Neither checks out the repository, and neither runs for a pull request.
+- **Permissions:** a job for a pull request can only read. On `main`, the job of `effect-verify.yml` may also write issues and move `tested`, and only its last steps get the token. In `main-status.yml`, one job may write issues and another may move `tested`, and neither runs code from your repository.
 
 ## Check a repository
 

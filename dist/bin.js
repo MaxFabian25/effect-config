@@ -2,7 +2,7 @@
 
 // src/bin.ts
 import { parseArgs } from "util";
-import { Console as Console5, Effect as Effect14, Layer as Layer4, Result as Result16 } from "effect";
+import { Console as Console7, Effect as Effect16, Layer as Layer4, Result as Result19 } from "effect";
 
 // src/boundaries.ts
 import * as path3 from "node:path";
@@ -1218,13 +1218,17 @@ import * as path4 from "node:path";
 import { Option, Result as Result4, Schema as Schema3 } from "effect";
 class CiError extends Schema3.TaggedError()("CiError", { message: Schema3.String }) {
 }
-function runShell(place, command) {
-  const ran = spawnSync("bash", ["-euo", "pipefail", "-c", command], {
-    cwd: place.cwd,
-    env: place.env,
-    stdio: "inherit"
-  });
-  return ran.status ?? 1;
+var bash = (place, command, args, output) => spawnSync("bash", ["-euo", "pipefail", "-c", command, "bash", ...args], {
+  cwd: place.cwd,
+  env: place.env,
+  encoding: "utf8",
+  stdio: [output === "pipe" ? "ignore" : "inherit", output, "inherit"],
+  maxBuffer: 256 * 1024 * 1024
+});
+var runShell = (place, command, args = []) => bash(place, command, args, "inherit").status ?? 1;
+function readShell(place, command) {
+  const ran = bash(place, command, [], "pipe");
+  return ran.status === 0 ? Result4.succeed(ran.stdout) : Result4.fail(`${command}: ${ran.error?.message ?? `exit code ${ran.status ?? ran.signal}`}`);
 }
 function git(place, ...args) {
   const run = spawnSync("git", [...args], {
@@ -2194,8 +2198,8 @@ var inspectDocsRepositories = Effect5.fn("inspectDocsRepositories")(function* (d
 });
 
 // src/doctor.ts
-import * as path10 from "node:path";
-import { Effect as Effect10, Option as Option4, Predicate as Predicate9, Result as Result12 } from "effect";
+import * as path12 from "node:path";
+import { Effect as Effect11, Option as Option5, Predicate as Predicate9, Result as Result14 } from "effect";
 
 // src/docs.ts
 import * as path7 from "node:path";
@@ -3533,8 +3537,8 @@ var PLAYWRIGHT = {
 };
 
 // src/self-hosted.ts
-import * as path9 from "node:path";
-import { Effect as Effect9, Option as Option3, Predicate as Predicate8, Result as Result11 } from "effect";
+import * as path11 from "node:path";
+import { Effect as Effect10, Option as Option4, Predicate as Predicate8, Result as Result13 } from "effect";
 import * as Yaml from "effect/encoding/Yaml";
 
 // src/checks.ts
@@ -3658,8 +3662,392 @@ ${name}: ${run}`);
   return 0;
 });
 
+// src/tests.ts
+import * as fs5 from "node:fs";
+import * as os from "node:os";
+import * as path10 from "node:path";
+import { Console as Console3, Effect as Effect9, Option as Option2, Result as Result12, Schema as Schema10 } from "effect";
+
+// src/junit.ts
+import * as path9 from "node:path";
+import { Result as Result11 } from "effect";
+var TAG = /<(\/?)(testsuites?|testcase|failure|error|skipped)\b((?:\s+[\w:.-]+="[^"]*")*)\s*(\/?)>/gu;
+var ENTITIES = {
+  "&amp;": "&",
+  "&lt;": "<",
+  "&gt;": ">",
+  "&quot;": '"',
+  "&apos;": "'"
+};
+function attribute(attributes, name) {
+  return [...attributes.matchAll(/\s([\w:.-]+)="([^"]*)"/gu)].find(([, key]) => key === name)?.[2]?.replaceAll(/&(?:amp|lt|gt|quot|apos);/gu, (one) => ENTITIES[one] ?? one);
+}
+var failures = (attributes) => Number(attribute(attributes, "failures") ?? 0) + Number(attribute(attributes, "errors") ?? 0);
+function readJunit(text, cwd) {
+  const xml = text.replaceAll(/<!\[CDATA\[.*?\]\]>/gsu, "");
+  if (!/<\/testsuites>\s*$|<testsuites\b[^>]*\/>\s*$/u.test(xml)) {
+    return Result11.fail("the report of the tests has no end");
+  }
+  const seen = new Set;
+  const failed = new Set;
+  const skipped = new Set;
+  const open = [];
+  let total = 0;
+  for (const [, closes, tag = "", attributes = "", empty] of xml.matchAll(TAG)) {
+    if (tag === "testsuites") {
+      total += failures(attributes);
+      continue;
+    }
+    if (closes) {
+      if (tag === "testsuite")
+        open.pop();
+      continue;
+    }
+    const around = open.at(-1);
+    if (tag === "failure" || tag === "error" || tag === "skipped") {
+      if (around !== undefined) {
+        (tag === "skipped" ? skipped : failed).add(around);
+      }
+      continue;
+    }
+    const named = attribute(attributes, "file") ?? around ?? (tag === "testsuite" ? attribute(attributes, "name") : undefined);
+    const file = named === undefined ? undefined : path9.posix.normalize(path9.isAbsolute(named) ? path9.relative(cwd, named) : named);
+    if (file !== undefined) {
+      seen.add(file);
+      if (tag === "testsuite" && failures(attributes) > 0)
+        failed.add(file);
+    }
+    if (tag === "testsuite" && !empty)
+      open.push(file);
+  }
+  if (total > 0 && failed.size === 0) {
+    return Result11.fail(`the report of the tests counts ${total} failure(s) and names no file`);
+  }
+  return Result11.succeed({
+    passed: new Set([...seen].filter((file) => !failed.has(file))),
+    failed,
+    skipped
+  });
+}
+
+// src/tests.ts
+var TESTS_FILE = ".effect-tests.json";
+var TestsConfig = Schema10.Struct({
+  $schema: Schema10.optional(Schema10.String),
+  files: Globs2,
+  run: Schema10.NonEmptyString,
+  runner: Schema10.optional(Schema10.Literals(["bun", "vitest"])),
+  select: Schema10.optional(Schema10.NonEmptyString),
+  also: Schema10.optional(Schema10.Record(Schema10.NonEmptyString, Schema10.NonEmptyString)),
+  inputs: Schema10.optional(Schema10.NonEmptyString)
+});
+var decodeConfig3 = Schema10.decodeUnknownResult(TestsConfig, {
+  onExcessProperty: "error"
+});
+var Selection = Schema10.Union([
+  Schema10.Array(Schema10.String),
+  Schema10.Struct({ everything: Schema10.String })
+]);
+var decodeSelection = Schema10.decodeUnknownResult(Selection, {
+  onExcessProperty: "error"
+});
+var Passed = Schema10.Struct({
+  tree: Schema10.String,
+  base: Schema10.optional(Schema10.String),
+  head: Schema10.String,
+  system: Schema10.String,
+  inputs: Schema10.String,
+  passed: Schema10.Array(Schema10.String)
+});
+var decodePassed = Schema10.decodeUnknownResult(Passed, {
+  onExcessProperty: "error"
+});
+var EARLIER = "EFFECT_TESTS_EARLIER";
+var RECORD = "EFFECT_TESTS_RECORD";
+var REPORT = {
+  bun: (file) => ["--reporter=junit", `--reporter-outfile=${file}`],
+  vitest: (file) => [
+    "--reporter=default",
+    "--reporter=junit",
+    `--outputFile.junit=${file}`
+  ]
+};
+var failWith = (message) => new CiError({ message });
+var readText = (file) => Effect9.try({
+  try: () => fs5.readFileSync(file, "utf8"),
+  catch: (error) => failWith(String(error))
+});
+var encodePassed = Schema10.encodeEffect(Schema10.fromJsonString(Passed));
+var parseTests = (text) => Result12.mapError(Result12.flatMap(parseJsonc(text), (value) => Result12.mapError(decodeConfig3(value), (error) => error.message)), (message) => `${TESTS_FILE}: ${message}`);
+var listCommands = ({
+  also,
+  inputs = "",
+  run,
+  select = ""
+}) => [
+  run,
+  select,
+  inputs,
+  ...Object.values(also ?? {})
+];
+function select(place, command, base, known) {
+  if (command === undefined) {
+    return { everything: `${TESTS_FILE} has no "select"` };
+  }
+  const selection = Result12.gen(function* () {
+    const said = yield* readShell({ ...place, env: { ...place.env, BASE_SHA: base } }, command);
+    return yield* Result12.mapError(Result12.flatMap(parseJsonc(said), decodeSelection), (error) => typeof error === "string" ? error : error.message);
+  });
+  if (Result12.isFailure(selection)) {
+    return { everything: `the selection failed: ${selection.failure}` };
+  }
+  const names = selection.success;
+  if ("everything" in names)
+    return names;
+  const unknown = names.find((name) => !known.has(name));
+  return unknown === undefined ? names : { everything: `the selection names ${unknown}, which is no test here` };
+}
+function nameContent(place, config) {
+  return Result12.gen(function* () {
+    const left = yield* git(place, "status", "--porcelain");
+    if (left !== "") {
+      return yield* Result12.fail("the checkout holds changes without a commit");
+    }
+    const commit = (name) => Result12.map(git(place, "rev-parse", "--verify", name), (sha) => sha.trim());
+    const inputs = config.inputs === undefined ? "" : (yield* readShell(place, config.inputs)).trim();
+    if (config.inputs !== undefined && inputs === "") {
+      return yield* Result12.fail(`"inputs" printed nothing`);
+    }
+    return {
+      tree: yield* commit("HEAD^{tree}"),
+      base: isPullRequest(place) ? yield* commit("HEAD^1^{commit}") : undefined,
+      head: yield* commit(isPullRequest(place) ? "HEAD^2^{commit}" : "HEAD^{commit}"),
+      system: `${process.platform}-${process.arch}`,
+      inputs
+    };
+  });
+}
+var readEarlier = Effect9.fnUntraced(function* (place) {
+  const folder = place.env[EARLIER] ?? "";
+  if (folder === "")
+    return [];
+  const names = yield* Effect9.try({
+    try: () => fs5.readdirSync(folder),
+    catch: (error) => failWith(String(error))
+  }).pipe(Effect9.orElseSucceed(() => []));
+  const records = yield* Effect9.forEach(names.filter((name) => name.endsWith(".json")).sort((a, b) => a.localeCompare(b, "en", { numeric: true })), (name) => readText(path10.join(folder, name)).pipe(Effect9.flatMap((text) => Effect9.fromResult(Result12.flatMap(parseJsonc(text), decodePassed))), Effect9.option), { concurrency: 1 });
+  return records.flatMap(Option2.toArray);
+});
+function rebuild(place, { base, head, tree }) {
+  return Result12.gen(function* () {
+    if (base === undefined)
+      return yield* Result12.fail("it has no base");
+    const merged = yield* git(place, "merge-tree", "--write-tree", base, head);
+    if (merged.trim() !== tree) {
+      return yield* Result12.fail("its content can't be made again");
+    }
+    const identity = ["user.name=tests", "user.email=tests@localhost"];
+    return (yield* git(place, ...identity.flatMap((pair) => ["-c", pair]), "commit-tree", tree, "-m", "Content of an earlier run")).trim();
+  });
+}
+var plan = Effect9.fnUntraced(function* (place, config, wanted, known, content) {
+  const same = new Set;
+  const carried = new Set;
+  const reuses = ["pull_request", "push"].includes(place.env["GITHUB_EVENT_NAME"] ?? "");
+  if (reuses && Result12.isSuccess(content)) {
+    const { inputs, system, tree } = content.success;
+    const earlier = (yield* readEarlier(place)).filter((record) => record.system === system && record.inputs === inputs);
+    for (const record of earlier) {
+      if (record.tree !== tree)
+        continue;
+      for (const name of record.passed)
+        if (known.has(name))
+          same.add(name);
+    }
+    if (isPullRequest(place)) {
+      for (const record of earlier) {
+        const open = new Set(wanted.filter((name) => !same.has(name) && !carried.has(name)));
+        if (record.tree === tree || !record.passed.some((n) => open.has(n))) {
+          continue;
+        }
+        const commit = rebuild(place, record);
+        if (Result12.isFailure(commit))
+          continue;
+        const since = select(place, config.select, commit.success, known);
+        if ("everything" in since)
+          continue;
+        const affected = new Set(since);
+        for (const name of record.passed) {
+          if (open.has(name) && !affected.has(name))
+            carried.add(name);
+        }
+      }
+    }
+  }
+  return {
+    run: wanted.filter((name) => !same.has(name) && !carried.has(name)),
+    same,
+    carried
+  };
+});
+var runFiles = Effect9.fnUntraced(function* (place, config, files) {
+  const folder = yield* Effect9.acquireRelease(Effect9.try({
+    try: () => fs5.mkdtempSync(path10.join(os.tmpdir(), "effect-tests-")),
+    catch: (error) => failWith(String(error))
+  }), (made) => Effect9.sync(() => fs5.rmSync(made, { recursive: true, force: true })));
+  const report = path10.join(folder, "report.xml");
+  const exitCode = runShell(place, `${config.run} "$@"`, [
+    ...REPORT[config.runner ?? "bun"](report),
+    ...files.map((file) => `./${file}`)
+  ]);
+  const results = yield* readText(report).pipe(Effect9.mapError(() => "the tests left no report"), Effect9.flatMap((text) => Effect9.fromResult(readJunit(text, place.cwd))), Effect9.result);
+  const unexplained = {
+    passed: new Set,
+    failed: files,
+    exitCode: exitCode === 0 ? 1 : exitCode
+  };
+  if (Result12.isFailure(results)) {
+    yield* Console3.error(`::error::After the tests: ${results.failure}.`);
+    return unexplained;
+  }
+  const { passed, skipped } = results.success;
+  const failed = files.filter((file) => !passed.has(file));
+  if (exitCode === 0 && failed.length > 0) {
+    yield* Console3.error(`::error::The test command ended with 0, but its report shows no pass for ${failed.join(", ")}.`);
+    return unexplained;
+  }
+  if (exitCode !== 0 && (failed.length === 0 || config.runner === "vitest")) {
+    return unexplained;
+  }
+  return { passed: passed.difference(skipped), failed, exitCode };
+}, Effect9.scoped);
+function whyNoSecondTry(place, base, failed, before) {
+  const after = git(place, "status", "--porcelain");
+  if (Result12.isFailure(before) || Result12.isFailure(after)) {
+    return "Git can't read the checkout";
+  }
+  if (before.success !== after.success) {
+    return "the checkout now holds other files";
+  }
+  if (!isPullRequest(place))
+    return;
+  const changed = Result12.flatMap(base, (commit) => changedFiles(place, commit));
+  if (Result12.isFailure(changed))
+    return "the pull request's files are unknown";
+  const own = changed.success.find((file) => failed.includes(file));
+  return own === undefined ? undefined : `this pull request changes ${own}`;
+}
+var appendSummary = Effect9.fnUntraced(function* (place, text) {
+  const file = place.env["GITHUB_STEP_SUMMARY"] ?? "";
+  if (file === "")
+    return;
+  yield* Effect9.try({
+    try: () => fs5.appendFileSync(file, `${text}
+`),
+    catch: (error) => failWith(String(error))
+  });
+});
+var listNames = Effect9.fnUntraced(function* (title, names) {
+  const all = [...names].sort();
+  if (all.length === 0)
+    return;
+  yield* Console3.log(`::group::${title} (${all.length})
+${all.join(`
+`)}`);
+  yield* Console3.log("::endgroup::");
+});
+var runTests = Effect9.fn("runTests")(function* (place, options) {
+  const config = yield* readText(path10.join(place.cwd, TESTS_FILE)).pipe(Effect9.flatMap((text) => Effect9.fromResult(Result12.mapError(parseTests(text), failWith))));
+  const listed = yield* Effect9.fromResult(Result12.mapError(listFiles(place), failWith));
+  const files = listed.filter(matches2(config.files)).filter((file) => fs5.existsSync(path10.join(place.cwd, file))).sort();
+  if (files.length === 0) {
+    return yield* failWith(`${TESTS_FILE}: "files" matches no file`);
+  }
+  const also = Object.entries(config.also ?? {});
+  const known = new Set([...files, ...also.map(([name]) => name)]);
+  const base = findBase2(place, options);
+  const selection = Result12.isSuccess(base) ? select(place, config.select, base.success, known) : { everything: base.failure };
+  const chosen = "everything" in selection ? known : new Set(selection);
+  const wanted = [...known].filter((name) => chosen.has(name));
+  if ("everything" in selection) {
+    yield* Console3.log(`Every test is selected: ${selection.everything}.`);
+  }
+  const content = nameContent(place, config);
+  if (Result12.isFailure(content) && isPullRequest(place)) {
+    yield* Console3.log(`Every pass counts only here: ${content.failure}.`);
+  }
+  const { carried, run, same } = yield* plan(place, config, wanted, known, content);
+  yield* listNames("Passed on exactly this content", wanted.filter((name) => same.has(name)));
+  yield* listNames("Passed for an earlier push, and the change since can't affect them", carried);
+  yield* listNames("To run", run);
+  yield* Console3.log(`${run.length} of ${known.size} to run, ${wanted.length - run.length} passed before, ${known.size - wanted.length} not affected.`);
+  if (options.list)
+    return 0;
+  const passed = new Set(same);
+  const keep = Effect9.fnUntraced(function* () {
+    const file = place.env[RECORD] ?? "";
+    if (file === "" || Result12.isFailure(content))
+      return;
+    const record = yield* encodePassed({
+      ...content.success,
+      passed: [...passed].sort()
+    }).pipe(Effect9.mapError((error) => failWith(error.message)));
+    yield* Effect9.try({
+      try: () => {
+        fs5.mkdirSync(path10.dirname(file), { recursive: true });
+        fs5.writeFileSync(file, `${record}
+`);
+      },
+      catch: (error) => failWith(String(error))
+    });
+  });
+  const now = run.filter((name) => files.includes(name));
+  if (now.length > 0) {
+    const before = git(place, "status", "--porcelain");
+    const first = yield* runFiles(place, config, now);
+    for (const file of first.passed)
+      if (known.has(file))
+        passed.add(file);
+    yield* keep();
+    if (first.exitCode !== 0) {
+      const again = first.failed;
+      const reason = whyNoSecondTry(place, base, again, before);
+      if (reason !== undefined) {
+        yield* Console3.log(`::notice::No second try, because ${reason}.`);
+        return first.exitCode;
+      }
+      yield* Console3.log(`::notice::${again.length} test file(s) failed and run once more: ${again.join(", ")}`);
+      const second = yield* runFiles(place, config, again);
+      for (const file of second.passed)
+        if (known.has(file))
+          passed.add(file);
+      yield* keep();
+      if (second.exitCode !== 0)
+        return second.exitCode;
+      const said = `failed, and passed on the second try: ${again.join(", ")}`;
+      yield* Console3.log(`::warning title=Unreliable test::These files ${said}. The log of the first try names the failure.`);
+      yield* appendSummary(place, `**Unreliable:** ${said}`);
+    }
+  }
+  yield* keep();
+  for (const [name, command] of also) {
+    if (!run.includes(name))
+      continue;
+    yield* Console3.log(`
+${name}: ${command}`);
+    const exitCode = runShell(place, command);
+    if (exitCode !== 0) {
+      yield* Console3.error(`${name} failed.`);
+      return exitCode;
+    }
+    passed.add(name);
+    yield* keep();
+  }
+  return 0;
+});
+
 // src/github-expressions.ts
-import { Array as Arr, Data, Equal, Option as Option2, Predicate as Predicate7, Schema as Schema10 } from "effect";
+import { Array as Arr, Data, Equal, Option as Option3, Predicate as Predicate7, Schema as Schema11 } from "effect";
 var Value = Data.taggedEnum();
 var isKnown = Value.$is("Known");
 var known = (value) => Value.Known({ value });
@@ -3668,11 +4056,11 @@ var MAX_VALUES = 64;
 var MAX_ROWS = 256;
 var TOKEN_RE = /\s*(?:('(?:[^']|'')*')|(-?(?:0x[\da-f]+|\d+(?:\.\d+)?(?:e[+-]?\d+)?))|([a-z_][\w-]*)|(\|\||&&|[=!<>]=|[<>!()[\],.*]))/iy;
 var EXPRESSION_RE = /\$\{\{((?:'[^']*'|[^'])*?)\}\}/gu;
-var Json = Schema10.fromJsonString(Schema10.Unknown);
-var parseJson = Schema10.decodeUnknownOption(Json, {
+var Json = Schema11.fromJsonString(Schema11.Unknown);
+var parseJson = Schema11.decodeUnknownOption(Json, {
   onExcessProperty: "error"
 });
-var printJson = Schema10.encodeUnknownOption(Json);
+var printJson = Schema11.encodeUnknownOption(Json);
 var CONSTANTS = new Map([
   ["true", true],
   ["false", false],
@@ -3831,7 +4219,7 @@ function evaluateExpression(source, scope) {
     }
     if (name !== "fromjson")
       return [UNKNOWN];
-    return first.map((value) => isKnown(value) ? Option2.match(parseJson(value.value), {
+    return first.map((value) => isKnown(value) ? Option3.match(parseJson(value.value), {
       onNone: () => UNKNOWN,
       onSome: known
     }) : value);
@@ -3920,7 +4308,7 @@ function toText(value) {
     return "";
   if (Predicate7.isString(value))
     return value;
-  return Option2.getOrElse(printJson(value), () => "");
+  return Option3.getOrElse(printJson(value), () => "");
 }
 function fill(text, scope) {
   let results = [{ text: "", gap: undefined }];
@@ -4668,7 +5056,7 @@ var isElsewhereFlag = (flag, runner) => ELSEWHERE_RE.test(flag) && !(flag === "-
 var asFields = (value) => isRecord(value) ? value : {};
 var asList = (value) => Array.isArray(value) ? value : [];
 function firstFound(items, find) {
-  return Effect9.gen(function* () {
+  return Effect10.gen(function* () {
     for (const item of items) {
       const found = yield* find(item);
       if (found !== undefined)
@@ -4860,7 +5248,7 @@ function enter(from, to) {
   if (from === undefined || /^(?:[-/~\\]|[a-z]:)|[$?`]/iu.test(to)) {
     return;
   }
-  const folder = path9.posix.normalize(path9.posix.join(from, to.replaceAll("\\", "/")));
+  const folder = path11.posix.normalize(path11.posix.join(from, to.replaceAll("\\", "/")));
   return folder.startsWith("..") ? undefined : folder;
 }
 function readFolder(setting, scope) {
@@ -4871,7 +5259,7 @@ function readEvents(on) {
   const names = Predicate8.isString(on) ? [on] : asList(on).filter(Predicate8.isString);
   return names.length === 0 ? asFields(on) : Object.fromEntries(names.map((name) => [name, null]));
 }
-function readShell(settings, scope) {
+function readShell2(settings, scope) {
   for (const setting of settings) {
     const [shell = UNKNOWN] = evaluate(setting ?? "", scope);
     if (!isKnown(shell))
@@ -4887,26 +5275,26 @@ function readShell(settings, scope) {
   }
   return "posix";
 }
-var findSelfHosted = Effect9.fn("findSelfHosted")(function* (tool, root, workflowTexts) {
+var findSelfHosted = Effect10.fn("findSelfHosted")(function* (tool, root, workflowTexts) {
   const fsSvc = yield* DoctorFileSystem;
   const readYaml = (text) => {
     const parsed = Yaml.parse(text);
-    return Result11.isSuccess(parsed) && isRecord(parsed.success) ? parsed.success : undefined;
+    return Result13.isSuccess(parsed) && isRecord(parsed.success) ? parsed.success : undefined;
   };
   const workflows = new Map([...workflowTexts].flatMap(([file, text]) => {
     const workflow = readYaml(text);
     return workflow === undefined ? [] : [[file, workflow]];
   }));
   const packages = new Map;
-  const readScripts = Effect9.fnUntraced(function* (folder) {
+  const readScripts = Effect10.fnUntraced(function* (folder) {
     let current = folder;
     for (;; ) {
       const read = packages.get(current);
       if (read !== undefined)
         return { folder: current, scripts: read };
-      const file = path9.join(root, current, "package.json");
+      const file = path11.join(root, current, "package.json");
       if (yield* fsSvc.exists(file)) {
-        const pkg = yield* readJsoncFile(file).pipe(Effect9.orElseSucceed(() => {
+        const pkg = yield* readJsoncFile(file).pipe(Effect10.orElseSucceed(() => {
           return;
         }));
         const scripts = asFields(asFields(pkg)["scripts"]);
@@ -4915,7 +5303,7 @@ var findSelfHosted = Effect9.fn("findSelfHosted")(function* (tool, root, workflo
       }
       if (current === ".")
         return { folder: current, scripts: {} };
-      current = path9.posix.dirname(current);
+      current = path11.posix.dirname(current);
     }
   });
   const findInScript = (script, folder, seen, shell) => {
@@ -4930,11 +5318,11 @@ var findSelfHosted = Effect9.fn("findSelfHosted")(function* (tool, root, workflo
       }
       const { words, isElsewhere } = unwrap(command.words);
       if (!isElsewhere && PRINT_RE.test(words[0] ?? "")) {
-        return Effect9.undefined;
+        return Effect10.undefined;
       }
       const image = findPulledImage(command.words);
       if (image !== undefined)
-        return Effect9.succeed(image);
+        return Effect10.succeed(image);
       if (CHANGE_FOLDER_RE.test(words[0] ?? "")) {
         const isFlag = /^-(?:literal)?path$/iu.test(words[1] ?? "");
         folder = enter(folder, words[isFlag ? 2 : 1] ?? "?");
@@ -4952,7 +5340,7 @@ var findSelfHosted = Effect9.fn("findSelfHosted")(function* (tool, root, workflo
     const verb = args.findIndex((arg) => /^(?:pull|run|create|build)$/u.test(arg));
     return verb === -1 ? undefined : args.slice(verb + 1).map((arg) => describeImage(arg.replace(/^[\w-]+=/u, ""))).find((use) => use !== undefined);
   };
-  const findInWords = Effect9.fnUntraced(function* (words, folder, seen) {
+  const findInWords = Effect10.fnUntraced(function* (words, folder, seen) {
     const use = tool.describe(words);
     if (use !== undefined)
       return { use, through: [] };
@@ -4974,6 +5362,9 @@ var findSelfHosted = Effect9.fn("findSelfHosted")(function* (tool, root, workflo
     if (name === "effect-config" && words[1] === "checks") {
       return folder === undefined || words.includes("--list") ? undefined : yield* findInChecks(folder, seen);
     }
+    if (name === "effect-config" && words[1] === "tests") {
+      return folder === undefined ? undefined : yield* findInTests(folder, seen);
+    }
     if (SCRIPT_STARTERS.has(name)) {
       return yield* firstFound(readStarted(words), (script) => findInScript(script, folder, seen));
     }
@@ -4994,32 +5385,43 @@ var findSelfHosted = Effect9.fn("findSelfHosted")(function* (tool, root, workflo
       const body = pkg.scripts[script];
       const key = `${pkg.folder}#${script}`;
       if (!Predicate8.isString(body) || seen.has(key))
-        return Effect9.undefined;
+        return Effect10.undefined;
       seen.add(key);
-      const file = path9.posix.join(pkg.folder, "package.json");
+      const file = path11.posix.join(pkg.folder, "package.json");
       return through(`script \`${script}\` in ${file}`, findInScript(body, pkg.folder, seen));
     });
   });
-  const findInChecks = Effect9.fnUntraced(function* (folder, seen) {
-    const file = path9.posix.join(folder, CHECKS_FILE2);
+  const findInChecks = Effect10.fnUntraced(function* (folder, seen) {
+    const file = path11.posix.join(folder, CHECKS_FILE2);
     if (seen.has(file))
       return;
     seen.add(file);
-    const text = yield* fsSvc.readText(path9.join(root, file)).pipe(Effect9.orElseSucceed(() => ""));
+    const text = yield* fsSvc.readText(path11.join(root, file)).pipe(Effect10.orElseSucceed(() => ""));
     const config = parseChecks2(text);
-    if (Result11.isFailure(config))
+    if (Result13.isFailure(config))
       return;
     return yield* firstFound(config.success.checks, ({ name, run }) => through(`check \`${name}\` in ${file}`, findInScript(run ?? "", folder, seen)));
   });
+  const findInTests = Effect10.fnUntraced(function* (folder, seen) {
+    const file = path11.posix.join(folder, TESTS_FILE);
+    if (seen.has(file))
+      return;
+    seen.add(file);
+    const text = yield* fsSvc.readText(path11.join(root, file)).pipe(Effect10.orElseSucceed(() => ""));
+    const config = parseTests(text);
+    if (Result13.isFailure(config))
+      return;
+    return yield* firstFound(listCommands(config.success), (command) => through(file, findInScript(command, folder, seen)));
+  });
   const searched = new Map;
-  const search = Effect9.fnUntraced(function* (script, folder, shell) {
+  const search = Effect10.fnUntraced(function* (script, folder, shell) {
     const key = [shell, folder, script].join("\x00");
     if (!searched.has(key)) {
       searched.set(key, yield* findInScript(script, folder, new Set, shell));
     }
     return searched.get(key);
   });
-  const through = (step, found) => Effect9.map(found, (result) => result === undefined ? undefined : { use: result.use, through: [...result.through, step] });
+  const through = (step, found) => Effect10.map(found, (result) => result === undefined ? undefined : { use: result.use, through: [...result.through, step] });
   const readInputs = (declared, passed, scope, fallback) => {
     const given = new Map(Object.entries(asFields(passed)).map(([name, value]) => [name.toLowerCase(), value]));
     return new Map(Object.entries(asFields(declared)).map(([name, input]) => {
@@ -5031,21 +5433,21 @@ var findSelfHosted = Effect9.fn("findSelfHosted")(function* (tool, root, workflo
     }));
   };
   const actions = new Map;
-  const readAction = Effect9.fnUntraced(function* (folder) {
+  const readAction = Effect10.fnUntraced(function* (folder) {
     if (actions.has(folder))
       return actions.get(folder);
     let action;
     for (const name of ["action.yaml", "action.yml"]) {
-      const file = path9.join(root, folder, name);
+      const file = path11.join(root, folder, name);
       if (!(yield* fsSvc.exists(file)))
         continue;
-      const text = yield* fsSvc.readText(file).pipe(Effect9.orElseSucceed(() => ""));
+      const text = yield* fsSvc.readText(file).pipe(Effect10.orElseSucceed(() => ""));
       action = asFields(readYaml(text));
     }
     actions.set(folder, action);
     return action;
   });
-  const findInAction = Effect9.fnUntraced(function* (uses, passed, scope, trail) {
+  const findInAction = Effect10.fnUntraced(function* (uses, passed, scope, trail) {
     const folder = enter(".", uses);
     if (folder === undefined || trail.includes(folder))
       return;
@@ -5062,41 +5464,41 @@ var findSelfHosted = Effect9.fn("findSelfHosted")(function* (tool, root, workflo
     const found = image === undefined ? findInSteps(runs["steps"], [], { ...scope, inputs: texts }, [
       ...trail,
       folder
-    ]) : Effect9.succeed(image);
+    ]) : Effect10.succeed(image);
     return yield* through(`the action ${uses}`, found);
   });
   const findInSteps = (steps, defaults, scope, trail) => firstFound(asList(steps).map(asFields), (step) => {
     if (!canRun(step["if"], scope))
-      return Effect9.undefined;
+      return Effect10.undefined;
     const { uses, run } = step;
     if (Predicate8.isString(uses)) {
       const image = uses.startsWith("docker://") ? describeImage(uses) : undefined;
       if (image !== undefined)
-        return Effect9.succeed(image);
+        return Effect10.succeed(image);
       const action = tool.action.exec(uses)?.[0];
       if (action !== undefined) {
-        return Effect9.succeed({ use: `\`${action}\``, through: [] });
+        return Effect10.succeed({ use: `\`${action}\``, through: [] });
       }
       if (uses.startsWith("./")) {
         return findInAction(uses, step["with"], scope, trail);
       }
       if (!COMMAND_ACTION_RE.test(uses))
-        return Effect9.undefined;
+        return Effect10.undefined;
       const passed = asFields(step["with"]);
       const command = passed["command"] ?? passed["run"];
       const own = asFields(defaults.at(-1));
-      const shell = readShell([passed["shell"], own["shell"]], scope);
+      const shell = readShell2([passed["shell"], own["shell"]], scope);
       if (shell === undefined)
-        return Effect9.undefined;
+        return Effect10.undefined;
       const folder = passed["working-directory"] ?? passed["current_path"];
       return firstFound(fillTexts(toText(command), scope), (script) => search(script, readFolder(folder, scope), shell));
     }
     if (!Predicate8.isString(run))
-      return Effect9.undefined;
+      return Effect10.undefined;
     const settings = (key) => [step, ...defaults.map(asFields)].map((place) => place[key]);
-    const shell = readShell(settings("shell"), scope);
+    const shell = readShell2(settings("shell"), scope);
     if (shell === undefined)
-      return Effect9.undefined;
+      return Effect10.undefined;
     const start = readFolder(settings("working-directory").find(Predicate8.isNotNullish), scope);
     return firstFound(fillTexts(run, scope), (script) => search(script, start, shell));
   });
@@ -5111,25 +5513,27 @@ var findSelfHosted = Effect9.fn("findSelfHosted")(function* (tool, root, workflo
     return labels.flatMap((label) => readLabels(label, scope));
   });
   const findOwnLabel = (labels) => labels.find((label) => label.startsWith("vars.") ? RUNNER_VARIABLE_RE.test(label.slice("vars.".length)) : label !== "" && !label.includes("?") && (OWN_LABEL_RE.test(label) || !(GITHUB_LABEL_RE.test(label) || CLOUD_LABEL_RE.test(label))));
-  const findInSharedWorkflow = Effect9.fnUntraced(function* (name, passed, scope) {
+  const findInSharedWorkflow = Effect10.fnUntraced(function* (name, passed, scope) {
     const own = passed["runs-on"] ?? "";
-    const runner = findOwnLabel(readLabels(own, scope));
+    const runner = findOwnLabel(readLabels(own, scope)) ?? findOwnLabel(readLabels(passed["main-runs-on"] ?? "", scope));
     const isOpen = evaluate(own, scope).some((value) => isKnown(value) && toText(value.value) === "");
     if (runner === undefined && !isOpen)
       return;
     const folder = readFolder(passed["working-directory"], scope);
     const scripts = [
       "setup-command",
+      "check-command",
+      "pull-request-command",
       "test-command",
       "pull-request-test-command"
     ].flatMap((input) => Predicate8.isString(passed[input]) ? fillTexts(passed[input], scope) : []);
     if (name === "run-tests") {
       for (const groups of evaluate(passed["pull-request-test-groups"], scope)) {
-        const listed = isKnown(groups) ? parseJson(groups.value) : Option3.none();
-        scripts.push(...asList(Option3.getOrUndefined(listed)).map((group) => toText(asFields(group)["run"])));
+        const listed = isKnown(groups) ? parseJson(groups.value) : Option4.none();
+        scripts.push(...asList(Option4.getOrUndefined(listed)).map((group) => toText(asFields(group)["run"])));
       }
     } else {
-      scripts.push("bun install", "effect-config checks");
+      scripts.push("bun install", "effect-config checks", "effect-config tests");
       if (canRun(passed["run-format"], scope)) {
         scripts.push("bun run format:check");
       }
@@ -5143,7 +5547,7 @@ var findSelfHosted = Effect9.fn("findSelfHosted")(function* (tool, root, workflo
   const findInJob = (workflow, job, inputs, trail) => {
     const outer = { inputs, matrix: undefined };
     if (!canRun(job["if"], outer))
-      return Effect9.undefined;
+      return Effect10.undefined;
     return firstFound(matrixRows(job["strategy"], outer), (matrix) => {
       const scope = { inputs, matrix };
       const { uses } = job;
@@ -5155,10 +5559,10 @@ var findSelfHosted = Effect9.fn("findSelfHosted")(function* (tool, root, workflo
         const file = LOCAL_WORKFLOW_RE.exec(uses)?.[1] ?? "";
         const called = workflows.get(file);
         if (called === undefined || trail.includes(file)) {
-          return Effect9.undefined;
+          return Effect10.undefined;
         }
         const passed = readInputs(asFields(readEvents(called["on"])["workflow_call"])["inputs"], job["with"], scope, (input) => [known(defaultOf(input))]);
-        return firstFound(Object.entries(asFields(called["jobs"])), ([id, inner]) => Effect9.map(findInJob(called, asFields(inner), passed, [...trail, file]), (found) => found && {
+        return firstFound(Object.entries(asFields(called["jobs"])), ([id, inner]) => Effect10.map(findInJob(called, asFields(inner), passed, [...trail, file]), (found) => found && {
           ...found,
           through: [...found.through, `job \`${id}\` of ${file}`]
         }));
@@ -5166,7 +5570,7 @@ var findSelfHosted = Effect9.fn("findSelfHosted")(function* (tool, root, workflo
       const labels = readLabels(job["runs-on"], scope);
       const runner = findOwnLabel(labels);
       if (runner === undefined)
-        return Effect9.undefined;
+        return Effect10.undefined;
       const isWindows = WINDOWS_LABEL_RE.test(runner) || labels.some((label) => WINDOWS_LABEL_RE.test(label)) && !labels.some((label) => UNIX_LABEL_RE.test(label));
       const defaults = [
         ...[job, workflow].map((place) => asFields(place["defaults"])["run"]),
@@ -5179,7 +5583,7 @@ var findSelfHosted = Effect9.fn("findSelfHosted")(function* (tool, root, workflo
         place,
         ...evaluate(place, scope).map((value) => isKnown(value) ? value.value : "")
       ]).map((place) => isRecord(place) ? place["image"] : place).flatMap((name) => fillTexts(toText(name), scope)).map(describeImage).find((use) => use !== undefined);
-      return image === undefined ? Effect9.map(findInSteps(job["steps"], defaults, scope, []), (found) => found && { ...found, runner }) : Effect9.succeed({ ...image, runner });
+      return image === undefined ? Effect10.map(findInSteps(job["steps"], defaults, scope, []), (found) => found && { ...found, runner }) : Effect10.succeed({ ...image, runner });
     });
   };
   const calledFiles = new Set([...workflows.values()].flatMap((workflow) => Object.values(asFields(workflow["jobs"])).flatMap((job) => {
@@ -5364,7 +5768,7 @@ function extractTsgoSupportedTsgolintVersions(bundleText) {
   }
   return versions.length > 0 ? versions : undefined;
 }
-var readPackageJson = Effect10.fn("readPackageJson")(function* (filePath) {
+var readPackageJson = Effect11.fn("readPackageJson")(function* (filePath) {
   const raw = yield* readJsoncFile(filePath);
   if (!isRecord(raw)) {
     return yield* new DoctorFsError({
@@ -5399,7 +5803,7 @@ var readPackageJson = Effect10.fn("readPackageJson")(function* (filePath) {
   }
   const info = {
     filePath,
-    name: Predicate9.isString(raw.name) ? raw.name : path10.basename(path10.dirname(filePath)),
+    name: Predicate9.isString(raw.name) ? raw.name : path12.basename(path12.dirname(filePath)),
     packageManager: Predicate9.isString(raw.packageManager) ? raw.packageManager : undefined,
     repositoryUrl,
     dependencies: getStringMap(raw.dependencies),
@@ -5421,25 +5825,25 @@ function resolveCatalogs(pkg, catalogs) {
     devDependencies: resolve(pkg.devDependencies)
   };
 }
-var collectWorkspacePackageJsons = Effect10.fn("collectWorkspacePackageJsons")(function* (repoDir, workspaces) {
+var collectWorkspacePackageJsons = Effect11.fn("collectWorkspacePackageJsons")(function* (repoDir, workspaces) {
   const fsSvc = yield* DoctorFileSystem;
   const folders = [];
   for (const pattern of workspaces) {
     if (pattern.endsWith("/*")) {
-      const parentDir = path10.join(repoDir, pattern.slice(0, -2));
+      const parentDir = path12.join(repoDir, pattern.slice(0, -2));
       const emptyEntries = [];
-      const entries = yield* fsSvc.listDir(parentDir).pipe(Effect10.orElseSucceed(() => emptyEntries));
-      folders.push(...entries.map((entry) => path10.join(parentDir, entry)));
+      const entries = yield* fsSvc.listDir(parentDir).pipe(Effect11.orElseSucceed(() => emptyEntries));
+      folders.push(...entries.map((entry) => path12.join(parentDir, entry)));
     } else if (!pattern.includes("*")) {
-      folders.push(path10.join(repoDir, pattern));
+      folders.push(path12.join(repoDir, pattern));
     }
   }
   const results = [];
   for (const folder of folders) {
-    const pkgPath = path10.join(folder, "package.json");
+    const pkgPath = path12.join(folder, "package.json");
     if (!(yield* fsSvc.exists(pkgPath)))
       continue;
-    const parsed = yield* readPackageJson(pkgPath).pipe(Effect10.orElseSucceed(() => {
+    const parsed = yield* readPackageJson(pkgPath).pipe(Effect11.orElseSucceed(() => {
       return;
     }));
     if (parsed !== undefined)
@@ -5474,25 +5878,25 @@ function gitignoreHasPattern(content, kind) {
   }
   return false;
 }
-var findSupportedTsgolintVersions = Effect10.fn("findSupportedTsgolintVersions")(function* (repoDir, declaredTsgoVersion) {
+var findSupportedTsgolintVersions = Effect11.fn("findSupportedTsgolintVersions")(function* (repoDir, declaredTsgoVersion) {
   const fsSvc = yield* DoctorFileSystem;
   let searchDir = repoDir;
   for (let depth = 0;depth < 6; depth += 1) {
-    const pkgPath = path10.join(searchDir, "node_modules", "@effect", "tsgo", "package.json");
-    const bundlePath = path10.join(searchDir, "node_modules", "@effect", "tsgo", "dist", "effect-tsgo.cjs");
+    const pkgPath = path12.join(searchDir, "node_modules", "@effect", "tsgo", "package.json");
+    const bundlePath = path12.join(searchDir, "node_modules", "@effect", "tsgo", "dist", "effect-tsgo.cjs");
     if ((yield* fsSvc.exists(pkgPath)) && (yield* fsSvc.exists(bundlePath))) {
-      const pkgRaw = yield* readJsoncFile(pkgPath).pipe(Effect10.orElseSucceed(() => {
+      const pkgRaw = yield* readJsoncFile(pkgPath).pipe(Effect11.orElseSucceed(() => {
         return;
       }));
       if (isRecord(pkgRaw) && pkgRaw.version === declaredTsgoVersion) {
-        const bundleText = yield* fsSvc.readText(bundlePath).pipe(Effect10.orElseSucceed(() => ""));
+        const bundleText = yield* fsSvc.readText(bundlePath).pipe(Effect11.orElseSucceed(() => ""));
         const extracted = extractTsgoSupportedTsgolintVersions(bundleText);
         if (extracted !== undefined) {
           return extracted;
         }
       }
     }
-    const parent = path10.dirname(searchDir);
+    const parent = path12.dirname(searchDir);
     if (parent === searchDir)
       break;
     searchDir = parent;
@@ -5553,21 +5957,21 @@ function isViteBoundarySpecifier(specifier) {
 function extractImportedSpecifiers(source, file = "source.ts") {
   return extractModuleImports(source, file).map(({ specifier }) => specifier);
 }
-var findFiles = Effect10.fn("findFiles")(function* (roots, options) {
+var findFiles = Effect11.fn("findFiles")(function* (roots, options) {
   const fsSvc = yield* DoctorFileSystem;
   const found = [];
-  const walk = (currentDir, depth) => Effect10.gen(function* () {
+  const walk = (currentDir, depth) => Effect11.gen(function* () {
     if (depth > options.maxDepth)
       return;
     const emptyEntries = [];
-    const entries = yield* fsSvc.readDirEntries(currentDir).pipe(Effect10.orElseSucceed(() => emptyEntries));
+    const entries = yield* fsSvc.readDirEntries(currentDir).pipe(Effect11.orElseSucceed(() => emptyEntries));
     if (options.skipNestedCheckouts === true && depth > 0 && entries.some(({ name }) => name === ".git")) {
       return;
     }
     for (const { name, isDirectory, isSymbolicLink } of entries) {
       if (name.startsWith(".") || options.skip(name))
         continue;
-      const fullPath = path10.join(currentDir, name);
+      const fullPath = path12.join(currentDir, name);
       if (!isDirectory && options.matches(name)) {
         found.push(fullPath);
       } else if (isDirectory || isSymbolicLink) {
@@ -5588,11 +5992,11 @@ var NON_SOURCE_FOLDERS = new Set([
   "test",
   "__tests__"
 ]);
-var findSourceFilesForViteBoundary = (pkgDir) => findFiles(["src", "server", "ui"].map((name) => path10.join(pkgDir, name)), {
+var findSourceFilesForViteBoundary = (pkgDir) => findFiles(["src", "server", "ui"].map((name) => path12.join(pkgDir, name)), {
   maxDepth: 6,
   skip: (name) => NON_SOURCE_FOLDERS.has(name) || name.startsWith("dist-"),
   matches: (name) => SOURCE_FILE_EXT_RE.test(name)
-}).pipe(Effect10.map((files) => files.filter((file) => !TEST_OR_DTS_FILE_RE.test(file))));
+}).pipe(Effect11.map((files) => files.filter((file) => !TEST_OR_DTS_FILE_RE.test(file))));
 function removeCommentLines(text) {
   return text.replace(/^[ \t]*#.*\n?/gmu, "");
 }
@@ -5611,11 +6015,11 @@ var findDockerfiles = (rootDir) => findFiles([rootDir], {
   matches: (name) => name === "Dockerfile" || name.startsWith("Dockerfile."),
   skipNestedCheckouts: true
 });
-var findUntypedJsTests = (repoDir) => findFiles(["tests", "test"].map((name) => path10.join(repoDir, name)), {
+var findUntypedJsTests = (repoDir) => findFiles(["tests", "test"].map((name) => path12.join(repoDir, name)), {
   maxDepth: 4,
   skip: (name) => name === "node_modules",
   matches: (name) => UNTYPED_JS_TEST_RE.test(name)
-}).pipe(Effect10.map((files) => files.map((file) => path10.relative(repoDir, file))));
+}).pipe(Effect11.map((files) => files.map((file) => path12.relative(repoDir, file))));
 function expandScriptCommands(text, scripts) {
   const seen = new Set;
   const queue = [text];
@@ -5685,12 +6089,12 @@ function extractWorkflowJobNames(yamlText) {
   return names;
 }
 var GIT_ORIGIN_URL_RE = /\[remote\s+"origin"\][\s\S]*?^\s*url\s*=\s*(\S+)\s*$/mu;
-var readGitOriginUrl = Effect10.fn("readGitOriginUrl")(function* (repoDir) {
+var readGitOriginUrl = Effect11.fn("readGitOriginUrl")(function* (repoDir) {
   const fsSvc = yield* DoctorFileSystem;
-  const read = (...segments) => fsSvc.readText(path10.resolve(...segments)).pipe(Effect10.orElseSucceed(() => ""));
-  for (const dir of [repoDir, path10.dirname(repoDir)]) {
+  const read = (...segments) => fsSvc.readText(path12.resolve(...segments)).pipe(Effect11.orElseSucceed(() => ""));
+  for (const dir of [repoDir, path12.dirname(repoDir)]) {
     const link = /^gitdir:\s*(.+)/u.exec(yield* read(dir, ".git"));
-    const gitDir = path10.resolve(dir, link?.[1]?.trim() ?? ".git");
+    const gitDir = path12.resolve(dir, link?.[1]?.trim() ?? ".git");
     const commonDir = (yield* read(gitDir, "commondir")).trim();
     const match = GIT_ORIGIN_URL_RE.exec(yield* read(gitDir, commonDir, "config"));
     if (match?.[1] !== undefined)
@@ -5698,30 +6102,30 @@ var readGitOriginUrl = Effect10.fn("readGitOriginUrl")(function* (repoDir) {
   }
   return;
 });
-var inspectRepository = Effect10.fn("inspectRepository")(function* (rawDir, options) {
+var inspectRepository = Effect11.fn("inspectRepository")(function* (rawDir, options) {
   const fsSvc = yield* DoctorFileSystem;
   const repoDir = fsSvc.resolve(rawDir);
   const findings = [];
   const pushFinding = (code, severity, message, file) => {
     findings.push({ code, severity, message, file });
   };
-  const pkgPath = path10.join(repoDir, "package.json");
+  const pkgPath = path12.join(repoDir, "package.json");
   if (!(yield* fsSvc.exists(pkgPath))) {
     pushFinding("package-json-missing", "error", `No package.json found in ${repoDir}`, "package.json");
     return {
       path: repoDir,
-      name: path10.basename(repoDir),
+      name: path12.basename(repoDir),
       findings,
       errorCount: 1,
       warnCount: 0
     };
   }
-  const rootPkgResult = yield* Effect10.result(readPackageJson(pkgPath));
-  if (Result12.isFailure(rootPkgResult)) {
+  const rootPkgResult = yield* Effect11.result(readPackageJson(pkgPath));
+  if (Result14.isFailure(rootPkgResult)) {
     pushFinding("package-json-invalid", "error", rootPkgResult.failure.message, "package.json");
     return {
       path: repoDir,
-      name: path10.basename(repoDir),
+      name: path12.basename(repoDir),
       findings,
       errorCount: 1,
       warnCount: 0
@@ -5734,7 +6138,7 @@ var inspectRepository = Effect10.fn("inspectRepository")(function* (rawDir, opti
   const effectVersions = new Map;
   const allDepsFlat = {};
   for (const pkg of allPkgs) {
-    const relFile = path10.relative(repoDir, pkg.filePath);
+    const relFile = path12.relative(repoDir, pkg.filePath);
     const combined = [
       ...Object.entries(pkg.dependencies),
       ...Object.entries(pkg.devDependencies)
@@ -5784,22 +6188,22 @@ var inspectRepository = Effect10.fn("inspectRepository")(function* (rawDir, opti
       pushFinding("tsgo-tsgolint-incompatible", "error", `@effect/tsgo@${tsgoVersion} supports oxlint-tsgolint ${supported.join(" / ")}, not ${tsgolintVersion}. Bump @effect/tsgo and oxlint-tsgolint in lockstep.`, "package.json");
     }
   }
-  const parentDir = path10.dirname(repoDir);
-  const parentHasGit = parentDir !== repoDir && (yield* fsSvc.exists(path10.join(parentDir, ".git")));
+  const parentDir = path12.dirname(repoDir);
+  const parentHasGit = parentDir !== repoDir && (yield* fsSvc.exists(path12.join(parentDir, ".git")));
   const hasEffectConfig = allDepsFlat["effect-config"] !== undefined;
   const hasTsgo = tsgoVersion !== undefined || hasEffectConfig;
   const hasOxlint = oxlintVersion !== undefined || hasEffectConfig;
-  const hasOwnGit = yield* fsSvc.exists(path10.join(repoDir, ".git"));
+  const hasOwnGit = yield* fsSvc.exists(path12.join(repoDir, ".git"));
   const scanRoot = parentHasGit && !hasOwnGit ? parentDir : repoDir;
   const repoDockerfiles = yield* findDockerfiles(scanRoot);
-  const isBunProject = rootPkg.packageManager !== undefined && rootPkg.packageManager.startsWith("bun@") || (yield* fsSvc.exists(path10.join(repoDir, "bun.lock")));
+  const isBunProject = rootPkg.packageManager !== undefined && rootPkg.packageManager.startsWith("bun@") || (yield* fsSvc.exists(path12.join(repoDir, "bun.lock")));
   let bunfigLinker;
   if (isBunProject) {
-    const bunfigPath = path10.join(repoDir, "bunfig.toml");
+    const bunfigPath = path12.join(repoDir, "bunfig.toml");
     if (!(yield* fsSvc.exists(bunfigPath))) {
       pushFinding("bunfig-missing", "error", "Bun project is missing bunfig.toml with [run] bun = true, [install] minimumReleaseAge = 86400, and [fmt] printWidth = 80.", "bunfig.toml");
     } else {
-      const bunfigText = yield* fsSvc.readText(bunfigPath).pipe(Effect10.orElseSucceed(() => ""));
+      const bunfigText = yield* fsSvc.readText(bunfigPath).pipe(Effect11.orElseSucceed(() => ""));
       bunfigLinker = extractBunfigLinker(bunfigText);
       findings.push(...inspectBunfig(bunfigText));
     }
@@ -5810,15 +6214,15 @@ var inspectRepository = Effect10.fn("inspectRepository")(function* (rawDir, opti
       pushFinding("bun-package-manager-missing", "warn", 'Bun project is missing an exact `"packageManager": "bun@X.Y.Z"` pin in package.json so local shells (mise) and CI stay aligned.', "package.json");
     } else {
       for (const pkg of allPkgs) {
-        const relFile = path10.relative(repoDir, pkg.filePath);
+        const relFile = path12.relative(repoDir, pkg.filePath);
         const typesBun = pkg.devDependencies["@types/bun"] ?? pkg.dependencies["@types/bun"];
         if (typesBun !== undefined && typesBun.trim() !== bunVersion) {
           pushFinding("bun-types-mismatch", "error", `@types/bun (${typesBun}) does not match packageManager bun@${bunVersion}. Pin both to ${bunVersion}.`, relFile);
         }
       }
       for (const dockerfilePath of repoDockerfiles) {
-        const dfText = yield* fsSvc.readText(dockerfilePath).pipe(Effect10.orElseSucceed(() => ""));
-        const relFile = path10.relative(repoDir, dockerfilePath);
+        const dfText = yield* fsSvc.readText(dockerfilePath).pipe(Effect11.orElseSucceed(() => ""));
+        const relFile = path12.relative(repoDir, dockerfilePath);
         for (const ref of extractDockerfileBunVersions(dfText)) {
           if (ref.version === undefined) {
             pushFinding("bun-dockerfile-unpinned", "error", `Dockerfile ${relFile} uses unpinned \`oven/bun:${ref.raw}\`; pin it to \`${bunVersion}\` to match packageManager.`, relFile);
@@ -5831,20 +6235,20 @@ var inspectRepository = Effect10.fn("inspectRepository")(function* (rawDir, opti
   }
   const pkgImportScans = new Map;
   for (const pkg of allPkgs) {
-    const pkgDir = path10.dirname(pkg.filePath);
+    const pkgDir = path12.dirname(pkg.filePath);
     let viteConfigPath;
     for (const cfgName of VITE_CONFIG_FILENAMES) {
-      const candidate = path10.join(pkgDir, cfgName);
+      const candidate = path12.join(pkgDir, cfgName);
       if (yield* fsSvc.exists(candidate)) {
         viteConfigPath = candidate;
         break;
       }
     }
-    const viteConfigSpecifiers = viteConfigPath !== undefined ? extractImportedSpecifiers(yield* fsSvc.readText(viteConfigPath).pipe(Effect10.orElseSucceed(() => "")), viteConfigPath) : [];
+    const viteConfigSpecifiers = viteConfigPath !== undefined ? extractImportedSpecifiers(yield* fsSvc.readText(viteConfigPath).pipe(Effect11.orElseSucceed(() => "")), viteConfigPath) : [];
     const sourceFilePaths = yield* findSourceFilesForViteBoundary(pkgDir);
     const sourceFiles = [];
     for (const fullPath of sourceFilePaths) {
-      const sourceText = yield* fsSvc.readText(fullPath).pipe(Effect10.orElseSucceed(() => ""));
+      const sourceText = yield* fsSvc.readText(fullPath).pipe(Effect11.orElseSucceed(() => ""));
       sourceFiles.push({
         fullPath,
         specifiers: extractImportedSpecifiers(sourceText, fullPath)
@@ -5867,10 +6271,10 @@ var inspectRepository = Effect10.fn("inspectRepository")(function* (rawDir, opti
       }
     }
   }
-  const tsconfigPath = path10.join(repoDir, "tsconfig.json");
+  const tsconfigPath = path12.join(repoDir, "tsconfig.json");
   if (yield* fsSvc.exists(tsconfigPath)) {
-    const resolvedResult = yield* Effect10.result(resolveTsconfig(tsconfigPath));
-    if (Result12.isFailure(resolvedResult)) {
+    const resolvedResult = yield* Effect11.result(resolveTsconfig(tsconfigPath));
+    if (Result14.isFailure(resolvedResult)) {
       pushFinding("tsconfig-invalid", "error", resolvedResult.failure.message, "tsconfig.json");
     } else {
       const { compilerOptions, unresolvedExtends } = resolvedResult.success;
@@ -5920,10 +6324,10 @@ var inspectRepository = Effect10.fn("inspectRepository")(function* (rawDir, opti
       pushFinding("workspace-partial-bundled-toolchain", "error", `Workspace declares direct \`@effect/tsgo\` alongside \`effect-config\` without direct ${missingDirectToolchain.join(", ")} while running bare \`effect-tsgo\`. Under Bun's isolated linker, direct \`@effect/tsgo\` shadows \`effect-config\`'s \`effect-tsgo\` bin wrapper in \`node_modules/.bin/\`. Remove direct \`@effect/tsgo\` so \`effect-config\` supplies all five bundled toolchain packages, pin all five directly, or invoke \`effect-config tsgo\` instead of bare \`effect-tsgo\`.`, "package.json");
     }
   }
-  const oxlintPath = path10.join(repoDir, ".oxlintrc.json");
+  const oxlintPath = path12.join(repoDir, ".oxlintrc.json");
   if (yield* fsSvc.exists(oxlintPath)) {
-    const oxlintResult = yield* Effect10.result(readJsoncFile(oxlintPath));
-    if (Result12.isFailure(oxlintResult)) {
+    const oxlintResult = yield* Effect11.result(readJsoncFile(oxlintPath));
+    if (Result14.isFailure(oxlintResult)) {
       pushFinding("oxlint-config-invalid", "error", oxlintResult.failure.message, ".oxlintrc.json");
     } else if (isRecord(oxlintResult.success)) {
       const cfg = oxlintResult.success;
@@ -5958,9 +6362,9 @@ var inspectRepository = Effect10.fn("inspectRepository")(function* (rawDir, opti
         if (isIsolatedWorkspace && !directTsgo && extendsList.some((entry) => entry.includes("node_modules/@effect/tsgo/"))) {
           pushFinding("oxlint-isolated-tsgo-extends", "error", 'Workspace bundles @effect/tsgo through effect-config under Bun\'s isolated linker, so `"./node_modules/@effect/tsgo/..."` is not hoisted. Remove that entry; `"./node_modules/effect-config/oxlint/base.json"` already extends `@effect/tsgo`\'s recommended preset.', ".oxlintrc.json");
         }
-        if (yield* fsSvc.exists(path10.join(repoDir, "node_modules", "effect-config", "package.json"))) {
+        if (yield* fsSvc.exists(path12.join(repoDir, "node_modules", "effect-config", "package.json"))) {
           for (const entry of extendsList) {
-            if ((entry.startsWith("./node_modules/") || entry.startsWith("node_modules/")) && !(yield* fsSvc.exists(path10.join(repoDir, entry)))) {
+            if ((entry.startsWith("./node_modules/") || entry.startsWith("node_modules/")) && !(yield* fsSvc.exists(path12.join(repoDir, entry)))) {
               pushFinding("oxlint-extends-missing-target", "error", `Oxlint extends entry "${entry}" does not exist on disk under node_modules. Extend "./node_modules/effect-config/oxlint/base.json" instead (it bundles @effect/tsgo's recommended preset).`, ".oxlintrc.json");
             }
           }
@@ -5970,7 +6374,7 @@ var inspectRepository = Effect10.fn("inspectRepository")(function* (rawDir, opti
   } else if (hasTsgo || hasOxlint) {
     pushFinding("oxlint-config-missing", "warn", "Oxlint / @effect/tsgo is installed, but .oxlintrc.json is missing.", ".oxlintrc.json");
   }
-  if (rootPkg.name !== "effect-config" && (yield* fsSvc.exists(path10.join(repoDir, "tools", "oxlint", "anti-slop", "index.ts")))) {
+  if (rootPkg.name !== "effect-config" && (yield* fsSvc.exists(path12.join(repoDir, "tools", "oxlint", "anti-slop", "index.ts")))) {
     pushFinding("oxlint-copied-anti-slop", "error", "Local vendored `tools/oxlint/anti-slop/` detected. Delete the local copy and extend `effect-config/oxlint/base.json` instead.", "tools/oxlint/anti-slop/index.ts");
   }
   const scripts = rootPkg.scripts;
@@ -6004,7 +6408,7 @@ var inspectRepository = Effect10.fn("inspectRepository")(function* (rawDir, opti
   if (usesPrettier) {
     pushFinding("formatter-prettier-legacy", "warn", 'Repository still references `prettier`. Migrate to built-in `bun fmt` (`[fmt] printWidth = 80` in `bunfig.toml`, `"format": "bun fmt"`, `"format:check": "bun fmt --check"`).', "package.json");
   }
-  const hasOxfmtConfig = yield* fsSvc.exists(path10.join(repoDir, ".oxfmtrc.json"));
+  const hasOxfmtConfig = yield* fsSvc.exists(path12.join(repoDir, ".oxfmtrc.json"));
   const usesOxfmt = allDepsFlat.oxfmt !== undefined || Object.values(scripts).some((script) => /\boxfmt\b/u.test(script)) || hasOxfmtConfig;
   if (usesOxfmt) {
     pushFinding("formatter-oxfmt-legacy", "warn", 'Repository still references `oxfmt`. Migrate to built-in `bun fmt` (`[fmt] printWidth = 80` in `bunfig.toml`, `"format": "bun fmt"`, `"format:check": "bun fmt --check"`) and remove `oxfmt` and `.oxfmtrc.json`.', hasOxfmtConfig ? ".oxfmtrc.json" : "package.json");
@@ -6015,15 +6419,15 @@ var inspectRepository = Effect10.fn("inspectRepository")(function* (rawDir, opti
   }
   const hasAlchemy = allDepsFlat.alchemy !== undefined || Object.keys(allDepsFlat).some((dep) => dep.startsWith("@alchemy.run/"));
   if (hasTsgo) {
-    const repoVscodePath = path10.join(repoDir, ".vscode", "settings.json");
-    const parentVscodePath = path10.join(parentDir, ".vscode", "settings.json");
+    const repoVscodePath = path12.join(repoDir, ".vscode", "settings.json");
+    const parentVscodePath = path12.join(parentDir, ".vscode", "settings.json");
     const vscodeSettingsPath = (yield* fsSvc.exists(repoVscodePath)) ? repoVscodePath : parentHasGit && (yield* fsSvc.exists(parentVscodePath)) ? parentVscodePath : undefined;
     if (vscodeSettingsPath === undefined) {
       pushFinding("vscode-ts7-settings-missing", "warn", 'Missing `.vscode/settings.json` configuring TypeScript 7 (`"js/ts.experimental.useTsgo": true` and `"js/ts.tsdk.path": "./node_modules/typescript/bin"`). Copy from `effect-config/vscode/settings.json`.', ".vscode/settings.json");
     } else {
-      const vscodeResult = yield* Effect10.result(readJsoncFile(vscodeSettingsPath));
-      if (Result12.isFailure(vscodeResult) || !isRecord(vscodeResult.success)) {
-        pushFinding("vscode-ts7-settings-invalid", "warn", Result12.isFailure(vscodeResult) ? vscodeResult.failure.message : ".vscode/settings.json root must be a JSON object.", ".vscode/settings.json");
+      const vscodeResult = yield* Effect11.result(readJsoncFile(vscodeSettingsPath));
+      if (Result14.isFailure(vscodeResult) || !isRecord(vscodeResult.success)) {
+        pushFinding("vscode-ts7-settings-invalid", "warn", Result14.isFailure(vscodeResult) ? vscodeResult.failure.message : ".vscode/settings.json root must be a JSON object.", ".vscode/settings.json");
       } else {
         const settings = vscodeResult.success;
         const missingKeys = [];
@@ -6040,16 +6444,16 @@ var inspectRepository = Effect10.fn("inspectRepository")(function* (rawDir, opti
       }
     }
   }
-  const hasEnvExample = (yield* fsSvc.exists(path10.join(repoDir, ".env.example"))) || parentHasGit && (yield* fsSvc.exists(path10.join(parentDir, ".env.example")));
+  const hasEnvExample = (yield* fsSvc.exists(path12.join(repoDir, ".env.example"))) || parentHasGit && (yield* fsSvc.exists(path12.join(parentDir, ".env.example")));
   if (hasAlchemy || hasEnvExample) {
-    const gitignoreCandidates = [path10.join(repoDir, ".gitignore")];
+    const gitignoreCandidates = [path12.join(repoDir, ".gitignore")];
     if (parentHasGit) {
-      gitignoreCandidates.push(path10.join(parentDir, ".gitignore"));
+      gitignoreCandidates.push(path12.join(parentDir, ".gitignore"));
     }
     let combinedGitignore = "";
     for (const candidate of gitignoreCandidates) {
       if (yield* fsSvc.exists(candidate)) {
-        const text = yield* fsSvc.readText(candidate).pipe(Effect10.orElseSucceed(() => ""));
+        const text = yield* fsSvc.readText(candidate).pipe(Effect11.orElseSucceed(() => ""));
         combinedGitignore += `
 ${text}`;
       }
@@ -6062,16 +6466,16 @@ ${text}`;
     }
   }
   if (allDepsFlat.effect !== undefined) {
-    const agentsPath = path10.join(repoDir, "AGENTS.md");
-    const parentAgentsPath = path10.join(parentDir, "AGENTS.md");
+    const agentsPath = path12.join(repoDir, "AGENTS.md");
+    const parentAgentsPath = path12.join(parentDir, "AGENTS.md");
     let agentsText = "";
     let hasAgents = false;
     if (yield* fsSvc.exists(agentsPath)) {
       hasAgents = true;
-      agentsText = yield* fsSvc.readText(agentsPath).pipe(Effect10.orElseSucceed(() => ""));
+      agentsText = yield* fsSvc.readText(agentsPath).pipe(Effect11.orElseSucceed(() => ""));
     } else if (parentHasGit && (yield* fsSvc.exists(parentAgentsPath))) {
       hasAgents = true;
-      agentsText = yield* fsSvc.readText(parentAgentsPath).pipe(Effect10.orElseSucceed(() => ""));
+      agentsText = yield* fsSvc.readText(parentAgentsPath).pipe(Effect11.orElseSucceed(() => ""));
     }
     if (!hasAgents || !agentsText.includes("node_modules/effect/AGENTS.md")) {
       pushFinding("agents-md-missing-effect-pointer", "warn", "AGENTS.md is missing or does not point agents to `node_modules/effect/AGENTS.md`.", "AGENTS.md");
@@ -6086,15 +6490,15 @@ ${text}`;
     const suffix = untypedJsTests.length > 3 ? ` (+${String(untypedJsTests.length - 3)} more)` : "";
     pushFinding("untyped-js-tests", "error", `Found ${String(untypedJsTests.length)} untyped JS/MJS test file(s) (${preview}${suffix}) that bypass Oxlint's TypeScript rules. Migrate tests to strict TypeScript.`, untypedJsTests[0]);
   }
-  const workflowsRoot = (yield* fsSvc.exists(path10.join(repoDir, ".github", "workflows"))) ? path10.join(repoDir, ".github", "workflows") : parentHasGit ? path10.join(parentDir, ".github", "workflows") : path10.join(repoDir, ".github", "workflows");
+  const workflowsRoot = (yield* fsSvc.exists(path12.join(repoDir, ".github", "workflows"))) ? path12.join(repoDir, ".github", "workflows") : parentHasGit ? path12.join(parentDir, ".github", "workflows") : path12.join(repoDir, ".github", "workflows");
   const emptyWfEntries = [];
-  const workflowFiles = (yield* fsSvc.listDir(workflowsRoot).pipe(Effect10.orElseSucceed(() => emptyWfEntries))).filter((name) => /\.(?:ya?ml)$/u.test(name));
+  const workflowFiles = (yield* fsSvc.listDir(workflowsRoot).pipe(Effect11.orElseSucceed(() => emptyWfEntries))).filter((name) => /\.(?:ya?ml)$/u.test(name));
   const workflowJobNames = [];
   if (workflowFiles.length > 0) {
     let combinedWorkflowText = "";
     const workflowTexts = new Map;
     for (const wfName of workflowFiles) {
-      const wfText = yield* fsSvc.readText(path10.join(workflowsRoot, wfName)).pipe(Effect10.orElseSucceed(() => ""));
+      const wfText = yield* fsSvc.readText(path12.join(workflowsRoot, wfName)).pipe(Effect11.orElseSucceed(() => ""));
       combinedWorkflowText += `
 ${removeCommentLines(wfText)}`;
       workflowTexts.set(wfName, wfText);
@@ -6116,7 +6520,7 @@ ${removeCommentLines(wfText)}`;
         "Give Playwright a job on a GitHub-hosted runner, such as `runs-on: ubuntu-latest`, or drive headless Chromium directly."
       ]
     ]) {
-      const uses = yield* findSelfHosted(tool, path10.dirname(path10.dirname(workflowsRoot)), workflowTexts);
+      const uses = yield* findSelfHosted(tool, path12.dirname(path12.dirname(workflowsRoot)), workflowTexts);
       for (const { file, job, runner, use, through } of uses) {
         const trail = through.length > 0 ? ` through ${through.join(", ")}` : "";
         pushFinding(code, "error", `Job \`${job}\` can run on a self-hosted runner (\`${runner}\`) and uses ${use}${trail}. ${advice}`, `.github/workflows/${file}`);
@@ -6163,17 +6567,17 @@ ${allScriptsText}`);
   if (scripts.prepare !== undefined && scripts.prepare.trim().length > 0) {
     for (const filePath of [
       ...repoDockerfiles,
-      ...workflowFiles.map((name) => path10.join(workflowsRoot, name))
+      ...workflowFiles.map((name) => path12.join(workflowsRoot, name))
     ]) {
-      const text = yield* fsSvc.readText(filePath).pipe(Effect10.orElseSucceed(() => ""));
+      const text = yield* fsSvc.readText(filePath).pipe(Effect11.orElseSucceed(() => ""));
       if (findProductionBunInstallsWithoutIgnoreScripts(text)) {
-        const relFile = path10.relative(repoDir, filePath);
+        const relFile = path12.relative(repoDir, filePath);
         pushFinding("production-install-missing-ignore-scripts", "error", `Production \`bun install\` in ${relFile} omits \`--ignore-scripts\`, so package.json \`prepare\` will fail when devDependencies are excluded.`, relFile);
       }
     }
   }
-  const hasViteWebAppInDir = Effect10.fn("hasViteWebAppInDir")(function* (pkg) {
-    const pkgDir = path10.dirname(pkg.filePath);
+  const hasViteWebAppInDir = Effect11.fn("hasViteWebAppInDir")(function* (pkg) {
+    const pkgDir = path12.dirname(pkg.filePath);
     const scan = pkgImportScans.get(pkg.filePath);
     if (scan?.viteConfigPath === undefined) {
       return false;
@@ -6186,7 +6590,7 @@ ${allScriptsText}`);
       return true;
     }
     for (const htmlRel of WEB_INDEX_HTML_CANDIDATES) {
-      if (yield* fsSvc.exists(path10.join(pkgDir, htmlRel))) {
+      if (yield* fsSvc.exists(path12.join(pkgDir, htmlRel))) {
         return true;
       }
     }
@@ -6196,7 +6600,7 @@ ${allScriptsText}`);
     return false;
   });
   for (const pkg of allPkgs) {
-    const relPkgFile = path10.relative(repoDir, pkg.filePath);
+    const relPkgFile = path12.relative(repoDir, pkg.filePath);
     const viteDeps = [
       ...Object.keys(pkg.dependencies),
       ...Object.keys(pkg.devDependencies)
@@ -6217,26 +6621,26 @@ ${allScriptsText}`);
     }
     const scan = pkgImportScans.get(pkg.filePath);
     for (const file of scan?.sourceFiles ?? []) {
-      const baseName = path10.basename(file.fullPath);
+      const baseName = path12.basename(file.fullPath);
       if (ALLOWED_VITE_ENTRY_BASENAME_RE.test(baseName)) {
         continue;
       }
       const leaked = file.specifiers.filter(isViteBoundarySpecifier);
       if (leaked.length > 0) {
-        const relFile = path10.relative(repoDir, file.fullPath);
+        const relFile = path12.relative(repoDir, file.fullPath);
         pushFinding("vite-import-outside-entry", "error", `File \`${relFile}\` imports Vite-only module(s) (${leaked.join(", ")}) outside the thin Vite entry wrapper (\`entry.server.*\` or \`vite-entry.*\`). Move Vite wiring into the entry file or \`vite.config.*\` so application code stays bundler-agnostic.`, relFile);
       }
     }
   }
   if (options?.github === true) {
-    const githubSvcOption = yield* Effect10.serviceOption(DoctorGitHub);
-    if (Option4.isSome(githubSvcOption)) {
+    const githubSvcOption = yield* Effect11.serviceOption(DoctorGitHub);
+    if (Option5.isSome(githubSvcOption)) {
       const repoRef = parseGitHubRepositoryUrl(rootPkg.repositoryUrl ?? "") ?? parseGitHubRepositoryUrl((yield* readGitOriginUrl(repoDir)) ?? "");
       if (repoRef === undefined) {
         pushFinding("github-repository-url-missing", "warn", "Cannot audit GitHub rulesets because neither package.json `repository.url` nor `.git/config` origin URL could be parsed.", "package.json");
       } else {
-        const ghResult = yield* Effect10.result(githubSvcOption.value.inspectDefaultBranchProtection(repoRef));
-        if (Result12.isFailure(ghResult)) {
+        const ghResult = yield* Effect11.result(githubSvcOption.value.inspectDefaultBranchProtection(repoRef));
+        if (Result14.isFailure(ghResult)) {
           pushFinding("github-audit-failed", "warn", `GitHub ruleset check failed for ${repoRef.owner}/${repoRef.repo}: ${ghResult.failure.message}`);
         } else {
           const state = ghResult.success;
@@ -6276,7 +6680,7 @@ ${allScriptsText}`);
     ...countFindings(findings)
   };
 });
-var inspectRepositories = Effect10.fn("inspectRepositories")(function* (dirs, options) {
+var inspectRepositories = Effect11.fn("inspectRepositories")(function* (dirs, options) {
   const targets = dirs.length > 0 ? dirs : ["."];
   const repos = [];
   for (const dir of targets) {
@@ -6320,9 +6724,9 @@ var inspectRepositories = Effect10.fn("inspectRepositories")(function* (dirs, op
 
 // src/effect-tsgo-env.ts
 import { spawnSync as spawnSync2 } from "node:child_process";
-import * as fs5 from "node:fs";
+import * as fs6 from "node:fs";
 import { createRequire } from "node:module";
-import * as path11 from "node:path";
+import * as path13 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/effect-tsgo-hand-off.ts
@@ -6347,33 +6751,33 @@ var TOOLCHAIN_PACKAGES = [
   "@effect/tsgo"
 ];
 function addUniqueDir(dirs, dir) {
-  if (dir.length > 0 && !dirs.includes(dir) && fs5.existsSync(dir)) {
+  if (dir.length > 0 && !dirs.includes(dir) && fs6.existsSync(dir)) {
     dirs.push(dir);
   }
 }
 function resolveBundledNodeModules(pkgRoot) {
-  const realPkgRoot = fs5.realpathSync(pkgRoot);
+  const realPkgRoot = fs6.realpathSync(pkgRoot);
   const candidates = [
-    path11.join(realPkgRoot, "node_modules"),
-    path11.dirname(realPkgRoot)
+    path13.join(realPkgRoot, "node_modules"),
+    path13.dirname(realPkgRoot)
   ];
   const dirs = [];
   for (const dir of candidates) {
-    if (fs5.existsSync(path11.join(dir, "oxlint")) || fs5.existsSync(path11.join(dir, "typescript"))) {
+    if (fs6.existsSync(path13.join(dir, "oxlint")) || fs6.existsSync(path13.join(dir, "typescript"))) {
       dirs.push(dir);
     }
   }
   const baseDirs = [...dirs];
   for (const dir of baseDirs) {
     for (const pkg of TOOLCHAIN_PACKAGES) {
-      const pkgDir = path11.join(dir, ...pkg.split("/"));
-      if (!fs5.existsSync(pkgDir))
+      const pkgDir = path13.join(dir, ...pkg.split("/"));
+      if (!fs6.existsSync(pkgDir))
         continue;
-      const realPkgDir = fs5.realpathSync(pkgDir);
-      const nestedNodeModules = path11.join(realPkgDir, "node_modules");
+      const realPkgDir = fs6.realpathSync(pkgDir);
+      const nestedNodeModules = path13.join(realPkgDir, "node_modules");
       addUniqueDir(dirs, nestedNodeModules);
-      const parentNodeModules = pkg.startsWith("@") ? path11.dirname(path11.dirname(realPkgDir)) : path11.dirname(realPkgDir);
-      if (path11.basename(parentNodeModules) === "node_modules") {
+      const parentNodeModules = pkg.startsWith("@") ? path13.dirname(path13.dirname(realPkgDir)) : path13.dirname(realPkgDir);
+      if (path13.basename(parentNodeModules) === "node_modules") {
         addUniqueDir(dirs, parentNodeModules);
       }
     }
@@ -6381,21 +6785,21 @@ function resolveBundledNodeModules(pkgRoot) {
   return dirs;
 }
 function resolveProjectRoot(pkgRoot, cwd) {
-  const realCwd = fs5.realpathSync(cwd);
-  const realPkgRoot = fs5.realpathSync(pkgRoot);
-  const sep = path11.sep;
+  const realCwd = fs6.realpathSync(cwd);
+  const realPkgRoot = fs6.realpathSync(pkgRoot);
+  const sep = path13.sep;
   const marker = `${sep}node_modules${sep}`;
   const markerIdx = realPkgRoot.indexOf(marker);
   if (markerIdx > 0) {
     const owner = realPkgRoot.slice(0, markerIdx);
-    const rel = path11.relative(owner, realCwd);
-    if (rel === "" || !rel.startsWith("..") && !path11.isAbsolute(rel)) {
+    const rel = path13.relative(owner, realCwd);
+    if (rel === "" || !rel.startsWith("..") && !path13.isAbsolute(rel)) {
       return owner;
     }
   }
   return realCwd;
 }
-function appendNodePath(existing, bundledDirs, delimiter2 = path11.delimiter) {
+function appendNodePath(existing, bundledDirs, delimiter2 = path13.delimiter) {
   const parts = existing === undefined || existing.length === 0 ? [] : existing.split(delimiter2).filter((entry) => entry.length > 0);
   for (const dir of bundledDirs) {
     if (dir.length > 0 && !parts.includes(dir)) {
@@ -6427,29 +6831,29 @@ function extractEffectTsgoBin(pkgJson) {
   throw new Error("@effect/tsgo/package.json does not declare an effect-tsgo bin entry.");
 }
 function bundledEffectTsgo(options) {
-  const here = path11.dirname(fileURLToPath(options.entryUrl));
-  const pkgRoot = path11.resolve(here, "..");
+  const here = path13.dirname(fileURLToPath(options.entryUrl));
+  const pkgRoot = path13.resolve(here, "..");
   const cwd = options.cwd ?? process.cwd();
   const bundledDirs = resolveBundledNodeModules(pkgRoot);
   const projectRoot = resolveProjectRoot(pkgRoot, cwd);
   const requireFromHere = createRequire(options.entryUrl);
   const tsgoPkgJsonPath = requireFromHere.resolve("@effect/tsgo/package.json");
   const tsgoPkgJson = requireFromHere(tsgoPkgJsonPath);
-  const tsgoBin = path11.resolve(path11.dirname(tsgoPkgJsonPath), extractEffectTsgoBin(tsgoPkgJson));
+  const tsgoBin = path13.resolve(path13.dirname(tsgoPkgJsonPath), extractEffectTsgoBin(tsgoPkgJson));
   const nextEnv = { ...options.env };
   const nextNodePath = appendNodePath(options.env["NODE_PATH"], bundledDirs);
   if (nextNodePath !== undefined) {
     nextEnv["NODE_PATH"] = nextNodePath;
   }
   const guardCandidates = [
-    path11.join(here, "effect-tsgo-guard.cjs"),
-    path11.join(pkgRoot, "dist", "effect-tsgo-guard.cjs")
+    path13.join(here, "effect-tsgo-guard.cjs"),
+    path13.join(pkgRoot, "dist", "effect-tsgo-guard.cjs")
   ];
-  const guardPath = guardCandidates.find((candidate) => fs5.existsSync(candidate));
+  const guardPath = guardCandidates.find((candidate) => fs6.existsSync(candidate));
   if (bundledDirs.length > 0 && guardPath !== undefined) {
     const normalizedGuard = process.platform === "win32" ? guardPath.replaceAll("\\", "/") : guardPath;
     if (!/["\\]/u.test(normalizedGuard)) {
-      nextEnv["EFFECT_CONFIG_BUNDLED_NODE_MODULES"] = bundledDirs.join(path11.delimiter);
+      nextEnv["EFFECT_CONFIG_BUNDLED_NODE_MODULES"] = bundledDirs.join(path13.delimiter);
       nextEnv["EFFECT_CONFIG_PROJECT_ROOT"] = projectRoot;
       nextEnv["NODE_OPTIONS"] = prependRuntimeOption(nextEnv["NODE_OPTIONS"], `--require "${normalizedGuard}"`, normalizedGuard);
       nextEnv["BUN_OPTIONS"] = prependRuntimeOption(nextEnv["BUN_OPTIONS"], `"--preload=${normalizedGuard}"`, normalizedGuard);
@@ -6469,10 +6873,10 @@ function runBundledEffectTsgo(options) {
 
 // src/github.ts
 import { spawn as spawn3 } from "node:child_process";
-import { Context as Context3, Effect as Effect11, Layer as Layer3, Predicate as Predicate10, Result as Result13, Schema as Schema11 } from "effect";
-class DoctorGitHubError2 extends Schema11.TaggedError()("DoctorGitHubError", {
-  repo: Schema11.String,
-  message: Schema11.String
+import { Context as Context3, Effect as Effect12, Layer as Layer3, Predicate as Predicate10, Result as Result15, Schema as Schema12 } from "effect";
+class DoctorGitHubError2 extends Schema12.TaggedError()("DoctorGitHubError", {
+  repo: Schema12.String,
+  message: Schema12.String
 }) {
 }
 
@@ -6481,8 +6885,8 @@ class DoctorGitHub2 extends Context3.Service()("effect-config/github/DoctorGitHu
     inspectDefaultBranchProtection: (target) => inspectGitHubViaGh2(target)
   }));
 }
-var runGhApi2 = Effect11.fn("runGhApi")(function* (host, endpoint) {
-  return yield* Effect11.tryPromise({
+var runGhApi2 = Effect12.fn("runGhApi")(function* (host, endpoint) {
+  return yield* Effect12.tryPromise({
     try: (signal) => {
       const { promise, resolve, reject } = Promise.withResolvers();
       const args = host === "github.com" ? ["api", endpoint] : ["api", "--hostname", host, endpoint];
@@ -6512,20 +6916,20 @@ var runGhApi2 = Effect11.fn("runGhApi")(function* (host, endpoint) {
 });
 function parseJsonObject2(text) {
   const parsed = parseJsonc(text);
-  if (Result13.isFailure(parsed) || !isRecord(parsed.success)) {
+  if (Result15.isFailure(parsed) || !isRecord(parsed.success)) {
     return;
   }
   return parsed.success;
 }
 function parseJsonArray2(text) {
   const parsed = parseJsonc(text);
-  if (Result13.isFailure(parsed) || !Array.isArray(parsed.success)) {
+  if (Result15.isFailure(parsed) || !Array.isArray(parsed.success)) {
     return;
   }
   const items = parsed.success;
   return items;
 }
-var inspectGitHubViaGh2 = Effect11.fn("inspectGitHubViaGh")(function* (target) {
+var inspectGitHubViaGh2 = Effect12.fn("inspectGitHubViaGh")(function* (target) {
   const repoSlug = `${target.owner}/${target.repo}`;
   const repoRes = yield* runGhApi2(target.host, `repos/${repoSlug}`);
   if (repoRes.exitCode !== 0) {
@@ -6619,42 +7023,42 @@ var inspectGitHubViaGh2 = Effect11.fn("inspectGitHubViaGh")(function* (target) {
 });
 
 // src/module-boundaries.ts
-import * as fs6 from "node:fs";
+import * as fs7 from "node:fs";
 import * as fsp2 from "node:fs/promises";
 import { builtinModules } from "node:module";
-import * as path12 from "node:path";
-import { Console as Console3, Effect as Effect12, Predicate as Predicate11, Result as Result14, Schema as Schema12 } from "effect";
+import * as path14 from "node:path";
+import { Console as Console4, Effect as Effect13, Predicate as Predicate11, Result as Result16, Schema as Schema13 } from "effect";
 import * as Yaml2 from "effect/encoding/Yaml";
-class ModuleBoundaryError extends Schema12.TaggedError()("ModuleBoundaryError", {
-  message: Schema12.String
+class ModuleBoundaryError extends Schema13.TaggedError()("ModuleBoundaryError", {
+  message: Schema13.String
 }) {
 }
-var ZoneRuleSchema = Schema12.Struct({
-  from: Schema12.NonEmptyString,
-  to: Schema12.NonEmptyString,
-  rule: Schema12.NonEmptyString
+var ZoneRuleSchema = Schema13.Struct({
+  from: Schema13.NonEmptyString,
+  to: Schema13.NonEmptyString,
+  rule: Schema13.NonEmptyString
 });
-var BoundaryConfigSchema = Schema12.Struct({
-  scanRoots: Schema12.optional(Schema12.Array(Schema12.NonEmptyString)),
-  excludeDirs: Schema12.optional(Schema12.Array(Schema12.NonEmptyString)),
-  includeTests: Schema12.optional(Schema12.Boolean),
-  enforcePackageJsonDag: Schema12.optional(Schema12.Boolean),
-  enforceEntrypointEncapsulation: Schema12.optional(Schema12.Boolean),
-  enforceAcyclic: Schema12.optional(Schema12.Boolean),
-  runtimeOnly: Schema12.optional(Schema12.Boolean),
-  zones: Schema12.optional(Schema12.Record(Schema12.NonEmptyString, Schema12.NonEmptyString)),
-  forbidden: Schema12.optional(Schema12.Array(ZoneRuleSchema))
+var BoundaryConfigSchema = Schema13.Struct({
+  scanRoots: Schema13.optional(Schema13.Array(Schema13.NonEmptyString)),
+  excludeDirs: Schema13.optional(Schema13.Array(Schema13.NonEmptyString)),
+  includeTests: Schema13.optional(Schema13.Boolean),
+  enforcePackageJsonDag: Schema13.optional(Schema13.Boolean),
+  enforceEntrypointEncapsulation: Schema13.optional(Schema13.Boolean),
+  enforceAcyclic: Schema13.optional(Schema13.Boolean),
+  runtimeOnly: Schema13.optional(Schema13.Boolean),
+  zones: Schema13.optional(Schema13.Record(Schema13.NonEmptyString, Schema13.NonEmptyString)),
+  forbidden: Schema13.optional(Schema13.Array(ZoneRuleSchema))
 });
-var BaselineFileSchema = Schema12.Struct({
-  version: Schema12.optional(Schema12.Finite),
-  violations: Schema12.Array(Schema12.String),
-  cycles: Schema12.Array(Schema12.String),
-  sccs: Schema12.optional(Schema12.Array(Schema12.String))
+var BaselineFileSchema = Schema13.Struct({
+  version: Schema13.optional(Schema13.Finite),
+  violations: Schema13.Array(Schema13.String),
+  cycles: Schema13.Array(Schema13.String),
+  sccs: Schema13.optional(Schema13.Array(Schema13.String))
 });
-var decodeBoundaryConfig = Schema12.decodeUnknownResult(BoundaryConfigSchema, {
+var decodeBoundaryConfig = Schema13.decodeUnknownResult(BoundaryConfigSchema, {
   onExcessProperty: "error"
 });
-var decodeBaselineFile = Schema12.decodeUnknownResult(BaselineFileSchema, {
+var decodeBaselineFile = Schema13.decodeUnknownResult(BaselineFileSchema, {
   onExcessProperty: "error"
 });
 var NODE_BUILTINS = new Set(builtinModules);
@@ -6708,32 +7112,32 @@ function inDir(rel, dir) {
 }
 function isFileSync(absPath) {
   try {
-    return fs6.statSync(absPath).isFile();
+    return fs7.statSync(absPath).isFile();
   } catch {
     return false;
   }
 }
 function firstFile(root, files) {
   for (const file of files) {
-    const found = resolveFileCandidate(root, path12.join(root, file));
+    const found = resolveFileCandidate(root, path14.join(root, file));
     if (found !== undefined)
       return found;
   }
   return;
 }
 function isNestedCheckout(absDir) {
-  return fs6.existsSync(path12.join(absDir, ".git"));
+  return fs7.existsSync(path14.join(absDir, ".git"));
 }
 function isInNestedCheckout(root, dirRel) {
   const names = dirRel.split("/").filter((name) => name.length > 0);
-  return names.some((_, i) => isNestedCheckout(path12.join(root, ...names.slice(0, i + 1))));
+  return names.some((_, i) => isNestedCheckout(path14.join(root, ...names.slice(0, i + 1))));
 }
 function readJsoncSync(filePath) {
   try {
-    const text = fs6.readFileSync(filePath, "utf8");
+    const text = fs7.readFileSync(filePath, "utf8");
     return parseJsonc(text);
   } catch (error) {
-    return Result14.fail(error instanceof Error ? error.message : String(error));
+    return Result16.fail(error instanceof Error ? error.message : String(error));
   }
 }
 function isBuildOutput(rel) {
@@ -6748,13 +7152,13 @@ function preferSource(candidates) {
   return candidates.filter(Predicate11.isNotUndefined).toSorted((a, b) => rank(a) - rank(b))[0];
 }
 function resolveFolder(root, absDir) {
-  const parsed = readJsoncSync(path12.join(absDir, "package.json"));
-  const manifest = Result14.isSuccess(parsed) && isRecord(parsed.success) ? parsed.success : {};
+  const parsed = readJsoncSync(path14.join(absDir, "package.json"));
+  const manifest = Result16.isSuccess(parsed) && isRecord(parsed.success) ? parsed.success : {};
   const named = (field) => {
     const entry = manifest[field];
     if (!Predicate11.isString(entry))
       return;
-    const absEntry = path12.resolve(absDir, entry);
+    const absEntry = path14.resolve(absDir, entry);
     return resolveFile(root, absEntry) ?? resolveFolderIndex(root, absEntry);
   };
   const found = [
@@ -6770,22 +7174,22 @@ function resolveFolder(root, absDir) {
   ]);
 }
 function resolveFolderIndex(root, absDir) {
-  const found = INDEX_CANDIDATES.map((idx) => path12.join(absDir, idx)).find(isFileSync);
-  return found && normPosix(path12.relative(root, found));
+  const found = INDEX_CANDIDATES.map((idx) => path14.join(absDir, idx)).find(isFileSync);
+  return found && normPosix(path14.relative(root, found));
 }
 function resolveFileCandidate(root, rawAbs) {
   return resolveFile(root, rawAbs) ?? resolveFolder(root, rawAbs);
 }
 function resolveFile(root, rawAbs) {
   if (isFileSync(rawAbs))
-    return normPosix(path12.relative(root, rawAbs));
+    return normPosix(path14.relative(root, rawAbs));
   for (const [jsExt, tsExts] of Object.entries(JS_TO_TS_EXTS)) {
     if (rawAbs.endsWith(jsExt)) {
       const stem = rawAbs.slice(0, -jsExt.length);
       for (const tsExt of tsExts) {
         const candidate = `${stem}${tsExt}`;
         if (isFileSync(candidate)) {
-          return normPosix(path12.relative(root, candidate));
+          return normPosix(path14.relative(root, candidate));
         }
       }
       break;
@@ -6794,7 +7198,7 @@ function resolveFile(root, rawAbs) {
   for (const ext of EXT_CANDIDATES) {
     const candidate = `${rawAbs}${ext}`;
     if (isFileSync(candidate)) {
-      return normPosix(path12.relative(root, candidate));
+      return normPosix(path14.relative(root, candidate));
     }
   }
   return;
@@ -6817,24 +7221,24 @@ function extractWorkspacePatterns(pkgJson) {
   const raw = pkgJson["workspaces"];
   return getStringArray(isRecord(raw) ? raw["packages"] : raw);
 }
-var readPnpmPatterns = Effect12.fnUntraced(function* (root) {
-  const file = path12.join(root, "pnpm-workspace.yaml");
+var readPnpmPatterns = Effect13.fnUntraced(function* (root) {
+  const file = path14.join(root, "pnpm-workspace.yaml");
   if (!isFileSync(file))
     return [];
   const failed = (error) => new ModuleBoundaryError({
     message: `Failed to read ${file}: ${error instanceof Error ? error.message : String(error)}`
   });
-  const text = yield* Effect12.tryPromise({
+  const text = yield* Effect13.tryPromise({
     try: (signal) => fsp2.readFile(file, { encoding: "utf8", signal }),
     catch: failed
   });
-  const settings = yield* Effect12.fromResult(Yaml2.parse(text)).pipe(Effect12.mapError(failed));
+  const settings = yield* Effect13.fromResult(Yaml2.parse(text)).pipe(Effect13.mapError(failed));
   return isRecord(settings) ? getStringArray(settings["packages"]) : [];
 });
 function collectCandidatePackageDirs(root, currentDir, out) {
   let entries;
   try {
-    entries = fs6.readdirSync(currentDir, { withFileTypes: true });
+    entries = fs7.readdirSync(currentDir, { withFileTypes: true });
   } catch {
     return;
   }
@@ -6844,9 +7248,9 @@ function collectCandidatePackageDirs(root, currentDir, out) {
       continue;
     if (DEFAULT_EXCLUDED_DIRS.has(entry.name))
       continue;
-    const full = path12.join(currentDir, entry.name);
-    const rel = normPosix(path12.relative(root, full));
-    if (isFileSync(path12.join(full, "package.json"))) {
+    const full = path14.join(currentDir, entry.name);
+    const rel = normPosix(path14.relative(root, full));
+    if (isFileSync(path14.join(full, "package.json"))) {
       out.push(rel);
     }
     collectCandidatePackageDirs(root, full, out);
@@ -6867,13 +7271,13 @@ function matchWorkspacePatterns(candidateDirs, patterns) {
   }
   if (positives.length === 0)
     return [];
-  const matches = (dirRel, pats) => pats.some((pat) => dirRel === pat || path12.posix.matchesGlob(dirRel, pat));
+  const matches = (dirRel, pats) => pats.some((pat) => dirRel === pat || path14.posix.matchesGlob(dirRel, pat));
   return candidateDirs.filter((dirRel) => matches(dirRel, positives) && !matches(dirRel, negatives));
 }
 function discoverWorkspaces(root, pnpmPatterns) {
-  const rootPkgRes = readJsoncSync(path12.join(root, "package.json"));
+  const rootPkgRes = readJsoncSync(path14.join(root, "package.json"));
   const patterns = [
-    ...Result14.isSuccess(rootPkgRes) ? extractWorkspacePatterns(rootPkgRes.success) : [],
+    ...Result16.isSuccess(rootPkgRes) ? extractWorkspacePatterns(rootPkgRes.success) : [],
     ...pnpmPatterns
   ];
   if (patterns.length === 0)
@@ -6883,8 +7287,8 @@ function discoverWorkspaces(root, pnpmPatterns) {
   const dirs = matchWorkspacePatterns(candidateDirs, patterns);
   const rawPackages = [];
   for (const dirRel of dirs) {
-    const parsed = readJsoncSync(path12.join(root, dirRel, "package.json"));
-    if (Result14.isFailure(parsed) || !isRecord(parsed.success))
+    const parsed = readJsoncSync(path14.join(root, dirRel, "package.json"));
+    if (Result16.isFailure(parsed) || !isRecord(parsed.success))
       continue;
     const { name } = parsed.success;
     if (!Predicate11.isString(name) || name.length === 0)
@@ -6899,7 +7303,7 @@ function discoverWorkspaces(root, pnpmPatterns) {
     const wildcardExports = new Map;
     const addExportMapping = (subpath, relTargets) => {
       const fullSpec = subpath === "." ? name : `${name}/${subpath.replace(/^\.\//u, "")}`;
-      const targets = relTargets.map((target) => normPosix(path12.posix.join(dirRel, target)));
+      const targets = relTargets.map((target) => normPosix(path14.posix.join(dirRel, target)));
       const [first] = targets;
       if (fullSpec.includes("*") || first === undefined) {
         wildcardExports.set(fullSpec, targets);
@@ -6909,7 +7313,7 @@ function discoverWorkspaces(root, pnpmPatterns) {
       entryFilesRel.add(resolved);
       exportSubpaths.set(fullSpec, resolved);
     };
-    const entry = resolveFolder(root, path12.join(root, dirRel));
+    const entry = resolveFolder(root, path14.join(root, dirRel));
     if (entry !== undefined)
       entryFilesRel.add(entry);
     const rawExports = pkg["exports"];
@@ -6923,7 +7327,7 @@ function discoverWorkspaces(root, pnpmPatterns) {
       if (Predicate11.isString(pkg["main"])) {
         addExportMapping(".", [pkg["main"]]);
       } else if (entry !== undefined) {
-        addExportMapping(".", [path12.posix.relative(dirRel, entry)]);
+        addExportMapping(".", [path14.posix.relative(dirRel, entry)]);
       }
     }
     const allowedWorkspaceDeps = new Set;
@@ -6977,7 +7381,7 @@ function resolveOwnName(root, specifier, { manifest, tsconfigs }) {
   } else if (Predicate11.isString(name) && `${specifier}/`.startsWith(`${name}/`)) {
     targets = targetsOf(exportEntries(fields["exports"]), `.${specifier.slice(name.length)}`);
   }
-  const file = preferSource(targets.filter((target) => target.startsWith("./")).map((target) => path12.join(dir, target)).filter((abs) => inDir(normPosix(abs), normPosix(dir))).flatMap((abs) => [
+  const file = preferSource(targets.filter((target) => target.startsWith("./")).map((target) => path14.join(dir, target)).filter((abs) => inDir(normPosix(abs), normPosix(dir))).flatMap((abs) => [
     sourceOfOutput(root, abs, tsconfigs[0]),
     resolveFileCandidate(root, abs)
   ]));
@@ -6992,7 +7396,7 @@ function sourceOfOutput(root, abs, tsconfig) {
     if (!inDir(normPosix(abs), normPosix(outDir)))
       continue;
     for (const rootDir of tsconfig?.rootDirs ?? []) {
-      const source = path12.join(rootDir, path12.relative(outDir, script));
+      const source = path14.join(rootDir, path14.relative(outDir, script));
       const found = resolveFile(root, source);
       if (found !== undefined)
         return found;
@@ -7004,7 +7408,7 @@ function walkSources(dir, excludeDirs, includeTests) {
   const out = [];
   let entries;
   try {
-    entries = fs6.readdirSync(dir, { withFileTypes: true });
+    entries = fs7.readdirSync(dir, { withFileTypes: true });
   } catch {
     return out;
   }
@@ -7012,7 +7416,7 @@ function walkSources(dir, excludeDirs, includeTests) {
   for (const entry of entries) {
     if (entry.isSymbolicLink())
       continue;
-    const full = path12.join(dir, entry.name);
+    const full = path14.join(dir, entry.name);
     if (entry.isDirectory()) {
       if (excludeDirs.has(entry.name) || isNestedCheckout(full))
         continue;
@@ -7182,14 +7586,14 @@ function findElementaryCycles(adjacency, sccs) {
   }
   return [...byKey.values()].sort((a, b) => compareCodepoints(a.key, b.key));
 }
-var checkModuleBoundaries = Effect12.fn("checkModuleBoundaries")(function* (rootInput, options = {}) {
-  const givenRoot = path12.resolve(rootInput);
-  if (!fs6.existsSync(givenRoot)) {
+var checkModuleBoundaries = Effect13.fn("checkModuleBoundaries")(function* (rootInput, options = {}) {
+  const givenRoot = path14.resolve(rootInput);
+  if (!fs7.existsSync(givenRoot)) {
     return yield* new ModuleBoundaryError({
       message: `Target directory does not exist: ${givenRoot}`
     });
   }
-  const root = fs6.realpathSync.native(givenRoot);
+  const root = fs7.realpathSync.native(givenRoot);
   const config = options.config ?? {};
   const runtimeOnly = options.runtimeOnly ?? config.runtimeOnly ?? false;
   const pnpmPatterns = yield* readPnpmPatterns(root);
@@ -7216,7 +7620,7 @@ var checkModuleBoundaries = Effect12.fn("checkModuleBoundaries")(function* (root
   const forbiddenMap = new Map((config.forbidden ?? []).map((r) => [`${r.from}->${r.to}`, r.rule]));
   const fileSet = new Set;
   for (const scanRoot of scanRoots) {
-    const absRoot = path12.join(root, scanRoot);
+    const absRoot = path14.join(root, scanRoot);
     for (const file of walkSources(absRoot, excludeDirs, includeTests)) {
       fileSet.add(file);
     }
@@ -7224,20 +7628,20 @@ var checkModuleBoundaries = Effect12.fn("checkModuleBoundaries")(function* (root
   const files = [...fileSet].sort();
   const workspaceOfFile = (rel) => workspaces.find((w) => inDir(rel, w.dirRel));
   const scopes = new Map;
-  const scopeOf = (dir) => Effect12.gen(function* () {
+  const scopeOf = (dir) => Effect13.gen(function* () {
     const known = scopes.get(dir);
     if (known !== undefined)
       return known;
-    const isTop = dir === root || path12.dirname(dir) === dir;
-    const outer = isTop ? { tsconfigs: [], manifest: undefined } : yield* scopeOf(path12.dirname(dir));
-    const tsconfigPath = path12.join(dir, "tsconfig.json");
-    const own = isFileSync(tsconfigPath) ? yield* resolveTsconfigPaths(tsconfigPath).pipe(Effect12.provide(DoctorFileSystem.live), Effect12.orElseSucceed(() => {
+    const isTop = dir === root || path14.dirname(dir) === dir;
+    const outer = isTop ? { tsconfigs: [], manifest: undefined } : yield* scopeOf(path14.dirname(dir));
+    const tsconfigPath = path14.join(dir, "tsconfig.json");
+    const own = isFileSync(tsconfigPath) ? yield* resolveTsconfigPaths(tsconfigPath).pipe(Effect13.provide(DoctorFileSystem.live), Effect13.orElseSucceed(() => {
       return;
     })) : undefined;
-    const manifest = readJsoncSync(path12.join(dir, "package.json"));
+    const manifest = readJsoncSync(path14.join(dir, "package.json"));
     const scope = {
       tsconfigs: own === undefined ? outer.tsconfigs : [own, ...scopes.get(root)?.tsconfigs ?? []],
-      manifest: Result14.isSuccess(manifest) && isRecord(manifest.success) ? { dir, fields: manifest.success } : outer.manifest
+      manifest: Result16.isSuccess(manifest) && isRecord(manifest.success) ? { dir, fields: manifest.success } : outer.manifest
     };
     scopes.set(dir, scope);
     return scope;
@@ -7254,8 +7658,8 @@ var checkModuleBoundaries = Effect12.fn("checkModuleBoundaries")(function* (root
     const ws = workspaces.find((w) => specifier.startsWith(`${w.name}/`));
     if (ws === undefined)
       return;
-    const inner = path12.posix.join(ws.dirRel, specifier.slice(ws.name.length + 1));
-    const inside = resolveFileCandidate(root, path12.join(root, inner));
+    const inner = path14.posix.join(ws.dirRel, specifier.slice(ws.name.length + 1));
+    const inside = resolveFileCandidate(root, path14.join(root, inner));
     const exported = targetsOf(Object.fromEntries(ws.wildcardExports), specifier);
     if (exported[0] !== undefined) {
       const file = firstFile(root, exported);
@@ -7301,17 +7705,17 @@ var checkModuleBoundaries = Effect12.fn("checkModuleBoundaries")(function* (root
     violations.push({ key, rule, from, to, specifier, kind });
   };
   for (const absPath of files) {
-    const fromRel = normPosix(path12.relative(root, absPath));
+    const fromRel = normPosix(path14.relative(root, absPath));
     const fromWs = workspaceOfFile(fromRel);
     const fromZone = zoneOfFile(fromRel);
-    const src = yield* Effect12.tryPromise({
+    const src = yield* Effect13.tryPromise({
       try: (signal) => fsp2.readFile(absPath, { encoding: "utf8", signal }),
       catch: (error) => new ModuleBoundaryError({
         message: error instanceof Error ? error.message : String(error)
       })
     });
     const imports = extractModuleImports(src, fromRel);
-    const scope = yield* scopeOf(path12.dirname(absPath));
+    const scope = yield* scopeOf(path14.dirname(absPath));
     const cycleNeighbors = new Set;
     for (const { specifier, kind } of imports) {
       if (specifier.startsWith("node:") || specifier.startsWith("bun:") || NODE_BUILTINS.has(specifier)) {
@@ -7323,7 +7727,7 @@ var checkModuleBoundaries = Effect12.fn("checkModuleBoundaries")(function* (root
       }
       let target;
       if (specifier.startsWith(".")) {
-        const fileRel = resolveFileCandidate(root, path12.resolve(absPath, "..", specifier));
+        const fileRel = resolveFileCandidate(root, path14.resolve(absPath, "..", specifier));
         target = fileRel === undefined ? undefined : { ...enter(fileRel), isDeclared: false };
       } else {
         target = resolveName(specifier, scope);
@@ -7353,15 +7757,15 @@ var checkModuleBoundaries = Effect12.fn("checkModuleBoundaries")(function* (root
   const cycles = enforceAcyclic ? findElementaryCycles(cycleAdjacency, sccs) : [];
   let ratchet;
   if (options.baselinePath !== undefined) {
-    const resolvedBaseline = path12.resolve(options.baselinePath);
+    const resolvedBaseline = path14.resolve(options.baselinePath);
     const baselineRaw = readJsoncSync(resolvedBaseline);
-    if (Result14.isFailure(baselineRaw)) {
+    if (Result16.isFailure(baselineRaw)) {
       return yield* new ModuleBoundaryError({
         message: `Failed to read baseline ${resolvedBaseline}: ${baselineRaw.failure}`
       });
     }
     const baselineDecoded = decodeBaselineFile(baselineRaw.success);
-    if (Result14.isFailure(baselineDecoded)) {
+    if (Result16.isFailure(baselineDecoded)) {
       return yield* new ModuleBoundaryError({
         message: `Invalid baseline schema in ${resolvedBaseline}: ${baselineDecoded.failure.message}`
       });
@@ -7434,7 +7838,7 @@ function formatModuleBoundaryReport(report) {
   return lines.join(`
 `);
 }
-var writeBaseline = Effect12.fnUntraced(function* (target, report) {
+var writeBaseline = Effect13.fnUntraced(function* (target, report) {
   const snapshot = {
     version: 1,
     violations: report.violations.map((v) => v.key),
@@ -7444,11 +7848,11 @@ var writeBaseline = Effect12.fnUntraced(function* (target, report) {
   const failed = (error) => new ModuleBoundaryError({
     message: error instanceof Error ? error.message : String(error)
   });
-  yield* Effect12.tryPromise({
-    try: () => fsp2.mkdir(path12.dirname(target), { recursive: true }),
+  yield* Effect13.tryPromise({
+    try: () => fsp2.mkdir(path14.dirname(target), { recursive: true }),
     catch: failed
   });
-  yield* Effect12.tryPromise({
+  yield* Effect13.tryPromise({
     try: (signal) => fsp2.writeFile(target, `${JSON.stringify(snapshot, null, 2)}
 `, {
       encoding: "utf8",
@@ -7535,91 +7939,91 @@ function parseModuleBoundariesArgs(argv) {
     error
   };
 }
-var runModuleBoundariesCli = Effect12.fn("runModuleBoundariesCli")(function* (argv) {
+var runModuleBoundariesCli = Effect13.fn("runModuleBoundariesCli")(function* (argv) {
   const parsed = parseModuleBoundariesArgs(argv);
   if (parsed.help) {
-    yield* Console3.log(MODULE_BOUNDARIES_USAGE);
+    yield* Console4.log(MODULE_BOUNDARIES_USAGE);
     return 0;
   }
   if (parsed.error !== undefined) {
-    yield* Console3.error(`Error: ${parsed.error}
+    yield* Console4.error(`Error: ${parsed.error}
 
 ${MODULE_BOUNDARIES_USAGE}`);
     return 2;
   }
-  const resolvedRoot = path12.resolve(parsed.root);
-  const defaultCfgPath = path12.join(resolvedRoot, "boundaries.config.json");
-  const effectiveCfgPath = parsed.configPath !== undefined ? path12.resolve(parsed.configPath) : isFileSync(defaultCfgPath) ? defaultCfgPath : undefined;
+  const resolvedRoot = path14.resolve(parsed.root);
+  const defaultCfgPath = path14.join(resolvedRoot, "boundaries.config.json");
+  const effectiveCfgPath = parsed.configPath !== undefined ? path14.resolve(parsed.configPath) : isFileSync(defaultCfgPath) ? defaultCfgPath : undefined;
   let config = {};
   if (effectiveCfgPath !== undefined) {
     const rawCfg = readJsoncSync(effectiveCfgPath);
-    if (Result14.isFailure(rawCfg)) {
-      yield* Console3.error(`Error: Failed to read ${effectiveCfgPath}: ${rawCfg.failure}`);
+    if (Result16.isFailure(rawCfg)) {
+      yield* Console4.error(`Error: Failed to read ${effectiveCfgPath}: ${rawCfg.failure}`);
       return 2;
     }
     const decoded = decodeBoundaryConfig(rawCfg.success);
-    if (Result14.isFailure(decoded)) {
-      yield* Console3.error(`Error: Invalid ${effectiveCfgPath}: ${decoded.failure.message}`);
+    if (Result16.isFailure(decoded)) {
+      yield* Console4.error(`Error: Invalid ${effectiveCfgPath}: ${decoded.failure.message}`);
       return 2;
     }
     config = decoded.success;
   }
-  const effectiveBaseline = parsed.baselinePath ?? (parsed.updateBaselinePath !== undefined && isFileSync(path12.resolve(parsed.updateBaselinePath)) ? parsed.updateBaselinePath : undefined);
+  const effectiveBaseline = parsed.baselinePath ?? (parsed.updateBaselinePath !== undefined && isFileSync(path14.resolve(parsed.updateBaselinePath)) ? parsed.updateBaselinePath : undefined);
   const report = yield* checkModuleBoundaries(resolvedRoot, {
     config,
     runtimeOnly: parsed.runtimeOnly ? true : undefined,
     baselinePath: effectiveBaseline
   });
   if (parsed.writeBaselinePath !== undefined) {
-    const target = path12.resolve(parsed.writeBaselinePath);
+    const target = path14.resolve(parsed.writeBaselinePath);
     const snapshot = yield* writeBaseline(target, report);
     if (parsed.json) {
-      yield* Console3.log(JSON.stringify(report, null, 2));
+      yield* Console4.log(JSON.stringify(report, null, 2));
     } else {
-      yield* Console3.log(`Wrote module-boundaries baseline to ${target} (${String(snapshot.violations.length)} violation(s), ${String(snapshot.cycles.length)} cycle(s)).`);
+      yield* Console4.log(`Wrote module-boundaries baseline to ${target} (${String(snapshot.violations.length)} violation(s), ${String(snapshot.cycles.length)} cycle(s)).`);
     }
     return 0;
   }
   if (parsed.updateBaselinePath !== undefined) {
-    const target = path12.resolve(parsed.updateBaselinePath);
+    const target = path14.resolve(parsed.updateBaselinePath);
     if (report.exitCode !== 0) {
       if (parsed.json) {
-        yield* Console3.log(JSON.stringify(report, null, 2));
+        yield* Console4.log(JSON.stringify(report, null, 2));
       } else {
-        yield* Console3.error(formatModuleBoundaryReport(report));
+        yield* Console4.error(formatModuleBoundaryReport(report));
       }
       return report.exitCode;
     }
     const snapshot = yield* writeBaseline(target, report);
     if (parsed.json) {
-      yield* Console3.log(JSON.stringify(report, null, 2));
+      yield* Console4.log(JSON.stringify(report, null, 2));
     } else {
-      yield* Console3.log(`Updated module-boundaries baseline at ${target} (${String(snapshot.violations.length)} violation(s), ${String(snapshot.cycles.length)} cycle(s)).`);
+      yield* Console4.log(`Updated module-boundaries baseline at ${target} (${String(snapshot.violations.length)} violation(s), ${String(snapshot.cycles.length)} cycle(s)).`);
     }
     return 0;
   }
   if (parsed.json) {
-    yield* Console3.log(JSON.stringify(report, null, 2));
+    yield* Console4.log(JSON.stringify(report, null, 2));
   } else if (report.exitCode === 0) {
-    yield* Console3.log(formatModuleBoundaryReport(report));
+    yield* Console4.log(formatModuleBoundaryReport(report));
   } else {
-    yield* Console3.error(formatModuleBoundaryReport(report));
+    yield* Console4.error(formatModuleBoundaryReport(report));
   }
   return report.exitCode;
 });
 
 // src/ratchet.ts
 import { spawnSync as spawnSync3 } from "node:child_process";
-import * as fs8 from "node:fs";
-import * as os from "node:os";
-import * as path14 from "node:path";
+import * as fs9 from "node:fs";
+import * as os2 from "node:os";
+import * as path16 from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
-import { Console as Console4, Effect as Effect13, Result as Result15, Schema as Schema13 } from "effect";
+import { Console as Console5, Effect as Effect14, Result as Result17, Schema as Schema14 } from "effect";
 
 // src/effect-tsgo-env.ts
-import * as fs7 from "node:fs";
+import * as fs8 from "node:fs";
 import { createRequire as createRequire2 } from "node:module";
-import * as path13 from "node:path";
+import * as path15 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 function isRecord3(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -7631,33 +8035,33 @@ var TOOLCHAIN_PACKAGES2 = [
   "@effect/tsgo"
 ];
 function addUniqueDir2(dirs, dir) {
-  if (dir.length > 0 && !dirs.includes(dir) && fs7.existsSync(dir)) {
+  if (dir.length > 0 && !dirs.includes(dir) && fs8.existsSync(dir)) {
     dirs.push(dir);
   }
 }
 function resolveBundledNodeModules2(pkgRoot) {
-  const realPkgRoot = fs7.realpathSync(pkgRoot);
+  const realPkgRoot = fs8.realpathSync(pkgRoot);
   const candidates = [
-    path13.join(realPkgRoot, "node_modules"),
-    path13.dirname(realPkgRoot)
+    path15.join(realPkgRoot, "node_modules"),
+    path15.dirname(realPkgRoot)
   ];
   const dirs = [];
   for (const dir of candidates) {
-    if (fs7.existsSync(path13.join(dir, "oxlint")) || fs7.existsSync(path13.join(dir, "typescript"))) {
+    if (fs8.existsSync(path15.join(dir, "oxlint")) || fs8.existsSync(path15.join(dir, "typescript"))) {
       dirs.push(dir);
     }
   }
   const baseDirs = [...dirs];
   for (const dir of baseDirs) {
     for (const pkg of TOOLCHAIN_PACKAGES2) {
-      const pkgDir = path13.join(dir, ...pkg.split("/"));
-      if (!fs7.existsSync(pkgDir))
+      const pkgDir = path15.join(dir, ...pkg.split("/"));
+      if (!fs8.existsSync(pkgDir))
         continue;
-      const realPkgDir = fs7.realpathSync(pkgDir);
-      const nestedNodeModules = path13.join(realPkgDir, "node_modules");
+      const realPkgDir = fs8.realpathSync(pkgDir);
+      const nestedNodeModules = path15.join(realPkgDir, "node_modules");
       addUniqueDir2(dirs, nestedNodeModules);
-      const parentNodeModules = pkg.startsWith("@") ? path13.dirname(path13.dirname(realPkgDir)) : path13.dirname(realPkgDir);
-      if (path13.basename(parentNodeModules) === "node_modules") {
+      const parentNodeModules = pkg.startsWith("@") ? path15.dirname(path15.dirname(realPkgDir)) : path15.dirname(realPkgDir);
+      if (path15.basename(parentNodeModules) === "node_modules") {
         addUniqueDir2(dirs, parentNodeModules);
       }
     }
@@ -7665,21 +8069,21 @@ function resolveBundledNodeModules2(pkgRoot) {
   return dirs;
 }
 function resolveProjectRoot2(pkgRoot, cwd) {
-  const realCwd = fs7.realpathSync(cwd);
-  const realPkgRoot = fs7.realpathSync(pkgRoot);
-  const sep = path13.sep;
+  const realCwd = fs8.realpathSync(cwd);
+  const realPkgRoot = fs8.realpathSync(pkgRoot);
+  const sep = path15.sep;
   const marker = `${sep}node_modules${sep}`;
   const markerIdx = realPkgRoot.indexOf(marker);
   if (markerIdx > 0) {
     const owner = realPkgRoot.slice(0, markerIdx);
-    const rel = path13.relative(owner, realCwd);
-    if (rel === "" || !rel.startsWith("..") && !path13.isAbsolute(rel)) {
+    const rel = path15.relative(owner, realCwd);
+    if (rel === "" || !rel.startsWith("..") && !path15.isAbsolute(rel)) {
       return owner;
     }
   }
   return realCwd;
 }
-function appendNodePath2(existing, bundledDirs, delimiter = path13.delimiter) {
+function appendNodePath2(existing, bundledDirs, delimiter = path15.delimiter) {
   const parts = existing === undefined || existing.length === 0 ? [] : existing.split(delimiter).filter((entry) => entry.length > 0);
   for (const dir of bundledDirs) {
     if (dir.length > 0 && !parts.includes(dir)) {
@@ -7711,29 +8115,29 @@ function extractEffectTsgoBin2(pkgJson) {
   throw new Error("@effect/tsgo/package.json does not declare an effect-tsgo bin entry.");
 }
 function bundledEffectTsgo2(options) {
-  const here = path13.dirname(fileURLToPath2(options.entryUrl));
-  const pkgRoot = path13.resolve(here, "..");
+  const here = path15.dirname(fileURLToPath2(options.entryUrl));
+  const pkgRoot = path15.resolve(here, "..");
   const cwd = options.cwd ?? process.cwd();
   const bundledDirs = resolveBundledNodeModules2(pkgRoot);
   const projectRoot = resolveProjectRoot2(pkgRoot, cwd);
   const requireFromHere = createRequire2(options.entryUrl);
   const tsgoPkgJsonPath = requireFromHere.resolve("@effect/tsgo/package.json");
   const tsgoPkgJson = requireFromHere(tsgoPkgJsonPath);
-  const tsgoBin = path13.resolve(path13.dirname(tsgoPkgJsonPath), extractEffectTsgoBin2(tsgoPkgJson));
+  const tsgoBin = path15.resolve(path15.dirname(tsgoPkgJsonPath), extractEffectTsgoBin2(tsgoPkgJson));
   const nextEnv = { ...options.env };
   const nextNodePath = appendNodePath2(options.env["NODE_PATH"], bundledDirs);
   if (nextNodePath !== undefined) {
     nextEnv["NODE_PATH"] = nextNodePath;
   }
   const guardCandidates = [
-    path13.join(here, "effect-tsgo-guard.cjs"),
-    path13.join(pkgRoot, "dist", "effect-tsgo-guard.cjs")
+    path15.join(here, "effect-tsgo-guard.cjs"),
+    path15.join(pkgRoot, "dist", "effect-tsgo-guard.cjs")
   ];
-  const guardPath = guardCandidates.find((candidate) => fs7.existsSync(candidate));
+  const guardPath = guardCandidates.find((candidate) => fs8.existsSync(candidate));
   if (bundledDirs.length > 0 && guardPath !== undefined) {
     const normalizedGuard = process.platform === "win32" ? guardPath.replaceAll("\\", "/") : guardPath;
     if (!/["\\]/u.test(normalizedGuard)) {
-      nextEnv["EFFECT_CONFIG_BUNDLED_NODE_MODULES"] = bundledDirs.join(path13.delimiter);
+      nextEnv["EFFECT_CONFIG_BUNDLED_NODE_MODULES"] = bundledDirs.join(path15.delimiter);
       nextEnv["EFFECT_CONFIG_PROJECT_ROOT"] = projectRoot;
       nextEnv["NODE_OPTIONS"] = prependRuntimeOption2(nextEnv["NODE_OPTIONS"], `--require "${normalizedGuard}"`, normalizedGuard);
       nextEnv["BUN_OPTIONS"] = prependRuntimeOption2(nextEnv["BUN_OPTIONS"], `"--preload=${normalizedGuard}"`, normalizedGuard);
@@ -7765,45 +8169,45 @@ var OWN_FILES = [
   [NOTHING_SKIPPED, ""]
 ];
 
-class RatchetError extends Schema13.TaggedError()("RatchetError", { message: Schema13.String }) {
+class RatchetError extends Schema14.TaggedError()("RatchetError", { message: Schema14.String }) {
 }
-var Settings = Schema13.Struct({
-  ignore: Schema13.optionalKey(Schema13.Array(Schema13.String)),
-  exempt: Schema13.optionalKey(Schema13.Record(Schema13.String, Schema13.String.check(Schema13.isPattern(/\S/u))))
+var Settings = Schema14.Struct({
+  ignore: Schema14.optionalKey(Schema14.Array(Schema14.String)),
+  exempt: Schema14.optionalKey(Schema14.Record(Schema14.String, Schema14.String.check(Schema14.isPattern(/\S/u))))
 });
-var decodeSettings = Schema13.decodeUnknownResult(Settings, {
+var decodeSettings = Schema14.decodeUnknownResult(Settings, {
   onExcessProperty: "error"
 });
-var decodeReport = Schema13.decodeUnknownResult(Schema13.Struct({
-  diagnostics: Schema13.Array(Schema13.Struct({
-    code: Schema13.optionalKey(Schema13.String),
-    message: Schema13.String,
-    filename: Schema13.String,
-    labels: Schema13.Array(Schema13.Struct({ span: Schema13.Struct({ line: Schema13.Int }) }))
+var decodeReport = Schema14.decodeUnknownResult(Schema14.Struct({
+  diagnostics: Schema14.Array(Schema14.Struct({
+    code: Schema14.optionalKey(Schema14.String),
+    message: Schema14.String,
+    filename: Schema14.String,
+    labels: Schema14.Array(Schema14.Struct({ span: Schema14.Struct({ line: Schema14.Int }) }))
   }))
 }), { onExcessProperty: "ignore" });
 var ownText = (cause) => cause instanceof Error ? cause.message : String(cause);
-var attempt = (what, run) => Effect13.try({
+var attempt = (what, run) => Effect14.try({
   try: run,
   catch: (cause) => new RatchetError({ message: `Cannot ${what}: ${ownText(cause)}` })
 });
-var orFail = (result, what) => Effect13.fromResult(Result15.mapError(result, (reason) => new RatchetError({ message: `${what}: ${reason}` })));
-var packageRoot = path14.resolve(path14.dirname(fileURLToPath3(import.meta.url)), "..");
-var readReport = (stdout) => Result15.flatMap(Result15.mapError(parseJsonc(stdout.slice(Math.max(0, stdout.search(/\{\s*"diagnostics"/u)))), String), (value) => Result15.mapError(decodeReport(value), String));
-var lint = Effect13.fn("lint")(function* (files, settings, env) {
+var orFail = (result, what) => Effect14.fromResult(Result17.mapError(result, (reason) => new RatchetError({ message: `${what}: ${reason}` })));
+var packageRoot = path16.resolve(path16.dirname(fileURLToPath3(import.meta.url)), "..");
+var readReport = (stdout) => Result17.flatMap(Result17.mapError(parseJsonc(stdout.slice(Math.max(0, stdout.search(/\{\s*"diagnostics"/u)))), String), (value) => Result17.mapError(decodeReport(value), String));
+var lint = Effect14.fn("lint")(function* (files, settings, env) {
   if (files.size === 0)
     return { found: [], unreadable: [] };
-  const run = yield* Effect13.acquireUseRelease(attempt("make a folder for copies", () => fs8.mkdtempSync(path14.join(os.tmpdir(), "effect-ratchet-"))), (copies) => attempt("run Oxlint", () => {
+  const run = yield* Effect14.acquireUseRelease(attempt("make a folder for copies", () => fs9.mkdtempSync(path16.join(os2.tmpdir(), "effect-ratchet-"))), (copies) => attempt("run Oxlint", () => {
     for (const [file, text] of [...files, ...OWN_FILES]) {
-      const target = path14.join(copies, file);
-      fs8.mkdirSync(path14.dirname(target), { recursive: true });
-      fs8.writeFileSync(target, text.replace(/(?<=\b(?:eslint|oxlint)-)disable/gu, "ignored"));
+      const target = path16.join(copies, file);
+      fs9.mkdirSync(path16.dirname(target), { recursive: true });
+      fs9.writeFileSync(target, text.replace(/(?<=\b(?:eslint|oxlint)-)disable/gu, "ignored"));
     }
     const command = bundledEffectTsgo2({
       entryUrl: import.meta.url,
       args: [
         "oxlint",
-        `--config=${path14.join(packageRoot, "oxlint", "ratchet.json")}`,
+        `--config=${path16.join(packageRoot, "oxlint", "ratchet.json")}`,
         "--format=json",
         "--no-error-on-unmatched-pattern",
         "--no-ignore=vcs",
@@ -7820,8 +8224,8 @@ var lint = Effect13.fn("lint")(function* (files, settings, env) {
       encoding: "utf8",
       maxBuffer: 1024 * 1024 * 1024
     });
-  }), (copies) => Effect13.sync(() => fs8.rmSync(copies, { recursive: true, force: true })));
-  const report = yield* orFail(Result15.mapError(readReport(run.stdout), (reason) => run.error?.message ?? (run.stderr.trim() || run.stdout.trim().slice(0, 2000) || reason)), "Oxlint gave no report");
+  }), (copies) => Effect14.sync(() => fs9.rmSync(copies, { recursive: true, force: true })));
+  const report = yield* orFail(Result17.mapError(readReport(run.stdout), (reason) => run.error?.message ?? (run.stderr.trim() || run.stdout.trim().slice(0, 2000) || reason)), "Oxlint gave no report");
   const all = report.diagnostics.map(({ code, message, filename, labels }) => {
     const file = filename.replaceAll("\\", "/");
     const line = labels[0]?.span.line ?? 1;
@@ -7838,11 +8242,11 @@ var lint = Effect13.fn("lint")(function* (files, settings, env) {
   const places = (isPlace) => all.filter(({ code, found }) => found.file !== PROBE && (code?.startsWith("anti-slop(") ?? false) === isPlace).map(({ found }) => found);
   return { found: places(true), unreadable: places(false) };
 });
-var readSettings = Effect13.fn("readSettings")(function* (root) {
-  const target = path14.join(root, RATCHET_FILE);
-  const text = yield* attempt(`read ${target}`, () => fs8.existsSync(target) ? fs8.readFileSync(target, "utf8") : "{}");
-  const settings = yield* orFail(Result15.flatMap(Result15.mapError(parseJsonc(text), String), (value) => Result15.mapError(decodeSettings(value), String)), `${target} isn't valid`);
-  const gone = yield* attempt("look for files", () => Object.keys(settings.exempt ?? {}).filter((file) => !fs8.existsSync(path14.join(root, file))));
+var readSettings = Effect14.fn("readSettings")(function* (root) {
+  const target = path16.join(root, RATCHET_FILE);
+  const text = yield* attempt(`read ${target}`, () => fs9.existsSync(target) ? fs9.readFileSync(target, "utf8") : "{}");
+  const settings = yield* orFail(Result17.flatMap(Result17.mapError(parseJsonc(text), String), (value) => Result17.mapError(decodeSettings(value), String)), `${target} isn't valid`);
+  const gone = yield* attempt("look for files", () => Object.keys(settings.exempt ?? {}).filter((file) => !fs9.existsSync(path16.join(root, file))));
   if (gone.length > 0) {
     return yield* new RatchetError({
       message: `\`exempt\` in ${RATCHET_FILE} names ${gone.join(", ")}, which is gone. Remove or repair the path.`
@@ -7851,12 +8255,12 @@ var readSettings = Effect13.fn("readSettings")(function* (root) {
   return settings;
 });
 var readNow = (root, files) => attempt("read the changed files", () => {
-  const isFile = (file) => fs8.lstatSync(path14.join(root, file), { throwIfNoEntry: false })?.isFile();
-  return new Map(files.filter(isFile).map((file) => [file, fs8.readFileSync(path14.join(root, file), "utf8")]));
+  const isFile = (file) => fs9.lstatSync(path16.join(root, file), { throwIfNoEntry: false })?.isFile();
+  return new Map(files.filter(isFile).map((file) => [file, fs9.readFileSync(path16.join(root, file), "utf8")]));
 });
-var readBefore = (project, base, files) => Effect13.sync(() => new Map(files.flatMap((file) => {
+var readBefore = (project, base, files) => Effect14.sync(() => new Map(files.flatMap((file) => {
   const text = git(project, "show", `${base}:${file}`);
-  return Result15.isSuccess(text) ? [[file, text.success]] : [];
+  return Result17.isSuccess(text) ? [[file, text.success]] : [];
 })));
 function unpaired(before, now, key) {
   const left = new Map;
@@ -7873,18 +8277,18 @@ ${text}`;
 ${code(place)}`);
   return unpaired(inFile.before, inFile.now, code).now;
 }
-var showAll = Effect13.fn("showAll")(function* (found) {
+var showAll = Effect14.fn("showAll")(function* (found) {
   const files = new Map;
   for (const { file } of found)
     files.set(file, (files.get(file) ?? 0) + 1);
-  yield* Console4.log([
+  yield* Console5.log([
     `${String(found.length)} place(s) in ${String(files.size)} file(s) are outside Effect.`,
     ...[...files].sort(([a, x], [b, y]) => y - x || (a < b ? -1 : 1)).map(([file, times]) => `${String(times).padStart(6)} ${file}`)
   ].join(`
 `));
   return 0;
 });
-var runRatchet = Effect13.fn("runRatchet")(function* ({ cwd, env }, { all }) {
+var runRatchet = Effect14.fn("runRatchet")(function* ({ cwd, env }, { all }) {
   const root = (yield* orFail(git({ cwd, env }, "rev-parse", "--show-toplevel"), "This isn't a Git repository")).trim();
   const project = { cwd: root, env };
   const settings = yield* readSettings(root);
@@ -7894,7 +8298,7 @@ var runRatchet = Effect13.fn("runRatchet")(function* ({ cwd, env }, { all }) {
     const files = [...new Set(listed)].filter(counts);
     const { found, unreadable } = yield* lint(yield* readNow(root, files), settings, env);
     for (const { file, message } of unreadable) {
-      yield* Console4.error(`Oxlint can't read ${file}: ${message}`);
+      yield* Console5.error(`Oxlint can't read ${file}: ${message}`);
     }
     return yield* showAll(found);
   }
@@ -7915,7 +8319,7 @@ var runRatchet = Effect13.fn("runRatchet")(function* ({ cwd, env }, { all }) {
   const hasNewThrow = throws(is) > throws(was);
   const isPass = is.length <= was.length && !hasNewThrow;
   const added = newPlaces(was, is).map(({ file, line, message }) => `  ${file}:${String(line)} ${message}`);
-  yield* Console4.log([
+  yield* Console5.log([
     `${isPass ? "PASS" : "FAIL"} effect-ratchet: ${String(is.length)} place(s) in the changed files are outside Effect, before ${String(was.length)} (${base.slice(0, 9)}).`,
     ...hasNewThrow ? [
       `\`throw\` statements: ${String(throws(is))}, before ${String(throws(was))}. This number can only fall, whatever else the change converts.`
@@ -7927,6 +8331,315 @@ var runRatchet = Effect13.fn("runRatchet")(function* ({ cwd, env }, { all }) {
   ].join(`
 `));
   return isPass ? 0 : 1;
+});
+
+// src/tests.ts
+import * as fs10 from "node:fs";
+import * as os3 from "node:os";
+import * as path17 from "node:path";
+import { Console as Console6, Effect as Effect15, Option as Option6, Result as Result18, Schema as Schema15 } from "effect";
+var TESTS_FILE2 = ".effect-tests.json";
+var TestsConfig2 = Schema15.Struct({
+  $schema: Schema15.optional(Schema15.String),
+  files: Globs2,
+  run: Schema15.NonEmptyString,
+  runner: Schema15.optional(Schema15.Literals(["bun", "vitest"])),
+  select: Schema15.optional(Schema15.NonEmptyString),
+  also: Schema15.optional(Schema15.Record(Schema15.NonEmptyString, Schema15.NonEmptyString)),
+  inputs: Schema15.optional(Schema15.NonEmptyString)
+});
+var decodeConfig4 = Schema15.decodeUnknownResult(TestsConfig2, {
+  onExcessProperty: "error"
+});
+var Selection2 = Schema15.Union([
+  Schema15.Array(Schema15.String),
+  Schema15.Struct({ everything: Schema15.String })
+]);
+var decodeSelection2 = Schema15.decodeUnknownResult(Selection2, {
+  onExcessProperty: "error"
+});
+var Passed2 = Schema15.Struct({
+  tree: Schema15.String,
+  base: Schema15.optional(Schema15.String),
+  head: Schema15.String,
+  system: Schema15.String,
+  inputs: Schema15.String,
+  passed: Schema15.Array(Schema15.String)
+});
+var decodePassed2 = Schema15.decodeUnknownResult(Passed2, {
+  onExcessProperty: "error"
+});
+var EARLIER2 = "EFFECT_TESTS_EARLIER";
+var RECORD2 = "EFFECT_TESTS_RECORD";
+var REPORT2 = {
+  bun: (file) => ["--reporter=junit", `--reporter-outfile=${file}`],
+  vitest: (file) => [
+    "--reporter=default",
+    "--reporter=junit",
+    `--outputFile.junit=${file}`
+  ]
+};
+var failWith2 = (message) => new CiError({ message });
+var readText2 = (file) => Effect15.try({
+  try: () => fs10.readFileSync(file, "utf8"),
+  catch: (error) => failWith2(String(error))
+});
+var encodePassed2 = Schema15.encodeEffect(Schema15.fromJsonString(Passed2));
+var parseTests2 = (text) => Result18.mapError(Result18.flatMap(parseJsonc(text), (value) => Result18.mapError(decodeConfig4(value), (error) => error.message)), (message) => `${TESTS_FILE2}: ${message}`);
+function select2(place, command, base, known) {
+  if (command === undefined) {
+    return { everything: `${TESTS_FILE2} has no "select"` };
+  }
+  const selection = Result18.gen(function* () {
+    const said = yield* readShell({ ...place, env: { ...place.env, BASE_SHA: base } }, command);
+    return yield* Result18.mapError(Result18.flatMap(parseJsonc(said), decodeSelection2), (error) => typeof error === "string" ? error : error.message);
+  });
+  if (Result18.isFailure(selection)) {
+    return { everything: `the selection failed: ${selection.failure}` };
+  }
+  const names = selection.success;
+  if ("everything" in names)
+    return names;
+  const unknown = names.find((name) => !known.has(name));
+  return unknown === undefined ? names : { everything: `the selection names ${unknown}, which is no test here` };
+}
+function nameContent2(place, config) {
+  return Result18.gen(function* () {
+    const left = yield* git(place, "status", "--porcelain");
+    if (left !== "") {
+      return yield* Result18.fail("the checkout holds changes without a commit");
+    }
+    const commit = (name) => Result18.map(git(place, "rev-parse", "--verify", name), (sha) => sha.trim());
+    const inputs = config.inputs === undefined ? "" : (yield* readShell(place, config.inputs)).trim();
+    if (config.inputs !== undefined && inputs === "") {
+      return yield* Result18.fail(`"inputs" printed nothing`);
+    }
+    return {
+      tree: yield* commit("HEAD^{tree}"),
+      base: isPullRequest(place) ? yield* commit("HEAD^1^{commit}") : undefined,
+      head: yield* commit(isPullRequest(place) ? "HEAD^2^{commit}" : "HEAD^{commit}"),
+      system: `${process.platform}-${process.arch}`,
+      inputs
+    };
+  });
+}
+var readEarlier2 = Effect15.fnUntraced(function* (place) {
+  const folder = place.env[EARLIER2] ?? "";
+  if (folder === "")
+    return [];
+  const names = yield* Effect15.try({
+    try: () => fs10.readdirSync(folder),
+    catch: (error) => failWith2(String(error))
+  }).pipe(Effect15.orElseSucceed(() => []));
+  const records = yield* Effect15.forEach(names.filter((name) => name.endsWith(".json")).sort((a, b) => a.localeCompare(b, "en", { numeric: true })), (name) => readText2(path17.join(folder, name)).pipe(Effect15.flatMap((text) => Effect15.fromResult(Result18.flatMap(parseJsonc(text), decodePassed2))), Effect15.option), { concurrency: 1 });
+  return records.flatMap(Option6.toArray);
+});
+function rebuild2(place, { base, head, tree }) {
+  return Result18.gen(function* () {
+    if (base === undefined)
+      return yield* Result18.fail("it has no base");
+    const merged = yield* git(place, "merge-tree", "--write-tree", base, head);
+    if (merged.trim() !== tree) {
+      return yield* Result18.fail("its content can't be made again");
+    }
+    const identity = ["user.name=tests", "user.email=tests@localhost"];
+    return (yield* git(place, ...identity.flatMap((pair) => ["-c", pair]), "commit-tree", tree, "-m", "Content of an earlier run")).trim();
+  });
+}
+var plan2 = Effect15.fnUntraced(function* (place, config, wanted, known, content) {
+  const same = new Set;
+  const carried = new Set;
+  const reuses = ["pull_request", "push"].includes(place.env["GITHUB_EVENT_NAME"] ?? "");
+  if (reuses && Result18.isSuccess(content)) {
+    const { inputs, system, tree } = content.success;
+    const earlier = (yield* readEarlier2(place)).filter((record) => record.system === system && record.inputs === inputs);
+    for (const record of earlier) {
+      if (record.tree !== tree)
+        continue;
+      for (const name of record.passed)
+        if (known.has(name))
+          same.add(name);
+    }
+    if (isPullRequest(place)) {
+      for (const record of earlier) {
+        const open = new Set(wanted.filter((name) => !same.has(name) && !carried.has(name)));
+        if (record.tree === tree || !record.passed.some((n) => open.has(n))) {
+          continue;
+        }
+        const commit = rebuild2(place, record);
+        if (Result18.isFailure(commit))
+          continue;
+        const since = select2(place, config.select, commit.success, known);
+        if ("everything" in since)
+          continue;
+        const affected = new Set(since);
+        for (const name of record.passed) {
+          if (open.has(name) && !affected.has(name))
+            carried.add(name);
+        }
+      }
+    }
+  }
+  return {
+    run: wanted.filter((name) => !same.has(name) && !carried.has(name)),
+    same,
+    carried
+  };
+});
+var runFiles2 = Effect15.fnUntraced(function* (place, config, files) {
+  const folder = yield* Effect15.acquireRelease(Effect15.try({
+    try: () => fs10.mkdtempSync(path17.join(os3.tmpdir(), "effect-tests-")),
+    catch: (error) => failWith2(String(error))
+  }), (made) => Effect15.sync(() => fs10.rmSync(made, { recursive: true, force: true })));
+  const report = path17.join(folder, "report.xml");
+  const exitCode = runShell(place, `${config.run} "$@"`, [
+    ...REPORT2[config.runner ?? "bun"](report),
+    ...files.map((file) => `./${file}`)
+  ]);
+  const results = yield* readText2(report).pipe(Effect15.mapError(() => "the tests left no report"), Effect15.flatMap((text) => Effect15.fromResult(readJunit(text, place.cwd))), Effect15.result);
+  const unexplained = {
+    passed: new Set,
+    failed: files,
+    exitCode: exitCode === 0 ? 1 : exitCode
+  };
+  if (Result18.isFailure(results)) {
+    yield* Console6.error(`::error::After the tests: ${results.failure}.`);
+    return unexplained;
+  }
+  const { passed, skipped } = results.success;
+  const failed = files.filter((file) => !passed.has(file));
+  if (exitCode === 0 && failed.length > 0) {
+    yield* Console6.error(`::error::The test command ended with 0, but its report shows no pass for ${failed.join(", ")}.`);
+    return unexplained;
+  }
+  if (exitCode !== 0 && (failed.length === 0 || config.runner === "vitest")) {
+    return unexplained;
+  }
+  return { passed: passed.difference(skipped), failed, exitCode };
+}, Effect15.scoped);
+function whyNoSecondTry2(place, base, failed, before) {
+  const after = git(place, "status", "--porcelain");
+  if (Result18.isFailure(before) || Result18.isFailure(after)) {
+    return "Git can't read the checkout";
+  }
+  if (before.success !== after.success) {
+    return "the checkout now holds other files";
+  }
+  if (!isPullRequest(place))
+    return;
+  const changed = Result18.flatMap(base, (commit) => changedFiles(place, commit));
+  if (Result18.isFailure(changed))
+    return "the pull request's files are unknown";
+  const own = changed.success.find((file) => failed.includes(file));
+  return own === undefined ? undefined : `this pull request changes ${own}`;
+}
+var appendSummary2 = Effect15.fnUntraced(function* (place, text) {
+  const file = place.env["GITHUB_STEP_SUMMARY"] ?? "";
+  if (file === "")
+    return;
+  yield* Effect15.try({
+    try: () => fs10.appendFileSync(file, `${text}
+`),
+    catch: (error) => failWith2(String(error))
+  });
+});
+var listNames2 = Effect15.fnUntraced(function* (title, names) {
+  const all = [...names].sort();
+  if (all.length === 0)
+    return;
+  yield* Console6.log(`::group::${title} (${all.length})
+${all.join(`
+`)}`);
+  yield* Console6.log("::endgroup::");
+});
+var runTests2 = Effect15.fn("runTests")(function* (place, options) {
+  const config = yield* readText2(path17.join(place.cwd, TESTS_FILE2)).pipe(Effect15.flatMap((text) => Effect15.fromResult(Result18.mapError(parseTests2(text), failWith2))));
+  const listed = yield* Effect15.fromResult(Result18.mapError(listFiles(place), failWith2));
+  const files = listed.filter(matches2(config.files)).filter((file) => fs10.existsSync(path17.join(place.cwd, file))).sort();
+  if (files.length === 0) {
+    return yield* failWith2(`${TESTS_FILE2}: "files" matches no file`);
+  }
+  const also = Object.entries(config.also ?? {});
+  const known = new Set([...files, ...also.map(([name]) => name)]);
+  const base = findBase2(place, options);
+  const selection = Result18.isSuccess(base) ? select2(place, config.select, base.success, known) : { everything: base.failure };
+  const chosen = "everything" in selection ? known : new Set(selection);
+  const wanted = [...known].filter((name) => chosen.has(name));
+  if ("everything" in selection) {
+    yield* Console6.log(`Every test is selected: ${selection.everything}.`);
+  }
+  const content = nameContent2(place, config);
+  if (Result18.isFailure(content) && isPullRequest(place)) {
+    yield* Console6.log(`Every pass counts only here: ${content.failure}.`);
+  }
+  const { carried, run, same } = yield* plan2(place, config, wanted, known, content);
+  yield* listNames2("Passed on exactly this content", wanted.filter((name) => same.has(name)));
+  yield* listNames2("Passed for an earlier push, and the change since can't affect them", carried);
+  yield* listNames2("To run", run);
+  yield* Console6.log(`${run.length} of ${known.size} to run, ${wanted.length - run.length} passed before, ${known.size - wanted.length} not affected.`);
+  if (options.list)
+    return 0;
+  const passed = new Set(same);
+  const keep = Effect15.fnUntraced(function* () {
+    const file = place.env[RECORD2] ?? "";
+    if (file === "" || Result18.isFailure(content))
+      return;
+    const record = yield* encodePassed2({
+      ...content.success,
+      passed: [...passed].sort()
+    }).pipe(Effect15.mapError((error) => failWith2(error.message)));
+    yield* Effect15.try({
+      try: () => {
+        fs10.mkdirSync(path17.dirname(file), { recursive: true });
+        fs10.writeFileSync(file, `${record}
+`);
+      },
+      catch: (error) => failWith2(String(error))
+    });
+  });
+  const now = run.filter((name) => files.includes(name));
+  if (now.length > 0) {
+    const before = git(place, "status", "--porcelain");
+    const first = yield* runFiles2(place, config, now);
+    for (const file of first.passed)
+      if (known.has(file))
+        passed.add(file);
+    yield* keep();
+    if (first.exitCode !== 0) {
+      const again = first.failed;
+      const reason = whyNoSecondTry2(place, base, again, before);
+      if (reason !== undefined) {
+        yield* Console6.log(`::notice::No second try, because ${reason}.`);
+        return first.exitCode;
+      }
+      yield* Console6.log(`::notice::${again.length} test file(s) failed and run once more: ${again.join(", ")}`);
+      const second = yield* runFiles2(place, config, again);
+      for (const file of second.passed)
+        if (known.has(file))
+          passed.add(file);
+      yield* keep();
+      if (second.exitCode !== 0)
+        return second.exitCode;
+      const said = `failed, and passed on the second try: ${again.join(", ")}`;
+      yield* Console6.log(`::warning title=Unreliable test::These files ${said}. The log of the first try names the failure.`);
+      yield* appendSummary2(place, `**Unreliable:** ${said}`);
+    }
+  }
+  yield* keep();
+  for (const [name, command] of also) {
+    if (!run.includes(name))
+      continue;
+    yield* Console6.log(`
+${name}: ${command}`);
+    const exitCode = runShell(place, command);
+    if (exitCode !== 0) {
+      yield* Console6.error(`${name} failed.`);
+      return exitCode;
+    }
+    passed.add(name);
+    yield* keep();
+  }
+  return 0;
 });
 
 // src/bin.ts
@@ -8010,6 +8723,7 @@ var USAGE = [
   "  effect-config module-boundaries [options] [dir]",
   "  effect-config ratchet [--all]",
   "  effect-config checks [--base <revision>] [--all] [--list]",
+  "  effect-config tests [--base <revision>] [--all] [--list]",
   "  effect-config tsgo <args...>",
   "",
   "Inspect one or more repositories for TypeScript/Effect 4 config drift, boundary hygiene, module boundaries, or Markdown doc hygiene.",
@@ -8020,6 +8734,7 @@ var USAGE = [
   "  module-boundaries        Check workspace entry-point encapsulation, package.json DAG seams, and circular dependencies with optional baseline ratchets",
   "  ratchet                  Fail when a change adds code that can fail without being an Effect (--all counts it in every file)",
   "  checks                   Run the commands in .effect-checks.json whose paths a change touches",
+  "  tests                    Run the test files in .effect-tests.json that a change can affect and that have not passed yet",
   "  tsgo                     Run the bundled @effect/tsgo CLI with effect-config's bundled toolchain on NODE_PATH",
   "",
   "Options:",
@@ -8032,13 +8747,13 @@ var USAGE = [
   "  -h, --help               Show this help message"
 ].join(`
 `);
-var runCli = Effect14.fn("effect-doctor")(function* (args) {
+var runCli = Effect16.fn("effect-doctor")(function* (args) {
   if (args.help) {
-    yield* Console5.log(USAGE);
+    yield* Console7.log(USAGE);
     return 0;
   }
   if (args.error !== undefined) {
-    yield* Console5.error(`Error: ${args.error}
+    yield* Console7.error(`Error: ${args.error}
 
 ${USAGE}`);
     return 2;
@@ -8046,13 +8761,13 @@ ${USAGE}`);
   if (args.command === "boundaries") {
     const boundaryReport = yield* inspectBoundaryRepositories(args.dirs, {
       strict: args.strict
-    }).pipe(Effect14.catchTag("BoundaryAuditError", (error) => Effect14.as(Console5.error(`Error: ${error.message}`), undefined)));
+    }).pipe(Effect16.catchTag("BoundaryAuditError", (error) => Effect16.as(Console7.error(`Error: ${error.message}`), undefined)));
     if (boundaryReport === undefined)
       return 2;
     if (args.json) {
-      yield* Console5.log(JSON.stringify(boundaryReport, null, 2));
+      yield* Console7.log(JSON.stringify(boundaryReport, null, 2));
     } else {
-      yield* Console5.log(formatBoundaryAuditReport(boundaryReport));
+      yield* Console7.log(formatBoundaryAuditReport(boundaryReport));
     }
     return boundaryReport.exitCode;
   }
@@ -8068,23 +8783,24 @@ ${USAGE}`);
     allowPublicGuides: args.allowPublicGuides
   });
   if (args.json) {
-    yield* Console5.log(JSON.stringify(report, null, 2));
+    yield* Console7.log(JSON.stringify(report, null, 2));
   } else {
-    yield* Console5.log(formatReport(report));
+    yield* Console7.log(formatReport(report));
   }
   return report.exitCode;
 });
-var usageError = (message) => Effect14.as(Console5.error(`Error: ${message}
+var usageError = (message) => Effect16.as(Console7.error(`Error: ${message}
 
 ${USAGE}`), 2);
 function checksCommand(argv) {
   const [name, ...args] = argv;
   if (args.includes("--help") || args.includes("-h"))
     return;
-  if (name !== "checks")
+  const run = { checks: runChecks, tests: runTests2 }[name ?? ""];
+  if (run === undefined)
     return;
   const place = { cwd: process.cwd(), env: process.env };
-  const parsed = Result16.try(() => parseArgs({
+  const parsed = Result19.try(() => parseArgs({
     args,
     options: {
       base: { type: "string" },
@@ -8092,7 +8808,7 @@ function checksCommand(argv) {
       list: { type: "boolean", default: false }
     }
   }));
-  return Result16.isSuccess(parsed) ? runChecks(place, {
+  return Result19.isSuccess(parsed) ? run(place, {
     ...parsed.success.values,
     base: parsed.success.values.base
   }) : usageError(String(parsed.failure));
@@ -8103,8 +8819,8 @@ function ratchetCommand(argv) {
     return;
   if (name !== "ratchet")
     return;
-  const parsed = Result16.try(() => parseArgs({ args, options: { all: { type: "boolean", default: false } } }));
-  return Result16.isSuccess(parsed) ? runRatchet({ cwd: process.cwd(), env: process.env }, parsed.success.values) : usageError(String(parsed.failure));
+  const parsed = Result19.try(() => parseArgs({ args, options: { all: { type: "boolean", default: false } } }));
+  return Result19.isSuccess(parsed) ? runRatchet({ cwd: process.cwd(), env: process.env }, parsed.success.values) : usageError(String(parsed.failure));
 }
 var argv = process.argv.slice(2);
 if (argv[0] === "tsgo") {
@@ -8115,10 +8831,10 @@ if (argv[0] === "tsgo") {
     env: currentEnv
   });
 } else if (argv[0] === "module-boundaries") {
-  process.exitCode = await Effect14.runPromise(runModuleBoundariesCli(argv.slice(1)).pipe(Effect14.catch((error) => Effect14.as(Console5.error(`Error: ${error.message}`), 2))));
+  process.exitCode = await Effect16.runPromise(runModuleBoundariesCli(argv.slice(1)).pipe(Effect16.catch((error) => Effect16.as(Console7.error(`Error: ${error.message}`), 2))));
 } else {
   const command = checksCommand(argv) ?? ratchetCommand(argv);
-  const checks = command?.pipe(Effect14.catch((error) => Effect14.as(Console5.error(`Error: ${error.message}`), 2)));
+  const checks = command?.pipe(Effect16.catch((error) => Effect16.as(Console7.error(`Error: ${error.message}`), 2)));
   const runtimeLayer = Layer4.merge(DoctorFileSystem.live, DoctorGitHub2.live);
-  process.exitCode = checks === undefined ? await Effect14.runPromise(runCli(parseCliArgs(argv)).pipe(Effect14.provide(runtimeLayer))) : await Effect14.runPromise(checks);
+  process.exitCode = checks === undefined ? await Effect16.runPromise(runCli(parseCliArgs(argv)).pipe(Effect16.provide(runtimeLayer))) : await Effect16.runPromise(checks);
 }

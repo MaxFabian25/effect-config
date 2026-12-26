@@ -3,3 +3,7 @@ paths:
     ignore:
       # GitHub added this key in May 2026. actionlint 1.7.12 doesn't know it yet.
       - 'unexpected key "queue" for "concurrency" section'
+  .github/workflows/{effect-verify,main-status}.yml:
+    ignore:
+      # GitHub added these two properties in 2026. actionlint 1.7.12 doesn't know them yet.
+      - 'property "workflow_(repository|sha)" is not defined'

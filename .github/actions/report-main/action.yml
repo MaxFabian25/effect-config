@@ -1,0 +1,116 @@
+name: Report on main
+description: "Keep one issue open while the newest full run on the branch fails. It needs the rights `actions: read` and `issues: write`."
+inputs:
+  results:
+    description: "`toJSON(needs)`, or the same form for one job"
+    required: true
+  branch:
+    default: main
+  diagnostic-title:
+    default: ""
+  unavailable-job:
+    default: ""
+  failure-note:
+    default: ""
+  issue-labels:
+    description: "Labels for a new issue, with commas between them"
+    default: ""
+runs:
+  using: composite
+  steps:
+    - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        RESULTS: ${{ inputs.results }}
+        BRANCH: ${{ inputs.branch }}
+        DIAGNOSTIC_TITLE: ${{ inputs.diagnostic-title }}
+        UNAVAILABLE_JOB: ${{ inputs.unavailable-job }}
+        FAILURE_NOTE: ${{ inputs.failure-note }}
+        ISSUE_LABELS: ${{ inputs.issue-labels }}
+      with:
+        script: |
+          const { RESULTS, BRANCH, DIAGNOSTIC_TITLE, UNAVAILABLE_JOB, FAILURE_NOTE, ISSUE_LABELS } = process.env;
+          // Actions expressions compare branch names without regard to case.
+          if (context.ref !== `refs/heads/${BRANCH}`) return;
+          const jobs = Object.entries(JSON.parse(RESULTS));
+          if (jobs.length === 0) throw new Error("results must be toJSON(needs) with at least one job");
+          // A job at its time limit ends as cancelled, and a skipped one tested nothing.
+          const bad = jobs.filter(([, job]) => job.result !== "success");
+          const { repo, runId, sha } = context;
+          const url = `${context.serverUrl}/${repo.owner}/${repo.repo}/actions/runs/${runId}`;
+
+          async function reportsInstead(id) {
+            const options = { ...repo, run_id: id, filter: "all" };
+            if (!UNAVAILABLE_JOB) {
+              // A waiting run might never get any jobs.
+              const { data } = await github.rest.actions.listJobsForWorkflowRun({ ...options, per_page: 1 });
+              return data.total_count > 0;
+            }
+            // Reports run one at a time. A newer run may still turn out to
+            // be partial, so only a completed issue step takes precedence.
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, { ...options, per_page: 100 });
+            return jobs.some(job =>
+              job.name.split(" / ").at(-1) === "Report a failing main" &&
+              job.steps?.some(step => step.name === "Open, update or close the issue" && step.conclusion === "success"));
+          }
+
+          async function report() {
+            // Only the newest run says what the branch holds now. Comparing runs
+            // instead of commits also works when the newest commit starts no run,
+            // such as one that only changes docs.
+            const run = (await github.rest.actions.getWorkflowRun({ ...repo, run_id: runId })).data;
+            // GitHub limits a branch search to 1,000 runs. Filter each page here instead.
+            const pageSize = 100;
+            for (let page = 1; ; page += 1) {
+              const runs = (await github.rest.actions.listWorkflowRuns({
+                ...repo, workflow_id: run.workflow_id, page, per_page: pageSize,
+              })).data.workflow_runs;
+              for (const other of runs) {
+                if (other.run_number <= run.run_number || other.head_branch !== BRANCH) continue;
+                if (other.event.startsWith("pull_request")) continue;
+                if (DIAGNOSTIC_TITLE && other.event === "workflow_dispatch" && other.display_title === DIAGNOSTIC_TITLE) continue;
+                if (await reportsInstead(other.id)) return core.info(`Run ${other.run_number} is newer and reports instead.`);
+              }
+              if (runs.length < pageSize || runs.some((other) => other.id === runId)) break;
+            }
+
+            const marker = `<!-- main-status: ${context.workflow} -->`;
+            const issues = (await github.paginate(github.rest.issues.listForRepo, {
+              ...repo, state: "open", per_page: 100,
+            })).filter((issue) =>
+              // Anyone can copy the marker into an issue of their own.
+              !issue.pull_request && issue.user?.login === "github-actions[bot]" && issue.body?.includes(marker));
+            const close = async (issue, body) => {
+              await github.rest.issues.createComment({ ...repo, issue_number: issue.number, body });
+              await github.rest.issues.update({ ...repo, issue_number: issue.number, state: "closed" });
+            };
+
+            if (bad.length === 0) {
+              for (const issue of issues) await close(issue, `${sha} passed: ${url}`);
+              return core.info(`${BRANCH} passes.`);
+            }
+            const labels = (ISSUE_LABELS ?? "").split(",").map((label) => label.trim()).filter(Boolean);
+            const meaning = FAILURE_NOTE.trim() || "This report left `tested` where it was.";
+            const body = [
+              marker,
+              `The full run on \`${BRANCH}\` did not pass at ${sha}: ${url}`,
+              "",
+              ...bad.map(([name, job]) => `- ${name}: ${job.result}`),
+              "",
+              `${meaning} Repair \`${BRANCH}\` before other work. If the code is not at fault, run the failed jobs again. The next run that passes closes this issue.`,
+            ].join("\n");
+            const [first, ...extra] = issues;
+            if (first) await github.rest.issues.update({ ...repo, issue_number: first.number, body });
+            else await github.rest.issues.create({ ...repo, title: `${context.workflow} fails on ${BRANCH}`, body, labels });
+            for (const issue of extra) await close(issue, `#${first.number} tracks this.`);
+          }
+
+          // Each try lists the issues again, so a write whose answer got lost is not repeated.
+          for (let attempt = 1; ; attempt += 1) {
+            try {
+              return await report();
+            } catch (error) {
+              if (attempt === 4) throw error;
+              core.info(`Try ${attempt} failed: ${error.message}`);
+              await new Promise((resolve) => setTimeout(resolve, attempt * 10_000));
+            }
+          }

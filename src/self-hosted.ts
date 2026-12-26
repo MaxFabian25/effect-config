@@ -8,6 +8,7 @@ import * as path from "node:path";
 import { Effect, Option, Predicate, Result } from "effect";
 import * as Yaml from "effect/encoding/Yaml";
 import { CHECKS_FILE, parseChecks } from "./checks.ts";
+import { listCommands, parseTests, TESTS_FILE } from "./tests.ts";
 import {
   baseName,
   findVerb,
@@ -655,6 +656,11 @@ export const findSelfHosted = Effect.fn("findSelfHosted")(function* (
         ? undefined
         : yield* findInChecks(folder, seen);
     }
+    if (name === "effect-config" && words[1] === "tests") {
+      return folder === undefined
+        ? undefined
+        : yield* findInTests(folder, seen);
+    }
     if (SCRIPT_STARTERS.has(name)) {
       return yield* firstFound(readStarted(words), (script) =>
         findInScript(script, folder, seen),
@@ -707,6 +713,23 @@ export const findSelfHosted = Effect.fn("findSelfHosted")(function* (
         `check \`${name}\` in ${file}`,
         findInScript(run ?? "", folder, seen),
       ),
+    );
+  });
+
+  const findInTests = Effect.fnUntraced(function* (
+    folder: string,
+    seen: Seen,
+  ): Effect.fn.Return<ToolUse | undefined, never, DoctorFileSystem> {
+    const file = path.posix.join(folder, TESTS_FILE);
+    if (seen.has(file)) return undefined;
+    seen.add(file);
+    const text = yield* fsSvc
+      .readText(path.join(root, file))
+      .pipe(Effect.orElseSucceed(() => ""));
+    const config = parseTests(text);
+    if (Result.isFailure(config)) return undefined;
+    return yield* firstFound(listCommands(config.success), (command) =>
+      through(file, findInScript(command, folder, seen)),
     );
   });
 
@@ -884,7 +907,9 @@ export const findSelfHosted = Effect.fn("findSelfHosted")(function* (
     scope: Scope,
   ) {
     const own = passed["runs-on"] ?? "";
-    const runner = findOwnLabel(readLabels(own, scope));
+    const runner =
+      findOwnLabel(readLabels(own, scope)) ??
+      findOwnLabel(readLabels(passed["main-runs-on"] ?? "", scope));
     const isOpen = evaluate(own, scope).some(
       (value) => isKnown(value) && toText(value.value) === "",
     );
@@ -893,6 +918,8 @@ export const findSelfHosted = Effect.fn("findSelfHosted")(function* (
     const folder = readFolder(passed["working-directory"], scope);
     const scripts = [
       "setup-command",
+      "check-command",
+      "pull-request-command",
       "test-command",
       "pull-request-test-command",
     ].flatMap((input) =>
@@ -913,7 +940,11 @@ export const findSelfHosted = Effect.fn("findSelfHosted")(function* (
         );
       }
     } else {
-      scripts.push("bun install", "effect-config checks");
+      scripts.push(
+        "bun install",
+        "effect-config checks",
+        "effect-config tests",
+      );
       if (canRun(passed["run-format"], scope)) {
         scripts.push("bun run format:check");
       }

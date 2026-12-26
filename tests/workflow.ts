@@ -22,6 +22,7 @@ const Job = Schema.Struct({
   needs: Schema.optional(Schema.Unknown),
   permissions: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   concurrency: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+  env: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   outputs: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   "timeout-minutes": Schema.optional(Schema.Unknown),
   steps: Schema.optional(Schema.Array(Step)),
@@ -88,6 +89,28 @@ export const WORKFLOWS = path.resolve(
 export function readWorkflow(name: string) {
   const text = fs.readFileSync(path.join(WORKFLOWS, name), "utf8");
   return decode(Bun.YAML.parse(text));
+}
+
+// oxlint-disable-next-line anti-slop/require-excess-property-error -- the tests look at a few keys of an action
+const decodeAction = Schema.decodeUnknownSync(
+  Schema.Struct({
+    inputs: Schema.Record(Schema.String, Schema.Unknown),
+    runs: Schema.Struct({ steps: Schema.Array(Step) }),
+  }),
+  { onExcessProperty: "ignore" },
+);
+
+/** The inputs and the one step of an action of this repository. */
+export function readAction(name: string) {
+  const file = path.resolve(WORKFLOWS, "../actions", name, "action.yml");
+  const { inputs, runs } = decodeAction(
+    Bun.YAML.parse(fs.readFileSync(file, "utf8")),
+  );
+  const [step, ...others] = runs.steps;
+  if (step === undefined || others.length > 0) {
+    throw new Error(`${name} has not exactly one step`);
+  }
+  return { inputs: Object.keys(inputs), step };
 }
 
 export function readStep(workflow: string, job: string, step: string) {

@@ -1719,6 +1719,29 @@ ${extra}
       ["`cargo test` through check `rust` in .effect-checks.json"],
     ],
     [
+      "a command beside the tests that a shared workflow runs",
+      {
+        [RUST]: `on: push\njobs:\n  build:\n    uses: ${SHARED}/effect-verify.yml@main`,
+        ".effect-tests.json":
+          '{ "files": ["tests/*.ts"], "run": "bun test", "also": { "rust": "cargo test" } }',
+      },
+      ["`cargo test` through .effect-tests.json"],
+    ],
+    [
+      "the last command of a pull request",
+      {
+        [RUST]: `on: push\njobs:\n  build:\n    uses: ${SHARED}/effect-verify.yml@main\n    with: { pull-request-command: cargo test }`,
+      },
+      ["`vars.CI_RUNNER`", "`cargo test`"],
+    ],
+    [
+      "a runner of its own on main",
+      {
+        [RUST]: `on: push\njobs:\n  build:\n    uses: ${SHARED}/effect-verify.yml@main\n    with: { runs-on: ubuntu-latest, main-runs-on: agent, check-command: cargo check }`,
+      },
+      ["(`agent`)", "`cargo check`"],
+    ],
+    [
       "one row of a matrix",
       {
         [RUST]:
