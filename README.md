@@ -208,7 +208,7 @@ To speed up pull-request checks, use declared path selection (`pull-request-test
 
 The overrides keep one copy of Oxlint, Vite and Vitest. `$oxlint` takes the version in your own `devDependencies`, which has to be one that `@effect/tsgo` accepts. Copy the versions of `vite` and `vitest` from the `package.json` of the `vite-plus` that you install. Set `flavor = "prettier"` under `[fmt]` in `bunfig.toml` as well, because `bun fmt` switches to another style when it finds `vite-plus`. It then skips TOML files.
 
-If tests must ignore local `.env` files, pass `{ envMode: "isolated" }` as the second argument to `bunVitest`, and pass test inputs through the shell. `env = false` at the top of `bunfig.toml` keeps Bun from loading these files in other commands. It doesn't keep them out of the tests, because `effect-test` hands the files to its workers itself.
+If tests must ignore local `.env` files, pass `{ envMode: "isolated" }` as the second argument to `bunVitest`, and pass test inputs through the shell. `env = false` at the top of `bunfig.toml` keeps Bun from loading these files in other commands. It doesn't keep them out of the tests, because `effect-test` hands the files to its workers itself. If a test starts Bun itself, set `env = false` as well, because that process reads the files again.
 
 ## One CI pattern for every repository
 
@@ -380,7 +380,7 @@ Both tries share the step's time limit. The second one starts in the same checko
 
 ### Runners, time limits and permissions
 
-- **Runner:** the workflows use the runner that the repository variable `CI_RUNNER` names. Without it they use `ubuntu-latest`, which costs paid minutes in a private repository and nothing in a public one. The input `runs-on` overrides both. A fork's pull request never uses `CI_RUNNER`. A repository with another owner can use these workflows on GitHub's runners only, so it leaves `CI_RUNNER` empty. `effect-verify.yml` downloads actionlint on Linux only, so install it on another runner or set `run-actionlint: false`.
+- **Runner:** the workflows use the runner that the repository variable `CI_RUNNER` names. Without it they use `ubuntu-latest`, which costs paid minutes in a private repository and nothing in a public one. The input `runs-on` overrides both. A fork's pull request never uses `CI_RUNNER`. A repository with another owner can use these workflows on GitHub's runners only, so it leaves `CI_RUNNER` empty. `effect-verify.yml` downloads actionlint on Linux only, so install it yourself on a runner that isn't Linux or set `run-actionlint: false`.
 - **Time limits:** time in GitHub's queue doesn't count towards a job's limit. When several runners share one computer and a runner takes a job before its turn, that wait does count. So the job gets 240 minutes (`timeout-minutes`), each step that runs tests or your setup gets 45 (`test-timeout-minutes`), which has to hold both tries, and each step that installs or downloads tools gets 15. The checkout has only the job's limit. A run that never gets its turn on the runner can't open an issue when the reporting job waits for the same runner. `tested` stays where it is, and the next push to `main` tests everything again.
 - **Permissions:** the jobs that run your code can only read. One job may write issues and another may move `tested`. Neither checks out the repository, and neither runs for a pull request.
 
