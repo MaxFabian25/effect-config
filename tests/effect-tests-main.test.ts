@@ -347,9 +347,5 @@ describe("a push to main with the records of its earlier commits", () => {
     expect(daily).toMatchObject({ exitCode: -1, files: [], passed: [] });
     fs.rmSync(path.join(box.root, ".git/stop"));
     expect(main.merge({ "docs/a.md": "x" }).files).toEqual(EVERYTHING);
-    // An empty record of a pull request would only push an older one out of the newest five.
-    box.write({ ".git/stop": "" });
-    const env = box.pullRequest({ "src/a.txt": "x" });
-    expect(main.start(env)).toMatchObject({ exitCode: -1, record: "" });
   });
 });

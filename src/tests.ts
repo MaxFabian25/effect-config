@@ -10,6 +10,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { gzipSync } from "node:zlib";
 import { Clock, Console, Effect, Option, Result, Schema } from "effect";
 import type { Scope } from "effect";
 import type { ChecksOptions } from "./checks.ts";
@@ -93,8 +94,9 @@ const decodePassed = Schema.decodeUnknownResult(Passed, {
   onExcessProperty: "error",
 });
 
-/** Where the workflow puts the records of earlier runs, and where it picks up the one of this run. */
+/** Where the workflow puts the records of earlier runs. */
 const EARLIER = "EFFECT_TESTS_EARLIER";
+/** The name under which this run writes its record into the log, where the workflow of a later run finds it. */
 const RECORD = "EFFECT_TESTS_RECORD";
 /** Its version and settings, which say what ran before the tests. */
 const SETTINGS = "EFFECT_TESTS_SETTINGS";
@@ -624,8 +626,8 @@ export const runTests = Effect.fn("runTests")(function* (
   });
   yield* passesNow(same.keys(), same);
   const keep = Effect.fnUntraced(function* () {
-    const file = place.env[RECORD] ?? "";
-    if (file === "" || Result.isFailure(content)) return;
+    const name = place.env[RECORD] ?? "";
+    if (name === "" || Result.isFailure(content)) return;
     const record = yield* encodePassed({
       ...content.success,
       passed: [...passed].sort(),
@@ -634,18 +636,15 @@ export const runTests = Effect.fn("runTests")(function* (
         failed: run.filter((name) => !kept.has(name)),
       }),
     }).pipe(Effect.mapError((error) => failWith(error.message)));
-    yield* Effect.try({
-      try: () => {
-        fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file, `${record}\n`);
-      },
-      catch: (error) => failWith(String(error)),
-    });
+    const packed = gzipSync(record).toString("base64");
+    yield* Console.log(
+      `::group::Results for later runs\neffect-tests-record ${name} ${packed}\n::endgroup::`,
+    );
   });
 
-  const now = run.filter((name) => files.includes(name));
   // When something stops this run, the next push to main still learns what it had to run.
-  if (now.length === 0 || !isPullRequest(place)) yield* keep();
+  yield* keep();
+  const now = run.filter((name) => files.includes(name));
   if (now.length > 0) {
     const before = git(place, "status", "--porcelain");
     const first = yield* runFiles(place, config, now);
@@ -680,6 +679,8 @@ export const runTests = Effect.fn("runTests")(function* (
     const exitCode = runShell(place, command);
     if (exitCode !== 0) {
       yield* Console.error(`${name} failed.`);
+      // A later run reads only the end of a long log.
+      yield* keep();
       return exitCode;
     }
     passed.add(name);

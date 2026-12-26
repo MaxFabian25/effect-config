@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { gunzipSync } from "node:zlib";
 import { Schema } from "effect";
 import { Sandbox } from "./sandbox.ts";
 
@@ -60,15 +61,20 @@ export class Runs {
   start(env: Readonly<Record<string, string>>, ...args: ReadonlyArray<string>) {
     const { box } = this;
     fs.rmSync(path.join(box.root, ".git/ran"), { force: true });
-    const record = path.join(box.root, ".git/record.json");
-    fs.rmSync(record, { force: true });
     const ran = box.cli(["tests", ...args], {
       EFFECT_TESTS_EARLIER: path.join(box.root, ".git/earlier"),
-      EFFECT_TESTS_RECORD: record,
+      EFFECT_TESTS_RECORD: "sandbox",
       GITHUB_STEP_SUMMARY: path.join(box.root, ".git/summary"),
       ...env,
     });
-    const text = box.read(".git/record.json");
+    const [, packed = ""] =
+      [...ran.output.matchAll(/^effect-tests-record sandbox (\S+)$/gmu)].at(
+        -1,
+      ) ?? [];
+    const text =
+      packed === ""
+        ? ""
+        : gunzipSync(Buffer.from(packed, "base64")).toString("utf8");
     this.#records += 1;
     if (text !== "") {
       box.write({ [`.git/earlier/${1000 - this.#records}.json`]: text });

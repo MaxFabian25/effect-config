@@ -3666,6 +3666,7 @@ ${name}: ${run}`);
 import * as fs5 from "node:fs";
 import * as os from "node:os";
 import * as path10 from "node:path";
+import { gzipSync } from "node:zlib";
 import { Clock, Console as Console3, Effect as Effect9, Option as Option2, Result as Result12, Schema as Schema10 } from "effect";
 
 // src/junit.ts
@@ -4060,8 +4061,8 @@ var runTests = Effect9.fn("runTests")(function* (place, options) {
   });
   yield* passesNow(same.keys(), same);
   const keep = Effect9.fnUntraced(function* () {
-    const file = place.env[RECORD] ?? "";
-    if (file === "" || Result12.isFailure(content))
+    const name = place.env[RECORD] ?? "";
+    if (name === "" || Result12.isFailure(content))
       return;
     const record = yield* encodePassed({
       ...content.success,
@@ -4071,18 +4072,13 @@ var runTests = Effect9.fn("runTests")(function* (place, options) {
         failed: run.filter((name) => !kept.has(name))
       }
     }).pipe(Effect9.mapError((error) => failWith(error.message)));
-    yield* Effect9.try({
-      try: () => {
-        fs5.mkdirSync(path10.dirname(file), { recursive: true });
-        fs5.writeFileSync(file, `${record}
-`);
-      },
-      catch: (error) => failWith(String(error))
-    });
+    const packed = gzipSync(record).toString("base64");
+    yield* Console3.log(`::group::Results for later runs
+effect-tests-record ${name} ${packed}
+::endgroup::`);
   });
+  yield* keep();
   const now = run.filter((name) => files.includes(name));
-  if (now.length === 0 || !isPullRequest(place))
-    yield* keep();
   if (now.length > 0) {
     const before = git(place, "status", "--porcelain");
     const first = yield* runFiles(place, config, now);
@@ -4120,6 +4116,7 @@ ${name}: ${command}`);
     const exitCode = runShell(place, command);
     if (exitCode !== 0) {
       yield* Console3.error(`${name} failed.`);
+      yield* keep();
       return exitCode;
     }
     passed.add(name);
@@ -8420,6 +8417,7 @@ var runRatchet = Effect14.fn("runRatchet")(function* ({ cwd, env }, { all }) {
 import * as fs10 from "node:fs";
 import * as os3 from "node:os";
 import * as path17 from "node:path";
+import { gzipSync as gzipSync2 } from "node:zlib";
 import { Clock as Clock2, Console as Console6, Effect as Effect15, Option as Option6, Result as Result18, Schema as Schema15 } from "effect";
 var TESTS_FILE2 = ".effect-tests.json";
 var TestsConfig2 = Schema15.Struct({
@@ -8736,8 +8734,8 @@ var runTests2 = Effect15.fn("runTests")(function* (place, options) {
   });
   yield* passesNow(same.keys(), same);
   const keep = Effect15.fnUntraced(function* () {
-    const file = place.env[RECORD2] ?? "";
-    if (file === "" || Result18.isFailure(content))
+    const name = place.env[RECORD2] ?? "";
+    if (name === "" || Result18.isFailure(content))
       return;
     const record = yield* encodePassed2({
       ...content.success,
@@ -8747,18 +8745,13 @@ var runTests2 = Effect15.fn("runTests")(function* (place, options) {
         failed: run.filter((name) => !kept.has(name))
       }
     }).pipe(Effect15.mapError((error) => failWith2(error.message)));
-    yield* Effect15.try({
-      try: () => {
-        fs10.mkdirSync(path17.dirname(file), { recursive: true });
-        fs10.writeFileSync(file, `${record}
-`);
-      },
-      catch: (error) => failWith2(String(error))
-    });
+    const packed = gzipSync2(record).toString("base64");
+    yield* Console6.log(`::group::Results for later runs
+effect-tests-record ${name} ${packed}
+::endgroup::`);
   });
+  yield* keep();
   const now = run.filter((name) => files.includes(name));
-  if (now.length === 0 || !isPullRequest(place))
-    yield* keep();
   if (now.length > 0) {
     const before = git(place, "status", "--porcelain");
     const first = yield* runFiles2(place, config, now);
@@ -8796,6 +8789,7 @@ ${name}: ${command}`);
     const exitCode = runShell(place, command);
     if (exitCode !== 0) {
       yield* Console6.error(`${name} failed.`);
+      yield* keep();
       return exitCode;
     }
     passed.add(name);

@@ -344,7 +344,7 @@ The command runs each test only when it has to:
 - **A failed file** runs once more by itself, unless the pull request changes that file. If it then passes, the run passes with a warning called "Unreliable test". When the report doesn't explain the failure, as after an uncaught error in Vitest, every file of the run counts as failed.
 - **A run by hand** runs everything.
 
-Each run keeps the names of the files that passed for one day as a small artifact. The run fails when the report and the exit code disagree or when a chosen file is missing from the report, so a broken test launcher can't hide a failure.
+Each run writes the names of the files that passed into its own log, packed into one line, and later runs read them there. Logs don't count towards the storage of a private account, which can be full for the rest of a month. The run fails when the report and the exit code disagree or when a chosen file is missing from the report, so a broken test launcher can't hide a failure.
 
 #### Run less on `main`, and everything once a day
 
@@ -369,8 +369,7 @@ The price is that `tested` can move to a commit with a fault that `select` misse
 
 - **A push** runs the tests that `select` names for the changes since the last run on `main`. It also runs those that last passed there more than 30 hours ago, so a daily run that stops can't go unnoticed.
 - **The daily run** and a run by hand run everything. When one of them fails, the issue opens even if a newer push has passed.
-- **A failed test** runs on each push until it has run and passed on a later commit. The same holds for a test that a stopped run didn't get to.
-- **After a rerun on `main`,** the next push runs everything, because the rerun replaces what its first try left. The same holds after a failed run that left no results or ran on another system.
+- **A failed test** runs on each push until it has run and passed on a later commit. The same holds for a test that a stopped run didn't get to. After a run that failed in its tests and left no results, such as one that lost its runner, the next push runs everything.
 - **Everything runs** when `select` fails or asks for it, when `inputs` prints something new, and after a change to the version or the settings of the workflow.
 
 `select` can name more tests on `main` than for a pull request, because only the daily run comes after it. `$GITHUB_EVENT_NAME` is `push` there.
