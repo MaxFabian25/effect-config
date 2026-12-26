@@ -1,7 +1,9 @@
 import * as path from "node:path";
 import { Effect, Predicate, Result, Schema } from "effect";
 import { DoctorFileSystem } from "./fs.ts";
+import type { DirEntry } from "./fs.ts";
 import { parseJsonc } from "./jsonc.ts";
+import { isRecord } from "./package-names.ts";
 import {
   isIdent,
   isMemberName,
@@ -10,6 +12,7 @@ import {
   readTokens,
 } from "./source-reader.ts";
 import type { Token } from "./source-reader.ts";
+import { getStringArray } from "./tsconfig.ts";
 
 export type BoundaryCategory =
   | "raw-json-parse"
@@ -120,10 +123,6 @@ function isInsideSrc(relPosix: string): boolean {
   return relPosix.startsWith("src/") || relPosix.includes("/src/");
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Predicate.isObject(value) && !Array.isArray(value);
-}
-
 type DelimRole =
   | "other"
   | "effect-body-call"
@@ -138,11 +137,23 @@ type DelimRole =
 interface DelimFrame {
   readonly open: "(" | "{";
   readonly role: DelimRole;
-  readonly expectTryFn?: boolean | undefined;
 }
 
 const nameOf = (tok: Token | undefined): string | undefined =>
   tok?.kind === "ident" ? tok.value : undefined;
+
+/** Where the bracket opens that the `)` at `closeIdx` closes, or -1. */
+function openingOf(tokens: ReadonlyArray<Token>, closeIdx: number): number {
+  let depth = 0;
+  for (let k = closeIdx; k >= 0; k -= 1) {
+    if (isPunct(tokens[k], ")")) depth += 1;
+    else if (opensBracket(tokens[k])) {
+      depth -= 1;
+      if (depth === 0) return k;
+    }
+  }
+  return -1;
+}
 
 function classifyCallBeforeParen(
   tokens: ReadonlyArray<Token>,
@@ -165,18 +176,7 @@ function classifyCallBeforeParen(
 
   // Pattern 2: Effect.fn("traceName")(...)
   if (isPunct(prev1, ")")) {
-    let depth = 0;
-    let openIdx = -1;
-    for (let k = parenIdx - 1; k >= 0; k -= 1) {
-      if (isPunct(tokens[k], ")")) depth += 1;
-      else if (opensBracket(tokens[k])) {
-        depth -= 1;
-        if (depth === 0) {
-          openIdx = k;
-          break;
-        }
-      }
-    }
+    const openIdx = openingOf(tokens, parenIdx - 1);
     if (openIdx >= 3) {
       const m = tokens[openIdx - 1];
       const dot = tokens[openIdx - 2];
@@ -192,18 +192,7 @@ function classifyCallBeforeParen(
   while (cursor >= 0) {
     const t = tokens[cursor];
     if (isPunct(t, ")")) {
-      let depth = 0;
-      let matched = -1;
-      for (let k = cursor; k >= 0; k -= 1) {
-        if (isPunct(tokens[k], ")")) depth += 1;
-        else if (opensBracket(tokens[k])) {
-          depth -= 1;
-          if (depth === 0) {
-            matched = k;
-            break;
-          }
-        }
-      }
+      const matched = openingOf(tokens, cursor);
       if (matched < 0) break;
       cursor = matched - 1;
       continue;
@@ -254,15 +243,16 @@ const RETURN_TYPE_OBJECT_PREFIX_IDENTS = new Set([
   "infer",
 ]);
 
-function skipBalancedBraces(
+function skipBalanced(
   tokens: ReadonlyArray<Token>,
   openIdx: number,
+  [open, close]: readonly [string, string],
 ): number {
   let depth = 0;
   let j = openIdx;
   while (j < tokens.length) {
-    if (isPunct(tokens[j], "{")) depth += 1;
-    else if (isPunct(tokens[j], "}")) {
+    if (isPunct(tokens[j], open)) depth += 1;
+    else if (isPunct(tokens[j], close)) {
       depth -= 1;
       if (depth === 0) return j + 1;
     }
@@ -287,20 +277,7 @@ function findFunctionBodyBraceIndex(
   }
 
   // Optional generic parameter list `<T extends { ... }>`
-  if (isPunct(tokens[j], "<")) {
-    let angle = 0;
-    while (j < tokens.length) {
-      if (isPunct(tokens[j], "<")) angle += 1;
-      else if (isPunct(tokens[j], ">")) {
-        angle -= 1;
-        if (angle === 0) {
-          j += 1;
-          break;
-        }
-      }
-      j += 1;
-    }
-  }
+  if (isPunct(tokens[j], "<")) j = skipBalanced(tokens, j, ["<", ">"]);
 
   if (!isPunct(tokens[j], "(")) return undefined;
   let parenDepth = 0;
@@ -321,59 +298,26 @@ function findFunctionBodyBraceIndex(
 
   // Walk return type annotation until the function body `{` at depth 0.
   j += 1;
-  let paren = 0;
-  let bracket = 0;
-  let angle = 0;
+  let depth = 0;
   while (j < tokens.length) {
     const tok = tokens[j];
-    if (opensBracket(tok)) {
-      paren += 1;
-      j += 1;
-      continue;
-    }
-    if (isPunct(tok, ")")) {
-      if (paren > 0) paren -= 1;
-      j += 1;
-      continue;
-    }
-    if (isPunct(tok, "[")) {
-      bracket += 1;
-      j += 1;
-      continue;
-    }
-    if (isPunct(tok, "]")) {
-      if (bracket > 0) bracket -= 1;
-      j += 1;
-      continue;
-    }
-    if (isPunct(tok, "<")) {
-      angle += 1;
-      j += 1;
-      continue;
-    }
-    if (isPunct(tok, ">") && angle > 0) {
-      angle -= 1;
-      j += 1;
-      continue;
-    }
-    if (isPunct(tok, ";") && paren === 0 && bracket === 0 && angle === 0) {
+    if (opensBracket(tok) || isPunct(tok, "[") || isPunct(tok, "<")) {
+      depth += 1;
+    } else if (isPunct(tok, ")") || isPunct(tok, "]") || isPunct(tok, ">")) {
+      depth = Math.max(0, depth - 1);
+    } else if (isPunct(tok, ";") && depth === 0) {
       return undefined;
-    }
-    if (isPunct(tok, "{")) {
+    } else if (isPunct(tok, "{")) {
       const prev = tokens[j - 1];
       const startsTypeLiteral =
-        paren > 0 ||
-        bracket > 0 ||
-        angle > 0 ||
+        depth > 0 ||
         (prev?.kind === "punct" &&
           RETURN_TYPE_OBJECT_PREFIX_PUNCT.has(prev.value)) ||
         (prev?.kind === "ident" &&
           RETURN_TYPE_OBJECT_PREFIX_IDENTS.has(prev.value));
-      if (startsTypeLiteral) {
-        j = skipBalancedBraces(tokens, j);
-        continue;
-      }
-      return j;
+      if (!startsTypeLiteral) return j;
+      j = skipBalanced(tokens, j, ["{", "}"]);
+      continue;
     }
     j += 1;
   }
@@ -400,43 +344,26 @@ function scanFileBoundaries(
     sites.push({ category, file: relPosix, line, location, message });
   };
 
-  const isInsideAnyEffect = (): boolean => {
-    for (let s = stack.length - 1; s >= 0; s -= 1) {
-      const role = stack[s]?.role;
-      if (
+  const isInsideAnyEffect = (): boolean =>
+    stack.some(
+      ({ role }) =>
         role === "effect-body-fn" ||
         role === "effect-try-fn" ||
         role === "effect-body-call" ||
-        role === "effect-try-call"
-      ) {
-        return true;
-      }
-    }
-    return false;
-  };
+        role === "effect-try-call",
+    );
 
-  const nearestFunctionRole = (): DelimRole | undefined => {
-    for (let s = stack.length - 1; s >= 0; s -= 1) {
-      const role = stack[s]?.role;
-      if (
+  const nearestFunctionRole = (): DelimRole | undefined =>
+    stack.findLast(
+      ({ role }) =>
         role === "effect-body-fn" ||
         role === "effect-try-fn" ||
-        role === "plain-fn"
-      ) {
-        return role;
-      }
-    }
-    return undefined;
-  };
+        role === "plain-fn",
+    )?.role;
 
-  const isInsideTestCall = (): boolean => {
-    for (let s = stack.length - 1; s >= 0; s -= 1) {
-      const role = stack[s]?.role;
-      if (role === "hook-call") return false;
-      if (role === "test-call") return true;
-    }
-    return false;
-  };
+  const isInsideTestCall = (): boolean =>
+    stack.findLast(({ role }) => role === "hook-call" || role === "test-call")
+      ?.role === "test-call";
 
   const enclosingCallRole = (): DelimRole => {
     for (let s = stack.length - 1; s >= 0; s -= 1) {
@@ -617,17 +544,7 @@ function scanFileBoundaries(
       let hasCall = isPunct(after, "(");
       if (!hasCall && isPunct(after, "<")) {
         // Generic form: Data.TaggedError("Tag")<{ ... }> or Data.TaggedError<T>("Tag")
-        let angleDepth = 0;
-        let k = i + 3;
-        while (k < tokens.length) {
-          if (isPunct(tokens[k], "<")) angleDepth += 1;
-          else if (isPunct(tokens[k], ">")) {
-            angleDepth -= 1;
-            if (angleDepth === 0) break;
-          }
-          k += 1;
-        }
-        hasCall = isPunct(tokens[k + 1], "(");
+        hasCall = isPunct(tokens[skipBalanced(tokens, i + 3, ["<", ">"])], "(");
       }
       if (hasCall) {
         report(
@@ -647,14 +564,9 @@ const walkSourceFiles = Effect.fn("walkBoundarySourceFiles")(function* (
   currentDir: string,
 ): Effect.fn.Return<ReadonlyArray<string>, never, DoctorFileSystem> {
   const fsSvc = yield* DoctorFileSystem;
-  const emptyEntries: ReadonlyArray<{
-    readonly name: string;
-    readonly isDirectory: boolean;
-    readonly isSymbolicLink: boolean;
-  }> = [];
   const entries = yield* fsSvc
     .readDirEntries(currentDir)
-    .pipe(Effect.orElseSucceed(() => emptyEntries));
+    .pipe(Effect.orElseSucceed((): ReadonlyArray<DirEntry> => []));
   const sorted = [...entries].sort((a, b) => a.name.localeCompare(b.name));
   const files: Array<string> = [];
   // A nested `.git` marks another checkout, such as a worktree or a submodule.
@@ -682,14 +594,7 @@ const walkSourceFiles = Effect.fn("walkBoundarySourceFiles")(function* (
 function hasStrictBoundariesExtend(oxlintConfig: unknown): boolean {
   if (!isRecord(oxlintConfig)) return false;
   const ext = oxlintConfig["extends"];
-  const entries: Array<string> = [];
-  if (Predicate.isString(ext)) {
-    entries.push(ext);
-  } else if (Array.isArray(ext)) {
-    for (const item of ext) {
-      if (Predicate.isString(item)) entries.push(item);
-    }
-  }
+  const entries = Predicate.isString(ext) ? [ext] : getStringArray(ext);
   return entries.some((entry) =>
     entry.replaceAll("\\", "/").endsWith("strict-boundaries.json"),
   );
@@ -731,33 +636,28 @@ export const inspectRepoBoundaries = Effect.fn("inspectRepoBoundaries")(
 
     // 5. strict-boundaries-preset check in .oxlintrc.json
     const oxlintPath = path.join(resolvedDir, ".oxlintrc.json");
-    if (!(yield* fsSvc.exists(oxlintPath))) {
+    const oxlintConfig = (yield* fsSvc.exists(oxlintPath))
+      ? parseJsonc(
+          yield* fsSvc
+            .readText(oxlintPath)
+            .pipe(Effect.orElseSucceed(() => "")),
+        )
+      : undefined;
+    if (
+      oxlintConfig === undefined ||
+      Result.isFailure(oxlintConfig) ||
+      !hasStrictBoundariesExtend(oxlintConfig.success)
+    ) {
       sites.push({
         category: "strict-boundaries-preset",
         file: ".oxlintrc.json",
         line: 1,
         location: ".oxlintrc.json:1",
         message:
-          "Missing `.oxlintrc.json` extending `effect-config/oxlint/strict-boundaries.json`.",
+          oxlintConfig === undefined
+            ? "Missing `.oxlintrc.json` extending `effect-config/oxlint/strict-boundaries.json`."
+            : "`.oxlintrc.json` does not extend `oxlint/strict-boundaries.json`.",
       });
-    } else {
-      const oxlintText = yield* fsSvc
-        .readText(oxlintPath)
-        .pipe(Effect.orElseSucceed(() => ""));
-      const parsed = parseJsonc(oxlintText);
-      if (
-        Result.isFailure(parsed) ||
-        !hasStrictBoundariesExtend(parsed.success)
-      ) {
-        sites.push({
-          category: "strict-boundaries-preset",
-          file: ".oxlintrc.json",
-          line: 1,
-          location: ".oxlintrc.json:1",
-          message:
-            "`.oxlintrc.json` does not extend `oxlint/strict-boundaries.json`.",
-        });
-      }
     }
 
     const sourceFiles = yield* walkSourceFiles(resolvedDir, resolvedDir);
