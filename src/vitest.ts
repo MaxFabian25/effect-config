@@ -64,7 +64,11 @@ export function bunPool(
             "--env-file=.env.test.local",
           );
         } else {
-          Object.assign(env, loadEnv(mode, root));
+          // With the prefix "", loadEnv also returns this process's own variables,
+          // such as the launcher's BUN_OPTIONS=--no-env-file.
+          for (const [name, value] of Object.entries(loadEnv(mode, root, ""))) {
+            if (!Object.hasOwn(worker.env, name)) env[name] = value;
+          }
           execArgv.push("--no-env-file");
         }
       }
