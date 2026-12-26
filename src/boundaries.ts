@@ -605,7 +605,7 @@ function scanFileBoundaries(
         report(
           tok.at,
           "manual-effect-run-in-test",
-          `Manual \`Effect.${member}(...)\` inside a test callback; use \`it.effect\`, \`it.scoped\`, or \`it.live\` from \`@effect/vitest\`.`,
+          `Manual \`Effect.${member}(...)\` inside a test callback; use \`it.effect\` or \`it.live\` from \`@effect/vitest\`.`,
         );
       }
       continue;

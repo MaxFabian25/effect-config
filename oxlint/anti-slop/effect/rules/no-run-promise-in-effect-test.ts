@@ -67,11 +67,11 @@ export const noRunPromiseInEffectTestRule = defineRule({
     type: "problem",
     docs: {
       description:
-        "Disallow calling Effect.runPromise or Effect.runSync inside test(...) / it(...) callbacks in Vitest test files; use @effect/vitest it.effect / it.scoped / it.live instead. Scoped to files importing vitest, vite-plus/test, or @effect/vitest (excludes native bun:test files).",
+        "Disallow calling Effect.runPromise or Effect.runSync inside test(...) / it(...) callbacks in Vitest test files; use @effect/vitest it.effect / it.live instead. Scoped to files importing vitest, vite-plus/test, or @effect/vitest (excludes native bun:test files).",
     },
     messages: {
       manualEffectRunInTest:
-        "Avoid calling `Effect.{{method}}` inside a Vitest test callback. Use `it.effect`, `it.scoped`, or `it.live` from `@effect/vitest` instead.",
+        "Avoid calling `Effect.{{method}}` inside a Vitest test callback. Use `it.effect` or `it.live` from `@effect/vitest` instead.",
     },
   },
   createOnce(context) {

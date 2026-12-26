@@ -90,13 +90,13 @@ For stricter Effect boundary hygiene (opt-in, leaving `oxlint/base.json` backwar
 
 - `anti-slop/no-raw-json-parse`: disallows raw `JSON.parse(...)` inside `src/**` or inside any Effect callback (allowing `JSON.stringify`); decode with `Schema.decodeUnknownEffect(Schema.fromJsonString(...))` or `Schema.decodeUnknownSync(Schema.fromJsonString(...))`.
 - `anti-slop/no-throw-in-effect`: disallows `throw` directly inside Effect bodies (`Effect.gen`, `Effect.fn`, `Effect.fnUntraced`, `Effect.sync`, `Effect.suspend`, `Effect.map`, `Effect.flatMap`, `Effect.andThen`, `Effect.tap`), while allowing `throw` inside `Effect.try` / `Effect.tryPromise` `try` callbacks and nested non-Effect functions; yield a `Schema.TaggedError` or `Effect.fail(...)` instead.
-- `anti-slop/no-run-promise-in-effect-test`: disallows `Effect.runPromise` and `Effect.runSync` inside `test(...)` / `it(...)` callbacks in Vitest test files (`vitest`, `vite-plus/test`, `@effect/vitest`), allowing `bun:test` files, lifecycle hooks, and standalone scripts; use `it.effect`, `it.scoped`, or `it.live` from `@effect/vitest`.
+- `anti-slop/no-run-promise-in-effect-test`: disallows `Effect.runPromise` and `Effect.runSync` inside `test(...)` / `it(...)` callbacks in Vitest test files (`vitest`, `vite-plus/test`, `@effect/vitest`), allowing `bun:test` files, lifecycle hooks, and standalone scripts; use `it.effect` or `it.live` from `@effect/vitest`.
 - `effecttsgo/prefer-schema-tagged-error`: enforces `Schema.TaggedError` over `Data.TaggedError`.
 
 The four core boundary-enforcement `anti-slop` rules in `oxlint/base.json` prevent recurring agent mistakes mechanically:
 
 - `anti-slop/require-try-promise-abort-signal`: requires `Effect.tryPromise` callbacks to accept and forward the `AbortSignal`, unless the work is wrapped in or piped into `Effect.uninterruptible`. A timeout, a race, a fork or `Effect.interruptible` between the two can still interrupt the work, so the rule reports that. Disable the rule on a line, and say why, when the API you call takes no signal or the work is uninterruptible in another way, as in the acquire step of `Effect.acquireRelease`.
-- `anti-slop/require-excess-property-error`: requires `Schema.decode*` calls to pass `{ onExcessProperty: "error" }`.
+- `anti-slop/require-excess-property-error`: requires calls that decode a value, such as `Schema.decodeUnknownSync`, to pass `{ onExcessProperty: "error" }`.
 - `anti-slop/no-cloud-sdk-in-src`: blocks cloud-vendor and infrastructure SDK imports inside `src/` so application code stays cloud-free.
 - `anti-slop/require-disable-comment-reason`: requires `-- <reason>` on every `oxlint-disable` or `eslint-disable` directive.
 
@@ -112,8 +112,6 @@ effect-tsgo --tsrs-lint oxlint --type-aware
 # Single pass (only when Oxlint covers every tsconfig file):
 effect-tsgo oxlint --type-aware --type-check
 ```
-
-Keep `oxlint-tsgolint` bundled in `effect-config` until downstream macOS arm64 and Vite+/Effect-UI repositories verify cleanly under `--tsrs-lint`.
 
 ## Run whole-project checks on another computer
 
@@ -210,7 +208,7 @@ To speed up pull-request checks, use declared path selection (`pull-request-test
 
 The overrides keep one copy of Oxlint, Vite and Vitest. `$oxlint` takes the version in your own `devDependencies`, which has to be one that `@effect/tsgo` accepts. Copy the versions of `vite` and `vitest` from the `package.json` of the `vite-plus` that you install. Set `flavor = "prettier"` under `[fmt]` in `bunfig.toml` as well, because `bun fmt` switches to another style when it finds `vite-plus`. It then skips TOML files.
 
-If tests must ignore local `.env` files, disable both loaders. Set `env = false` at the top of `bunfig.toml` for Bun and its workers. In the first argument to `bunVitest`, set `envDir: false` next to `test` for Vite. These settings apply to other commands that share those configs. Pass test inputs through the shell.
+If tests must ignore local `.env` files, pass `{ envMode: "isolated" }` as the second argument to `bunVitest`, and pass test inputs through the shell. `env = false` at the top of `bunfig.toml` keeps Bun from loading these files in other commands. It doesn't keep them out of the tests, because `effect-test` hands the files to its workers itself. If a test starts Bun itself, set `env = false` as well, because that process reads the files again.
 
 ## One CI pattern for every repository
 
@@ -382,8 +380,8 @@ Both tries share the step's time limit. The second one starts in the same checko
 
 ### Runners, time limits and permissions
 
-- **Runner:** the workflows use the runner that the repository variable `CI_RUNNER` names. Without it they use `ubuntu-latest`, which costs paid minutes in a private repository and nothing in a public one. The input `runs-on` overrides both. A fork's pull request never uses `CI_RUNNER`. A repository with another owner can use these workflows on GitHub's runners only, so it leaves `CI_RUNNER` empty.
-- **Time limits:** time in GitHub's queue doesn't count towards a job's limit. When several runners share one computer and a runner takes a job before its turn, that wait does count. So the job gets 240 minutes (`timeout-minutes`), each step that runs tests or your setup gets 45 (`test-timeout-minutes`), which has to hold both tries, and each step that only downloads gets 15. A run that never gets its turn on the runner can't open an issue when the reporting job waits for the same runner. `tested` stays where it is, and the next push to `main` tests everything again.
+- **Runner:** the workflows use the runner that the repository variable `CI_RUNNER` names. Without it they use `ubuntu-latest`, which costs paid minutes in a private repository and nothing in a public one. The input `runs-on` overrides both. A fork's pull request never uses `CI_RUNNER`. A repository with another owner can use these workflows on GitHub's runners only, so it leaves `CI_RUNNER` empty. `effect-verify.yml` downloads actionlint on Linux only, so install it yourself on a runner that isn't Linux or set `run-actionlint: false`.
+- **Time limits:** time in GitHub's queue doesn't count towards a job's limit. When several runners share one computer and a runner takes a job before its turn, that wait does count. So the job gets 240 minutes (`timeout-minutes`), each step that runs tests or your setup gets 45 (`test-timeout-minutes`), which has to hold both tries, and each step that installs or downloads tools gets 15. The checkout has only the job's limit. A run that never gets its turn on the runner can't open an issue when the reporting job waits for the same runner. `tested` stays where it is, and the next push to `main` tests everything again.
 - **Permissions:** the jobs that run your code can only read. One job may write issues and another may move `tested`. Neither checks out the repository, and neither runs for a pull request.
 
 ## Check a repository
@@ -549,7 +547,7 @@ Where a library expects a `throw` from a callback, run the Effect there with `Ef
 | `JSON.parse`, `JSON.stringify`, `new URL(text)`, `new RegExp(text)`, `decodeURIComponent(text)`                               | `new URL("https://example.com")` and other text that stands in the code, `URL.canParse(text)` |
 | `new Intl.DateTimeFormat("da")`, which uses the time zone of the computer                                                     | `new Intl.DateTimeFormat("da", { timeZone: "UTC" })`                                          |
 | `new Response(body, { headers: HEADERS })`                                                                                    | the same when `HEADERS` is an object `as const`, which can't change                           |
-| `declare const Bun: …`, `process.title = "a"`                                                                                 | `process.title`, and `__VERSION__`, which a build fills in                                    |
+| `Bun.file` also after `declare const Bun: …`, `process.title = "a"`                                                           | `process.title`, and `__VERSION__`, which a build fills in                                    |
 | `new Promise`, `Promise.all`, `import("./file.ts")`, `require("./file.cjs")`                                                  | `import("node:path")`                                                                         |
 | `Effect.runSync`, `runtime.runPromise` and `process.exitCode` in a function                                                   | the same at the top level of a file, where a program starts and ends                          |
 | `Schema.decodeUnknownSync`, `Option.getOrThrow`, `DateTime.nowUnsafe` and every other name that ends in `OrThrow` or `Unsafe` | `Schema.decodeUnknownEffect`, `Option.getOrElse`                                              |

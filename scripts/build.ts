@@ -15,6 +15,18 @@ class BuildError extends Schema.TaggedError<
   message: Schema.String,
 }) {}
 
+function toBuildError(error: unknown): BuildError {
+  // A failed Bun.build says only "Bundle failed" and keeps the reasons in `errors`.
+  if (error instanceof AggregateError) {
+    return new BuildError({
+      message: error.errors.map((cause) => Bun.inspect(cause)).join("\n"),
+    });
+  }
+  return new BuildError({
+    message: error instanceof Error ? error.message : String(error),
+  });
+}
+
 const buildEntry = Effect.fn("buildEntry")(function* (options: {
   readonly entrypoint: string;
   readonly outdir: string;
@@ -36,24 +48,12 @@ const buildEntry = Effect.fn("buildEntry")(function* (options: {
         minify: false,
         sourcemap: "none",
       }),
-    catch: (error) =>
-      new BuildError({
-        message: error instanceof Error ? error.message : String(error),
-      }),
+    catch: toBuildError,
   });
-  if (!result.success) {
-    const details = result.logs.map((log) => log.message).join("\n");
-    return yield* new BuildError({
-      message: `Build failed for ${options.entrypoint}: ${details}`,
-    });
-  }
   for (const { path: outFile } of result.outputs) {
     const content = yield* Effect.tryPromise({
       try: (signal) => fs.readFile(outFile, { encoding: "utf8", signal }),
-      catch: (error) =>
-        new BuildError({
-          message: error instanceof Error ? error.message : String(error),
-        }),
+      catch: toBuildError,
     });
     // An entry that starts with `#!/usr/bin/env bun` gets the line `// @bun`. Bun then
     // reads the file as Latin-1, which breaks characters such as `…`.
@@ -68,19 +68,13 @@ const buildEntry = Effect.fn("buildEntry")(function* (options: {
           encoding: "utf8",
           signal,
         }),
-      catch: (error) =>
-        new BuildError({
-          message: error instanceof Error ? error.message : String(error),
-        }),
+      catch: toBuildError,
     });
     if (options.executable !== true) continue;
     yield* Effect.tryPromise({
       // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- fs.chmod accepts no AbortSignal
       try: () => fs.chmod(outFile, 0o755),
-      catch: (error) =>
-        new BuildError({
-          message: error instanceof Error ? error.message : String(error),
-        }),
+      catch: toBuildError,
     });
   }
 });
@@ -89,10 +83,7 @@ const main = Effect.gen(function* () {
   yield* Effect.tryPromise({
     // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- fs.rm accepts no AbortSignal
     try: () => fs.rm(DIST, { recursive: true, force: true }),
-    catch: (error) =>
-      new BuildError({
-        message: error instanceof Error ? error.message : String(error),
-      }),
+    catch: toBuildError,
   });
   yield* buildEntry({
     entrypoint: "oxlint/anti-slop/index.ts",
@@ -168,10 +159,7 @@ const main = Effect.gen(function* () {
   yield* Effect.tryPromise({
     // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- fs.mkdir accepts no AbortSignal
     try: () => fs.mkdir(tsgoOutDir, { recursive: true }),
-    catch: (error) =>
-      new BuildError({
-        message: error instanceof Error ? error.message : String(error),
-      }),
+    catch: toBuildError,
   });
   for (const [srcRel, destName] of [
     ["oxlint-presets/recommended.json", "recommended.json"],
@@ -185,10 +173,7 @@ const main = Effect.gen(function* () {
           path.join(tsgoDir, srcRel),
           path.join(tsgoOutDir, destName),
         ),
-      catch: (error) =>
-        new BuildError({
-          message: error instanceof Error ? error.message : String(error),
-        }),
+      catch: toBuildError,
     });
   }
   yield* Console.log(
