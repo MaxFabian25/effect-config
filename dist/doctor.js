@@ -2150,7 +2150,7 @@ ${name}: ${run}`);
 import * as fs4 from "node:fs";
 import * as os from "node:os";
 import * as path6 from "node:path";
-import { Console as Console2, Effect as Effect5, Option as Option2, Result as Result8, Schema as Schema7 } from "effect";
+import { Clock, Console as Console2, Effect as Effect5, Option as Option2, Result as Result8, Schema as Schema7 } from "effect";
 
 // src/junit.ts
 import * as path5 from "node:path";
@@ -2238,19 +2238,28 @@ var Selection = Schema7.Union([
 var decodeSelection = Schema7.decodeUnknownResult(Selection, {
   onExcessProperty: "error"
 });
+var Kept = Schema7.Struct({
+  head: Schema7.String,
+  at: Schema7.Finite,
+  ran: Schema7.optional(Schema7.String)
+});
 var Passed = Schema7.Struct({
   tree: Schema7.String,
   base: Schema7.optional(Schema7.String),
   head: Schema7.String,
   system: Schema7.String,
   inputs: Schema7.String,
-  passed: Schema7.Array(Schema7.String)
+  passed: Schema7.Array(Schema7.String),
+  kept: Schema7.optional(Schema7.Record(Schema7.String, Kept)),
+  failed: Schema7.optional(Schema7.Array(Schema7.String))
 });
 var decodePassed = Schema7.decodeUnknownResult(Passed, {
   onExcessProperty: "error"
 });
 var EARLIER = "EFFECT_TESTS_EARLIER";
 var RECORD = "EFFECT_TESTS_RECORD";
+var SETTINGS = "EFFECT_TESTS_SETTINGS";
+var LONGEST = 30 * 60 * 60 * 1000;
 var REPORT = {
   bun: (file) => ["--reporter=junit", `--reporter-outfile=${file}`],
   vitest: (file) => [
@@ -2310,20 +2319,17 @@ function nameContent(place, config) {
       base: isPullRequest(place) ? yield* commit("HEAD^1^{commit}") : undefined,
       head: yield* commit(isPullRequest(place) ? "HEAD^2^{commit}" : "HEAD^{commit}"),
       system: `${process.platform}-${process.arch}`,
-      inputs
+      inputs: `${place.env[SETTINGS] ?? ""}
+${inputs}`
     };
   });
 }
-var readEarlier = Effect5.fnUntraced(function* (place) {
-  const folder = place.env[EARLIER] ?? "";
-  if (folder === "")
-    return [];
+var readRecords = Effect5.fnUntraced(function* (folder) {
   const names = yield* Effect5.try({
     try: () => fs4.readdirSync(folder),
     catch: (error) => failWith(String(error))
   }).pipe(Effect5.orElseSucceed(() => []));
-  const records = yield* Effect5.forEach(names.filter((name) => name.endsWith(".json")).sort((a, b) => a.localeCompare(b, "en", { numeric: true })), (name) => readText(path6.join(folder, name)).pipe(Effect5.flatMap((text) => Effect5.fromResult(Result8.flatMap(parseJsonc(text), decodePassed))), Effect5.option), { concurrency: 1 });
-  return records.flatMap(Option2.toArray);
+  return yield* Effect5.forEach(names.filter((name) => name.endsWith(".json")).sort((a, b) => a.localeCompare(b, "en", { numeric: true })), (name) => readText(path6.join(folder, name)).pipe(Effect5.flatMap((text) => Effect5.fromResult(Result8.flatMap(parseJsonc(text), decodePassed))), Effect5.option), { concurrency: 1 });
 });
 function rebuild(place, { base, head, tree }) {
   return Result8.gen(function* () {
@@ -2337,44 +2343,95 @@ function rebuild(place, { base, head, tree }) {
     return (yield* git(place, ...identity.flatMap((pair) => ["-c", pair]), "commit-tree", tree, "-m", "Content of an earlier run")).trim();
   });
 }
-var plan = Effect5.fnUntraced(function* (place, config, wanted, known, content) {
-  const same = new Set;
-  const carried = new Set;
-  const reuses = ["pull_request", "push"].includes(place.env["GITHUB_EVENT_NAME"] ?? "");
-  if (reuses && Result8.isSuccess(content)) {
-    const { inputs, system, tree } = content.success;
-    const earlier = (yield* readEarlier(place)).filter((record) => record.system === system && record.inputs === inputs);
-    for (const record of earlier) {
-      if (record.tree !== tree)
+function carry(place, config, wanted, known, sources) {
+  const carried = new Map;
+  const left = new Set(wanted);
+  for (const { commit, names, record } of sources) {
+    const open = names.filter((name) => left.has(name));
+    if (open.length === 0)
+      continue;
+    const from = commit();
+    if (Result8.isFailure(from))
+      continue;
+    const since = select(place, config.select, from.success, known);
+    if ("everything" in since)
+      continue;
+    const affected = new Set(since);
+    for (const name of open) {
+      if (affected.has(name))
         continue;
-      for (const name of record.passed)
-        if (known.has(name))
-          same.add(name);
-    }
-    if (isPullRequest(place)) {
-      for (const record of earlier) {
-        const open = new Set(wanted.filter((name) => !same.has(name) && !carried.has(name)));
-        if (record.tree === tree || !record.passed.some((n) => open.has(n))) {
-          continue;
-        }
-        const commit = rebuild(place, record);
-        if (Result8.isFailure(commit))
-          continue;
-        const since = select(place, config.select, commit.success, known);
-        if ("everything" in since)
-          continue;
-        const affected = new Set(since);
-        for (const name of record.passed) {
-          if (open.has(name) && !affected.has(name))
-            carried.add(name);
-        }
-      }
+      carried.set(name, record);
+      left.delete(name);
     }
   }
+  return carried;
+}
+var readMain = Effect5.fnUntraced(function* (place, folder, content, wanted) {
+  const failed = new Set;
+  const lost = yield* readText(path6.join(folder, "lost")).pipe(Effect5.option);
+  const records = (yield* readRecords(folder)).map(Option2.filter((record) => record.failed !== undefined));
+  if (Option2.isNone(lost) || records.some(Option2.isNone)) {
+    return { failed, sources: [] };
+  }
+  const contains = (later, earlier) => Result8.isSuccess(git(place, "merge-base", "--is-ancestor", earlier, later));
+  const all = records.flatMap(Option2.toArray);
+  const usable = all.filter((record) => record.system === content.system && record.inputs === content.inputs && contains(content.head, record.head));
+  const passes = usable.flatMap(({ kept = {} }) => Object.entries(kept).flatMap(([name, { ran }]) => ran === undefined ? [] : [{ name, head: ran }]));
+  for (const { head, names } of [
+    ...all.map((record) => ({ head: record.head, names: record.failed ?? [] })),
+    ...lost.value.split(`
+`).filter((sha) => sha !== "").map((sha) => ({ head: sha, names: wanted }))
+  ]) {
+    if (names.length === 0)
+      continue;
+    const later = new Set([...new Set(passes.map((pass) => pass.head))].filter((sha) => sha !== head && contains(sha, head)));
+    const answered = new Set(passes.filter((pass) => later.has(pass.head)).map(({ name }) => name));
+    for (const name of names)
+      if (!answered.has(name))
+        failed.add(name);
+  }
+  const now = yield* Clock.currentTimeMillis;
+  return {
+    failed,
+    sources: usable.map((record) => ({
+      record,
+      names: Object.entries(record.kept ?? {}).filter(([name, { at }]) => !failed.has(name) && now - at < LONGEST).map(([name]) => name),
+      commit: () => Result8.succeed(record.head)
+    }))
+  };
+});
+var plan = Effect5.fnUntraced(function* (place, config, wanted, known, content) {
+  const reuses = ["pull_request", "push"].includes(place.env["GITHUB_EVENT_NAME"] ?? "");
+  const folder = place.env[EARLIER] ?? "";
+  if (!reuses || folder === "" || Result8.isFailure(content)) {
+    return {
+      run: wanted,
+      same: new Map,
+      carried: new Map,
+      failed: new Set
+    };
+  }
+  const { inputs, system, tree } = content.success;
+  const earlier = (yield* readRecords(folder)).flatMap(Option2.toArray).filter((record) => record.system === system && record.inputs === inputs);
+  const passed = new Set(earlier.filter((record) => record.tree === tree).flatMap((record) => record.passed).filter((name) => known.has(name)));
+  const { failed, sources } = isPullRequest(place) ? {
+    failed: new Set,
+    sources: earlier.filter((record) => record.tree !== tree).map((record) => ({
+      record,
+      names: record.passed,
+      commit: () => rebuild(place, record)
+    }))
+  } : yield* readMain(place, path6.join(folder, "main"), content.success, wanted);
+  const same = new Map([...passed.difference(failed)].map((name) => [
+    name,
+    sources.map(({ record }) => record.kept?.[name]?.ran).find((ran) => ran !== undefined)
+  ]));
+  const carried = carry(place, config, wanted.filter((name) => !same.has(name)), known, sources);
   return {
     run: wanted.filter((name) => !same.has(name) && !carried.has(name)),
     same,
-    carried
+    carried,
+    failed
   };
 });
 var runFiles = Effect5.fnUntraced(function* (place, config, files) {
@@ -2463,21 +2520,40 @@ var runTests = Effect5.fn("runTests")(function* (place, options) {
   if (Result8.isFailure(content) && isPullRequest(place)) {
     yield* Console2.log(`Every pass counts only here: ${content.failure}.`);
   }
-  const { carried, run, same } = yield* plan(place, config, wanted, known, content);
+  const { carried, failed, run, same } = yield* plan(place, config, wanted, known, content);
   yield* listNames("Passed on exactly this content", wanted.filter((name) => same.has(name)));
-  yield* listNames("Passed for an earlier push, and the change since can't affect them", carried);
+  yield* listNames("Passed for an earlier push, and the change since can't affect them", carried.keys());
+  yield* listNames("Failed on main, and not passed on a later commit", failed);
   yield* listNames("To run", run);
   yield* Console2.log(`${run.length} of ${known.size} to run, ${wanted.length - run.length} passed before, ${known.size - wanted.length} not affected.`);
   if (options.list)
     return 0;
-  const passed = new Set(same);
+  const passed = new Set(same.keys());
+  const kept = new Map([...carried].flatMap(([name, record]) => {
+    const pass = record.kept?.[name];
+    return pass === undefined ? [] : [[name, pass]];
+  }));
+  const passesNow = Effect5.fnUntraced(function* (names, reused) {
+    if (Result8.isFailure(content))
+      return;
+    const { head } = content.success;
+    const at = yield* Clock.currentTimeMillis;
+    for (const name of names) {
+      kept.set(name, { head, at, ran: reused ? reused.get(name) : head });
+    }
+  });
+  yield* passesNow(same.keys(), same);
   const keep = Effect5.fnUntraced(function* () {
     const file = place.env[RECORD] ?? "";
     if (file === "" || Result8.isFailure(content))
       return;
     const record = yield* encodePassed({
       ...content.success,
-      passed: [...passed].sort()
+      passed: [...passed].sort(),
+      ...!isPullRequest(place) && {
+        kept: Object.fromEntries(kept),
+        failed: run.filter((name) => !kept.has(name))
+      }
     }).pipe(Effect5.mapError((error) => failWith(error.message)));
     yield* Effect5.try({
       try: () => {
@@ -2489,12 +2565,15 @@ var runTests = Effect5.fn("runTests")(function* (place, options) {
     });
   });
   const now = run.filter((name) => files.includes(name));
+  if (now.length === 0 || !isPullRequest(place))
+    yield* keep();
   if (now.length > 0) {
     const before = git(place, "status", "--porcelain");
     const first = yield* runFiles(place, config, now);
     for (const file of first.passed)
       if (known.has(file))
         passed.add(file);
+    yield* passesNow(now.filter((file) => !first.failed.includes(file)));
     yield* keep();
     if (first.exitCode !== 0) {
       const again = first.failed;
@@ -2508,6 +2587,7 @@ var runTests = Effect5.fn("runTests")(function* (place, options) {
       for (const file of second.passed)
         if (known.has(file))
           passed.add(file);
+      yield* passesNow(again.filter((file) => !second.failed.includes(file)));
       yield* keep();
       if (second.exitCode !== 0)
         return second.exitCode;
@@ -2516,7 +2596,6 @@ var runTests = Effect5.fn("runTests")(function* (place, options) {
       yield* appendSummary(place, `**Unreliable:** ${said}`);
     }
   }
-  yield* keep();
   for (const [name, command] of also) {
     if (!run.includes(name))
       continue;
@@ -2528,6 +2607,7 @@ ${name}: ${command}`);
       return exitCode;
     }
     passed.add(name);
+    yield* passesNow([name]);
     yield* keep();
   }
   return 0;
@@ -2854,7 +2934,7 @@ function canRun(condition, scope) {
   const values = source === undefined ? [known(condition)] : evaluateExpression(source, scope);
   return values.some((value) => truth(value) !== false);
 }
-function readRecords(setting, scope) {
+function readRecords2(setting, scope) {
   return evaluate(setting, scope).flatMap((value) => isKnown(value) && Array.isArray(value.value) ? value.value.filter(isRecord).map((entry) => new Map(Object.entries(entry).map(([key, item]) => [key.toLowerCase(), evaluateDeep(item, scope)]))) : []);
 }
 function matrixRows(strategy, scope) {
@@ -2872,9 +2952,9 @@ function matrixRows(strategy, scope) {
       rows = rows.flatMap((row) => choices.map((choice) => new Map([...row, [key.toLowerCase(), choice]])));
     }
     const names = new Set(Object.keys(axes).map((key) => key.toLowerCase()));
-    const excluded = readRecords(exclude, scope);
+    const excluded = readRecords2(exclude, scope);
     const jobs = names.size === 0 ? [] : rows.filter((row) => !excluded.some((entry) => [...entry].every(([key, item]) => Equal.equals(row.get(key), item)))).map((row) => ({ row, all: row }));
-    for (const entry of readRecords(include, scope)) {
+    for (const entry of readRecords2(include, scope)) {
       let isAdded = false;
       for (const job of jobs) {
         if (job.row.size === 0)

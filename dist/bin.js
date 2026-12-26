@@ -3666,7 +3666,7 @@ ${name}: ${run}`);
 import * as fs5 from "node:fs";
 import * as os from "node:os";
 import * as path10 from "node:path";
-import { Console as Console3, Effect as Effect9, Option as Option2, Result as Result12, Schema as Schema10 } from "effect";
+import { Clock, Console as Console3, Effect as Effect9, Option as Option2, Result as Result12, Schema as Schema10 } from "effect";
 
 // src/junit.ts
 import * as path9 from "node:path";
@@ -3754,19 +3754,28 @@ var Selection = Schema10.Union([
 var decodeSelection = Schema10.decodeUnknownResult(Selection, {
   onExcessProperty: "error"
 });
+var Kept = Schema10.Struct({
+  head: Schema10.String,
+  at: Schema10.Finite,
+  ran: Schema10.optional(Schema10.String)
+});
 var Passed = Schema10.Struct({
   tree: Schema10.String,
   base: Schema10.optional(Schema10.String),
   head: Schema10.String,
   system: Schema10.String,
   inputs: Schema10.String,
-  passed: Schema10.Array(Schema10.String)
+  passed: Schema10.Array(Schema10.String),
+  kept: Schema10.optional(Schema10.Record(Schema10.String, Kept)),
+  failed: Schema10.optional(Schema10.Array(Schema10.String))
 });
 var decodePassed = Schema10.decodeUnknownResult(Passed, {
   onExcessProperty: "error"
 });
 var EARLIER = "EFFECT_TESTS_EARLIER";
 var RECORD = "EFFECT_TESTS_RECORD";
+var SETTINGS = "EFFECT_TESTS_SETTINGS";
+var LONGEST = 30 * 60 * 60 * 1000;
 var REPORT = {
   bun: (file) => ["--reporter=junit", `--reporter-outfile=${file}`],
   vitest: (file) => [
@@ -3826,20 +3835,17 @@ function nameContent(place, config) {
       base: isPullRequest(place) ? yield* commit("HEAD^1^{commit}") : undefined,
       head: yield* commit(isPullRequest(place) ? "HEAD^2^{commit}" : "HEAD^{commit}"),
       system: `${process.platform}-${process.arch}`,
-      inputs
+      inputs: `${place.env[SETTINGS] ?? ""}
+${inputs}`
     };
   });
 }
-var readEarlier = Effect9.fnUntraced(function* (place) {
-  const folder = place.env[EARLIER] ?? "";
-  if (folder === "")
-    return [];
+var readRecords = Effect9.fnUntraced(function* (folder) {
   const names = yield* Effect9.try({
     try: () => fs5.readdirSync(folder),
     catch: (error) => failWith(String(error))
   }).pipe(Effect9.orElseSucceed(() => []));
-  const records = yield* Effect9.forEach(names.filter((name) => name.endsWith(".json")).sort((a, b) => a.localeCompare(b, "en", { numeric: true })), (name) => readText(path10.join(folder, name)).pipe(Effect9.flatMap((text) => Effect9.fromResult(Result12.flatMap(parseJsonc(text), decodePassed))), Effect9.option), { concurrency: 1 });
-  return records.flatMap(Option2.toArray);
+  return yield* Effect9.forEach(names.filter((name) => name.endsWith(".json")).sort((a, b) => a.localeCompare(b, "en", { numeric: true })), (name) => readText(path10.join(folder, name)).pipe(Effect9.flatMap((text) => Effect9.fromResult(Result12.flatMap(parseJsonc(text), decodePassed))), Effect9.option), { concurrency: 1 });
 });
 function rebuild(place, { base, head, tree }) {
   return Result12.gen(function* () {
@@ -3853,44 +3859,95 @@ function rebuild(place, { base, head, tree }) {
     return (yield* git(place, ...identity.flatMap((pair) => ["-c", pair]), "commit-tree", tree, "-m", "Content of an earlier run")).trim();
   });
 }
-var plan = Effect9.fnUntraced(function* (place, config, wanted, known, content) {
-  const same = new Set;
-  const carried = new Set;
-  const reuses = ["pull_request", "push"].includes(place.env["GITHUB_EVENT_NAME"] ?? "");
-  if (reuses && Result12.isSuccess(content)) {
-    const { inputs, system, tree } = content.success;
-    const earlier = (yield* readEarlier(place)).filter((record) => record.system === system && record.inputs === inputs);
-    for (const record of earlier) {
-      if (record.tree !== tree)
+function carry(place, config, wanted, known, sources) {
+  const carried = new Map;
+  const left = new Set(wanted);
+  for (const { commit, names, record } of sources) {
+    const open = names.filter((name) => left.has(name));
+    if (open.length === 0)
+      continue;
+    const from = commit();
+    if (Result12.isFailure(from))
+      continue;
+    const since = select(place, config.select, from.success, known);
+    if ("everything" in since)
+      continue;
+    const affected = new Set(since);
+    for (const name of open) {
+      if (affected.has(name))
         continue;
-      for (const name of record.passed)
-        if (known.has(name))
-          same.add(name);
-    }
-    if (isPullRequest(place)) {
-      for (const record of earlier) {
-        const open = new Set(wanted.filter((name) => !same.has(name) && !carried.has(name)));
-        if (record.tree === tree || !record.passed.some((n) => open.has(n))) {
-          continue;
-        }
-        const commit = rebuild(place, record);
-        if (Result12.isFailure(commit))
-          continue;
-        const since = select(place, config.select, commit.success, known);
-        if ("everything" in since)
-          continue;
-        const affected = new Set(since);
-        for (const name of record.passed) {
-          if (open.has(name) && !affected.has(name))
-            carried.add(name);
-        }
-      }
+      carried.set(name, record);
+      left.delete(name);
     }
   }
+  return carried;
+}
+var readMain = Effect9.fnUntraced(function* (place, folder, content, wanted) {
+  const failed = new Set;
+  const lost = yield* readText(path10.join(folder, "lost")).pipe(Effect9.option);
+  const records = (yield* readRecords(folder)).map(Option2.filter((record) => record.failed !== undefined));
+  if (Option2.isNone(lost) || records.some(Option2.isNone)) {
+    return { failed, sources: [] };
+  }
+  const contains = (later, earlier) => Result12.isSuccess(git(place, "merge-base", "--is-ancestor", earlier, later));
+  const all = records.flatMap(Option2.toArray);
+  const usable = all.filter((record) => record.system === content.system && record.inputs === content.inputs && contains(content.head, record.head));
+  const passes = usable.flatMap(({ kept = {} }) => Object.entries(kept).flatMap(([name, { ran }]) => ran === undefined ? [] : [{ name, head: ran }]));
+  for (const { head, names } of [
+    ...all.map((record) => ({ head: record.head, names: record.failed ?? [] })),
+    ...lost.value.split(`
+`).filter((sha) => sha !== "").map((sha) => ({ head: sha, names: wanted }))
+  ]) {
+    if (names.length === 0)
+      continue;
+    const later = new Set([...new Set(passes.map((pass) => pass.head))].filter((sha) => sha !== head && contains(sha, head)));
+    const answered = new Set(passes.filter((pass) => later.has(pass.head)).map(({ name }) => name));
+    for (const name of names)
+      if (!answered.has(name))
+        failed.add(name);
+  }
+  const now = yield* Clock.currentTimeMillis;
+  return {
+    failed,
+    sources: usable.map((record) => ({
+      record,
+      names: Object.entries(record.kept ?? {}).filter(([name, { at }]) => !failed.has(name) && now - at < LONGEST).map(([name]) => name),
+      commit: () => Result12.succeed(record.head)
+    }))
+  };
+});
+var plan = Effect9.fnUntraced(function* (place, config, wanted, known, content) {
+  const reuses = ["pull_request", "push"].includes(place.env["GITHUB_EVENT_NAME"] ?? "");
+  const folder = place.env[EARLIER] ?? "";
+  if (!reuses || folder === "" || Result12.isFailure(content)) {
+    return {
+      run: wanted,
+      same: new Map,
+      carried: new Map,
+      failed: new Set
+    };
+  }
+  const { inputs, system, tree } = content.success;
+  const earlier = (yield* readRecords(folder)).flatMap(Option2.toArray).filter((record) => record.system === system && record.inputs === inputs);
+  const passed = new Set(earlier.filter((record) => record.tree === tree).flatMap((record) => record.passed).filter((name) => known.has(name)));
+  const { failed, sources } = isPullRequest(place) ? {
+    failed: new Set,
+    sources: earlier.filter((record) => record.tree !== tree).map((record) => ({
+      record,
+      names: record.passed,
+      commit: () => rebuild(place, record)
+    }))
+  } : yield* readMain(place, path10.join(folder, "main"), content.success, wanted);
+  const same = new Map([...passed.difference(failed)].map((name) => [
+    name,
+    sources.map(({ record }) => record.kept?.[name]?.ran).find((ran) => ran !== undefined)
+  ]));
+  const carried = carry(place, config, wanted.filter((name) => !same.has(name)), known, sources);
   return {
     run: wanted.filter((name) => !same.has(name) && !carried.has(name)),
     same,
-    carried
+    carried,
+    failed
   };
 });
 var runFiles = Effect9.fnUntraced(function* (place, config, files) {
@@ -3979,21 +4036,40 @@ var runTests = Effect9.fn("runTests")(function* (place, options) {
   if (Result12.isFailure(content) && isPullRequest(place)) {
     yield* Console3.log(`Every pass counts only here: ${content.failure}.`);
   }
-  const { carried, run, same } = yield* plan(place, config, wanted, known, content);
+  const { carried, failed, run, same } = yield* plan(place, config, wanted, known, content);
   yield* listNames("Passed on exactly this content", wanted.filter((name) => same.has(name)));
-  yield* listNames("Passed for an earlier push, and the change since can't affect them", carried);
+  yield* listNames("Passed for an earlier push, and the change since can't affect them", carried.keys());
+  yield* listNames("Failed on main, and not passed on a later commit", failed);
   yield* listNames("To run", run);
   yield* Console3.log(`${run.length} of ${known.size} to run, ${wanted.length - run.length} passed before, ${known.size - wanted.length} not affected.`);
   if (options.list)
     return 0;
-  const passed = new Set(same);
+  const passed = new Set(same.keys());
+  const kept = new Map([...carried].flatMap(([name, record]) => {
+    const pass = record.kept?.[name];
+    return pass === undefined ? [] : [[name, pass]];
+  }));
+  const passesNow = Effect9.fnUntraced(function* (names, reused) {
+    if (Result12.isFailure(content))
+      return;
+    const { head } = content.success;
+    const at = yield* Clock.currentTimeMillis;
+    for (const name of names) {
+      kept.set(name, { head, at, ran: reused ? reused.get(name) : head });
+    }
+  });
+  yield* passesNow(same.keys(), same);
   const keep = Effect9.fnUntraced(function* () {
     const file = place.env[RECORD] ?? "";
     if (file === "" || Result12.isFailure(content))
       return;
     const record = yield* encodePassed({
       ...content.success,
-      passed: [...passed].sort()
+      passed: [...passed].sort(),
+      ...!isPullRequest(place) && {
+        kept: Object.fromEntries(kept),
+        failed: run.filter((name) => !kept.has(name))
+      }
     }).pipe(Effect9.mapError((error) => failWith(error.message)));
     yield* Effect9.try({
       try: () => {
@@ -4005,12 +4081,15 @@ var runTests = Effect9.fn("runTests")(function* (place, options) {
     });
   });
   const now = run.filter((name) => files.includes(name));
+  if (now.length === 0 || !isPullRequest(place))
+    yield* keep();
   if (now.length > 0) {
     const before = git(place, "status", "--porcelain");
     const first = yield* runFiles(place, config, now);
     for (const file of first.passed)
       if (known.has(file))
         passed.add(file);
+    yield* passesNow(now.filter((file) => !first.failed.includes(file)));
     yield* keep();
     if (first.exitCode !== 0) {
       const again = first.failed;
@@ -4024,6 +4103,7 @@ var runTests = Effect9.fn("runTests")(function* (place, options) {
       for (const file of second.passed)
         if (known.has(file))
           passed.add(file);
+      yield* passesNow(again.filter((file) => !second.failed.includes(file)));
       yield* keep();
       if (second.exitCode !== 0)
         return second.exitCode;
@@ -4032,7 +4112,6 @@ var runTests = Effect9.fn("runTests")(function* (place, options) {
       yield* appendSummary(place, `**Unreliable:** ${said}`);
     }
   }
-  yield* keep();
   for (const [name, command] of also) {
     if (!run.includes(name))
       continue;
@@ -4044,6 +4123,7 @@ ${name}: ${command}`);
       return exitCode;
     }
     passed.add(name);
+    yield* passesNow([name]);
     yield* keep();
   }
   return 0;
@@ -4370,7 +4450,7 @@ function canRun(condition, scope) {
   const values = source === undefined ? [known(condition)] : evaluateExpression(source, scope);
   return values.some((value) => truth(value) !== false);
 }
-function readRecords(setting, scope) {
+function readRecords2(setting, scope) {
   return evaluate(setting, scope).flatMap((value) => isKnown(value) && Array.isArray(value.value) ? value.value.filter(isRecord).map((entry) => new Map(Object.entries(entry).map(([key, item]) => [key.toLowerCase(), evaluateDeep(item, scope)]))) : []);
 }
 function matrixRows(strategy, scope) {
@@ -4388,9 +4468,9 @@ function matrixRows(strategy, scope) {
       rows = rows.flatMap((row) => choices.map((choice) => new Map([...row, [key.toLowerCase(), choice]])));
     }
     const names = new Set(Object.keys(axes).map((key) => key.toLowerCase()));
-    const excluded = readRecords(exclude, scope);
+    const excluded = readRecords2(exclude, scope);
     const jobs = names.size === 0 ? [] : rows.filter((row) => !excluded.some((entry) => [...entry].every(([key, item]) => Equal.equals(row.get(key), item)))).map((row) => ({ row, all: row }));
-    for (const entry of readRecords(include, scope)) {
+    for (const entry of readRecords2(include, scope)) {
       let isAdded = false;
       for (const job of jobs) {
         if (job.row.size === 0)
@@ -8340,7 +8420,7 @@ var runRatchet = Effect14.fn("runRatchet")(function* ({ cwd, env }, { all }) {
 import * as fs10 from "node:fs";
 import * as os3 from "node:os";
 import * as path17 from "node:path";
-import { Console as Console6, Effect as Effect15, Option as Option6, Result as Result18, Schema as Schema15 } from "effect";
+import { Clock as Clock2, Console as Console6, Effect as Effect15, Option as Option6, Result as Result18, Schema as Schema15 } from "effect";
 var TESTS_FILE2 = ".effect-tests.json";
 var TestsConfig2 = Schema15.Struct({
   $schema: Schema15.optional(Schema15.String),
@@ -8361,19 +8441,28 @@ var Selection2 = Schema15.Union([
 var decodeSelection2 = Schema15.decodeUnknownResult(Selection2, {
   onExcessProperty: "error"
 });
+var Kept2 = Schema15.Struct({
+  head: Schema15.String,
+  at: Schema15.Finite,
+  ran: Schema15.optional(Schema15.String)
+});
 var Passed2 = Schema15.Struct({
   tree: Schema15.String,
   base: Schema15.optional(Schema15.String),
   head: Schema15.String,
   system: Schema15.String,
   inputs: Schema15.String,
-  passed: Schema15.Array(Schema15.String)
+  passed: Schema15.Array(Schema15.String),
+  kept: Schema15.optional(Schema15.Record(Schema15.String, Kept2)),
+  failed: Schema15.optional(Schema15.Array(Schema15.String))
 });
 var decodePassed2 = Schema15.decodeUnknownResult(Passed2, {
   onExcessProperty: "error"
 });
 var EARLIER2 = "EFFECT_TESTS_EARLIER";
 var RECORD2 = "EFFECT_TESTS_RECORD";
+var SETTINGS2 = "EFFECT_TESTS_SETTINGS";
+var LONGEST2 = 30 * 60 * 60 * 1000;
 var REPORT2 = {
   bun: (file) => ["--reporter=junit", `--reporter-outfile=${file}`],
   vitest: (file) => [
@@ -8422,20 +8511,17 @@ function nameContent2(place, config) {
       base: isPullRequest(place) ? yield* commit("HEAD^1^{commit}") : undefined,
       head: yield* commit(isPullRequest(place) ? "HEAD^2^{commit}" : "HEAD^{commit}"),
       system: `${process.platform}-${process.arch}`,
-      inputs
+      inputs: `${place.env[SETTINGS2] ?? ""}
+${inputs}`
     };
   });
 }
-var readEarlier2 = Effect15.fnUntraced(function* (place) {
-  const folder = place.env[EARLIER2] ?? "";
-  if (folder === "")
-    return [];
+var readRecords3 = Effect15.fnUntraced(function* (folder) {
   const names = yield* Effect15.try({
     try: () => fs10.readdirSync(folder),
     catch: (error) => failWith2(String(error))
   }).pipe(Effect15.orElseSucceed(() => []));
-  const records = yield* Effect15.forEach(names.filter((name) => name.endsWith(".json")).sort((a, b) => a.localeCompare(b, "en", { numeric: true })), (name) => readText2(path17.join(folder, name)).pipe(Effect15.flatMap((text) => Effect15.fromResult(Result18.flatMap(parseJsonc(text), decodePassed2))), Effect15.option), { concurrency: 1 });
-  return records.flatMap(Option6.toArray);
+  return yield* Effect15.forEach(names.filter((name) => name.endsWith(".json")).sort((a, b) => a.localeCompare(b, "en", { numeric: true })), (name) => readText2(path17.join(folder, name)).pipe(Effect15.flatMap((text) => Effect15.fromResult(Result18.flatMap(parseJsonc(text), decodePassed2))), Effect15.option), { concurrency: 1 });
 });
 function rebuild2(place, { base, head, tree }) {
   return Result18.gen(function* () {
@@ -8449,44 +8535,95 @@ function rebuild2(place, { base, head, tree }) {
     return (yield* git(place, ...identity.flatMap((pair) => ["-c", pair]), "commit-tree", tree, "-m", "Content of an earlier run")).trim();
   });
 }
-var plan2 = Effect15.fnUntraced(function* (place, config, wanted, known, content) {
-  const same = new Set;
-  const carried = new Set;
-  const reuses = ["pull_request", "push"].includes(place.env["GITHUB_EVENT_NAME"] ?? "");
-  if (reuses && Result18.isSuccess(content)) {
-    const { inputs, system, tree } = content.success;
-    const earlier = (yield* readEarlier2(place)).filter((record) => record.system === system && record.inputs === inputs);
-    for (const record of earlier) {
-      if (record.tree !== tree)
+function carry2(place, config, wanted, known, sources) {
+  const carried = new Map;
+  const left = new Set(wanted);
+  for (const { commit, names, record } of sources) {
+    const open = names.filter((name) => left.has(name));
+    if (open.length === 0)
+      continue;
+    const from = commit();
+    if (Result18.isFailure(from))
+      continue;
+    const since = select2(place, config.select, from.success, known);
+    if ("everything" in since)
+      continue;
+    const affected = new Set(since);
+    for (const name of open) {
+      if (affected.has(name))
         continue;
-      for (const name of record.passed)
-        if (known.has(name))
-          same.add(name);
-    }
-    if (isPullRequest(place)) {
-      for (const record of earlier) {
-        const open = new Set(wanted.filter((name) => !same.has(name) && !carried.has(name)));
-        if (record.tree === tree || !record.passed.some((n) => open.has(n))) {
-          continue;
-        }
-        const commit = rebuild2(place, record);
-        if (Result18.isFailure(commit))
-          continue;
-        const since = select2(place, config.select, commit.success, known);
-        if ("everything" in since)
-          continue;
-        const affected = new Set(since);
-        for (const name of record.passed) {
-          if (open.has(name) && !affected.has(name))
-            carried.add(name);
-        }
-      }
+      carried.set(name, record);
+      left.delete(name);
     }
   }
+  return carried;
+}
+var readMain2 = Effect15.fnUntraced(function* (place, folder, content, wanted) {
+  const failed = new Set;
+  const lost = yield* readText2(path17.join(folder, "lost")).pipe(Effect15.option);
+  const records = (yield* readRecords3(folder)).map(Option6.filter((record) => record.failed !== undefined));
+  if (Option6.isNone(lost) || records.some(Option6.isNone)) {
+    return { failed, sources: [] };
+  }
+  const contains = (later, earlier) => Result18.isSuccess(git(place, "merge-base", "--is-ancestor", earlier, later));
+  const all = records.flatMap(Option6.toArray);
+  const usable = all.filter((record) => record.system === content.system && record.inputs === content.inputs && contains(content.head, record.head));
+  const passes = usable.flatMap(({ kept = {} }) => Object.entries(kept).flatMap(([name, { ran }]) => ran === undefined ? [] : [{ name, head: ran }]));
+  for (const { head, names } of [
+    ...all.map((record) => ({ head: record.head, names: record.failed ?? [] })),
+    ...lost.value.split(`
+`).filter((sha) => sha !== "").map((sha) => ({ head: sha, names: wanted }))
+  ]) {
+    if (names.length === 0)
+      continue;
+    const later = new Set([...new Set(passes.map((pass) => pass.head))].filter((sha) => sha !== head && contains(sha, head)));
+    const answered = new Set(passes.filter((pass) => later.has(pass.head)).map(({ name }) => name));
+    for (const name of names)
+      if (!answered.has(name))
+        failed.add(name);
+  }
+  const now = yield* Clock2.currentTimeMillis;
+  return {
+    failed,
+    sources: usable.map((record) => ({
+      record,
+      names: Object.entries(record.kept ?? {}).filter(([name, { at }]) => !failed.has(name) && now - at < LONGEST2).map(([name]) => name),
+      commit: () => Result18.succeed(record.head)
+    }))
+  };
+});
+var plan2 = Effect15.fnUntraced(function* (place, config, wanted, known, content) {
+  const reuses = ["pull_request", "push"].includes(place.env["GITHUB_EVENT_NAME"] ?? "");
+  const folder = place.env[EARLIER2] ?? "";
+  if (!reuses || folder === "" || Result18.isFailure(content)) {
+    return {
+      run: wanted,
+      same: new Map,
+      carried: new Map,
+      failed: new Set
+    };
+  }
+  const { inputs, system, tree } = content.success;
+  const earlier = (yield* readRecords3(folder)).flatMap(Option6.toArray).filter((record) => record.system === system && record.inputs === inputs);
+  const passed = new Set(earlier.filter((record) => record.tree === tree).flatMap((record) => record.passed).filter((name) => known.has(name)));
+  const { failed, sources } = isPullRequest(place) ? {
+    failed: new Set,
+    sources: earlier.filter((record) => record.tree !== tree).map((record) => ({
+      record,
+      names: record.passed,
+      commit: () => rebuild2(place, record)
+    }))
+  } : yield* readMain2(place, path17.join(folder, "main"), content.success, wanted);
+  const same = new Map([...passed.difference(failed)].map((name) => [
+    name,
+    sources.map(({ record }) => record.kept?.[name]?.ran).find((ran) => ran !== undefined)
+  ]));
+  const carried = carry2(place, config, wanted.filter((name) => !same.has(name)), known, sources);
   return {
     run: wanted.filter((name) => !same.has(name) && !carried.has(name)),
     same,
-    carried
+    carried,
+    failed
   };
 });
 var runFiles2 = Effect15.fnUntraced(function* (place, config, files) {
@@ -8575,21 +8712,40 @@ var runTests2 = Effect15.fn("runTests")(function* (place, options) {
   if (Result18.isFailure(content) && isPullRequest(place)) {
     yield* Console6.log(`Every pass counts only here: ${content.failure}.`);
   }
-  const { carried, run, same } = yield* plan2(place, config, wanted, known, content);
+  const { carried, failed, run, same } = yield* plan2(place, config, wanted, known, content);
   yield* listNames2("Passed on exactly this content", wanted.filter((name) => same.has(name)));
-  yield* listNames2("Passed for an earlier push, and the change since can't affect them", carried);
+  yield* listNames2("Passed for an earlier push, and the change since can't affect them", carried.keys());
+  yield* listNames2("Failed on main, and not passed on a later commit", failed);
   yield* listNames2("To run", run);
   yield* Console6.log(`${run.length} of ${known.size} to run, ${wanted.length - run.length} passed before, ${known.size - wanted.length} not affected.`);
   if (options.list)
     return 0;
-  const passed = new Set(same);
+  const passed = new Set(same.keys());
+  const kept = new Map([...carried].flatMap(([name, record]) => {
+    const pass = record.kept?.[name];
+    return pass === undefined ? [] : [[name, pass]];
+  }));
+  const passesNow = Effect15.fnUntraced(function* (names, reused) {
+    if (Result18.isFailure(content))
+      return;
+    const { head } = content.success;
+    const at = yield* Clock2.currentTimeMillis;
+    for (const name of names) {
+      kept.set(name, { head, at, ran: reused ? reused.get(name) : head });
+    }
+  });
+  yield* passesNow(same.keys(), same);
   const keep = Effect15.fnUntraced(function* () {
     const file = place.env[RECORD2] ?? "";
     if (file === "" || Result18.isFailure(content))
       return;
     const record = yield* encodePassed2({
       ...content.success,
-      passed: [...passed].sort()
+      passed: [...passed].sort(),
+      ...!isPullRequest(place) && {
+        kept: Object.fromEntries(kept),
+        failed: run.filter((name) => !kept.has(name))
+      }
     }).pipe(Effect15.mapError((error) => failWith2(error.message)));
     yield* Effect15.try({
       try: () => {
@@ -8601,12 +8757,15 @@ var runTests2 = Effect15.fn("runTests")(function* (place, options) {
     });
   });
   const now = run.filter((name) => files.includes(name));
+  if (now.length === 0 || !isPullRequest(place))
+    yield* keep();
   if (now.length > 0) {
     const before = git(place, "status", "--porcelain");
     const first = yield* runFiles2(place, config, now);
     for (const file of first.passed)
       if (known.has(file))
         passed.add(file);
+    yield* passesNow(now.filter((file) => !first.failed.includes(file)));
     yield* keep();
     if (first.exitCode !== 0) {
       const again = first.failed;
@@ -8620,6 +8779,7 @@ var runTests2 = Effect15.fn("runTests")(function* (place, options) {
       for (const file of second.passed)
         if (known.has(file))
           passed.add(file);
+      yield* passesNow(again.filter((file) => !second.failed.includes(file)));
       yield* keep();
       if (second.exitCode !== 0)
         return second.exitCode;
@@ -8628,7 +8788,6 @@ var runTests2 = Effect15.fn("runTests")(function* (place, options) {
       yield* appendSummary2(place, `**Unreliable:** ${said}`);
     }
   }
-  yield* keep();
   for (const [name, command] of also) {
     if (!run.includes(name))
       continue;
@@ -8640,6 +8799,7 @@ ${name}: ${command}`);
       return exitCode;
     }
     passed.add(name);
+    yield* passesNow([name]);
     yield* keep();
   }
   return 0;
