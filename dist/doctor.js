@@ -3536,7 +3536,7 @@ var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect6.gen(function*
 });
 var resolveTsconfigPaths = Effect6.fn("resolveTsconfigPaths")(function* (tsconfigPath) {
   const configDir = path7.dirname(path7.resolve(tsconfigPath));
-  const { compilerOptions, pathsDir } = yield* resolveTsconfig(tsconfigPath);
+  const { compilerOptions, pathsDir, unresolvedExtends } = yield* resolveTsconfig(tsconfigPath);
   const absolute = (folder, from) => path7.resolve(from, folder.replace(CONFIG_DIR, () => configDir));
   const folder = (key) => {
     const value = compilerOptions[key];
@@ -3552,7 +3552,8 @@ var resolveTsconfigPaths = Effect6.fn("resolveTsconfigPaths")(function* (tsconfi
   const result = {
     aliases,
     outDirs: [folder("outDir"), folder("declarationDir")].filter(Predicate5.isNotUndefined),
-    rootDirs: rootDir === undefined ? [configDir, path7.join(configDir, "src")] : [rootDir]
+    rootDirs: rootDir === undefined ? [configDir, path7.join(configDir, "src")] : [rootDir],
+    unresolvedExtends
   };
   return result;
 });

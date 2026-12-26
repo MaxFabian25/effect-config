@@ -42,6 +42,11 @@ Version 0.6.0 asks for these changes when you come from 0.5.0 and call `effect-v
 - Require the check `verify / Effect verify` for a pull request, as before. On `main` the check is called `verify / Effect verify on main`.
 - Copy the new `concurrency` lines, so that a push to `main` replaces an older one that still waits.
 
+Version 0.6.0 also changes `effect-boundaries`:
+
+- It stops with exit code 2 when `scanRoots` in `boundaries.config.json` names something that is no folder, or when `forbidden` names neither a zone nor a package. Correct the name or take it out.
+- A name of another package now leads to its source in more cases, so it can find cycles that it missed before. An entry of `exports` can also lead to another file than before, mostly to the source instead of a file in `dist`. If you keep a baseline, look at what it newly reports, and then write the file again with `--write-baseline`.
+
 For repositories that also install `vite-plus` (hosted web apps), keep `overrides` for `oxlint` and `@oxlint/plugins` matching `effect-config` when `vite-plus` pins a newer `oxlint` than `@effect/tsgo` supports.
 
 ## TypeScript presets and TS 7 editor setup
@@ -635,9 +640,16 @@ bunx --no-install effect-boundaries --update-baseline .module-boundaries-baselin
 The checker looks up a name in this order, as TypeScript does:
 
 1. **An alias** from `compilerOptions.paths`, also one that `tsconfig.json` inherits through `extends`. The `tsconfig.json` nearest to the importing file comes first, then the one in the root. In a worktree that uses the `node_modules` of another checkout, through a link or because it lies inside that checkout, a config package of the workspace counts as the worktree's own copy.
-2. **A name of the package itself,** which is a `#name` from `imports` in the nearest `package.json`, or the package's own name with a path from its `exports`. When that path lies in `outDir`, the import leads to the source in `rootDir`.
+2. **A name of the package itself,** which is a `#name` from `imports` in the nearest `package.json`, or the package's own name with a path from its `exports`.
 3. **Another package** of the workspace. A name that a pattern in its `exports` matches is allowed, also before the package is built.
 
-Where an alias or an entry of `exports` names several files, the first source that exists counts. In the package's own `imports` and `exports`, the conditions `bun` and `source` come first, then `node`, `types`, `import` and `default` in the order of the entry, then all others. A declaration file or a file in a build output such as `dist` counts only without a source.
+Where a path from `exports` or `main` lies in the package's `outDir`, the import leads to the source in `rootDir`. For this, the `tsconfig.json` nearest to the package counts.
+
+Where an alias or an entry of `exports` names several files, the first source that exists counts. In `imports` and `exports`, the conditions `bun` and `source` come first, then `node`, `types`, `import` and `default` in the order of the entry, then all others. A declaration file or a file in a build output such as `dist` counts only without a source.
 
 An import of a folder leads to the file that the folder's `package.json` names in `main` or `module`, to its `index` file or to the file in `types`. When several of these exist, a TypeScript source comes before a script, a script before a declaration file, and a file in a build output such as `dist` comes last. The checker doesn't follow an import with a computed path, such as `import(file)`.
+
+The checker fails before it reads any code when `scanRoots` names something that is no folder, or when `forbidden` names something other than a zone, a package of the workspace or `other`, which is every file outside both. It warns on stderr, and under `warnings` with `--json`, but still passes in two cases:
+
+- A `tsconfig.json`, or a config that it extends, can't be read. The aliases from there are then unknown, for example because the dependencies aren't installed yet.
+- No source file was found at all.

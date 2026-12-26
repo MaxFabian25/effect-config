@@ -84,6 +84,8 @@ export interface WorkspacePackage {
   /** Each name with a `*` that the package exports, and each name that leads nowhere, such as to `null`. */
   readonly wildcardExports: ReadonlyMap<string, ReadonlyArray<string>>;
   readonly allowedWorkspaceDeps: ReadonlySet<string>;
+  /** The nearest `tsconfig.json`, which says what the package is built from. */
+  readonly tsconfig: TsconfigPaths | undefined;
 }
 
 export interface ModuleBoundaryViolation {
@@ -122,6 +124,8 @@ export interface ModuleBoundaryReport {
   readonly sccs: ReadonlyArray<ModuleScc>;
   readonly cycles: ReadonlyArray<ModuleCycle>;
   readonly ratchet?: BaselineRatchetResult | undefined;
+  /** What went unchecked without failing the check, one sentence or two for each. */
+  readonly warnings: ReadonlyArray<string>;
   readonly exitCode: number;
 }
 
@@ -201,6 +205,9 @@ const INDEX_CANDIDATES = [
 
 const MAX_CYCLES_PER_SCC = 250;
 
+/** The zone of a file that lies in no zone and no package. */
+const OTHER_ZONE = "other";
+
 function normPosix(p: string): string {
   return p.replaceAll("\\", "/").replace(/^\.\//u, "").replace(/\/+$/u, "");
 }
@@ -218,16 +225,17 @@ function isFileSync(absPath: string): boolean {
   }
 }
 
-/** The first of these files that exists, each named from `root` and with or without its ending. */
-function firstFile(
-  root: string,
-  files: ReadonlyArray<string>,
-): string | undefined {
-  for (const file of files) {
-    const found = resolveFileCandidate(root, path.join(root, file));
-    if (found !== undefined) return found;
+function isDirSync(absPath: string): boolean {
+  try {
+    return fs.statSync(absPath).isDirectory();
+  } catch {
+    return false;
   }
-  return undefined;
+}
+
+/** These names in quotes, for a message. */
+function quoted(names: Iterable<string>): string {
+  return [...names].map((name) => `"${name}"`).join(", ");
 }
 
 /** A nested `.git` marks another checkout, such as a worktree or a submodule. */
@@ -339,17 +347,6 @@ function resolveFile(root: string, rawAbs: string): string | undefined {
   return undefined;
 }
 
-function extractExportTarget(val: unknown): string | undefined {
-  if (Predicate.isString(val)) return val;
-  if (isRecord(val)) {
-    for (const key of ["bun", "types", "import", "default"]) {
-      const found = extractExportTarget(val[key]);
-      if (found !== undefined) return found;
-    }
-  }
-  return undefined;
-}
-
 function extractWorkspacePatterns(pkgJson: unknown): ReadonlyArray<string> {
   if (!isRecord(pkgJson)) return [];
   const raw = pkgJson["workspaces"];
@@ -422,10 +419,11 @@ function matchWorkspacePatterns(
   );
 }
 
-function discoverWorkspaces(
+const discoverWorkspaces = Effect.fnUntraced(function* (
   root: string,
   pnpmPatterns: ReadonlyArray<string>,
-): ReadonlyArray<WorkspacePackage> {
+  scopeOf: (dir: string) => Effect.Effect<ImportScope>,
+) {
   const rootPkgRes = readJsoncSync(path.join(root, "package.json"));
   const patterns = [
     ...(Result.isSuccess(rootPkgRes)
@@ -456,6 +454,8 @@ function discoverWorkspaces(
 
   const workspaces: Array<WorkspacePackage> = [];
   for (const { dirRel, name, pkg } of rawPackages) {
+    const { tsconfigs } = yield* scopeOf(path.join(root, dirRel));
+    const [tsconfig] = tsconfigs;
     const entryFilesRel = new Set<string>();
     const exportSubpaths = new Map<string, string>();
     const wildcardExports = new Map<string, ReadonlyArray<string>>();
@@ -474,9 +474,9 @@ function discoverWorkspaces(
         wildcardExports.set(fullSpec, targets);
         return;
       }
-      const resolved = firstFile(root, targets) ?? first;
-      entryFilesRel.add(resolved);
-      exportSubpaths.set(fullSpec, resolved);
+      const files = filesOfTargets(root, targets, tsconfig);
+      for (const file of files) entryFilesRel.add(file);
+      exportSubpaths.set(fullSpec, preferSource(files) ?? first);
     };
 
     // An alias to the folder can lead to another entry than `exports` or `main`, such as `types`.
@@ -487,7 +487,7 @@ function discoverWorkspaces(
     if (Predicate.isString(rawExports) || isRecord(rawExports)) {
       const entries = Object.entries(exportEntries(rawExports));
       for (const [sub, target] of entries) {
-        if (sub.startsWith(".")) addExportMapping(sub, entryTargets(target));
+        if (sub.startsWith(".")) addExportMapping(sub, allTargets(target));
       }
     } else {
       if (Predicate.isString(pkg["main"])) {
@@ -515,6 +515,7 @@ function discoverWorkspaces(
       exportSubpaths,
       wildcardExports,
       allowedWorkspaceDeps,
+      tsconfig,
     });
   }
 
@@ -524,7 +525,7 @@ function discoverWorkspaces(
       b.dirRel.length - a.dirRel.length || a.dirRel.localeCompare(b.dirRel),
   );
   return workspaces;
-}
+});
 
 function resolveAlias(
   root: string,
@@ -545,12 +546,6 @@ function resolveAlias(
     if (found !== undefined) return found;
   }
   return undefined;
-}
-
-/** The files that an entry of `exports` names, where a list or another condition can stand too. */
-function entryTargets(entry: unknown): ReadonlyArray<string> {
-  const target = extractExportTarget(entry);
-  return target === undefined ? allTargets(entry) : [target];
 }
 
 /**
@@ -579,18 +574,36 @@ function resolveOwnName(
     );
   }
   const file = preferSource(
-    targets
-      .filter((target) => target.startsWith("./"))
-      .map((target) => path.join(dir, target))
-      .filter((abs) => inDir(normPosix(abs), normPosix(dir)))
-      .flatMap((abs) => [
-        sourceOfOutput(root, abs, tsconfigs[0]),
-        resolveFileCandidate(root, abs),
-      ]),
+    filesOfTargets(
+      root,
+      targets
+        .filter((target) => target.startsWith("./"))
+        .map((target) => path.join(dir, target))
+        .filter((abs) => inDir(normPosix(abs), normPosix(dir))),
+      tsconfigs[0],
+    ),
   );
   if (file !== undefined) return { file };
   const bare = targets.find((target) => !/^[.#/]/u.test(target));
   return specifier.startsWith("#") && bare !== undefined ? { bare } : {};
+}
+
+/**
+ * Every file that exists for these targets of a package, each a path from `root` or an
+ * absolute one. The source of a build output comes right before it.
+ */
+function filesOfTargets(
+  root: string,
+  targets: ReadonlyArray<string>,
+  tsconfig: TsconfigPaths | undefined,
+): ReadonlyArray<string> {
+  return targets
+    .map((target) => path.resolve(root, target))
+    .flatMap((abs) => [
+      sourceOfOutput(root, abs, tsconfig),
+      resolveFileCandidate(root, abs),
+    ])
+    .filter(Predicate.isNotUndefined);
 }
 
 /** The source that TypeScript builds the file `abs` from, going by `outDir` and `rootDir`. */
@@ -847,8 +860,52 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
 
     const config: ModuleBoundaryConfig = options.config ?? {};
     const runtimeOnly = options.runtimeOnly ?? config.runtimeOnly ?? false;
+    const warnings: Array<string> = [];
+
+    const scopes = new Map<string, ImportScope>();
+    const scopeOf = (dir: string): Effect.Effect<ImportScope> =>
+      Effect.gen(function* () {
+        const known = scopes.get(dir);
+        if (known !== undefined) return known;
+        const isTop = dir === root || path.dirname(dir) === dir;
+        const outer: ImportScope = isTop
+          ? { tsconfigs: [], manifest: undefined }
+          : yield* scopeOf(path.dirname(dir));
+        const tsconfigPath = path.join(dir, "tsconfig.json");
+        const own = isFileSync(tsconfigPath)
+          ? yield* resolveTsconfigPaths(tsconfigPath).pipe(
+              // oxlint-disable-next-line effecttsgo/strict-effect-provide -- callers of this library function need no layer
+              Effect.provide(DoctorFileSystem.live),
+              Effect.catch((error) => {
+                warnings.push(
+                  `${normPosix(path.relative(root, tsconfigPath))} can't be read (${error.message}). Any import through "paths" or "outDir" from there went unchecked.`,
+                );
+                return Effect.undefined;
+              }),
+            )
+          : undefined;
+        if (own !== undefined && own.unresolvedExtends.length > 0) {
+          warnings.push(
+            `${normPosix(path.relative(root, tsconfigPath))} extends ${quoted(new Set(own.unresolvedExtends))}, which can't be read. Any import through "paths" or "outDir" from there went unchecked.`,
+          );
+        }
+        const manifest = readJsoncSync(path.join(dir, "package.json"));
+        const scope: ImportScope = {
+          tsconfigs:
+            own === undefined
+              ? outer.tsconfigs
+              : [own, ...(scopes.get(root)?.tsconfigs ?? [])],
+          manifest:
+            Result.isSuccess(manifest) && isRecord(manifest.success)
+              ? { dir, fields: manifest.success }
+              : outer.manifest,
+        };
+        scopes.set(dir, scope);
+        return scope;
+      });
+
     const pnpmPatterns = yield* readPnpmPatterns(root);
-    const workspaces = discoverWorkspaces(root, pnpmPatterns);
+    const workspaces = yield* discoverWorkspaces(root, pnpmPatterns, scopeOf);
     // For pnpm, the root is always a package too, and its code mostly lies in these folders.
     const ownRoots = pnpmPatterns.length > 0 ? ["src", "lib"] : [];
     const exportSpecToRel = new Map<string, ImportTarget>();
@@ -869,6 +926,14 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
               .filter((dirRel) => !isInNestedCheckout(root, dirRel)),
           ]
         : ["src", "packages", "apps", "lib"]);
+    const noFolders = (config.scanRoots ?? []).filter(
+      (scanRoot) => !isDirSync(path.join(root, scanRoot)),
+    );
+    if (noFolders.length > 0) {
+      return yield* new ModuleBoundaryError({
+        message: `"scanRoots" names what is no folder in ${root}: ${quoted(noFolders)}`,
+      });
+    }
     const excludeDirs = new Set<string>([
       ...DEFAULT_EXCLUDED_DIRS,
       ...(config.excludeDirs ?? []),
@@ -878,8 +943,24 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
     const enforceEncap = config.enforceEntrypointEncapsulation ?? true;
     const enforceAcyclic = config.enforceAcyclic ?? true;
 
+    const forbidden = config.forbidden ?? [];
+    const zoneNames = new Set([
+      ...Object.keys(config.zones ?? {}),
+      ...workspaces.map(({ name }) => name),
+      OTHER_ZONE,
+    ]);
+    const unknownNames = new Set(
+      forbidden
+        .flatMap(({ from, to }) => [from, to])
+        .filter((name) => !zoneNames.has(name)),
+    );
+    if (unknownNames.size > 0) {
+      return yield* new ModuleBoundaryError({
+        message: `"forbidden" names ${quoted(unknownNames)}, but only these zones and packages exist: ${quoted(zoneNames)}`,
+      });
+    }
     const forbiddenMap = new Map<string, string>(
-      (config.forbidden ?? []).map((r) => [`${r.from}->${r.to}`, r.rule]),
+      forbidden.map((r) => [`${r.from}->${r.to}`, r.rule]),
     );
 
     const fileSet = new Set<string>();
@@ -890,41 +971,14 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
       }
     }
     const files = [...fileSet].sort();
+    if (files.length === 0) {
+      warnings.push(
+        `no source file found in ${scanRoots.join(", ") || "scanRoots"}, so nothing was checked.`,
+      );
+    }
 
     const workspaceOfFile = (rel: string): WorkspacePackage | undefined =>
       workspaces.find((w) => inDir(rel, w.dirRel));
-
-    const scopes = new Map<string, ImportScope>();
-    const scopeOf = (dir: string): Effect.Effect<ImportScope> =>
-      Effect.gen(function* () {
-        const known = scopes.get(dir);
-        if (known !== undefined) return known;
-        const isTop = dir === root || path.dirname(dir) === dir;
-        const outer: ImportScope = isTop
-          ? { tsconfigs: [], manifest: undefined }
-          : yield* scopeOf(path.dirname(dir));
-        const tsconfigPath = path.join(dir, "tsconfig.json");
-        const own = isFileSync(tsconfigPath)
-          ? yield* resolveTsconfigPaths(tsconfigPath).pipe(
-              // oxlint-disable-next-line effecttsgo/strict-effect-provide -- callers of this library function need no layer
-              Effect.provide(DoctorFileSystem.live),
-              Effect.orElseSucceed(() => undefined),
-            )
-          : undefined;
-        const manifest = readJsoncSync(path.join(dir, "package.json"));
-        const scope: ImportScope = {
-          tsconfigs:
-            own === undefined
-              ? outer.tsconfigs
-              : [own, ...(scopes.get(root)?.tsconfigs ?? [])],
-          manifest:
-            Result.isSuccess(manifest) && isRecord(manifest.success)
-              ? { dir, fields: manifest.success }
-              : outer.manifest,
-        };
-        scopes.set(dir, scope);
-        return scope;
-      });
 
     /** Where a file that an alias or the like names belongs, and whether others may enter there. */
     const enter = (fileRel: string): ImportTarget => {
@@ -948,9 +1002,11 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
         specifier,
       );
       if (exported[0] !== undefined) {
-        const file = firstFile(root, exported);
+        const file = preferSource(filesOfTargets(root, exported, ws.tsconfig));
+        const isBuilt = filesOfTargets(root, exported, undefined).length > 0;
         // Before a build, nothing is there yet. A name that leads to a file by its folders goes deep.
-        if (file !== undefined || inside === undefined) {
+        const isElsewhere = file !== undefined && file !== inside;
+        if (isBuilt || isElsewhere || inside === undefined) {
           return { fileRel: file ?? exported[0], ws, isDeclared: true };
         }
       }
@@ -1000,7 +1056,7 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
       }
       const ws = workspaceOfFile(rel);
       if (ws !== undefined) return ws.name;
-      return "other";
+      return OTHER_ZONE;
     };
 
     const violations: Array<ModuleBoundaryViolation> = [];
@@ -1183,6 +1239,7 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
       sccs,
       cycles,
       ratchet,
+      warnings,
       exitCode: failed ? 1 : 0,
     };
     return report;
@@ -1421,6 +1478,9 @@ export const runModuleBoundariesCli = Effect.fn("runModuleBoundariesCli")(
       runtimeOnly: parsed.runtimeOnly ? true : undefined,
       baselinePath: effectiveBaseline,
     });
+    for (const warning of report.warnings) {
+      yield* Console.error(`WARN ${warning}`);
+    }
 
     if (parsed.writeBaselinePath !== undefined) {
       const target = path.resolve(parsed.writeBaselinePath);

@@ -954,11 +954,11 @@ describe("effect-boundaries / module-boundaries", () => {
         },
         (dir) =>
           Effect.gen(function* () {
-            expect(keysOf(yield* checkModuleBoundaries(dir)).violations).toEqual(
-              [
-                "[no-deep-internal-import] packages/app/src/i.ts -> packages/core/src/a.ts (core/src/a)",
-              ],
-            );
+            expect(
+              keysOf(yield* checkModuleBoundaries(dir)).violations,
+            ).toEqual([
+              "[no-deep-internal-import] packages/app/src/i.ts -> packages/core/src/a.ts (core/src/a)",
+            ]);
           }),
       ),
   );
@@ -1003,7 +1003,7 @@ describe("effect-boundaries / module-boundaries", () => {
               });
             const error = yield* Effect.flip(check("ui", "@r/cor"));
             expect(error.message).toBe(
-              '"forbidden" names "ui", "@r/cor", but only these zones and packages exist: "ui", "@r/core", "other"',
+              '"forbidden" names "@r/cor", but only these zones and packages exist: "ui", "@r/core", "other"',
             );
             const report = yield* check("@r/core", "other");
             expect(keysOf(report).violations).toEqual([
@@ -1034,9 +1034,9 @@ describe("effect-boundaries / module-boundaries", () => {
             const report = yield* checkModuleBoundaries(dir);
             expect(report.exitCode).toBe(0);
             expect(report.warnings).toEqual([
-              'tsconfig.json extends "./gone.json", "preset/strict", which can\'t be read. Imports through their "paths" and "outDir" went unchecked.',
+              'tsconfig.json extends "./gone.json", "preset/strict", which can\'t be read. Any import through "paths" or "outDir" from there went unchecked.',
               expect.stringMatching(
-                /^src\/broken\/tsconfig\.json can't be read \(.+\)\. Imports through its "paths" and "outDir" went unchecked\.$/u,
+                /^src\/broken\/tsconfig\.json can't be read \(.+\)\. Any import through "paths" or "outDir" from there went unchecked\.$/u,
               ),
             ]);
           }),
