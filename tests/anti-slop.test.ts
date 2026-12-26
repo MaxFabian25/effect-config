@@ -389,12 +389,27 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
     // @effect/vitest 4 has no `it.scoped`, because `it.effect` is scoped.
     expect(bad.output).not.toContain("it.scoped");
 
+    const piped = await runOxlintFixture({
+      "tests/piped.test.ts": [
+        'import { Effect, pipe } from "effect";',
+        'import { test } from "vitest";',
+        'test("a", () => Effect.succeed(1).pipe(Effect.runPromise));',
+        'test("b", () => pipe(Effect.succeed(1), Effect.runSync));',
+        "",
+      ].join("\n"),
+    });
+    expect(piped.exitCode).toBe(1);
+    expect(piped.output).toContain("piped.test.ts:3:");
+    expect(piped.output).toContain("piped.test.ts:4:");
+
     const allowed = await runOxlintFixture({
       "tests/hooks.test.ts": [
         'import { Effect } from "effect";',
-        'import { afterAll, beforeAll } from "vite-plus/test";',
+        'import { afterAll, beforeAll, test } from "vite-plus/test";',
         "beforeAll(() => Effect.runPromise(Effect.void));",
         "afterAll(() => Effect.runSync(Effect.void));",
+        "beforeAll(() => Effect.void.pipe(Effect.runPromise));",
+        'test("passes the function on", () => use(Effect.runPromise));',
         "export const helper = () => Effect.runPromise(Effect.void);",
         "",
       ].join("\n"),
