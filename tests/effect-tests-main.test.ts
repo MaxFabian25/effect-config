@@ -171,6 +171,24 @@ describe("a push to main with the records of its earlier commits", () => {
     expect(main.merge({ "docs/a.md": "z" }).files).toEqual([]);
   });
 
+  test("counts what a pull request passed on the same content, now and for later pushes", () => {
+    const { box, main } = start();
+    using _ = box;
+    main.merge({ hidden: "broken" });
+    expect(main.start({ GITHUB_EVENT_NAME: "schedule" }).exitCode).toBe(1);
+    main.change = () => {
+      const tree = box.git("rev-parse", "HEAD^{tree}");
+      const { kept: _, ...passed } = JSON.parse(box.read(FIRST));
+      box.write({ ".git/earlier/1.json": JSON.stringify({ ...passed, tree }) });
+    };
+    expect(main.merge({ hidden: "", shared: "x" })).toMatchObject({
+      exitCode: 0,
+      files: [],
+    });
+    main.change = () => {};
+    expect(main.merge({ "docs/a.md": "x" }).files).toEqual([]);
+  });
+
   test("repeats a failed command after the tests", () => {
     const { box, main } = start();
     using _ = box;
