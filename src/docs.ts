@@ -1,8 +1,9 @@
 import * as path from "node:path";
 import { Effect, Predicate, Result, Schema } from "effect";
-import { DoctorFileSystem } from "./fs.ts";
+import { countFindings, DoctorFileSystem } from "./fs.ts";
 import type { DoctorReport, Finding, RepoSummary, Severity } from "./fs.ts";
 import { parseJsonc } from "./jsonc.ts";
+import { isRecord } from "./package-names.ts";
 import { findRepeatedSentences } from "./repeated-sentences.ts";
 
 export const DEFAULT_MAX_AGENTS_BYTES = 6_144;
@@ -74,10 +75,6 @@ export interface ScriptReference {
 
 function toPosix(relPath: string): string {
   return relPath.split(path.sep).join("/");
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Predicate.isObject(value) && !Array.isArray(value);
 }
 
 export function stripCodeFences(markdown: string): string {
@@ -210,7 +207,6 @@ export function extractBacktickScripts(
       continue;
     }
     if (name.startsWith("-")) continue;
-    if (/[<>$*{}]/u.test(name)) continue;
     scripts.push({ runner, name });
   }
   return scripts;
@@ -237,11 +233,9 @@ function hasReferenceProvenance(markdown: string): boolean {
   const fm = parseYamlFrontmatter(markdown);
   if (fm === undefined) return false;
   const hasSource =
-    (fm["source"] !== undefined && fm["source"].length > 0) ||
-    (fm["source_url"] !== undefined && fm["source_url"].length > 0);
+    fm["source"] !== undefined || fm["source_url"] !== undefined;
   const hasDate =
-    (fm["captured_at"] !== undefined && fm["captured_at"].length > 0) ||
-    (fm["captured"] !== undefined && fm["captured"].length > 0);
+    fm["captured_at"] !== undefined || fm["captured"] !== undefined;
   return hasSource && hasDate;
 }
 
@@ -368,17 +362,6 @@ const decodeJsonUnknown = Schema.decodeUnknownResult(
   { onExcessProperty: "error" },
 );
 
-function parseJsonSafe(
-  text: string,
-):
-  | { readonly ok: true; readonly value: unknown }
-  | { readonly ok: false; readonly message: string } {
-  const parsed = decodeJsonUnknown(text);
-  return Result.isSuccess(parsed)
-    ? { ok: true, value: parsed.success }
-    : { ok: false, message: parsed.failure.message };
-}
-
 const loadPackageScripts = Effect.fn("loadPackageScripts")(function* (
   pkgJsonPath: string,
 ) {
@@ -398,14 +381,14 @@ const loadRepoName = Effect.fn("loadRepoName")(function* (repoDir: string) {
   const pkgPath = path.join(repoDir, "package.json");
   const textResult = yield* Effect.result(fsSvc.readText(pkgPath));
   if (Result.isSuccess(textResult)) {
-    const parsed = parseJsonSafe(textResult.success);
+    const parsed = decodeJsonUnknown(textResult.success);
     if (
-      parsed.ok &&
-      isRecord(parsed.value) &&
-      Predicate.isString(parsed.value["name"]) &&
-      parsed.value["name"].length > 0
+      Result.isSuccess(parsed) &&
+      isRecord(parsed.success) &&
+      Predicate.isString(parsed.success["name"]) &&
+      parsed.success["name"].length > 0
     ) {
-      return parsed.value["name"];
+      return parsed.success["name"];
     }
   }
   return path.basename(repoDir);
@@ -450,18 +433,18 @@ export const inspectRepoDocs = Effect.fn("inspectRepoDocs")(function* (
         DOCS_CONFIG_FILENAME,
       );
     } else {
-      const parsed = parseJsonSafe(configText.success);
-      if (!parsed.ok) {
+      const parsed = decodeJsonUnknown(configText.success);
+      if (Result.isFailure(parsed)) {
         pushFinding(
           "docs-config-invalid",
           "error",
-          `${DOCS_CONFIG_FILENAME} is not valid JSON: ${parsed.message}`,
+          `${DOCS_CONFIG_FILENAME} is not valid JSON: ${parsed.failure.message}`,
           DOCS_CONFIG_FILENAME,
         );
       } else {
         const decoded = Schema.decodeUnknownResult(DocsConfigSchema, {
           onExcessProperty: "error",
-        })(parsed.value);
+        })(parsed.success);
         if (Result.isFailure(decoded)) {
           pushFinding(
             "docs-config-invalid",
@@ -527,7 +510,6 @@ export const inspectRepoDocs = Effect.fn("inspectRepoDocs")(function* (
   const rootScripts = yield* loadPackageScripts(
     path.join(repoDir, "package.json"),
   );
-  const nestedScriptsCache = new Map<string, ReadonlySet<string> | undefined>();
 
   for (const agentsRel of agentsFiles) {
     const text = yield* readCached(agentsRel);
@@ -543,17 +525,10 @@ export const inspectRepoDocs = Effect.fn("inspectRepoDocs")(function* (
     }
 
     const dirRel = path.dirname(agentsRel);
-    let localScripts: ReadonlySet<string> | undefined;
-    if (dirRel !== ".") {
-      if (nestedScriptsCache.has(dirRel)) {
-        localScripts = nestedScriptsCache.get(dirRel);
-      } else {
-        localScripts = yield* loadPackageScripts(
-          path.join(repoDir, dirRel, "package.json"),
-        );
-        nestedScriptsCache.set(dirRel, localScripts);
-      }
-    }
+    const localScripts =
+      dirRel === "."
+        ? undefined
+        : yield* loadPackageScripts(path.join(repoDir, dirRel, "package.json"));
 
     const availableScripts = new Set<string>();
     if (rootScripts !== undefined) {
@@ -694,6 +669,19 @@ export const inspectRepoDocs = Effect.fn("inspectRepoDocs")(function* (
   }
 
   // 4. Strict 4-class docs/ taxonomy & shadow feature detection
+  const reportShadow = (docRel: string): boolean => {
+    const base = path.basename(docRel).toLowerCase();
+    const liveFeature = liveFeatureBasenames.get(base);
+    if (liveFeature === undefined) return false;
+    pushFinding(
+      "docs-shadow-verify-feature",
+      "error",
+      `${docRel} duplicates live-verified feature map ${liveFeature}. Fold missing edge cases into tests or ${liveFeature} and delete ${docRel}.`,
+      docRel,
+    );
+    return true;
+  };
+
   for (const docRel of docsFiles) {
     const insideDocs = docRel.slice("docs/".length);
     const segments = insideDocs.split("/");
@@ -707,24 +695,16 @@ export const inspectRepoDocs = Effect.fn("inspectRepoDocs")(function* (
           `${docRel} is an ephemeral research/plan/transition doc. Graduate invariants into code, tests, docs/adr/, or verify-*/features/ and delete it.`,
           docRel,
         );
-      } else if (insideDocs.toLowerCase() !== "readme.md") {
-        const base = path.basename(docRel).toLowerCase();
-        const liveFeature = liveFeatureBasenames.get(base);
-        if (liveFeature !== undefined) {
-          pushFinding(
-            "docs-shadow-verify-feature",
-            "error",
-            `${docRel} duplicates live-verified feature map ${liveFeature}. Fold missing edge cases into tests or ${liveFeature} and delete ${docRel}.`,
-            docRel,
-          );
-        } else {
-          pushFinding(
-            "docs-taxonomy-root-file",
-            "error",
-            `${docRel} sits at the root of docs/. Move decisions to docs/adr/, immutable external specs to docs/reference/, or product behavior to verify-*/features/ and delete it.`,
-            docRel,
-          );
-        }
+      } else if (
+        insideDocs.toLowerCase() !== "readme.md" &&
+        !reportShadow(docRel)
+      ) {
+        pushFinding(
+          "docs-taxonomy-root-file",
+          "error",
+          `${docRel} sits at the root of docs/. Move decisions to docs/adr/, immutable external specs to docs/reference/, or product behavior to verify-*/features/ and delete it.`,
+          docRel,
+        );
       }
       continue;
     }
@@ -750,16 +730,7 @@ export const inspectRepoDocs = Effect.fn("inspectRepoDocs")(function* (
     }
 
     if (topSegment !== undefined && !allowedSubdirs.has(topSegment)) {
-      const base = path.basename(docRel).toLowerCase();
-      const liveFeature = liveFeatureBasenames.get(base);
-      if (liveFeature !== undefined) {
-        pushFinding(
-          "docs-shadow-verify-feature",
-          "error",
-          `${docRel} duplicates live-verified feature map ${liveFeature}. Fold missing edge cases into tests or ${liveFeature} and delete ${docRel}.`,
-          docRel,
-        );
-      } else {
+      if (!reportShadow(docRel)) {
         const allowedList = [...allowedSubdirs].sort().join(", ");
         pushFinding(
           "docs-taxonomy-unknown-subdir",
@@ -928,22 +899,13 @@ export const inspectRepoDocs = Effect.fn("inspectRepoDocs")(function* (
     const referenceFiles = docsFiles.filter((rel) =>
       rel.startsWith("docs/reference/"),
     );
-    const dirHasProvenance = new Map<string, boolean>();
-
     const checkDirProvenance = Effect.fn("checkDirProvenance")(function* (
       dirRel: string,
     ) {
-      const cached = dirHasProvenance.get(dirRel);
-      if (cached !== undefined) return cached;
       const readmeRel = `${dirRel}/README.md`;
-      if (!fileSet.has(readmeRel)) {
-        dirHasProvenance.set(dirRel, false);
-        return false;
-      }
+      if (!fileSet.has(readmeRel)) return false;
       const text = yield* readCached(readmeRel);
-      const ok = text !== undefined && hasReferenceProvenance(text);
-      dirHasProvenance.set(dirRel, ok);
-      return ok;
+      return text !== undefined && hasReferenceProvenance(text);
     });
 
     for (const refRel of referenceFiles) {
@@ -1052,21 +1014,11 @@ export const inspectDocsRepositories = Effect.fn("inspectDocsRepositories")(
       const repoDir = fsSvc.resolve(rawDir);
       const name = yield* loadRepoName(repoDir);
       const findings = yield* inspectRepoDocs(repoDir, options);
-      let errorCount = 0;
-      let warnCount = 0;
-      for (const finding of findings) {
-        if (finding.severity === "error") {
-          errorCount += 1;
-        } else {
-          warnCount += 1;
-        }
-      }
       repos.push({
         path: repoDir,
         name,
         findings,
-        errorCount,
-        warnCount,
+        ...countFindings(findings),
       });
     }
 
