@@ -193,12 +193,13 @@ jobs:
           if ! command -v actionlint >/dev/null 2>&1; then
             arch="$(uname -m)"
             case "$arch" in
-              x86_64|amd64) al_arch="amd64" ;;
-              aarch64|arm64) al_arch="arm64" ;;
+              x86_64|amd64) al_arch="amd64" al_sum="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8" ;;
+              aarch64|arm64) al_arch="arm64" al_sum="325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6" ;;
               *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
             esac
-            curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_${al_arch}.tar.gz" \
-              | tar -xz -C /tmp actionlint
+            curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_${al_arch}.tar.gz" -o /tmp/actionlint.tar.gz
+            echo "$al_sum  /tmp/actionlint.tar.gz" | sha256sum --check
+            tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
             export PATH="/tmp:$PATH"
           fi
           actionlint
