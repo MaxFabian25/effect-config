@@ -23,8 +23,13 @@ import { extractModuleImports } from "./import-reader.ts";
 import { extractBunfigLinker, inspectBunfig } from "./toml.ts";
 import { isRecord } from "./package-names.ts";
 import { PLAYWRIGHT, RUST } from "./self-hosted-tools.ts";
-import { findSelfHosted } from "./self-hosted.ts";
+import { findSelfHosted, readScriptCall } from "./self-hosted.ts";
 import { getStringArray, readJsoncFile, resolveTsconfig } from "./tsconfig.ts";
+import {
+  findWorkspaceFolders,
+  readPnpmWorkspace,
+  readWorkspacePatterns,
+} from "./workspaces.ts";
 
 export { DoctorFileSystem, DoctorFsError, formatReport };
 export type { DirEntry, DoctorReport, Finding, RepoSummary, Severity };
@@ -238,6 +243,24 @@ interface PackageJsonInfo {
   readonly catalogs: ReadonlyMap<string, Record<string, string>>;
 }
 
+/** The versions that `catalog` and `catalogs` hold, in one of several places. */
+const readCatalogs = (
+  holders: ReadonlyArray<unknown>,
+): PackageJsonInfo["catalogs"] =>
+  new Map(
+    holders
+      .filter(isRecord)
+      .flatMap(({ catalog, catalogs }) => [
+        ...(isRecord(catalog)
+          ? [["catalog:", getStringMap(catalog)] as const]
+          : []),
+        ...Object.entries(isRecord(catalogs) ? catalogs : {}).map(
+          ([name, versions]) =>
+            [`catalog:${name}`, getStringMap(versions)] as const,
+        ),
+      ]),
+  );
+
 const readPackageJson = Effect.fn("readPackageJson")(function* (
   filePath: string,
 ) {
@@ -247,26 +270,6 @@ const readPackageJson = Effect.fn("readPackageJson")(function* (
       path: filePath,
       message: "package.json root must be a JSON object",
     });
-  }
-
-  let workspaces: ReadonlyArray<string> = [];
-  if (Array.isArray(raw.workspaces)) {
-    workspaces = getStringArray(raw.workspaces);
-  } else if (isRecord(raw.workspaces)) {
-    workspaces = getStringArray(raw.workspaces.packages);
-  }
-
-  const catalogs = new Map<string, Record<string, string>>();
-  for (const holder of [raw, raw.workspaces]) {
-    if (!isRecord(holder)) continue;
-    if (isRecord(holder.catalog)) {
-      catalogs.set("catalog:", getStringMap(holder.catalog));
-    }
-    if (isRecord(holder.catalogs)) {
-      for (const [name, versions] of Object.entries(holder.catalogs)) {
-        catalogs.set(`catalog:${name}`, getStringMap(versions));
-      }
-    }
   }
 
   let repositoryUrl: string | undefined;
@@ -291,8 +294,8 @@ const readPackageJson = Effect.fn("readPackageJson")(function* (
     dependencies: getStringMap(raw.dependencies),
     devDependencies: getStringMap(raw.devDependencies),
     scripts: getStringMap(raw.scripts),
-    workspaces,
-    catalogs,
+    workspaces: readWorkspacePatterns(raw),
+    catalogs: readCatalogs([raw, raw.workspaces]),
   };
   return info;
 });
@@ -315,37 +318,6 @@ function resolveCatalogs(
     devDependencies: resolve(pkg.devDependencies),
   };
 }
-
-const collectWorkspacePackageJsons = Effect.fn("collectWorkspacePackageJsons")(
-  function* (repoDir: string, workspaces: ReadonlyArray<string>) {
-    const fsSvc = yield* DoctorFileSystem;
-    const folders: Array<string> = [];
-    for (const pattern of workspaces) {
-      if (pattern.endsWith("/*")) {
-        const parentDir = path.join(repoDir, pattern.slice(0, -2));
-        const emptyEntries: ReadonlyArray<string> = [];
-        const entries = yield* fsSvc
-          .listDir(parentDir)
-          .pipe(Effect.orElseSucceed(() => emptyEntries));
-        folders.push(...entries.map((entry) => path.join(parentDir, entry)));
-      } else if (!pattern.includes("*")) {
-        folders.push(path.join(repoDir, pattern));
-      }
-    }
-
-    const results: Array<PackageJsonInfo> = [];
-    for (const folder of folders) {
-      const pkgPath = path.join(folder, "package.json");
-      if (!(yield* fsSvc.exists(pkgPath))) continue;
-      const parsed = yield* readPackageJson(pkgPath).pipe(
-        Effect.orElseSucceed(() => undefined),
-      );
-      if (parsed !== undefined) results.push(parsed);
-    }
-
-    return results;
-  },
-);
 
 function findEffectLanguageServicePlugin(
   compilerOptions: Record<string, unknown>,
@@ -620,24 +592,31 @@ const findUntypedJsTests = (repoDir: string) =>
     Effect.map((files) => files.map((file) => path.relative(repoDir, file))),
   );
 
+/** A script runner with its words, up to the end of the command. */
+const SCRIPT_CALL_RE =
+  /(?<![\w.@-])(?=((?:bun|npm|pnpm|yarn)[ \t]+[^\n;&|<>()\]},"'`#]+))/gu;
+
+/** The text of the workflows with the scripts of the root's `package.json` that they run. */
 function expandScriptCommands(
   text: string,
   scripts: Readonly<Record<string, string>>,
 ): string {
   const seen = new Set<string>();
-  const queue: Array<string> = [text];
   const parts: Array<string> = [text];
-  const scriptCallRe = /\b(?:bun|npm|pnpm)\s+run\s+([A-Za-z0-9:_-]+)/gu;
-
-  while (queue.length > 0) {
-    const current = queue.shift();
-    if (current === undefined) break;
-    for (const match of current.matchAll(scriptCallRe)) {
-      const name = match[1];
-      if (name === undefined || seen.has(name)) continue;
-      seen.add(name);
-      const body = scripts[name];
-      if (body !== undefined) {
+  // The name of a step runs nothing.
+  const queue: Array<string> = [
+    text.replace(/^[ \t]*(?:-[ \t]+)?name:.*$/gmu, ""),
+  ];
+  for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+    const unfolded = next.replace(/\\\r?\n/gu, " ");
+    for (const [, command = ""] of unfolded.matchAll(SCRIPT_CALL_RE)) {
+      const call = readScriptCall(command.trim().split(/\s+/u));
+      // With `--cwd` and its like, the script belongs to another package.
+      if (call === undefined || (call.folder ?? ".") !== ".") continue;
+      for (const name of call.names) {
+        const body = scripts[name];
+        if (body === undefined || seen.has(name)) continue;
+        seen.add(name);
         parts.push(body);
         queue.push(body);
       }
@@ -776,12 +755,42 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
     } satisfies RepoSummary;
   }
 
-  const { catalogs } = rootPkgResult.success;
+  const pnpmResult = yield* Effect.result(readPnpmWorkspace(repoDir));
+  if (Result.isFailure(pnpmResult)) {
+    pushFinding(
+      "pnpm-workspace-invalid",
+      "error",
+      pnpmResult.failure.message,
+      "pnpm-workspace.yaml",
+    );
+  }
+  const pnpm = Result.isSuccess(pnpmResult) ? pnpmResult.success : {};
+  const catalogs = new Map([
+    ...readCatalogs([pnpm]),
+    ...rootPkgResult.success.catalogs,
+  ]);
   const rootPkg = resolveCatalogs(rootPkgResult.success, catalogs);
-  const workspacePkgs = (yield* collectWorkspacePackageJsons(
+  const workspacePkgs: Array<PackageJsonInfo> = [];
+  for (const folder of yield* findWorkspaceFolders(
     repoDir,
-    rootPkg.workspaces,
-  )).map((pkg) => resolveCatalogs(pkg, catalogs));
+    [...rootPkg.workspaces, ...getStringArray(pnpm["packages"])],
+    { followLinks: true },
+  )) {
+    const file = path.join(folder, "package.json");
+    const result = yield* Effect.result(
+      readPackageJson(path.join(repoDir, file)),
+    );
+    if (Result.isSuccess(result)) {
+      workspacePkgs.push(resolveCatalogs(result.success, catalogs));
+    } else {
+      pushFinding(
+        "package-json-invalid",
+        "error",
+        result.failure.message,
+        file,
+      );
+    }
+  }
   const allPkgs: ReadonlyArray<PackageJsonInfo> = [rootPkg, ...workspacePkgs];
 
   // Aggregate dependencies across root + workspaces (preserving file attribution)

@@ -2,9 +2,8 @@
 import * as fs2 from "node:fs";
 import * as fsp2 from "node:fs/promises";
 import { builtinModules } from "node:module";
-import * as path3 from "node:path";
-import { Console, Effect as Effect3, Predicate as Predicate3, Result as Result3, Schema as Schema2 } from "effect";
-import * as Yaml from "effect/encoding/Yaml";
+import * as path4 from "node:path";
+import { Console, Effect as Effect4, Predicate as Predicate3, Result as Result3, Schema as Schema2 } from "effect";
 
 // src/fs.ts
 import { spawn } from "node:child_process";
@@ -880,6 +879,68 @@ var resolveTsconfigPaths = Effect2.fn("resolveTsconfigPaths")(function* (tsconfi
   return result;
 });
 
+// src/workspaces.ts
+import * as path3 from "node:path";
+import { Effect as Effect3 } from "effect";
+import * as Yaml from "effect/encoding/Yaml";
+var GLOB_RE = /[*?[{(]/u;
+var DEEP_GLOB_RE = /\*\*|[{(]/u;
+var OUTPUT_FOLDERS = new Set(["dist", "target", "coverage"]);
+function normPosix(p) {
+  return p.replaceAll("\\", "/").replace(/^\.\//u, "").replace(/\/+$/u, "");
+}
+function readWorkspacePatterns(manifest) {
+  if (!isRecord(manifest))
+    return [];
+  const raw = manifest["workspaces"];
+  return getStringArray(isRecord(raw) ? raw["packages"] : raw);
+}
+var readPnpmWorkspace = Effect3.fn("readPnpmWorkspace")(function* (root) {
+  const fsSvc = yield* DoctorFileSystem;
+  const file = path3.join(root, "pnpm-workspace.yaml");
+  if (!(yield* fsSvc.exists(file)))
+    return {};
+  const settings = yield* Effect3.fromResult(Yaml.parse(yield* fsSvc.readText(file))).pipe(Effect3.mapError(({ message }) => new DoctorFsError({ path: file, message: `Invalid YAML: ${message}` })));
+  return isRecord(settings) ? settings : {};
+});
+var findWorkspaceFolders = Effect3.fn("findWorkspaceFolders")(function* (root, patterns, options) {
+  const fsSvc = yield* DoctorFileSystem;
+  const given = patterns.map((pattern) => pattern.trim());
+  const wanted = given.filter((pattern) => !pattern.startsWith("!")).map(normPosix);
+  const unwanted = given.filter((pattern) => pattern.startsWith("!")).map((pattern) => normPosix(pattern.slice(1)));
+  const fits = (folder, pattern) => folder === pattern || path3.posix.matchesGlob(folder, pattern);
+  const found = new Set;
+  const walk = (folder, pattern, depth) => Effect3.gen(function* () {
+    if (folder !== "" && folder !== "." && fits(folder, pattern) && !unwanted.some((other) => fits(folder, other)) && (yield* fsSvc.exists(path3.join(root, folder, "package.json")))) {
+      found.add(folder);
+    }
+    if (depth === 0)
+      return;
+    const isDeep = depth === Number.POSITIVE_INFINITY;
+    const noEntries = [];
+    const entries = yield* fsSvc.readDirEntries(path3.join(root, folder)).pipe(Effect3.orElseSucceed(() => noEntries));
+    for (const { name, isDirectory, isSymbolicLink } of entries) {
+      if (name === "node_modules" || name.startsWith(".") && !pattern.includes("/.") || isDeep && OUTPUT_FOLDERS.has(name)) {
+        continue;
+      }
+      const inner = folder === "" ? name : `${folder}/${name}`;
+      if (isDirectory) {
+        yield* walk(inner, pattern, depth - 1);
+      } else if (isSymbolicLink && options.followLinks) {
+        yield* walk(inner, pattern, isDeep ? 0 : depth - 1);
+      }
+    }
+  });
+  for (const pattern of wanted) {
+    const parts = pattern.split("/");
+    const glob = parts.findIndex((part) => GLOB_RE.test(part));
+    const start = glob === -1 ? parts : parts.slice(0, glob);
+    const depth = DEEP_GLOB_RE.test(pattern) ? Number.POSITIVE_INFINITY : parts.length - start.length;
+    yield* walk(start.join("/"), pattern, depth);
+  }
+  return [...found].sort();
+});
+
 // src/module-boundaries.ts
 class ModuleBoundaryError extends Schema2.TaggedError()("ModuleBoundaryError", {
   message: Schema2.String
@@ -954,9 +1015,6 @@ var INDEX_CANDIDATES = [
   "index.cjs"
 ];
 var MAX_CYCLES_PER_SCC = 250;
-function normPosix(p) {
-  return p.replaceAll("\\", "/").replace(/^\.\//u, "").replace(/\/+$/u, "");
-}
 function inDir(rel, dir) {
   if (dir === "" || dir === ".")
     return true;
@@ -971,18 +1029,18 @@ function isFileSync(absPath) {
 }
 function firstFile(root, files) {
   for (const file of files) {
-    const found = resolveFileCandidate(root, path3.join(root, file));
+    const found = resolveFileCandidate(root, path4.join(root, file));
     if (found !== undefined)
       return found;
   }
   return;
 }
 function isNestedCheckout(absDir) {
-  return fs2.existsSync(path3.join(absDir, ".git"));
+  return fs2.existsSync(path4.join(absDir, ".git"));
 }
 function isInNestedCheckout(root, dirRel) {
   const names = dirRel.split("/").filter((name) => name.length > 0);
-  return names.some((_, i) => isNestedCheckout(path3.join(root, ...names.slice(0, i + 1))));
+  return names.some((_, i) => isNestedCheckout(path4.join(root, ...names.slice(0, i + 1))));
 }
 function readJsoncSync(filePath) {
   try {
@@ -1004,13 +1062,13 @@ function preferSource(candidates) {
   return candidates.filter(Predicate3.isNotUndefined).toSorted((a, b) => rank(a) - rank(b))[0];
 }
 function resolveFolder(root, absDir) {
-  const parsed = readJsoncSync(path3.join(absDir, "package.json"));
+  const parsed = readJsoncSync(path4.join(absDir, "package.json"));
   const manifest = Result3.isSuccess(parsed) && isRecord(parsed.success) ? parsed.success : {};
   const named = (field) => {
     const entry = manifest[field];
     if (!Predicate3.isString(entry))
       return;
-    const absEntry = path3.resolve(absDir, entry);
+    const absEntry = path4.resolve(absDir, entry);
     return resolveFile(root, absEntry) ?? resolveFolderIndex(root, absEntry);
   };
   const found = [
@@ -1026,22 +1084,22 @@ function resolveFolder(root, absDir) {
   ]);
 }
 function resolveFolderIndex(root, absDir) {
-  const found = INDEX_CANDIDATES.map((idx) => path3.join(absDir, idx)).find(isFileSync);
-  return found && normPosix(path3.relative(root, found));
+  const found = INDEX_CANDIDATES.map((idx) => path4.join(absDir, idx)).find(isFileSync);
+  return found && normPosix(path4.relative(root, found));
 }
 function resolveFileCandidate(root, rawAbs) {
   return resolveFile(root, rawAbs) ?? resolveFolder(root, rawAbs);
 }
 function resolveFile(root, rawAbs) {
   if (isFileSync(rawAbs))
-    return normPosix(path3.relative(root, rawAbs));
+    return normPosix(path4.relative(root, rawAbs));
   for (const [jsExt, tsExts] of Object.entries(JS_TO_TS_EXTS)) {
     if (rawAbs.endsWith(jsExt)) {
       const stem = rawAbs.slice(0, -jsExt.length);
       for (const tsExt of tsExts) {
         const candidate = `${stem}${tsExt}`;
         if (isFileSync(candidate)) {
-          return normPosix(path3.relative(root, candidate));
+          return normPosix(path4.relative(root, candidate));
         }
       }
       break;
@@ -1050,7 +1108,7 @@ function resolveFile(root, rawAbs) {
   for (const ext of EXT_CANDIDATES) {
     const candidate = `${rawAbs}${ext}`;
     if (isFileSync(candidate)) {
-      return normPosix(path3.relative(root, candidate));
+      return normPosix(path4.relative(root, candidate));
     }
   }
   return;
@@ -1067,79 +1125,21 @@ function extractExportTarget(val) {
   }
   return;
 }
-function extractWorkspacePatterns(pkgJson) {
-  if (!isRecord(pkgJson))
-    return [];
-  const raw = pkgJson["workspaces"];
-  return getStringArray(isRecord(raw) ? raw["packages"] : raw);
-}
-var readPnpmPatterns = Effect3.fnUntraced(function* (root) {
-  const file = path3.join(root, "pnpm-workspace.yaml");
-  if (!isFileSync(file))
-    return [];
-  const failed = (error) => new ModuleBoundaryError({
-    message: `Failed to read ${file}: ${error instanceof Error ? error.message : String(error)}`
-  });
-  const text = yield* Effect3.tryPromise({
-    try: (signal) => fsp2.readFile(file, { encoding: "utf8", signal }),
-    catch: failed
-  });
-  const settings = yield* Effect3.fromResult(Yaml.parse(text)).pipe(Effect3.mapError(failed));
-  return isRecord(settings) ? getStringArray(settings["packages"]) : [];
-});
-function collectCandidatePackageDirs(root, currentDir, out) {
-  let entries;
-  try {
-    entries = fs2.readdirSync(currentDir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  entries.sort((a, b) => a.name.localeCompare(b.name));
-  for (const entry of entries) {
-    if (!entry.isDirectory() || entry.isSymbolicLink())
-      continue;
-    if (DEFAULT_EXCLUDED_DIRS.has(entry.name))
-      continue;
-    const full = path3.join(currentDir, entry.name);
-    const rel = normPosix(path3.relative(root, full));
-    if (isFileSync(path3.join(full, "package.json"))) {
-      out.push(rel);
-    }
-    collectCandidatePackageDirs(root, full, out);
-  }
-}
-function matchWorkspacePatterns(candidateDirs, patterns) {
-  const positives = [];
-  const negatives = [];
-  for (const raw of patterns) {
-    const trimmed = raw.trim();
-    if (trimmed.length === 0)
-      continue;
-    if (trimmed.startsWith("!")) {
-      negatives.push(normPosix(trimmed.slice(1)));
-    } else {
-      positives.push(normPosix(trimmed));
-    }
-  }
-  if (positives.length === 0)
-    return [];
-  const matches = (dirRel, pats) => pats.some((pat) => dirRel === pat || path3.posix.matchesGlob(dirRel, pat));
-  return candidateDirs.filter((dirRel) => matches(dirRel, positives) && !matches(dirRel, negatives));
-}
-function discoverWorkspaces(root, pnpmPatterns) {
-  const rootPkgRes = readJsoncSync(path3.join(root, "package.json"));
+var discoverWorkspaces = Effect4.fnUntraced(function* (root, pnpmPatterns) {
+  const rootPkgRes = readJsoncSync(path4.join(root, "package.json"));
   const patterns = [
-    ...Result3.isSuccess(rootPkgRes) ? extractWorkspacePatterns(rootPkgRes.success) : [],
+    ...Result3.isSuccess(rootPkgRes) ? readWorkspacePatterns(rootPkgRes.success) : [],
     ...pnpmPatterns
   ];
   if (patterns.length === 0)
     return [];
-  const candidateDirs = [];
-  collectCandidatePackageDirs(root, root, candidateDirs);
-  const dirs = matchWorkspacePatterns(candidateDirs, patterns);
+  const folders = yield* findWorkspaceFolders(root, patterns, {
+    followLinks: false
+  });
+  const dirs = folders.filter((dirRel) => !isBuildOutput(dirRel) && !dirRel.startsWith("../"));
   const rawPackages = [];
   for (const dirRel of dirs) {
-    const parsed = readJsoncSync(path3.join(root, dirRel, "package.json"));
+    const parsed = readJsoncSync(path4.join(root, dirRel, "package.json"));
     if (Result3.isFailure(parsed) || !isRecord(parsed.success))
       continue;
     const { name } = parsed.success;
@@ -1155,7 +1155,7 @@ function discoverWorkspaces(root, pnpmPatterns) {
     const wildcardExports = new Map;
     const addExportMapping = (subpath, relTargets) => {
       const fullSpec = subpath === "." ? name : `${name}/${subpath.replace(/^\.\//u, "")}`;
-      const targets = relTargets.map((target) => normPosix(path3.posix.join(dirRel, target)));
+      const targets = relTargets.map((target) => normPosix(path4.posix.join(dirRel, target)));
       const [first] = targets;
       if (fullSpec.includes("*") || first === undefined) {
         wildcardExports.set(fullSpec, targets);
@@ -1165,7 +1165,7 @@ function discoverWorkspaces(root, pnpmPatterns) {
       entryFilesRel.add(resolved);
       exportSubpaths.set(fullSpec, resolved);
     };
-    const entry = resolveFolder(root, path3.join(root, dirRel));
+    const entry = resolveFolder(root, path4.join(root, dirRel));
     if (entry !== undefined)
       entryFilesRel.add(entry);
     const rawExports = pkg["exports"];
@@ -1179,7 +1179,7 @@ function discoverWorkspaces(root, pnpmPatterns) {
       if (Predicate3.isString(pkg["main"])) {
         addExportMapping(".", [pkg["main"]]);
       } else if (entry !== undefined) {
-        addExportMapping(".", [path3.posix.relative(dirRel, entry)]);
+        addExportMapping(".", [path4.posix.relative(dirRel, entry)]);
       }
     }
     const allowedWorkspaceDeps = new Set;
@@ -1204,7 +1204,7 @@ function discoverWorkspaces(root, pnpmPatterns) {
   }
   workspaces.sort((a, b) => b.dirRel.length - a.dirRel.length || a.dirRel.localeCompare(b.dirRel));
   return workspaces;
-}
+});
 function resolveAlias(root, specifier, tsconfigs) {
   for (const { aliases } of tsconfigs) {
     const match = matchPattern(aliases.keys(), specifier);
@@ -1233,7 +1233,7 @@ function resolveOwnName(root, specifier, { manifest, tsconfigs }) {
   } else if (Predicate3.isString(name) && `${specifier}/`.startsWith(`${name}/`)) {
     targets = targetsOf(exportEntries(fields["exports"]), `.${specifier.slice(name.length)}`);
   }
-  const file = preferSource(targets.filter((target) => target.startsWith("./")).map((target) => path3.join(dir, target)).filter((abs) => inDir(normPosix(abs), normPosix(dir))).flatMap((abs) => [
+  const file = preferSource(targets.filter((target) => target.startsWith("./")).map((target) => path4.join(dir, target)).filter((abs) => inDir(normPosix(abs), normPosix(dir))).flatMap((abs) => [
     sourceOfOutput(root, abs, tsconfigs[0]),
     resolveFileCandidate(root, abs)
   ]));
@@ -1248,7 +1248,7 @@ function sourceOfOutput(root, abs, tsconfig) {
     if (!inDir(normPosix(abs), normPosix(outDir)))
       continue;
     for (const rootDir of tsconfig?.rootDirs ?? []) {
-      const source = path3.join(rootDir, path3.relative(outDir, script));
+      const source = path4.join(rootDir, path4.relative(outDir, script));
       const found = resolveFile(root, source);
       if (found !== undefined)
         return found;
@@ -1268,7 +1268,7 @@ function walkSources(dir, excludeDirs, includeTests) {
   for (const entry of entries) {
     if (entry.isSymbolicLink())
       continue;
-    const full = path3.join(dir, entry.name);
+    const full = path4.join(dir, entry.name);
     if (entry.isDirectory()) {
       if (excludeDirs.has(entry.name) || isNestedCheckout(full))
         continue;
@@ -1438,8 +1438,8 @@ function findElementaryCycles(adjacency, sccs) {
   }
   return [...byKey.values()].sort((a, b) => compareCodepoints(a.key, b.key));
 }
-var checkModuleBoundaries = Effect3.fn("checkModuleBoundaries")(function* (rootInput, options = {}) {
-  const givenRoot = path3.resolve(rootInput);
+var checkModuleBoundaries = Effect4.fn("checkModuleBoundaries")(function* (rootInput, options = {}) {
+  const givenRoot = path4.resolve(rootInput);
   if (!fs2.existsSync(givenRoot)) {
     return yield* new ModuleBoundaryError({
       message: `Target directory does not exist: ${givenRoot}`
@@ -1448,8 +1448,11 @@ var checkModuleBoundaries = Effect3.fn("checkModuleBoundaries")(function* (rootI
   const root = fs2.realpathSync.native(givenRoot);
   const config = options.config ?? {};
   const runtimeOnly = options.runtimeOnly ?? config.runtimeOnly ?? false;
-  const pnpmPatterns = yield* readPnpmPatterns(root);
-  const workspaces = discoverWorkspaces(root, pnpmPatterns);
+  const pnpm = yield* readPnpmWorkspace(root).pipe(Effect4.mapError((error) => new ModuleBoundaryError({
+    message: `Failed to read ${error.path}: ${error.message}`
+  })));
+  const pnpmPatterns = getStringArray(pnpm["packages"]);
+  const workspaces = yield* discoverWorkspaces(root, pnpmPatterns);
   const ownRoots = pnpmPatterns.length > 0 ? ["src", "lib"] : [];
   const exportSpecToRel = new Map;
   for (const ws of workspaces) {
@@ -1472,7 +1475,7 @@ var checkModuleBoundaries = Effect3.fn("checkModuleBoundaries")(function* (rootI
   const forbiddenMap = new Map((config.forbidden ?? []).map((r) => [`${r.from}->${r.to}`, r.rule]));
   const fileSet = new Set;
   for (const scanRoot of scanRoots) {
-    const absRoot = path3.join(root, scanRoot);
+    const absRoot = path4.join(root, scanRoot);
     for (const file of walkSources(absRoot, excludeDirs, includeTests)) {
       fileSet.add(file);
     }
@@ -1480,17 +1483,17 @@ var checkModuleBoundaries = Effect3.fn("checkModuleBoundaries")(function* (rootI
   const files = [...fileSet].sort();
   const workspaceOfFile = (rel) => workspaces.find((w) => inDir(rel, w.dirRel));
   const scopes = new Map;
-  const scopeOf = (dir) => Effect3.gen(function* () {
+  const scopeOf = (dir) => Effect4.gen(function* () {
     const known = scopes.get(dir);
     if (known !== undefined)
       return known;
-    const isTop = dir === root || path3.dirname(dir) === dir;
-    const outer = isTop ? { tsconfigs: [], manifest: undefined } : yield* scopeOf(path3.dirname(dir));
-    const tsconfigPath = path3.join(dir, "tsconfig.json");
-    const own = isFileSync(tsconfigPath) ? yield* resolveTsconfigPaths(tsconfigPath).pipe(Effect3.provide(DoctorFileSystem.live), Effect3.orElseSucceed(() => {
+    const isTop = dir === root || path4.dirname(dir) === dir;
+    const outer = isTop ? { tsconfigs: [], manifest: undefined } : yield* scopeOf(path4.dirname(dir));
+    const tsconfigPath = path4.join(dir, "tsconfig.json");
+    const own = isFileSync(tsconfigPath) ? yield* resolveTsconfigPaths(tsconfigPath).pipe(Effect4.orElseSucceed(() => {
       return;
     })) : undefined;
-    const manifest = readJsoncSync(path3.join(dir, "package.json"));
+    const manifest = readJsoncSync(path4.join(dir, "package.json"));
     const scope = {
       tsconfigs: own === undefined ? outer.tsconfigs : [own, ...scopes.get(root)?.tsconfigs ?? []],
       manifest: Result3.isSuccess(manifest) && isRecord(manifest.success) ? { dir, fields: manifest.success } : outer.manifest
@@ -1510,8 +1513,8 @@ var checkModuleBoundaries = Effect3.fn("checkModuleBoundaries")(function* (rootI
     const ws = workspaces.find((w) => specifier.startsWith(`${w.name}/`));
     if (ws === undefined)
       return;
-    const inner = path3.posix.join(ws.dirRel, specifier.slice(ws.name.length + 1));
-    const inside = resolveFileCandidate(root, path3.join(root, inner));
+    const inner = path4.posix.join(ws.dirRel, specifier.slice(ws.name.length + 1));
+    const inside = resolveFileCandidate(root, path4.join(root, inner));
     const exported = targetsOf(Object.fromEntries(ws.wildcardExports), specifier);
     if (exported[0] !== undefined) {
       const file = firstFile(root, exported);
@@ -1557,17 +1560,17 @@ var checkModuleBoundaries = Effect3.fn("checkModuleBoundaries")(function* (rootI
     violations.push({ key, rule, from, to, specifier, kind });
   };
   for (const absPath of files) {
-    const fromRel = normPosix(path3.relative(root, absPath));
+    const fromRel = normPosix(path4.relative(root, absPath));
     const fromWs = workspaceOfFile(fromRel);
     const fromZone = zoneOfFile(fromRel);
-    const src = yield* Effect3.tryPromise({
+    const src = yield* Effect4.tryPromise({
       try: (signal) => fsp2.readFile(absPath, { encoding: "utf8", signal }),
       catch: (error) => new ModuleBoundaryError({
         message: error instanceof Error ? error.message : String(error)
       })
     });
     const imports = extractModuleImports(src, fromRel);
-    const scope = yield* scopeOf(path3.dirname(absPath));
+    const scope = yield* scopeOf(path4.dirname(absPath));
     const cycleNeighbors = new Set;
     for (const { specifier, kind } of imports) {
       if (specifier.startsWith("node:") || specifier.startsWith("bun:") || NODE_BUILTINS.has(specifier)) {
@@ -1579,7 +1582,7 @@ var checkModuleBoundaries = Effect3.fn("checkModuleBoundaries")(function* (rootI
       }
       let target;
       if (specifier.startsWith(".")) {
-        const fileRel = resolveFileCandidate(root, path3.resolve(absPath, "..", specifier));
+        const fileRel = resolveFileCandidate(root, path4.resolve(absPath, "..", specifier));
         target = fileRel === undefined ? undefined : { ...enter(fileRel), isDeclared: false };
       } else {
         target = resolveName(specifier, scope);
@@ -1609,7 +1612,7 @@ var checkModuleBoundaries = Effect3.fn("checkModuleBoundaries")(function* (rootI
   const cycles = enforceAcyclic ? findElementaryCycles(cycleAdjacency, sccs) : [];
   let ratchet;
   if (options.baselinePath !== undefined) {
-    const resolvedBaseline = path3.resolve(options.baselinePath);
+    const resolvedBaseline = path4.resolve(options.baselinePath);
     const baselineRaw = readJsoncSync(resolvedBaseline);
     if (Result3.isFailure(baselineRaw)) {
       return yield* new ModuleBoundaryError({
@@ -1651,7 +1654,7 @@ var checkModuleBoundaries = Effect3.fn("checkModuleBoundaries")(function* (rootI
     exitCode: failed ? 1 : 0
   };
   return report;
-});
+}, Effect4.provide(DoctorFileSystem.live));
 function formatModuleBoundaryReport(report) {
   const lines = [];
   const modeLabel = report.runtimeOnly ? "runtime-only" : "all-edges";
@@ -1690,7 +1693,7 @@ function formatModuleBoundaryReport(report) {
   return lines.join(`
 `);
 }
-var writeBaseline = Effect3.fnUntraced(function* (target, report) {
+var writeBaseline = Effect4.fnUntraced(function* (target, report) {
   const snapshot = {
     version: 1,
     violations: report.violations.map((v) => v.key),
@@ -1700,11 +1703,11 @@ var writeBaseline = Effect3.fnUntraced(function* (target, report) {
   const failed = (error) => new ModuleBoundaryError({
     message: error instanceof Error ? error.message : String(error)
   });
-  yield* Effect3.tryPromise({
-    try: () => fsp2.mkdir(path3.dirname(target), { recursive: true }),
+  yield* Effect4.tryPromise({
+    try: () => fsp2.mkdir(path4.dirname(target), { recursive: true }),
     catch: failed
   });
-  yield* Effect3.tryPromise({
+  yield* Effect4.tryPromise({
     try: (signal) => fsp2.writeFile(target, `${JSON.stringify(snapshot, null, 2)}
 `, {
       encoding: "utf8",
@@ -1791,7 +1794,7 @@ function parseModuleBoundariesArgs(argv) {
     error
   };
 }
-var runModuleBoundariesCli = Effect3.fn("runModuleBoundariesCli")(function* (argv) {
+var runModuleBoundariesCli = Effect4.fn("runModuleBoundariesCli")(function* (argv) {
   const parsed = parseModuleBoundariesArgs(argv);
   if (parsed.help) {
     yield* Console.log(MODULE_BOUNDARIES_USAGE);
@@ -1803,9 +1806,9 @@ var runModuleBoundariesCli = Effect3.fn("runModuleBoundariesCli")(function* (arg
 ${MODULE_BOUNDARIES_USAGE}`);
     return 2;
   }
-  const resolvedRoot = path3.resolve(parsed.root);
-  const defaultCfgPath = path3.join(resolvedRoot, "boundaries.config.json");
-  const effectiveCfgPath = parsed.configPath !== undefined ? path3.resolve(parsed.configPath) : isFileSync(defaultCfgPath) ? defaultCfgPath : undefined;
+  const resolvedRoot = path4.resolve(parsed.root);
+  const defaultCfgPath = path4.join(resolvedRoot, "boundaries.config.json");
+  const effectiveCfgPath = parsed.configPath !== undefined ? path4.resolve(parsed.configPath) : isFileSync(defaultCfgPath) ? defaultCfgPath : undefined;
   let config = {};
   if (effectiveCfgPath !== undefined) {
     const rawCfg = readJsoncSync(effectiveCfgPath);
@@ -1820,14 +1823,14 @@ ${MODULE_BOUNDARIES_USAGE}`);
     }
     config = decoded.success;
   }
-  const effectiveBaseline = parsed.baselinePath ?? (parsed.updateBaselinePath !== undefined && isFileSync(path3.resolve(parsed.updateBaselinePath)) ? parsed.updateBaselinePath : undefined);
+  const effectiveBaseline = parsed.baselinePath ?? (parsed.updateBaselinePath !== undefined && isFileSync(path4.resolve(parsed.updateBaselinePath)) ? parsed.updateBaselinePath : undefined);
   const report = yield* checkModuleBoundaries(resolvedRoot, {
     config,
     runtimeOnly: parsed.runtimeOnly ? true : undefined,
     baselinePath: effectiveBaseline
   });
   if (parsed.writeBaselinePath !== undefined) {
-    const target = path3.resolve(parsed.writeBaselinePath);
+    const target = path4.resolve(parsed.writeBaselinePath);
     const snapshot = yield* writeBaseline(target, report);
     if (parsed.json) {
       yield* Console.log(JSON.stringify(report, null, 2));
@@ -1837,7 +1840,7 @@ ${MODULE_BOUNDARIES_USAGE}`);
     return 0;
   }
   if (parsed.updateBaselinePath !== undefined) {
-    const target = path3.resolve(parsed.updateBaselinePath);
+    const target = path4.resolve(parsed.updateBaselinePath);
     if (report.exitCode !== 0) {
       if (parsed.json) {
         yield* Console.log(JSON.stringify(report, null, 2));

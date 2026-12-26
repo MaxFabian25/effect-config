@@ -21,7 +21,6 @@ import * as fsp from "node:fs/promises";
 import { builtinModules } from "node:module";
 import * as path from "node:path";
 import { Console, Effect, Predicate, Result, Schema } from "effect";
-import * as Yaml from "effect/encoding/Yaml";
 import { DoctorFileSystem } from "./fs.ts";
 import { extractModuleImports, isRuntimeKind } from "./import-reader.ts";
 import type { ImportKind } from "./import-reader.ts";
@@ -35,6 +34,12 @@ import {
 } from "./package-names.ts";
 import { getStringArray, resolveTsconfigPaths } from "./tsconfig.ts";
 import type { TsconfigPaths } from "./tsconfig.ts";
+import {
+  findWorkspaceFolders,
+  normPosix,
+  readPnpmWorkspace,
+  readWorkspacePatterns,
+} from "./workspaces.ts";
 
 export { extractModuleImports };
 
@@ -201,10 +206,6 @@ const INDEX_CANDIDATES = [
 
 const MAX_CYCLES_PER_SCC = 250;
 
-function normPosix(p: string): string {
-  return p.replaceAll("\\", "/").replace(/^\.\//u, "").replace(/\/+$/u, "");
-}
-
 function inDir(rel: string, dir: string): boolean {
   if (dir === "" || dir === ".") return true;
   return rel === dir || rel.startsWith(`${dir}/`);
@@ -350,94 +351,25 @@ function extractExportTarget(val: unknown): string | undefined {
   return undefined;
 }
 
-function extractWorkspacePatterns(pkgJson: unknown): ReadonlyArray<string> {
-  if (!isRecord(pkgJson)) return [];
-  const raw = pkgJson["workspaces"];
-  return getStringArray(isRecord(raw) ? raw["packages"] : raw);
-}
-
-/** The packages that pnpm reads from a file of its own, instead of `workspaces`. */
-const readPnpmPatterns = Effect.fnUntraced(function* (root: string) {
-  const file = path.join(root, "pnpm-workspace.yaml");
-  if (!isFileSync(file)) return [];
-  const failed = (error: unknown) =>
-    new ModuleBoundaryError({
-      message: `Failed to read ${file}: ${error instanceof Error ? error.message : String(error)}`,
-    });
-  const text = yield* Effect.tryPromise({
-    try: (signal) => fsp.readFile(file, { encoding: "utf8", signal }),
-    catch: failed,
-  });
-  const settings = yield* Effect.fromResult(Yaml.parse(text)).pipe(
-    Effect.mapError(failed),
-  );
-  return isRecord(settings) ? getStringArray(settings["packages"]) : [];
-});
-
-function collectCandidatePackageDirs(
-  root: string,
-  currentDir: string,
-  out: Array<string>,
-): void {
-  let entries: Array<fs.Dirent>;
-  try {
-    entries = fs.readdirSync(currentDir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  entries.sort((a, b) => a.name.localeCompare(b.name));
-  for (const entry of entries) {
-    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-    if (DEFAULT_EXCLUDED_DIRS.has(entry.name)) continue;
-    const full = path.join(currentDir, entry.name);
-    const rel = normPosix(path.relative(root, full));
-    if (isFileSync(path.join(full, "package.json"))) {
-      out.push(rel);
-    }
-    collectCandidatePackageDirs(root, full, out);
-  }
-}
-
-function matchWorkspacePatterns(
-  candidateDirs: ReadonlyArray<string>,
-  patterns: ReadonlyArray<string>,
-): ReadonlyArray<string> {
-  const positives: Array<string> = [];
-  const negatives: Array<string> = [];
-  for (const raw of patterns) {
-    const trimmed = raw.trim();
-    if (trimmed.length === 0) continue;
-    if (trimmed.startsWith("!")) {
-      negatives.push(normPosix(trimmed.slice(1)));
-    } else {
-      positives.push(normPosix(trimmed));
-    }
-  }
-  if (positives.length === 0) return [];
-
-  const matches = (dirRel: string, pats: ReadonlyArray<string>) =>
-    pats.some((pat) => dirRel === pat || path.posix.matchesGlob(dirRel, pat));
-  return candidateDirs.filter(
-    (dirRel) => matches(dirRel, positives) && !matches(dirRel, negatives),
-  );
-}
-
-function discoverWorkspaces(
+const discoverWorkspaces = Effect.fnUntraced(function* (
   root: string,
   pnpmPatterns: ReadonlyArray<string>,
-): ReadonlyArray<WorkspacePackage> {
+): Effect.fn.Return<ReadonlyArray<WorkspacePackage>, never, DoctorFileSystem> {
   const rootPkgRes = readJsoncSync(path.join(root, "package.json"));
   const patterns = [
     ...(Result.isSuccess(rootPkgRes)
-      ? extractWorkspacePatterns(rootPkgRes.success)
+      ? readWorkspacePatterns(rootPkgRes.success)
       : []),
     ...pnpmPatterns,
   ];
   if (patterns.length === 0) return [];
 
-  const candidateDirs: Array<string> = [];
-  collectCandidatePackageDirs(root, root, candidateDirs);
-  const dirs = matchWorkspacePatterns(candidateDirs, patterns);
+  const folders = yield* findWorkspaceFolders(root, patterns, {
+    followLinks: false,
+  });
+  const dirs = folders.filter(
+    (dirRel) => !isBuildOutput(dirRel) && !dirRel.startsWith("../"),
+  );
 
   const rawPackages: Array<{
     readonly dirRel: string;
@@ -524,7 +456,7 @@ function discoverWorkspaces(
       b.dirRel.length - a.dirRel.length || a.dirRel.localeCompare(b.dirRel),
   );
   return workspaces;
-}
+});
 
 function resolveAlias(
   root: string,
@@ -847,8 +779,16 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
 
     const config: ModuleBoundaryConfig = options.config ?? {};
     const runtimeOnly = options.runtimeOnly ?? config.runtimeOnly ?? false;
-    const pnpmPatterns = yield* readPnpmPatterns(root);
-    const workspaces = discoverWorkspaces(root, pnpmPatterns);
+    const pnpm = yield* readPnpmWorkspace(root).pipe(
+      Effect.mapError(
+        (error) =>
+          new ModuleBoundaryError({
+            message: `Failed to read ${error.path}: ${error.message}`,
+          }),
+      ),
+    );
+    const pnpmPatterns = getStringArray(pnpm["packages"]);
+    const workspaces = yield* discoverWorkspaces(root, pnpmPatterns);
     // For pnpm, the root is always a package too, and its code mostly lies in these folders.
     const ownRoots = pnpmPatterns.length > 0 ? ["src", "lib"] : [];
     const exportSpecToRel = new Map<string, ImportTarget>();
@@ -895,7 +835,9 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
       workspaces.find((w) => inDir(rel, w.dirRel));
 
     const scopes = new Map<string, ImportScope>();
-    const scopeOf = (dir: string): Effect.Effect<ImportScope> =>
+    const scopeOf = (
+      dir: string,
+    ): Effect.Effect<ImportScope, never, DoctorFileSystem> =>
       Effect.gen(function* () {
         const known = scopes.get(dir);
         if (known !== undefined) return known;
@@ -906,8 +848,6 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
         const tsconfigPath = path.join(dir, "tsconfig.json");
         const own = isFileSync(tsconfigPath)
           ? yield* resolveTsconfigPaths(tsconfigPath).pipe(
-              // oxlint-disable-next-line effecttsgo/strict-effect-provide -- callers of this library function need no layer
-              Effect.provide(DoctorFileSystem.live),
               Effect.orElseSucceed(() => undefined),
             )
           : undefined;
@@ -1187,6 +1127,8 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
     };
     return report;
   },
+  // oxlint-disable-next-line effecttsgo/strict-effect-provide -- callers of this library function need no layer
+  Effect.provide(DoctorFileSystem.live),
 );
 
 export function formatModuleBoundaryReport(
