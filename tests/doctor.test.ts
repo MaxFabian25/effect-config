@@ -2297,6 +2297,7 @@ ${extra}
     "run-s 'ci:**'",
     "run-s 'c*:*:e2e'",
     "run-s 'test:e2e*'",
+    "docker exec web playwright test",
     "npm-run-all 'e2e -- --headed'",
     "concurrently 'npm:ci:*'",
     "concurrently bun:e2e 'pnpm:unit --watch'",
