@@ -2369,6 +2369,7 @@ function carry(place, config, wanted, known, sources) {
 }
 var readMain = Effect5.fnUntraced(function* (place, folder, content, wanted) {
   const failed = new Set;
+  const failures = [];
   const lost = yield* readText(path6.join(folder, "lost")).pipe(Effect5.option);
   const records = (yield* readRecords(folder)).map(Option2.filter((record) => record.failed !== undefined));
   if (Option2.isNone(lost) || records.some(Option2.isNone)) {
@@ -2390,13 +2391,14 @@ var readMain = Effect5.fnUntraced(function* (place, folder, content, wanted) {
     for (const name of names)
       if (!answered.has(name))
         failed.add(name);
+    failures.push({ names: new Set(names), later });
   }
   const now = yield* Clock.currentTimeMillis;
   return {
     failed,
     sources: usable.map((record) => ({
       record,
-      names: Object.entries(record.kept ?? {}).filter(([name, { at }]) => !failed.has(name) && now - at < LONGEST).map(([name]) => name),
+      names: Object.entries(record.kept ?? {}).filter(([name, { at, ran = "" }]) => now - at < LONGEST && failures.every(({ later, names }) => !names.has(name) || later.has(ran))).map(([name]) => name),
       commit: () => Result8.succeed(record.head)
     }))
   };

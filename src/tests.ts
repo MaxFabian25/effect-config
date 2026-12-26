@@ -315,6 +315,10 @@ const readMain = Effect.fnUntraced(function* (
   readonly sources: ReadonlyArray<Source>;
 }> {
   const failed = new Set<string>();
+  const failures: Array<{
+    readonly names: ReadonlySet<string>;
+    readonly later: ReadonlySet<string>;
+  }> = [];
   // The commits whose run failed without a record that says what did. The workflow writes this file last.
   const lost = yield* readText(path.join(folder, "lost")).pipe(Effect.option);
   // A record of an older version of this package says nothing about failures.
@@ -356,6 +360,7 @@ const readMain = Effect.fnUntraced(function* (
       passes.filter((pass) => later.has(pass.head)).map(({ name }) => name),
     );
     for (const name of names) if (!answered.has(name)) failed.add(name);
+    failures.push({ names: new Set(names), later });
   }
   const now = yield* Clock.currentTimeMillis;
   return {
@@ -363,7 +368,14 @@ const readMain = Effect.fnUntraced(function* (
     sources: usable.map((record) => ({
       record,
       names: Object.entries(record.kept ?? {})
-        .filter(([name, { at }]) => !failed.has(name) && now - at < LONGEST)
+        .filter(
+          ([name, { at, ran = "" }]) =>
+            now - at < LONGEST &&
+            // An older pass says nothing about content that has failed since.
+            failures.every(
+              ({ later, names }) => !names.has(name) || later.has(ran),
+            ),
+        )
         .map(([name]) => name),
       commit: () => Result.succeed(record.head),
     })),

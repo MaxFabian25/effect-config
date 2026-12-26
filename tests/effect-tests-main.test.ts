@@ -320,6 +320,24 @@ describe("a push to main with the records of its earlier commits", () => {
     });
   });
 
+  test("runs a test again when its repair is reverted, although it once held on that content", () => {
+    const { box, main } = start(
+      'if (readFileSync("hidden", "utf8") + readFileSync("src/a.txt", "utf8") === "broken") throw new Error("broken");',
+    );
+    using _ = box;
+    // The push leaves test a out and records that it holds here.
+    expect(main.merge({ hidden: "broken" }).files).toEqual([]);
+    expect(main.start({ GITHUB_EVENT_NAME: "schedule" }).exitCode).toBe(1);
+    expect(main.merge({ "src/a.txt": " repaired" })).toMatchObject({
+      exitCode: 0,
+      files: ["a", "plants"],
+    });
+    expect(main.merge({ "src/a.txt": "" })).toMatchObject({
+      exitCode: 1,
+      files: ["a", "a"],
+    });
+  });
+
   test("repeats a test that both passed and failed on one commit", () => {
     const { box, main } = start(
       'if (process.env.UNRELIABLE) throw new Error("now and then");',

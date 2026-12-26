@@ -205,6 +205,7 @@ jobs:
           # newest main, so a record also names the checks that ran before it.
           SETTINGS: ${{ toJSON(job.workflow_sha) }} ${{ toJSON(inputs.working-directory) }} ${{ toJSON(inputs.bun-version) }} ${{ toJSON(inputs.setup-command) }} ${{ toJSON(inputs.check-command) }} ${{ inputs.combined-type-check }} ${{ inputs.run-format }} ${{ inputs.run-doctor }} ${{ inputs.run-docs }} ${{ inputs.run-actionlint }}
         with:
+          retries: 3
           script: |
             const { createHash } = require("node:crypto");
             const { mkdirSync, rmSync, writeFileSync } = require("node:fs");

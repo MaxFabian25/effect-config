@@ -3885,6 +3885,7 @@ function carry(place, config, wanted, known, sources) {
 }
 var readMain = Effect9.fnUntraced(function* (place, folder, content, wanted) {
   const failed = new Set;
+  const failures = [];
   const lost = yield* readText(path10.join(folder, "lost")).pipe(Effect9.option);
   const records = (yield* readRecords(folder)).map(Option2.filter((record) => record.failed !== undefined));
   if (Option2.isNone(lost) || records.some(Option2.isNone)) {
@@ -3906,13 +3907,14 @@ var readMain = Effect9.fnUntraced(function* (place, folder, content, wanted) {
     for (const name of names)
       if (!answered.has(name))
         failed.add(name);
+    failures.push({ names: new Set(names), later });
   }
   const now = yield* Clock.currentTimeMillis;
   return {
     failed,
     sources: usable.map((record) => ({
       record,
-      names: Object.entries(record.kept ?? {}).filter(([name, { at }]) => !failed.has(name) && now - at < LONGEST).map(([name]) => name),
+      names: Object.entries(record.kept ?? {}).filter(([name, { at, ran = "" }]) => now - at < LONGEST && failures.every(({ later, names }) => !names.has(name) || later.has(ran))).map(([name]) => name),
       commit: () => Result12.succeed(record.head)
     }))
   };
@@ -8557,6 +8559,7 @@ function carry2(place, config, wanted, known, sources) {
 }
 var readMain2 = Effect15.fnUntraced(function* (place, folder, content, wanted) {
   const failed = new Set;
+  const failures = [];
   const lost = yield* readText2(path17.join(folder, "lost")).pipe(Effect15.option);
   const records = (yield* readRecords3(folder)).map(Option6.filter((record) => record.failed !== undefined));
   if (Option6.isNone(lost) || records.some(Option6.isNone)) {
@@ -8578,13 +8581,14 @@ var readMain2 = Effect15.fnUntraced(function* (place, folder, content, wanted) {
     for (const name of names)
       if (!answered.has(name))
         failed.add(name);
+    failures.push({ names: new Set(names), later });
   }
   const now = yield* Clock2.currentTimeMillis;
   return {
     failed,
     sources: usable.map((record) => ({
       record,
-      names: Object.entries(record.kept ?? {}).filter(([name, { at }]) => !failed.has(name) && now - at < LONGEST2).map(([name]) => name),
+      names: Object.entries(record.kept ?? {}).filter(([name, { at, ran = "" }]) => now - at < LONGEST2 && failures.every(({ later, names }) => !names.has(name) || later.has(ran))).map(([name]) => name),
       commit: () => Result18.succeed(record.head)
     }))
   };
