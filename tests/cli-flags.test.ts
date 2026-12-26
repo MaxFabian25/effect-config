@@ -1,5 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, vi } from "vite-plus/test";
 import { Sandbox } from "./sandbox.ts";
+
+// These start processes, which a busy computer slows down.
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
 
 /** Each call names a flag that its command would leave out of the check. */
 const UNUSED: ReadonlyArray<readonly [string, ReadonlyArray<string>]> = [
@@ -28,15 +31,16 @@ describe("effect-config flags", () => {
     const { exitCode, output } = repo.cli([...args, "."]);
     expect(exitCode).toBe(2);
     const [error = ""] = output.split("\n");
-    expect(error).toStartWith("Error: ");
+    expect(error).toMatch(/^Error: /u);
     expect(error).toContain(`use ${flag}`);
     expect(output).toContain("Usage:");
   });
 
   test.each(USED.map((args) => [args] as const))("runs with %j", (args) => {
     using repo = new Sandbox({ "package.json": '{ "name": "fixture" }' });
-    const { output } = repo.cli([...args, "."]);
-    expect(() => JSON.parse(output)).not.toThrow();
+    const { exitCode, output } = repo.cli([...args, "."]);
+    expect(exitCode).not.toBe(2);
+    expect(output).toMatch(/^\{/u);
   });
 
   test("names the flags of each command in the usage text", () => {

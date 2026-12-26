@@ -42,6 +42,11 @@ Version 0.6.0 asks for these changes when you come from 0.5.0 and call `effect-v
 - Require the check `verify / Effect verify` for a pull request, as before. On `main` the check is called `verify / Effect verify on main`.
 - Copy the new `concurrency` lines, so that a push to `main` replaces an older one that still waits.
 
+Version 0.6.0 also ends with exit code 2 when `effect-config`, `effect-config docs` or `effect-config boundaries` gets a flag that it doesn't use. Before, `effect-config docs --github` passed without the GitHub audit. If a script or workflow now fails with this error, take the flag out, or call the command that uses it:
+
+- `--github` and `--docs` belong to `effect-config` without a subcommand.
+- `--max-agents-bytes` and `--allow-public-guides` belong to `effect-config docs` and `effect-config --docs`.
+
 For repositories that also install `vite-plus` (hosted web apps), keep `overrides` for `oxlint` and `@oxlint/plugins` matching `effect-config` when `vite-plus` pins a newer `oxlint` than `@effect/tsgo` supports.
 
 ## TypeScript presets and TS 7 editor setup
