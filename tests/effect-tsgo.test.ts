@@ -38,8 +38,7 @@ describe("effect-tsgo bundled launcher", () => {
     expect(appendNodePath(undefined, [], ":")).toBeUndefined();
   });
 
-  test("extractEffectTsgoBin reads string or map bin entries and rejects malformed manifests", () => {
-    expect(extractEffectTsgoBin({ bin: "./cli.js" })).toBe("./cli.js");
+  test("extractEffectTsgoBin reads the effect-tsgo bin entry and rejects malformed manifests", () => {
     expect(
       extractEffectTsgoBin({ bin: { "effect-tsgo": "dist/effect-tsgo.cjs" } }),
     ).toBe("dist/effect-tsgo.cjs");

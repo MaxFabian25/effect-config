@@ -34,6 +34,10 @@ class DoctorFsError extends Schema.TaggedError()("DoctorFsError", {
   message: Schema.String
 }) {
 }
+var fsError = (filePath) => (error) => new DoctorFsError({
+  path: filePath,
+  message: error instanceof Error ? error.message : String(error)
+});
 function listGitFiles(dirPath, signal) {
   const { promise, resolve, reject } = Promise.withResolvers();
   const proc = spawn("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
@@ -64,17 +68,11 @@ class DoctorFileSystem extends Context.Service()("effect-config/fs/DoctorFileSys
     }).pipe(Effect.orElseSucceed(() => false)),
     readText: (filePath) => Effect.tryPromise({
       try: (signal) => fs.readFile(filePath, { encoding: "utf8", signal }),
-      catch: (error) => new DoctorFsError({
-        path: filePath,
-        message: error instanceof Error ? error.message : String(error)
-      })
+      catch: fsError(filePath)
     }),
     listDir: (dirPath) => Effect.tryPromise({
       try: () => fs.readdir(dirPath),
-      catch: (error) => new DoctorFsError({
-        path: dirPath,
-        message: error instanceof Error ? error.message : String(error)
-      })
+      catch: fsError(dirPath)
     }),
     readDirEntries: (dirPath) => Effect.tryPromise({
       try: async () => {
@@ -85,10 +83,7 @@ class DoctorFileSystem extends Context.Service()("effect-config/fs/DoctorFileSys
           isSymbolicLink: entry.isSymbolicLink()
         }));
       },
-      catch: (error) => new DoctorFsError({
-        path: dirPath,
-        message: error instanceof Error ? error.message : String(error)
-      })
+      catch: fsError(dirPath)
     }),
     gitFiles: (dirPath) => Effect.tryPromise({
       try: (signal) => listGitFiles(dirPath, signal),
@@ -925,7 +920,8 @@ var decodeBaselineFile = Schema2.decodeUnknownResult(BaselineFileSchema, {
 });
 var NODE_BUILTINS = new Set(builtinModules);
 var SOURCE_FILE_RE = /\.(?:[cm]?[tj]s|[tj]sx)$/u;
-var TEST_OR_DECL_RE = /(?:\.(?:test|spec)\.(?:[cm]?[tj]s|[tj]sx)|\.d\.[cm]?ts)$/u;
+var TEST_FILE_RE = /\.(?:test|spec)\.(?:[cm]?[tj]s|[tj]sx)$/u;
+var DECL_FILE_RE = /\.d\.[cm]?ts$/u;
 var DEFAULT_EXCLUDED_DIRS = new Set([
   "node_modules",
   ".git",
@@ -1008,7 +1004,7 @@ function preferSource(candidates) {
   const rank = (rel) => {
     if (isBuildOutput(rel))
       return 2;
-    return /\.d\.[cm]?ts$/u.test(rel) ? 1 : 0;
+    return DECL_FILE_RE.test(rel) ? 1 : 0;
   };
   return candidates.filter(Predicate3.isNotUndefined).toSorted((a, b) => rank(a) - rank(b))[0];
 }
@@ -1080,13 +1076,7 @@ function extractWorkspacePatterns(pkgJson) {
   if (!isRecord(pkgJson))
     return [];
   const raw = pkgJson["workspaces"];
-  if (Array.isArray(raw)) {
-    return raw.filter(Predicate3.isString);
-  }
-  if (isRecord(raw) && Array.isArray(raw["packages"])) {
-    return raw["packages"].filter(Predicate3.isString);
-  }
-  return [];
+  return getStringArray(isRecord(raw) ? raw["packages"] : raw);
 }
 var readPnpmPatterns = Effect3.fnUntraced(function* (root) {
   const file = path3.join(root, "pnpm-workspace.yaml");
@@ -1138,17 +1128,8 @@ function matchWorkspacePatterns(candidateDirs, patterns) {
   }
   if (positives.length === 0)
     return [];
-  const matched = new Set;
-  for (const dirRel of candidateDirs) {
-    const included = positives.some((pat) => dirRel === pat || path3.posix.matchesGlob(dirRel, pat));
-    if (!included)
-      continue;
-    const excluded = negatives.some((pat) => dirRel === pat || path3.posix.matchesGlob(dirRel, pat));
-    if (!excluded) {
-      matched.add(dirRel);
-    }
-  }
-  return [...matched].sort();
+  const matches = (dirRel, pats) => pats.some((pat) => dirRel === pat || path3.posix.matchesGlob(dirRel, pat));
+  return candidateDirs.filter((dirRel) => matches(dirRel, positives) && !matches(dirRel, negatives));
 }
 function discoverWorkspaces(root, pnpmPatterns) {
   const rootPkgRes = readJsoncSync(path3.join(root, "package.json"));
@@ -1164,21 +1145,16 @@ function discoverWorkspaces(root, pnpmPatterns) {
   const rawPackages = [];
   for (const dirRel of dirs) {
     const parsed = readJsoncSync(path3.join(root, dirRel, "package.json"));
-    if (Result3.isSuccess(parsed) && isRecord(parsed.success)) {
-      rawPackages.push({ dirRel, pkg: parsed.success });
-    }
-  }
-  const wsNames = new Set;
-  for (const { pkg } of rawPackages) {
-    if (Predicate3.isString(pkg["name"]) && pkg["name"].length > 0) {
-      wsNames.add(pkg["name"]);
-    }
-  }
-  const workspaces = [];
-  for (const { dirRel, pkg } of rawPackages) {
-    const name = pkg["name"];
+    if (Result3.isFailure(parsed) || !isRecord(parsed.success))
+      continue;
+    const { name } = parsed.success;
     if (!Predicate3.isString(name) || name.length === 0)
       continue;
+    rawPackages.push({ dirRel, name, pkg: parsed.success });
+  }
+  const wsNames = new Set(rawPackages.map(({ name }) => name));
+  const workspaces = [];
+  for (const { dirRel, name, pkg } of rawPackages) {
     const entryFilesRel = new Set;
     const exportSubpaths = new Map;
     const wildcardExports = new Map;
@@ -1198,19 +1174,11 @@ function discoverWorkspaces(root, pnpmPatterns) {
     if (entry !== undefined)
       entryFilesRel.add(entry);
     const rawExports = pkg["exports"];
-    if (Predicate3.isString(rawExports)) {
-      addExportMapping(".", [rawExports]);
-    } else if (isRecord(rawExports)) {
-      const entries = Object.entries(rawExports);
-      const hasSubpathKeys = entries.some(([key]) => key.startsWith("."));
-      if (hasSubpathKeys) {
-        for (const [sub, target] of entries) {
-          if (!sub.startsWith("."))
-            continue;
+    if (Predicate3.isString(rawExports) || isRecord(rawExports)) {
+      const entries = Object.entries(exportEntries(rawExports));
+      for (const [sub, target] of entries) {
+        if (sub.startsWith("."))
           addExportMapping(sub, entryTargets(target));
-        }
-      } else {
-        addExportMapping(".", entryTargets(rawExports));
       }
     } else {
       if (Predicate3.isString(pkg["main"])) {
@@ -1314,10 +1282,9 @@ function walkSources(dir, excludeDirs, includeTests) {
       }
       out.push(...walkSources(full, excludeDirs, includeTests));
     } else if (entry.isFile() && SOURCE_FILE_RE.test(entry.name)) {
-      if (entry.name.endsWith(".d.ts") || entry.name.endsWith(".d.mts") || entry.name.endsWith(".d.cts")) {
+      if (DECL_FILE_RE.test(entry.name))
         continue;
-      }
-      if (!includeTests && (TEST_OR_DECL_RE.test(entry.name) || entry.name === "testing.ts")) {
+      if (!includeTests && (TEST_FILE_RE.test(entry.name) || entry.name === "testing.ts")) {
         continue;
       }
       out.push(full);
@@ -1476,9 +1443,6 @@ function findElementaryCycles(adjacency, sccs) {
   }
   return [...byKey.values()].sort((a, b) => compareCodepoints(a.key, b.key));
 }
-function makeViolationKey(rule, from, to, specifier) {
-  return `[${rule}] ${from} -> ${to} (${specifier})`;
-}
 var checkModuleBoundaries = Effect3.fn("checkModuleBoundaries")(function* (rootInput, options = {}) {
   const givenRoot = path3.resolve(rootInput);
   if (!fs2.existsSync(givenRoot)) {
@@ -1591,7 +1555,7 @@ var checkModuleBoundaries = Effect3.fn("checkModuleBoundaries")(function* (rootI
   const seenViolationKeys = new Set;
   const cycleAdjacency = new Map;
   const pushViolation = (rule, from, to, specifier, kind) => {
-    const key = makeViolationKey(rule, from, to, specifier);
+    const key = `[${rule}] ${from} -> ${to} (${specifier})`;
     if (seenViolationKeys.has(key))
       return;
     seenViolationKeys.add(key);
@@ -1631,15 +1595,11 @@ var checkModuleBoundaries = Effect3.fn("checkModuleBoundaries")(function* (rootI
       if (!runtimeOnly || isRuntimeKind(kind)) {
         cycleNeighbors.add(targetRel);
       }
-      if (enforceEncap && targetWs !== undefined && fromWs?.name !== targetWs.name) {
-        if (!target.isDeclared) {
-          pushViolation("no-deep-internal-import", fromRel, targetRel, specifier, kind);
-        }
+      if (enforceEncap && targetWs !== undefined && fromWs?.name !== targetWs.name && !target.isDeclared) {
+        pushViolation("no-deep-internal-import", fromRel, targetRel, specifier, kind);
       }
-      if (enforceDag && fromWs !== undefined && targetWs !== undefined && fromWs.name !== targetWs.name) {
-        if (!fromWs.allowedWorkspaceDeps.has(targetWs.name)) {
-          pushViolation("no-cross-seam-leak", fromRel, targetRel, specifier, kind);
-        }
+      if (enforceDag && fromWs !== undefined && targetWs !== undefined && fromWs.name !== targetWs.name && !fromWs.allowedWorkspaceDeps.has(targetWs.name)) {
+        pushViolation("no-cross-seam-leak", fromRel, targetRel, specifier, kind);
       }
       const toZone = zoneOfFile(targetRel);
       const explicitRule = forbiddenMap.get(`${fromZone}->${toZone}`);
@@ -1735,14 +1695,30 @@ function formatModuleBoundaryReport(report) {
   return lines.join(`
 `);
 }
-function makeBaselineSnapshot(report) {
-  return {
+var writeBaseline = Effect3.fnUntraced(function* (target, report) {
+  const snapshot = {
     version: 1,
     violations: report.violations.map((v) => v.key),
     cycles: report.cycles.map((c) => c.key),
     sccs: report.sccs.map((s) => s.key)
   };
-}
+  const failed = (error) => new ModuleBoundaryError({
+    message: error instanceof Error ? error.message : String(error)
+  });
+  yield* Effect3.tryPromise({
+    try: () => fsp2.mkdir(path3.dirname(target), { recursive: true }),
+    catch: failed
+  });
+  yield* Effect3.tryPromise({
+    try: (signal) => fsp2.writeFile(target, `${JSON.stringify(snapshot, null, 2)}
+`, {
+      encoding: "utf8",
+      signal
+    }),
+    catch: failed
+  });
+  return snapshot;
+});
 var MODULE_BOUNDARIES_USAGE = [
   "Usage:",
   "  effect-boundaries [options] [dir]",
@@ -1769,7 +1745,6 @@ function parseModuleBoundariesArgs(argv) {
   let updateBaselinePath;
   let runtimeOnly = false;
   let json = false;
-  let strict = false;
   let help = false;
   let error;
   let seenRoot = false;
@@ -1781,9 +1756,7 @@ function parseModuleBoundariesArgs(argv) {
       help = true;
     } else if (arg === "--json") {
       json = true;
-    } else if (arg === "--strict") {
-      strict = true;
-    } else if (arg === "--runtime-only") {
+    } else if (arg === "--strict") {} else if (arg === "--runtime-only") {
       runtimeOnly = true;
     } else if (arg === "--config" || arg === "--baseline" || arg === "--write-baseline" || arg === "--update-baseline") {
       const value = argv[i + 1];
@@ -1819,7 +1792,6 @@ function parseModuleBoundariesArgs(argv) {
     updateBaselinePath,
     runtimeOnly,
     json,
-    strict,
     help,
     error
   };
@@ -1857,28 +1829,11 @@ ${MODULE_BOUNDARIES_USAGE}`);
   const report = yield* checkModuleBoundaries(resolvedRoot, {
     config,
     runtimeOnly: parsed.runtimeOnly ? true : undefined,
-    strict: parsed.strict,
     baselinePath: effectiveBaseline
   });
   if (parsed.writeBaselinePath !== undefined) {
     const target = path3.resolve(parsed.writeBaselinePath);
-    const snapshot = makeBaselineSnapshot(report);
-    yield* Effect3.tryPromise({
-      try: () => fsp2.mkdir(path3.dirname(target), { recursive: true }),
-      catch: (error) => new ModuleBoundaryError({
-        message: error instanceof Error ? error.message : String(error)
-      })
-    });
-    yield* Effect3.tryPromise({
-      try: (signal) => fsp2.writeFile(target, `${JSON.stringify(snapshot, null, 2)}
-`, {
-        encoding: "utf8",
-        signal
-      }),
-      catch: (error) => new ModuleBoundaryError({
-        message: error instanceof Error ? error.message : String(error)
-      })
-    });
+    const snapshot = yield* writeBaseline(target, report);
     if (parsed.json) {
       yield* Console.log(JSON.stringify(report, null, 2));
     } else {
@@ -1896,23 +1851,7 @@ ${MODULE_BOUNDARIES_USAGE}`);
       }
       return report.exitCode;
     }
-    const snapshot = makeBaselineSnapshot(report);
-    yield* Effect3.tryPromise({
-      try: () => fsp2.mkdir(path3.dirname(target), { recursive: true }),
-      catch: (error) => new ModuleBoundaryError({
-        message: error instanceof Error ? error.message : String(error)
-      })
-    });
-    yield* Effect3.tryPromise({
-      try: (signal) => fsp2.writeFile(target, `${JSON.stringify(snapshot, null, 2)}
-`, {
-        encoding: "utf8",
-        signal
-      }),
-      catch: (error) => new ModuleBoundaryError({
-        message: error instanceof Error ? error.message : String(error)
-      })
-    });
+    const snapshot = yield* writeBaseline(target, report);
     if (parsed.json) {
       yield* Console.log(JSON.stringify(report, null, 2));
     } else {

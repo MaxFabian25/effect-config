@@ -1,6 +1,6 @@
 // src/docs.ts
 import * as path2 from "node:path";
-import { Effect as Effect2, Predicate, Result as Result2, Schema as Schema2 } from "effect";
+import { Effect as Effect2, Predicate as Predicate2, Result as Result2, Schema as Schema2 } from "effect";
 
 // src/fs.ts
 import { spawn } from "node:child_process";
@@ -20,11 +20,20 @@ function gitEnvironment(env) {
 }
 
 // src/fs.ts
+function countFindings(findings) {
+  const errorCount = findings.filter(({ severity }) => severity === "error").length;
+  return { errorCount, warnCount: findings.length - errorCount };
+}
+
 class DoctorFsError extends Schema.TaggedError()("DoctorFsError", {
   path: Schema.String,
   message: Schema.String
 }) {
 }
+var fsError = (filePath) => (error) => new DoctorFsError({
+  path: filePath,
+  message: error instanceof Error ? error.message : String(error)
+});
 function listGitFiles(dirPath, signal) {
   const { promise, resolve, reject } = Promise.withResolvers();
   const proc = spawn("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
@@ -55,17 +64,11 @@ class DoctorFileSystem extends Context.Service()("effect-config/fs/DoctorFileSys
     }).pipe(Effect.orElseSucceed(() => false)),
     readText: (filePath) => Effect.tryPromise({
       try: (signal) => fs.readFile(filePath, { encoding: "utf8", signal }),
-      catch: (error) => new DoctorFsError({
-        path: filePath,
-        message: error instanceof Error ? error.message : String(error)
-      })
+      catch: fsError(filePath)
     }),
     listDir: (dirPath) => Effect.tryPromise({
       try: () => fs.readdir(dirPath),
-      catch: (error) => new DoctorFsError({
-        path: dirPath,
-        message: error instanceof Error ? error.message : String(error)
-      })
+      catch: fsError(dirPath)
     }),
     readDirEntries: (dirPath) => Effect.tryPromise({
       try: async () => {
@@ -76,10 +79,7 @@ class DoctorFileSystem extends Context.Service()("effect-config/fs/DoctorFileSys
           isSymbolicLink: entry.isSymbolicLink()
         }));
       },
-      catch: (error) => new DoctorFsError({
-        path: dirPath,
-        message: error instanceof Error ? error.message : String(error)
-      })
+      catch: fsError(dirPath)
     }),
     gitFiles: (dirPath) => Effect.tryPromise({
       try: (signal) => listGitFiles(dirPath, signal),
@@ -99,6 +99,14 @@ import { Jsonc } from "effect/encoding";
 function parseJsonc(input) {
   return Result.mapError(Jsonc.parse(input, { allowTrailingComma: true }), (error) => error.message);
 }
+
+// src/package-names.ts
+import { Predicate } from "effect";
+function isRecord(value) {
+  return Predicate.isObject(value) && !Array.isArray(value);
+}
+var CONDITIONS = new Set(["node", "types", "import", "default"]);
+var SOURCE_CONDITIONS = new Set(["bun", "source"]);
 
 // src/repeated-sentences.ts
 var MIN_REPEATED_SENTENCE_WORDS = 14;
@@ -246,9 +254,6 @@ var PLACEHOLDER_RE = /[<>{}[\]*?$…]|\.{3}|YYYY|^[A-Z_-]+$/u;
 function toPosix(relPath) {
   return relPath.split(path2.sep).join("/");
 }
-function isRecord(value) {
-  return Predicate.isObject(value) && !Array.isArray(value);
-}
 function stripCodeFences(markdown) {
   const lines = markdown.split(/\r?\n/u);
   const kept = [];
@@ -353,8 +358,6 @@ function extractBacktickScripts(markdown) {
     }
     if (name.startsWith("-"))
       continue;
-    if (/[<>$*{}]/u.test(name))
-      continue;
     scripts.push({ runner, name });
   }
   return scripts;
@@ -379,8 +382,8 @@ function hasReferenceProvenance(markdown) {
   const fm = parseYamlFrontmatter(markdown);
   if (fm === undefined)
     return false;
-  const hasSource = fm["source"] !== undefined && fm["source"].length > 0 || fm["source_url"] !== undefined && fm["source_url"].length > 0;
-  const hasDate = fm["captured_at"] !== undefined && fm["captured_at"].length > 0 || fm["captured"] !== undefined && fm["captured"].length > 0;
+  const hasSource = fm["source"] !== undefined || fm["source_url"] !== undefined;
+  const hasDate = fm["captured_at"] !== undefined || fm["captured"] !== undefined;
   return hasSource && hasDate;
 }
 function isIgnoredRelPath(relPosix, ignorePrefixes) {
@@ -472,10 +475,6 @@ function decodeURIComponentSafe(value) {
   }
 }
 var decodeJsonUnknown = Schema2.decodeUnknownResult(Schema2.fromJsonString(Schema2.Unknown), { onExcessProperty: "error" });
-function parseJsonSafe(text) {
-  const parsed = decodeJsonUnknown(text);
-  return Result2.isSuccess(parsed) ? { ok: true, value: parsed.success } : { ok: false, message: parsed.failure.message };
-}
 var loadPackageScripts = Effect2.fn("loadPackageScripts")(function* (pkgJsonPath) {
   const fsSvc = yield* DoctorFileSystem;
   const textResult = yield* Effect2.result(fsSvc.readText(pkgJsonPath));
@@ -494,9 +493,9 @@ var loadRepoName = Effect2.fn("loadRepoName")(function* (repoDir) {
   const pkgPath = path2.join(repoDir, "package.json");
   const textResult = yield* Effect2.result(fsSvc.readText(pkgPath));
   if (Result2.isSuccess(textResult)) {
-    const parsed = parseJsonSafe(textResult.success);
-    if (parsed.ok && isRecord(parsed.value) && Predicate.isString(parsed.value["name"]) && parsed.value["name"].length > 0) {
-      return parsed.value["name"];
+    const parsed = decodeJsonUnknown(textResult.success);
+    if (Result2.isSuccess(parsed) && isRecord(parsed.success) && Predicate2.isString(parsed.success["name"]) && parsed.success["name"].length > 0) {
+      return parsed.success["name"];
     }
   }
   return path2.basename(repoDir);
@@ -520,13 +519,13 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
     if (Result2.isFailure(configText)) {
       pushFinding("docs-config-invalid", "error", `Failed to read ${DOCS_CONFIG_FILENAME}: ${configText.failure.message}`, DOCS_CONFIG_FILENAME);
     } else {
-      const parsed = parseJsonSafe(configText.success);
-      if (!parsed.ok) {
-        pushFinding("docs-config-invalid", "error", `${DOCS_CONFIG_FILENAME} is not valid JSON: ${parsed.message}`, DOCS_CONFIG_FILENAME);
+      const parsed = decodeJsonUnknown(configText.success);
+      if (Result2.isFailure(parsed)) {
+        pushFinding("docs-config-invalid", "error", `${DOCS_CONFIG_FILENAME} is not valid JSON: ${parsed.failure.message}`, DOCS_CONFIG_FILENAME);
       } else {
         const decoded = Schema2.decodeUnknownResult(DocsConfigSchema, {
           onExcessProperty: "error"
-        })(parsed.value);
+        })(parsed.success);
         if (Result2.isFailure(decoded)) {
           pushFinding("docs-config-invalid", "error", `${DOCS_CONFIG_FILENAME} failed schema validation: ${String(decoded.failure)}`, DOCS_CONFIG_FILENAME);
         } else {
@@ -568,7 +567,6 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
     return res.success;
   });
   const rootScripts = yield* loadPackageScripts(path2.join(repoDir, "package.json"));
-  const nestedScriptsCache = new Map;
   for (const agentsRel of agentsFiles) {
     const text = yield* readCached(agentsRel);
     if (text === undefined)
@@ -578,15 +576,7 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
       pushFinding("docs-agents-size", "error", `${agentsRel} is ${String(bytes)} bytes (limit ${String(maxAgentsBytes)}). Encode recurring rules in types, linters, hooks, or tests and delete the prose instead of growing AGENTS.md.`, agentsRel);
     }
     const dirRel = path2.dirname(agentsRel);
-    let localScripts;
-    if (dirRel !== ".") {
-      if (nestedScriptsCache.has(dirRel)) {
-        localScripts = nestedScriptsCache.get(dirRel);
-      } else {
-        localScripts = yield* loadPackageScripts(path2.join(repoDir, dirRel, "package.json"));
-        nestedScriptsCache.set(dirRel, localScripts);
-      }
-    }
+    const localScripts = dirRel === "." ? undefined : yield* loadPackageScripts(path2.join(repoDir, dirRel, "package.json"));
     const availableScripts = new Set;
     if (rootScripts !== undefined) {
       for (const s of rootScripts)
@@ -671,6 +661,14 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
       }
     }
   }
+  const reportShadow = (docRel) => {
+    const base = path2.basename(docRel).toLowerCase();
+    const liveFeature = liveFeatureBasenames.get(base);
+    if (liveFeature === undefined)
+      return false;
+    pushFinding("docs-shadow-verify-feature", "error", `${docRel} duplicates live-verified feature map ${liveFeature}. Fold missing edge cases into tests or ${liveFeature} and delete ${docRel}.`, docRel);
+    return true;
+  };
   for (const docRel of docsFiles) {
     const insideDocs = docRel.slice("docs/".length);
     const segments = insideDocs.split("/");
@@ -678,14 +676,8 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
     if (segments.length === 1) {
       if (WIP_FILENAME_RE.test(docRel)) {
         pushFinding("docs-wip-research-file", "error", `${docRel} is an ephemeral research/plan/transition doc. Graduate invariants into code, tests, docs/adr/, or verify-*/features/ and delete it.`, docRel);
-      } else if (insideDocs.toLowerCase() !== "readme.md") {
-        const base = path2.basename(docRel).toLowerCase();
-        const liveFeature = liveFeatureBasenames.get(base);
-        if (liveFeature !== undefined) {
-          pushFinding("docs-shadow-verify-feature", "error", `${docRel} duplicates live-verified feature map ${liveFeature}. Fold missing edge cases into tests or ${liveFeature} and delete ${docRel}.`, docRel);
-        } else {
-          pushFinding("docs-taxonomy-root-file", "error", `${docRel} sits at the root of docs/. Move decisions to docs/adr/, immutable external specs to docs/reference/, or product behavior to verify-*/features/ and delete it.`, docRel);
-        }
+      } else if (insideDocs.toLowerCase() !== "readme.md" && !reportShadow(docRel)) {
+        pushFinding("docs-taxonomy-root-file", "error", `${docRel} sits at the root of docs/. Move decisions to docs/adr/, immutable external specs to docs/reference/, or product behavior to verify-*/features/ and delete it.`, docRel);
       }
       continue;
     }
@@ -698,11 +690,7 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
       continue;
     }
     if (topSegment !== undefined && !allowedSubdirs.has(topSegment)) {
-      const base = path2.basename(docRel).toLowerCase();
-      const liveFeature = liveFeatureBasenames.get(base);
-      if (liveFeature !== undefined) {
-        pushFinding("docs-shadow-verify-feature", "error", `${docRel} duplicates live-verified feature map ${liveFeature}. Fold missing edge cases into tests or ${liveFeature} and delete ${docRel}.`, docRel);
-      } else {
+      if (!reportShadow(docRel)) {
         const allowedList = [...allowedSubdirs].sort().join(", ");
         pushFinding("docs-taxonomy-unknown-subdir", "error", `${docRel} is under disallowed folder docs/${topSegment}/ (allowed: ${allowedList}).`, docRel);
       }
@@ -815,20 +803,12 @@ var inspectRepoDocs = Effect2.fn("inspectRepoDocs")(function* (rawDir, options) 
   }
   if (requireReferenceMetadata) {
     const referenceFiles = docsFiles.filter((rel) => rel.startsWith("docs/reference/"));
-    const dirHasProvenance = new Map;
     const checkDirProvenance = Effect2.fn("checkDirProvenance")(function* (dirRel) {
-      const cached = dirHasProvenance.get(dirRel);
-      if (cached !== undefined)
-        return cached;
       const readmeRel = `${dirRel}/README.md`;
-      if (!fileSet.has(readmeRel)) {
-        dirHasProvenance.set(dirRel, false);
+      if (!fileSet.has(readmeRel))
         return false;
-      }
       const text = yield* readCached(readmeRel);
-      const ok = text !== undefined && hasReferenceProvenance(text);
-      dirHasProvenance.set(dirRel, ok);
-      return ok;
+      return text !== undefined && hasReferenceProvenance(text);
     });
     for (const refRel of referenceFiles) {
       if (path2.basename(refRel).toLowerCase() === "readme.md")
@@ -899,21 +879,11 @@ var inspectDocsRepositories = Effect2.fn("inspectDocsRepositories")(function* (d
     const repoDir = fsSvc.resolve(rawDir);
     const name = yield* loadRepoName(repoDir);
     const findings = yield* inspectRepoDocs(repoDir, options);
-    let errorCount = 0;
-    let warnCount = 0;
-    for (const finding of findings) {
-      if (finding.severity === "error") {
-        errorCount += 1;
-      } else {
-        warnCount += 1;
-      }
-    }
     repos.push({
       path: repoDir,
       name,
       findings,
-      errorCount,
-      warnCount
+      ...countFindings(findings)
     });
   }
   let totalErrors = 0;
