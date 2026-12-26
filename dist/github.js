@@ -176,8 +176,21 @@ var inspectGitHubViaGh = Effect.fn("inspectGitHubViaGh")(function* (target) {
 });
 var TS_JOB_NAME_RE = /\b(typescript|effect|verify|check|lint)\b/iu;
 function fitsName(check, name) {
-  const parts = name.split("?").map((part) => part.replaceAll(/[\\^$.*+()[\]{}|]/gu, String.raw`\$&`));
-  return new RegExp(`^${parts.join(".*")}$`, "isu").test(check);
+  const text = check.toLowerCase();
+  const [first = "", ...parts] = name.toLowerCase().split("?");
+  const last = parts.pop();
+  if (last === undefined)
+    return text === first;
+  if (!text.startsWith(first))
+    return false;
+  let at = first.length;
+  for (const part of parts) {
+    const found = text.indexOf(part, at);
+    if (found === -1)
+      return false;
+    at = found + part.length;
+  }
+  return text.length - last.length >= at && text.endsWith(last);
 }
 function findMissingTypeScriptStatusChecks(state, checkNames) {
   if (state.requiredStatusChecks.length === 0)
