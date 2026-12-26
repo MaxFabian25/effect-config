@@ -1343,6 +1343,9 @@ ${extra}
         "{",
         `{"workspaces":{"packages":["packages/*"],"catalog":{"effect":"${effect}","@types/bun":"1.4.5"},"catalogs":{"lint":{"oxlint":"1.95.0"}}},`,
       );
+  const withWorkspaces = (...workspaces: ReadonlyArray<string>) =>
+    manifest({ workspaces: { packages: workspaces } });
+  const LOOSE = '{ "dependencies": { "effect": "^4.2.0" } }';
   const OXLINT_BASE = "./node_modules/effect-config/oxlint/base.json";
   const IMPORT_VITE = 'export const load = () => import("vite");\n';
 
@@ -1457,6 +1460,85 @@ ${extra}
       },
       ["lint-pin-range packages/a/package.json"],
     ],
+    [
+      "each package once that a pattern of `workspaces` names",
+      {
+        "package.json": withWorkspaces(
+          "packages/**",
+          "./packages/a/",
+          "apps/*/web",
+          "crates/*",
+          "../shared",
+          ".",
+          "!packages/old",
+        ),
+        "packages/a/package.json": LOOSE,
+        "packages/a/dist/package.json": LOOSE,
+        "packages/a/node_modules/b/package.json": LOOSE,
+        "packages/deep/er/package.json": LOOSE,
+        "packages/old/package.json": LOOSE,
+        "apps/shop/web/package.json": LOOSE,
+        "apps/shop/api/package.json": LOOSE,
+        "apps/web/package.json": LOOSE,
+        "crates/native/package.json": LOOSE,
+        "../shared/package.json": LOOSE,
+        "other/package.json": LOOSE,
+      },
+      [
+        "effect-pin-range ../shared/package.json",
+        "effect-pin-range apps/shop/web/package.json",
+        "effect-pin-range crates/native/package.json",
+        "effect-pin-range packages/a/package.json",
+        "effect-pin-range packages/deep/er/package.json",
+      ],
+    ],
+    [
+      "a package called coverage and one in a hidden folder that a pattern names",
+      {
+        "package.json": withWorkspaces("packages/*", ".tools/*"),
+        "packages/coverage/package.json": LOOSE,
+        "packages/.cache/package.json": LOOSE,
+        ".tools/a/package.json": LOOSE,
+      },
+      [
+        "effect-pin-range .tools/a/package.json",
+        "effect-pin-range packages/coverage/package.json",
+      ],
+    ],
+    [
+      "the packages and the catalogs of pnpm-workspace.yaml",
+      {
+        "pnpm-workspace.yaml":
+          "packages:\n  - 'packages/*'\n  - '!packages/old'\ncatalog:\n  effect: 4.2.0\ncatalogs:\n  lint:\n    oxlint: ^1.95.0\n",
+        "packages/a/package.json": LOOSE,
+        "packages/b/package.json":
+          '{ "dependencies": { "effect": "catalog:", "oxlint": "catalog:lint" } }',
+        "packages/old/package.json": LOOSE,
+      },
+      [
+        "effect-pin-range packages/a/package.json",
+        "lint-pin-range packages/b/package.json",
+      ],
+    ],
+    [
+      "a pnpm-workspace.yaml that can't be parsed",
+      { "pnpm-workspace.yaml": "packages: [a\n" },
+      ["pnpm-workspace-invalid pnpm-workspace.yaml"],
+    ],
+    [
+      "packages whose package.json can't be parsed or is no object",
+      {
+        "package.json": withWorkspaces("packages/*"),
+        "packages/a/package.json": '{ "name": ',
+        "packages/b/package.json": "[]",
+        "packages/c/package.json": LOOSE,
+      },
+      [
+        "package-json-invalid packages/a/package.json",
+        "package-json-invalid packages/b/package.json",
+        "effect-pin-range packages/c/package.json",
+      ],
+    ],
   ])("inspects %s", ([, files, expected]) =>
     Effect.gen(function* () {
       const { findings } = yield* inspectWith(files);
@@ -1489,6 +1571,79 @@ ${extra}
         ]),
       );
     }).pipe(Effect.provide(DoctorFileSystem.live)),
+  );
+
+  it.effect("finds a linked package of a workspace", () =>
+    Effect.gen(function* () {
+      using sandbox = new Sandbox({
+        "package.json": withWorkspaces("packages/*", "deep/**"),
+        "elsewhere/a/package.json": LOOSE,
+        "packages/b/package.json": LOOSE,
+        "deep/c/package.json": LOOSE,
+      });
+      sandbox.run(["ln", "-s", "../elsewhere/a", "packages/a"]);
+      // A link that leads back to a folder above it ends no search.
+      sandbox.run(["ln", "-s", "..", "deep/up"]);
+      sandbox.run(["ln", "-s", "../elsewhere/a", "deep/a"]);
+      const { findings } = yield* inspectRepository(sandbox.root);
+      expect(
+        findings.flatMap(({ code, file }) =>
+          code === "effect-pin-range" ? [file] : [],
+        ),
+      ).toEqual([
+        "deep/a/package.json",
+        "deep/c/package.json",
+        "packages/a/package.json",
+        "packages/b/package.json",
+      ]);
+    }).pipe(Effect.provide(DoctorFileSystem.live)),
+  );
+
+  const CI_CHECKS = ["ci-missing-effect-tsgo-tsc", "ci-missing-oxlint"];
+  const REST =
+    "- run: bun fmt --check && bun audit && actionlint && bun run verify:faults";
+  it.effect.each<readonly [step: string, isFollowed: boolean]>([
+    ["- run: bun check", true],
+    ["- run: bun --silent check", true],
+    ["- run: bun run --silent check", true],
+    ["- run: bun run check", true],
+    ["- run: npm run-script check", true],
+    ["- run: npm run check --if-present", true],
+    ["- run: npm test", true],
+    ["- run: pnpm check", true],
+    ["- run: pnpm -w run check", true],
+    ["- run: yarn check", true],
+    ["- run: yarn run check", true],
+    ['- run: bash -c "bun check"', true],
+    ["- run: npm exec -- bun check", true],
+    ["- run: |\n    set -e\n    bun \\\n      check", true],
+    ["- run: (bun check)", true],
+    // Bun's own test runner, not the script `test`.
+    ["- run: bun test", false],
+    ["- run: bun build", false],
+    // Unknown to npm without `run`.
+    ["- run: npm check", false],
+    ["- run: bun chec", false],
+    // The scripts of other packages.
+    ["- run: bun --filter web check", false],
+    ["- run: bun run --cwd apps/web check", false],
+    ["- run: npm run check --workspace web", false],
+    ["- run: yarn workspace web check", false],
+    ["- name: bun check\n  run: echo ok", false],
+    ["- run: ./setup-bun check", false],
+  ])("follows the script of the step %j: %s", ([step, isFollowed]) =>
+    Effect.gen(function* () {
+      const { findings } = yield* inspectWith({
+        "package.json": withScripts({
+          test: "bun run check",
+          build: "bun run check",
+        }),
+        ".github/workflows/ci.yml": job("ubuntu-latest", step, REST),
+      });
+      expect(findings.map(({ code }) => code)).toEqual(
+        isFollowed ? [] : CI_CHECKS,
+      );
+    }),
   );
 
   test.each([
