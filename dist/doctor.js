@@ -2957,13 +2957,24 @@ function readStarted(words) {
     return [isCommand ? word : `npm run ${word}`];
   });
 }
-function matchScripts(name, scripts) {
-  if (!name.includes("*"))
-    return Object.hasOwn(scripts, name) ? [name] : [];
-  const pattern = name.replace(/[.+?^${}()|[\]\\]/gu, "\\$&").replace(/\*+/gu, (stars) => stars === "*" ? "[^:]*" : ".*");
-  const matcher = new RegExp(`^${pattern}$`, "u");
-  return Object.keys(scripts).filter((script) => matcher.test(script));
+function fits(script, pattern) {
+  const star = pattern.indexOf("*");
+  if (star === -1)
+    return script === pattern;
+  if (!script.startsWith(pattern.slice(0, star)))
+    return false;
+  const stars = /^\*+/u.exec(pattern.slice(star))?.[0].length ?? 1;
+  const after = pattern.slice(star + stars);
+  const rest = script.slice(star);
+  const colon = stars === 1 ? rest.indexOf(":") : -1;
+  const end = colon === -1 ? rest.length : colon;
+  for (let at = 0;at <= end; at += 1) {
+    if (fits(rest.slice(at), after))
+      return true;
+  }
+  return false;
 }
+var matchScripts = (name, scripts) => Object.keys(scripts).filter((script) => fits(script, name));
 function readInlineScript(words) {
   let isInline = false;
   for (let at = 1;at < words.length; at += 1) {

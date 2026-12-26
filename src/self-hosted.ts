@@ -431,15 +431,25 @@ function readStarted(words: ReadonlyArray<string>): ReadonlyArray<string> {
   });
 }
 
-/** The scripts that a name stands for, as in `run-s "test:*"`. */
-function matchScripts(name: string, scripts: Fields): ReadonlyArray<string> {
-  if (!name.includes("*")) return Object.hasOwn(scripts, name) ? [name] : [];
-  const pattern = name
-    .replace(/[.+?^${}()|[\]\\]/gu, "\\$&")
-    .replace(/\*+/gu, (stars) => (stars === "*" ? "[^:]*" : ".*"));
-  const matcher = new RegExp(`^${pattern}$`, "u");
-  return Object.keys(scripts).filter((script) => matcher.test(script));
+/** Whether a script fits a pattern. `*` stops at a colon, and `**` doesn't. */
+function fits(script: string, pattern: string): boolean {
+  const star = pattern.indexOf("*");
+  if (star === -1) return script === pattern;
+  if (!script.startsWith(pattern.slice(0, star))) return false;
+  const stars = /^\*+/u.exec(pattern.slice(star))?.[0].length ?? 1;
+  const after = pattern.slice(star + stars);
+  const rest = script.slice(star);
+  const colon = stars === 1 ? rest.indexOf(":") : -1;
+  const end = colon === -1 ? rest.length : colon;
+  for (let at = 0; at <= end; at += 1) {
+    if (fits(rest.slice(at), after)) return true;
+  }
+  return false;
 }
+
+/** The scripts that a name stands for, as in `run-s "test:*"`. */
+const matchScripts = (name: string, scripts: Fields): ReadonlyArray<string> =>
+  Object.keys(scripts).filter((script) => fits(script, name));
 
 /** The script that a shell gets with `-c`. */
 function readInlineScript(words: ReadonlyArray<string>): string | undefined {
