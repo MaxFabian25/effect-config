@@ -276,6 +276,20 @@ describe("a push to main with the records of its earlier commits", () => {
     });
   });
 
+  test("repeats a failure that stands alone, and says why", () => {
+    const { box, main } = start(HIDDEN, {
+      also: { plants: "echo plants >> .git/ran; test ! -e .git/down" },
+    });
+    using _ = box;
+    box.write({ ".git/down": "" });
+    expect(main.start({ GITHUB_EVENT_NAME: "schedule" }).exitCode).toBe(1);
+    const ran = main.merge({ "docs/a.md": "x" });
+    expect(ran).toMatchObject({ exitCode: 1, files: ["plants"] });
+    expect(ran.output).toContain(
+      "Failed on main, and not passed on a later commit",
+    );
+  });
+
   test("repeats what an older commit failed after newer ones had passed", () => {
     const { box, main } = start();
     using _ = box;
