@@ -2,7 +2,7 @@ import { describe, expect, test, vi } from "vite-plus/test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Sandbox } from "./sandbox.ts";
-import { B, CONFIG, repository, Runs } from "./test-runs.ts";
+import { A, B, CONFIG, repository, Runs } from "./test-runs.ts";
 
 // These start processes, which a busy computer slows down.
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
@@ -169,6 +169,54 @@ describe("a push to main with the records of its earlier commits", () => {
     expect(main.merge({ "docs/a.md": "x" }).files).toEqual([]);
     box.write({ ".git/other": "2" });
     expect(main.merge({ "docs/a.md": "y" }).files).toEqual(EVERYTHING);
+  });
+
+  test("runs what select names for a change outside the checkout, if it can", () => {
+    const { box, main } = start(HIDDEN, {
+      inputs: "cat .git/other || echo 1",
+      selectInputs: true,
+      // Only test a reads the other repository.
+      select: `if [ "$BASE_INPUTS" = 1 ]; then echo '["${A}"]'; else bash select.sh; fi`,
+    });
+    using _ = box;
+    expect(main.merge({ "docs/a.md": "x" }).files).toEqual([]);
+    box.write({ ".git/other": "2" });
+    expect(main.merge({ "docs/a.md": "y" }).files).toEqual(["a"]);
+    expect(main.merge({ "docs/a.md": "z" }).files).toEqual([]);
+    box.write({ ".git/other": "3", "docs/a.md": "x" });
+    box.commit();
+    // `select` knows nothing about the checks before the tests.
+    const other = { EFFECT_TESTS_SETTINGS: "2", GITHUB_EVENT_NAME: "push" };
+    expect(main.start(other).files).toEqual(EVERYTHING);
+  });
+
+  test("runs everything when the repository starts to name what lies outside", () => {
+    const { box, main } = start();
+    using _ = box;
+    const config = { ...CONFIG, inputs: "echo 1", selectInputs: true };
+    expect(
+      main.merge({ ".effect-tests.json": JSON.stringify(config) }).files,
+    ).toEqual(EVERYTHING);
+  });
+
+  test("asks select once, however often a test has changed", () => {
+    const { box, main } = start(HIDDEN, {
+      select: "echo asked >> .git/asked; bash select.sh",
+    });
+    using _ = box;
+    for (const text of ["x", "y", "z"]) {
+      expect(main.merge({ "src/a.txt": text }).files).toEqual(["a"]);
+    }
+    expect(box.read(".git/asked")).toBe("asked\n".repeat(3));
+  });
+
+  test("asks about a newer commit too when an older one's run ended last", () => {
+    const { box, main } = start();
+    using _ = box;
+    const older = box.git("rev-parse", "HEAD");
+    expect(main.merge({ shared: "x" }).files).toEqual(EVERYTHING);
+    expect(main.at(older, "schedule").exitCode).toBe(0);
+    expect(main.merge({ "docs/a.md": "x" }).files).toEqual([]);
   });
 
   test("repeats what failed until it passes, although no change reaches it", () => {

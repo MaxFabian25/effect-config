@@ -45,6 +45,12 @@ const TestsConfig = Schema.Struct({
   ),
   /** Prints what the tests read outside the checkout, such as the commit of another repository. */
   inputs: Schema.optional(Schema.NonEmptyString),
+  /**
+   * `select` also names what a change of `inputs` can affect. Then $BASE_INPUTS
+   * holds what `inputs` printed before, and else nothing. Without this key, such
+   * a change runs everything.
+   */
+  selectInputs: Schema.optional(Schema.Boolean),
 });
 type TestsConfig = typeof TestsConfig.Type;
 
@@ -145,19 +151,26 @@ export const listCommands = ({
   ...Object.values(also ?? {}),
 ];
 
-/** What the difference from `base` can affect. A selection that fails or names something unknown selects everything. */
+/**
+ * What the difference from `base` can affect, and from `baseInputs` unless it is
+ * empty. A selection that fails or names something unknown selects everything.
+ */
 function select(
   place: Place,
   command: string | undefined,
   base: string,
   known: ReadonlySet<string>,
+  baseInputs = "",
 ): Selection {
   if (command === undefined) {
     return { everything: `${TESTS_FILE} has no "select"` };
   }
   const selection = Result.gen(function* () {
     const said = yield* readShell(
-      { ...place, env: { ...place.env, BASE_SHA: base } },
+      {
+        ...place,
+        env: { ...place.env, BASE_SHA: base, BASE_INPUTS: baseInputs },
+      },
       command,
     );
     return yield* Result.mapError(
@@ -181,8 +194,22 @@ interface Content {
   readonly base: string | undefined;
   readonly head: string;
   readonly system: string;
+  /** The workflow's settings in the first line, and what `inputs` printed after it. */
   readonly inputs: string;
 }
+
+/**
+ * Whether a pass of the record can count for this content, if `select` says so.
+ * One from before `inputs` existed can't, because nothing says what it read.
+ */
+const comparable =
+  ({ selectInputs = false }: TestsConfig, { inputs, system }: Content) =>
+  (record: Passed): boolean =>
+    record.system === system &&
+    (record.inputs === inputs ||
+      (selectInputs &&
+        !record.inputs.endsWith("\n") &&
+        record.inputs.split("\n", 1)[0] === inputs.split("\n", 1)[0]));
 
 /** Names what the tests see, or says why it has no name. */
 function nameContent(
@@ -279,18 +306,40 @@ function carry(
   config: TestsConfig,
   wanted: ReadonlyArray<string>,
   known: ReadonlySet<string>,
+  { inputs }: Content,
   sources: ReadonlyArray<Source>,
 ): ReadonlyMap<string, Passed> {
   const carried = new Map<string, Passed>();
   const left = new Set(wanted);
+  const refused: Array<{
+    readonly head: string;
+    readonly names: ReadonlySet<string>;
+  }> = [];
   for (const { commit, names, record } of sources) {
-    const open = names.filter((name) => left.has(name));
+    // What changed since a commit has also changed since the ones before it. Records come in the order in which their runs ended.
+    const later = refused.filter(({ head }) =>
+      Result.isSuccess(
+        git(place, "merge-base", "--is-ancestor", record.head, head),
+      ),
+    );
+    const open = names.filter(
+      (name) =>
+        left.has(name) && !later.some((refusal) => refusal.names.has(name)),
+    );
     if (open.length === 0) continue;
     const from = commit();
     if (Result.isFailure(from)) continue;
-    const since = select(place, config.select, from.success, known);
-    if ("everything" in since) continue;
-    const affected = new Set(since);
+    const since = select(
+      place,
+      config.select,
+      from.success,
+      known,
+      record.inputs === inputs
+        ? ""
+        : record.inputs.slice(record.inputs.indexOf("\n") + 1),
+    );
+    const affected = "everything" in since ? known : new Set(since);
+    refused.push({ head: record.head, names: affected });
     for (const name of open) {
       if (affected.has(name)) continue;
       carried.set(name, record);
@@ -307,6 +356,7 @@ function carry(
  */
 const readMain = Effect.fnUntraced(function* (
   place: Place,
+  config: TestsConfig,
   folder: string,
   content: Content,
   wanted: ReadonlyArray<string>,
@@ -332,12 +382,9 @@ const readMain = Effect.fnUntraced(function* (
   const contains = (later: string, earlier: string) =>
     Result.isSuccess(git(place, "merge-base", "--is-ancestor", earlier, later));
   const all = records.flatMap(Option.toArray);
-  const usable = all.filter(
-    (record) =>
-      record.system === content.system &&
-      record.inputs === content.inputs &&
-      contains(content.head, record.head),
-  );
+  const usable = all
+    .filter(comparable(config, content))
+    .filter((record) => contains(content.head, record.head));
   const passes = usable.flatMap(({ kept = {} }) =>
     Object.entries(kept).flatMap(([name, { ran }]) =>
       ran === undefined ? [] : [{ name, head: ran }],
@@ -412,13 +459,15 @@ const plan = Effect.fnUntraced(function* (
       failed: new Set(),
     };
   }
-  const { inputs, system, tree } = content.success;
+  const { inputs, tree } = content.success;
+  const isSame = (record: Passed) =>
+    record.tree === tree && record.inputs === inputs;
   const earlier = (yield* readRecords(folder))
     .flatMap(Option.toArray)
-    .filter((record) => record.system === system && record.inputs === inputs);
+    .filter(comparable(config, content.success));
   const passed = new Set(
     earlier
-      .filter((record) => record.tree === tree)
+      .filter(isSame)
       .flatMap((record) => record.passed)
       .filter((name) => known.has(name)),
   );
@@ -426,7 +475,7 @@ const plan = Effect.fnUntraced(function* (
     ? {
         failed: new Set<string>(),
         sources: earlier
-          .filter((record) => record.tree !== tree)
+          .filter((record) => !isSame(record))
           .map((record) => ({
             record,
             names: record.passed,
@@ -435,6 +484,7 @@ const plan = Effect.fnUntraced(function* (
       }
     : yield* readMain(
         place,
+        config,
         path.join(folder, "main"),
         content.success,
         wanted,
@@ -452,6 +502,7 @@ const plan = Effect.fnUntraced(function* (
     config,
     wanted.filter((name) => !same.has(name)),
     known,
+    content.success,
     sources,
   );
   return {

@@ -334,6 +334,7 @@ By default a pull request runs the full `test-command`. List the test files in `
 - **`select`** prints a JSON list of the test files that the difference between `$BASE_SHA` and the checkout can affect, or `{ "everything": "the reason" }`. Without it, every test runs.
 - **`also`** holds commands that run after the test files. `select` can name them too. Name `verify:faults` here and leave out `run-faults`, so that it runs once per content.
 - **`inputs`** is a command that prints what the tests read from outside the checkout, such as the commit of another repository. A pass counts later only when it prints the same.
+- **`selectInputs`**, set to `true`, lets `select` also judge a change of `inputs`, so that not every test runs again after it. `select` then finds what `inputs` printed for the earlier pass in `$BASE_INPUTS`, and names the tests that the difference can affect as well. The variable is empty when `inputs` still prints the same.
 
 `bunx --no-install effect-config tests` runs the same choice on your computer, and `--list` only names it.
 
@@ -370,7 +371,7 @@ The price is that `tested` can move to a commit with a fault that `select` misse
 - **A push** runs the tests that `select` names for the changes since the last run on `main`. It also runs those that last passed there more than 30 hours ago, so a daily run that stops can't go unnoticed.
 - **The daily run** and a run by hand run everything. When one of them fails, the issue opens even if a newer push has passed.
 - **A failed test** runs on each push until it has run and passed on a later commit. The same holds for a test that a stopped run didn't get to. After a run that failed or was stopped in its tests and left no results, such as one that lost its runner, the next push runs everything.
-- **Everything runs** when `select` fails or asks for it, when `inputs` prints something new, and after a change to the version or the settings of the workflow.
+- **Everything runs** when `select` fails or asks for it, when `inputs` prints something new without `selectInputs`, and after a change to the version or the settings of the workflow.
 
 `select` can name more tests on `main` than for a pull request, because only the daily run comes after it. `$GITHUB_EVENT_NAME` is `push` there.
 
