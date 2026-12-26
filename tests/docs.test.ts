@@ -466,6 +466,32 @@ describe("effect-doctor docs", () => {
   );
 
   it.effect(
+    "takes a folder that groups skills as it is, until no skill is left in it",
+    () =>
+      Effect.gen(function* () {
+        const findings = yield* inspectRepoDocs("/virtual/skill-groups");
+        expect(
+          findings
+            .filter((f) => f.code === "docs-skill-missing-entrypoint")
+            .map((f) => f.file),
+        ).toEqual([".agents/skills/emptied"]);
+      }).pipe(
+        Effect.provideService(
+          DoctorFileSystem,
+          makeMemoryFs({
+            ...makeClean4ClassRepo("/virtual/skill-groups"),
+            "/virtual/skill-groups/.agents/skills/workflows/finance/invoice/SKILL.md":
+              "---\nname: invoice\n---\n",
+            "/virtual/skill-groups/.agents/skills/workflows/finance/shared/notes.md":
+              "# Notes that the finance skills share\n",
+            "/virtual/skill-groups/.agents/skills/emptied/finance/invoice/notes.md":
+              "# Leftover notes of a deleted skill\n",
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
     "detects wiki, WIP subdirs/filenames in allowed subdirs, root docs, unknown subdirs, and shadow features",
     () =>
       Effect.gen(function* () {
