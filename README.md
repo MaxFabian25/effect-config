@@ -33,7 +33,7 @@ Version 0.4.0 asks for these changes when you come from 0.3.0:
 - Run `effect-boundaries` and `effect-config docs` once and look at what they newly report. Both find more than before, and a workspace that only `pnpm-workspace.yaml` lists is checked for the first time.
 - If you call `effect-verify.yml`, move its commit and the package in the same step. The workflow now runs `effect-config ratchet` on every pull request, and 0.3.0 doesn't have that command.
 
-Version 0.5.0 asks for one change when you come from 0.4.0. Move every job that uses Rust to a GitHub-hosted runner, or take Rust out of it, because the doctor now reports [Rust on a self-hosted runner](#rust-on-a-self-hosted-runner).
+Version 0.5.0 asks for one change when you come from 0.4.0. Move every job that uses Rust or Playwright to a GitHub-hosted runner, or take them out of it, because the doctor now reports [Rust or Playwright on a self-hosted runner](#rust-or-playwright-on-a-self-hosted-runner). A repository that can't do that yet stays on 0.4.0.
 
 For repositories that also install `vite-plus` (hosted web apps), keep `overrides` for `oxlint` and `@oxlint/plugins` matching `effect-config` when `vite-plus` pins a newer `oxlint` than `@effect/tsgo` supports.
 
@@ -352,7 +352,7 @@ List them in `.effect-checks.json`. `effect-verify.yml` runs them before the tes
 - **`paths`** are the files that the check reads. **`ignore`** lists files that none of the checks reads.
 - **Any doubt runs them all:** a file in neither list, a workflow, a lockfile, a manifest, compiler settings, this file, a base that can't be compared, or a run that is not for a pull request.
 - **A path that matches no file is an error**, so a rename can't quietly switch a check off.
-- **A check that uses Rust** needs a GitHub-hosted runner, because [the doctor reports it anywhere else](#rust-on-a-self-hosted-runner). Give `effect-verify.yml` the input `runs-on: ubuntu-latest`, or leave out `run` and give the check a job of its own there.
+- **A check that uses Rust** needs a GitHub-hosted runner, because [the doctor reports it anywhere else](#rust-or-playwright-on-a-self-hosted-runner). Give `effect-verify.yml` the input `runs-on: ubuntu-latest`, or leave out `run` and give the check a job of its own there.
 - **A check without `run`** belongs to a job of its own, for example on another runner. `effect-config checks --list` writes the chosen names to the step output `checks`. Put the condition on that job's steps, not on the job, so that it still passes on `main`.
 
 ### Use what has passed
@@ -412,21 +412,32 @@ The package also installs the same command as `effect-doctor`, its earlier name.
 9. `.gitignore` coverage of `.env` / `.env.*` (and `.alchemy/`) when Alchemy or `.env.example` is present.
 10. `AGENTS.md` pointer to `node_modules/effect/AGENTS.md`.
 11. Absence of untyped `.js` / `.mjs` test files under `tests/` or `test/`.
-12. CI workflow coverage of `effect-tsgo tsc`, `effect-tsgo oxlint`, formatting (`bun fmt` / `format:check`), `bun audit`, `actionlint`, and planted-fault checks (`verify:faults`). No job may use [Rust on a self-hosted runner](#rust-on-a-self-hosted-runner) (`ci-self-hosted-rust-build`).
+12. CI workflow coverage of `effect-tsgo tsc`, `effect-tsgo oxlint`, formatting (`bun fmt` / `format:check`), `bun audit`, `actionlint`, and planted-fault checks (`verify:faults`). No job may use [Rust or Playwright on a self-hosted runner](#rust-or-playwright-on-a-self-hosted-runner) (`ci-self-hosted-rust-build`, `ci-self-hosted-playwright`).
 13. Vite boundary enforcement: blocks `vite` / `@tailwindcss/vite` in non-web packages (`vite-in-non-web-package`) and blocks Vite-only imports (`vite`, `virtual:*`, `@tailwindcss/vite`, `effect/ui/html/HtmlServerVite`, `effect/ui/html/MarkdownVite`, `@effect/ui-devtools/node`, `@effect/ui-devtools/node/DevToolsVite`, `@effect/ui-devtools/DevToolsVite`, and legacy `@effect/ui/html/*` specifiers) inside source files outside `entry.server.*` / `vite-entry.*` / `vite.config.*` (`vite-import-outside-entry`).
 14. Optional `--github` audit of default-branch rulesets, pull-request requirements, and required TypeScript/Effect status checks.
 
-### Rust on a self-hosted runner
+### Rust or Playwright on a self-hosted runner
 
-A Rust build takes many gigabytes and all the cores of a machine that other jobs share. So `ci-self-hosted-rust-build` reports a job that can run on a self-hosted runner and calls `cargo`, `rustc` or `rustup` there, installs Rust, or uses an action such as `Swatinem/rust-cache` or `dtolnay/rust-toolchain`.
+The owner decided that self-hosted runners build no Rust and run no Playwright. Two checks report a job that can run on such a runner and does it anyway:
+
+- **`ci-self-hosted-rust-build`** reports `cargo`, `rustc` and `rustup`, an installation of Rust, and an action such as `Swatinem/rust-cache` or `dtolnay/rust-toolchain`. A Rust build takes many gigabytes and all the cores of a machine that other jobs share.
+- **`ci-self-hosted-playwright`** reports commands such as `playwright install`, `playwright test` and `test-storybook`, an installation of the package, and the image `mcr.microsoft.com/playwright`. Headless Chromium that a job drives directly passes, and so does a command that starts no browser, such as `playwright merge-reports`.
+
+What both do:
 
 - **A runner counts as self-hosted** when `runs-on` can be `self-hosted`, a label of your own, a variable such as `CI_RUNNER` or `CI_SHORT_RUNNER`, or one with `SELF_HOSTED` in its name. The doctor can't see a variable's value, so `${{ vars.CI_RUNNER || 'ubuntu-latest' }}` counts too.
 - **GitHub's runners pass**, such as `ubuntu-latest`, `macos-15`, `windows-latest` and a larger one called `team-ubuntu-24.04`. So do rented ones, such as `depot-ubuntu-24.04`.
-- **It follows** scripts in `package.json`, composite actions and workflows of the same repository, the commands that you give `effect-verify.yml` and `run-tests.yml`, and `.effect-checks.json`.
-- **It leaves out what can't run**, such as a step with `if: matrix.rust` in a row of the matrix without `rust`.
-- **It doesn't look into** other files that a command starts, such as `scripts/build.sh` or a `Makefile`, and it passes a runner that it can't tell, such as `group: builders`.
+- **They follow** scripts in `package.json`, composite actions and workflows of the same repository, the commands that you give `effect-verify.yml` and `run-tests.yml`, and `.effect-checks.json`.
+- **They leave out what can't run**, such as a step with `if: matrix.rust` in a row of the matrix without `rust`.
+- **They don't look into** other files that a command starts, such as `scripts/build.sh`, a `Makefile` or a test that imports `playwright`. Of the actions from other repositories, they read the command only for a few, such as `nick-fields/retry`.
+- **They pass a runner that they can't tell**, such as `group: builders`.
 
-A `Cargo.toml` or a script that calls `cargo` can stay for builds by hand, as long as no such job starts it.
+A `Cargo.toml` or a script that calls `cargo` or `playwright` can stay for use by hand, as long as no such job starts it.
+
+Both checks are new in 0.5.0, and both report errors. A repository that still has such a job can go on in two ways until it's rewritten:
+
+- **Move the job** to a runner of GitHub with `runs-on: ubuntu-latest`. It passes from then on. For a job that calls `effect-verify.yml` or `run-tests.yml`, put `runs-on: ubuntu-latest` below `with`.
+- **Stay on 0.4.0** with `"effect-config": "0.4.0"` in `package.json`, and update once the job is gone.
 
 ## Check a repository's Markdown (`effect-config docs`)
 

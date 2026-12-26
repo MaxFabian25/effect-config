@@ -1856,6 +1856,7 @@ ${extra}
     'cmd /c "echo ok & cargo test"',
     'pwsh -c "$out = cargo test"',
     'pwsh -NoProfile -Command "cargo test"',
+    "npm run native --ignore-scripts",
   ])("finds Rust in the script %j", (script) =>
     Effect.gen(function* () {
       const files = { ...nativeScripts, [RUST]: step(script) };
@@ -1908,6 +1909,10 @@ ${extra}
     "cmd /c build.cmd cargo",
     "pnpm exec vitest cargo",
     "pwsh -File build.ps1 cargo",
+    "npm run tool --ignore-scripts",
+    "npm ci --ignore-scripts",
+    "npm ci -w apps/web",
+    "pnpm docker run --rm oven/bun:1.5.0 bun run native",
   ])("finds no Rust in the script %j", (script) =>
     Effect.gen(function* () {
       const files = { ...nativeScripts, [RUST]: step(script) };
@@ -1932,8 +1937,11 @@ ${extra}
         ["pwsh", "sl apps/web; bun run native", 0],
         ["pwsh", "Push-Location apps/web\nbun run native", 0],
         ["pwsh", "Set-Location -Path apps/web\nbun run native", 0],
+        ["pwsh", "Set-Location -Path .\nbun run native", 1],
         ["pwsh", "try { echo ok } finally { cargo build }", 1],
         ["pwsh", "$output = cargo test --locked 2>&1", 1],
+        ["pwsh", "Start-Process cargo -ArgumentList 'test' -Wait", 1],
+        ["pwsh", "Start-Process -ArgumentList cargo -FilePath notepad", 0],
         ["pwsh", "$output=bun run native", 1],
         ["pwsh", 'if ($env:PATH.Contains("cargo")) { echo ok }', 0],
         ["pwsh", '$tools = @("cargo"\n"rustc"); $x = @{ cargo = 1 }', 0],
@@ -2014,6 +2022,370 @@ ${extra}
         const files = { [RUST]: job(label, "- run: cargo test") };
         expect(yield* findRust(files), label).toEqual([]);
       }
+    }),
+  );
+
+  const PLAYWRIGHT = ".github/workflows/browser.yml";
+  const findPlaywright = (files: Readonly<Record<string, string>>) =>
+    Effect.map(inspectWith(files), ({ findings }) =>
+      findings.filter(({ code }) => code === "ci-self-hosted-playwright"),
+    );
+  const image = "mcr.microsoft.com/playwright:v1.60.0-noble";
+  const inJob = (setting: string) =>
+    job("agent", "- run: bun test").replace("    steps:", `    ${setting}\n$&`);
+  const withAction = (action: string, input: string, folder = ".") => ({
+    [PLAYWRIGHT]: job(
+      "agent",
+      `- { uses: ${action}, with: { ${input}, working-directory: ${folder} } }`,
+    ),
+  });
+
+  it.effect.each<
+    readonly [
+      name: string,
+      files: Readonly<Record<string, string>>,
+      said: string,
+    ]
+  >([
+    [
+      "a command",
+      { [PLAYWRIGHT]: run("bunx playwright install --with-deps chromium") },
+      "(`vars.CI_RUNNER`) and uses `playwright install`. Give Playwright",
+    ],
+    [
+      "a script of package.json",
+      {
+        [PLAYWRIGHT]: run("bun run e2e"),
+        "package.json": withScripts({ e2e: "playwright test" }),
+      },
+      "`playwright test` through script `e2e` in package.json",
+    ],
+    [
+      "a script called playwright",
+      {
+        [PLAYWRIGHT]: run("bun run playwright"),
+        "package.json": withScripts({ playwright: "bunx playwright test" }),
+      },
+      "through script `playwright`",
+    ],
+    [
+      "a composite action",
+      {
+        [PLAYWRIGHT]: job("agent", "- uses: ./.github/actions/setup"),
+        [SETUP]:
+          "runs:\n  using: composite\n  steps:\n    - { shell: bash, run: npx playwright install }",
+      },
+      "through the action ./.github/actions/setup",
+    ],
+    [
+      "an action that is an image",
+      {
+        [PLAYWRIGHT]: job("agent", "- uses: ./.github/actions/setup"),
+        [SETUP]: `runs: { using: docker, image: "docker://${image}" }`,
+      },
+      "the image `mcr.microsoft.com/playwright` through the action",
+    ],
+    [
+      "the image of a step",
+      { [PLAYWRIGHT]: job("agent", `- uses: docker://${image}`) },
+      "the image `mcr.microsoft.com/playwright`",
+    ],
+    [
+      "the container of a job",
+      { [PLAYWRIGHT]: inJob(`container: ${image}`) },
+      "the image `mcr.microsoft.com/playwright`",
+    ],
+    [
+      "a container with settings",
+      {
+        [PLAYWRIGHT]: inJob(
+          "container: { image: 'mcr.microsoft.com/playwright:v${{ needs.a.outputs.version }}' }",
+        ),
+      },
+      "the image `mcr.microsoft.com/playwright`",
+    ],
+    [
+      "a service",
+      { [PLAYWRIGHT]: inJob(`services: { browser: { image: "${image}" } }`) },
+      "the image `mcr.microsoft.com/playwright`",
+    ],
+    [
+      "Playwright's own action",
+      {
+        [PLAYWRIGHT]: job(
+          "agent",
+          "- uses: microsoft/playwright-github-action@v1",
+        ),
+      },
+      "`microsoft/playwright-github-action`",
+    ],
+    [
+      "a command that an action runs",
+      withAction("nick-fields/retry@v4", "command: npx playwright test"),
+      "`playwright test`",
+    ],
+    [
+      "a script that an action runs in a folder",
+      {
+        ...withAction("coactions/setup-xvfb@v1", "run: bun run e2e", "ui"),
+        "ui/package.json": withScripts({ e2e: "playwright test" }),
+      },
+      "through script `e2e` in ui/package.json",
+    ],
+    [
+      "a container that the matrix holds",
+      {
+        [PLAYWRIGHT]: inJob(
+          `strategy: { matrix: { box: [{ image: "${image}" }] } }\n    container: \${{ matrix.box }}`,
+        ),
+      },
+      "the image `mcr.microsoft.com/playwright`",
+    ],
+  ])("reports Playwright on a self-hosted runner: %s", ([, files, said]) =>
+    Effect.gen(function* () {
+      const found = yield* findPlaywright(files);
+      expect(found).toHaveLength(1);
+      expect(found[0]).toMatchObject({ severity: "error", file: PLAYWRIGHT });
+      expect(found[0]?.message).toContain(said);
+      expect(found[0]?.message).toContain("Job `build`");
+    }),
+  );
+
+  it.effect.each<
+    readonly [name: string, files: Readonly<Record<string, string>>]
+  >([
+    [
+      "a runner of GitHub",
+      { [PLAYWRIGHT]: job("ubuntu-latest", "- run: bunx playwright test") },
+    ],
+    [
+      "a container on a runner of GitHub",
+      {
+        [PLAYWRIGHT]: inJob(`container: ${image}`).replace("agent", "macos-15"),
+      },
+    ],
+    [
+      "headless Chromium",
+      {
+        [PLAYWRIGHT]: job(
+          "agent",
+          "- run: chromium --headless=new --remote-debugging-port=9222 & bun test tests/cdp.test.ts",
+        ),
+      },
+    ],
+    [
+      "another container",
+      { [PLAYWRIGHT]: inJob("container: { image: 'oven/bun:1.5.0' }") },
+    ],
+    [
+      "a script that no job starts",
+      {
+        [PLAYWRIGHT]: run("bun run unit"),
+        "package.json": withScripts({
+          unit: "bun test",
+          e2e: "playwright test",
+        }),
+      },
+    ],
+    ["Rust", { [RUST]: run("cargo test") }],
+    [
+      "a command that an action runs on another machine",
+      withAction("appleboy/ssh-action@v1", "command: npx playwright test"),
+    ],
+    [
+      "a text for Python that an action runs",
+      withAction(
+        "nick-fields/retry@v4",
+        "shell: python, command: npx playwright test",
+      ),
+    ],
+  ])("passes %s", ([, files]) =>
+    Effect.gen(function* () {
+      expect(yield* findPlaywright(files)).toEqual([]);
+    }),
+  );
+
+  const playwrightScripts = {
+    "package.json": withScripts({
+      unit: "bun test",
+      cli: "echo playwright",
+      e2e: "playwright test",
+      i18n: "bun i18n.ts",
+      "test:unit": "bun test",
+      "test:e2e": "playwright test",
+      "ci:web:e2e": "playwright test",
+    }),
+    "apps/web/package.json": '{ "scripts": { "e2e": "vitest" } }',
+  };
+
+  it.effect.each([
+    "npx -y playwright@1.60.0 install",
+    "npx @playwright/test@latest install",
+    "npx --prefix web playwright install chromium",
+    "playwright install-deps chromium",
+    "bun run playwright test",
+    "bun --bun playwright test --project=chromium",
+    "yarn playwright install",
+    "pnpm playwright test",
+    "pnpm --filter @scope/web playwright test",
+    "pnpm --filter @scope/web exec playwright install chromium",
+    "pnpm -F web run playwright test",
+    "cd $GITHUB_WORKSPACE && pnpm playwright test",
+    "./node_modules/.bin/playwright test",
+    "node node_modules/playwright/cli.js install",
+    "node ./node_modules/@playwright/test/cli.js test",
+    "bun node_modules/playwright-core/cli.js install",
+    "python3 -m playwright install",
+    "uv run --with pytest playwright install",
+    "uvx --from playwright playwright install",
+    "pwsh bin/Release/net8.0/playwright.ps1 install",
+    "pwsh -ExecutionPolicy Bypass -File bin/playwright.ps1 install",
+    "xvfb-run -a -s '-screen 0 1x1x24' npx playwright test",
+    "cross-env CI=1 playwright test",
+    "dotenv -e .env.test -- playwright test",
+    "concurrently 'bun run unit' 'playwright test'",
+    "start-server-and-test unit http://localhost:3000 'npx playwright test'",
+    "start-server-and-test unit http://localhost:3000 e2e",
+    "npx concurrently -k npm:unit npm:e2e",
+    "run-s unit e2e",
+    "npx npm-run-all --parallel unit e2e",
+    "npm run e2e --if-present -- -w apps/web",
+    "npm -w apps/web exec -- playwright test",
+    "pnpm -w e2e",
+    "pnpm cross-env CI=1 playwright test",
+    "corepack pnpm playwright test",
+    "call npx playwright test",
+    "pipx run --spec playwright==1.60.0 playwright install",
+    ".venv/Scripts/playwright.exe install",
+    "mvn exec:java -D exec.mainClass=com.microsoft.playwright.CLI",
+    "bunx playwright-cli open https://example.com",
+    "npx @playwright/mcp@latest",
+    "test-storybook --url http://localhost:6006",
+    "bun add -d @playwright/test",
+    "npm i -g playwright@1.60.0",
+    "pip install 'playwright==1.60.0'",
+    "pip3 install pytest-playwright",
+    "dotnet tool install --global Microsoft.Playwright.CLI",
+    `docker run --rm -v "$PWD:/src" ${image} bun test`,
+    `sudo docker pull ${image}`,
+    `docker build --build-arg BASE=${image} .`,
+    `docker run --rm ${image} echo ok`,
+    `podman create ${image}`,
+    `nerdctl run ${image}`,
+    `docker pull ${image.toUpperCase()}`,
+    "yarn workspace @scope/docs exec playwright install chromium",
+    "yarn workspace web playwright install --with-deps",
+    "yarn workspace web add -D playwright",
+    "yarn workspaces run playwright test",
+    "yarn workspaces foreach -A --include web exec playwright install",
+    'npx playwright@$(jq -r ".devDependencies.playwright" ui/package.json) install',
+    "npx playwright@$(node -p \"require('playwright/package.json').version\") install",
+    "npx playwright@`cat ui/version` install",
+    "npx @playwright/test@${VERSION#*/} test",
+    "node node_modules/.bin/playwright test",
+    "deno run -A npm:playwright@1.60.0 install",
+    "npx.cmd playwright install",
+    "bunx --cwd web playwright test",
+    "npx -w web playwright test",
+    "npx --workspace web playwright test",
+    "uv run --env-file .env playwright install",
+    "npm i -E playwright",
+    "pnpm add -w playwright",
+    "poetry add --group dev playwright",
+    "uv tool install pytest --with playwright",
+    "run-p 'test:*'",
+    "run-s 'ci:**'",
+    "run-s 'c*:*:e2e'",
+    "run-s 'test:e2e*'",
+    "npm-run-all 'e2e -- --headed'",
+    "concurrently 'npm:ci:*'",
+    "concurrently bun:e2e 'pnpm:unit --watch'",
+    "npm run e2e --ignore-scripts",
+    "percy exec -- npx playwright test",
+    "npx @percy/cli exec -t 500 -- playwright test",
+    "doppler run -- npx playwright test",
+    "npx dotenv-cli -e .env -- playwright test",
+    "npx c8 -r lcov playwright test",
+    "nix develop .#ci -c npx playwright test",
+    "docker compose -f ci.yml run --rm -T -e CI=1 web npx playwright test",
+    "docker-compose exec web playwright test",
+  ])("finds Playwright in the script %j", (script) =>
+    Effect.gen(function* () {
+      const files = { ...playwrightScripts, [PLAYWRIGHT]: step(script) };
+      expect(yield* findPlaywright(files)).toHaveLength(1);
+    }),
+  );
+
+  it.effect.each([
+    "echo version=$(npx playwright --version)",
+    "npx playwright merge-reports --reporter html ./all",
+    "npx playwright show-report",
+    "npx playwright test --list",
+    "npx playwright install --dry-run",
+    "npx playwright",
+    "npx playwright uninstall --all",
+    "npx @playwright/mcp --version",
+    "echo playwright test; # playwright test",
+    "rm -rf .cache/ms-playwright playwright-report",
+    "bun test tests/playwright",
+    "node scripts/check.js playwright",
+    "node playwright.config.ts",
+    "bun run cli",
+    "npm run playwright",
+    "bun install --frozen-lockfile",
+    "npm uninstall playwright",
+    "pip install -r playwright.txt",
+    "uv run pytest",
+    "poetry install",
+    "grep -r playwright src",
+    "grep -r com.microsoft.playwright.CLI pom.xml",
+    "concurrently playwright unit",
+    "concurrently e2e unit",
+    "concurrently --names 'playwright test' 'bun run unit'",
+    "run-s unit cli",
+    "npm run e2e -w apps/web",
+    "npm run e2e --workspace=apps/web",
+    "npm run e2e --prefix apps/web",
+    "npm -w apps/web run e2e",
+    "npm run i18n add playwright",
+    "npm run i18n -- add playwright",
+    "corepack enable pnpm",
+    `docker rmi ${image}`,
+    `docker image inspect ${image}`,
+    "docker run --rm mcr.microsoft.com/playwright-tools:1 ls",
+    "docker run --rm oven/bun:1.5.0 echo playwright test",
+    `docker pull example.com/${image}`,
+    `echo docker pull ${image}`,
+    "npx playwright clear-cache",
+    "npx playwright show-trace trace.zip",
+    "npx playwright help",
+    "npm run playwright test",
+    "bun --filter @scope/playwright build",
+    "bun -F playwright run build",
+    "bun --cwd packages/playwright run build",
+    "node --test packages/playwright tests/unit",
+    "npm install --prefix playwright",
+    "npm install -w playwright",
+    "npm install --workspace playwright",
+    "pnpm install --filter playwright",
+    "bun install --cwd playwright",
+    "poetry install --without playwright",
+    "poetry install --with playwright",
+    "yarn workspace playwright build",
+    "yarn workspace web e2e",
+    "yarn workspaces foreach -A run e2e",
+    "run-s 'ci:*'",
+    "run-s 'test:*2'",
+    "run-s test:unit",
+    "concurrently -n e2e 'npm:test:u*'",
+    "percy exec -- vitest playwright",
+    "nix develop .#playwright",
+    "docker compose up playwright",
+    "docker compose run --rm playwright",
+  ])("finds no Playwright in the script %j", (script) =>
+    Effect.gen(function* () {
+      const files = { ...playwrightScripts, [PLAYWRIGHT]: step(script) };
+      expect(yield* findPlaywright(files)).toEqual([]);
     }),
   );
 

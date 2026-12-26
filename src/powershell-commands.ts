@@ -129,11 +129,12 @@ export function readPowerShell(script: string): ReadonlyArray<Command> {
     /** Goes past a keyword, a number, a name or `&`, and tells what comes next. */
     const readStart = (): Mode => {
       const call = matchAt(CALL_RE, script, at);
+      at += call.length;
+      if (call !== "") return "command";
       const plain =
         matchAt(NUMBER_RE, script, at) ||
         (isName ? matchAt(NAME_RE, script, at) : "");
-      at += call.length + plain.length;
-      if (call !== "") return "command";
+      at += plain.length;
       if (plain !== "") return "expression";
       const prefix = matchAt(PREFIX_RE, script, at);
       const keyword = matchAt(CLAUSE_RE, script, at);

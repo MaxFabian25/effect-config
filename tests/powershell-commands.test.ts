@@ -71,6 +71,7 @@ describe("readPowerShell", () => {
     ["a | foreach { b } | % { c }", ["a", "(b)", "(c)", "%"]],
     ["a ) b } c", ["a", "b", "c"]],
     ["a&&b||c", ["a", "b", "c"]],
+    ["switch ($a) { .{ b }; c { d } }", ["()", "((b); (d))"]],
     ["1\na; 2\nb", ["a", "b"]],
     ["a 'b; c", ["a·b; c"]],
     ['a "b`', ["a·b"]],

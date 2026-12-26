@@ -16,7 +16,8 @@ import {
 } from "./github.ts";
 import { extractBunfigLinker, inspectBunfig } from "./toml.ts";
 import { isRecord } from "./package-names.ts";
-import { findSelfHostedRust } from "./self-hosted-rust.ts";
+import { PLAYWRIGHT, RUST } from "./self-hosted-tools.ts";
+import { findSelfHosted } from "./self-hosted.ts";
 import { getStringArray, readJsoncFile, resolveTsconfig } from "./tsconfig.ts";
 
 export { DoctorFileSystem, DoctorFsError, formatReport };
@@ -1794,18 +1795,33 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
       }
     }
 
-    for (const rust of yield* findSelfHostedRust(
-      path.dirname(path.dirname(workflowsRoot)),
-      workflowTexts,
-    )) {
-      const through =
-        rust.through.length > 0 ? ` through ${rust.through.join(", ")}` : "";
-      pushFinding(
+    for (const [tool, code, advice] of [
+      [
+        RUST,
         "ci-self-hosted-rust-build",
-        "error",
-        `Job \`${rust.job}\` can run on a self-hosted runner (\`${rust.runner}\`) and uses ${rust.use}${through}. Give Rust a job on a GitHub-hosted runner, such as \`runs-on: ubuntu-latest\`, or take it out of CI. A \`Cargo.toml\` for builds by hand can stay.`,
-        `.github/workflows/${rust.file}`,
+        "Give Rust a job on a GitHub-hosted runner, such as `runs-on: ubuntu-latest`, or take it out of CI. A `Cargo.toml` for builds by hand can stay.",
+      ],
+      [
+        PLAYWRIGHT,
+        "ci-self-hosted-playwright",
+        "Give Playwright a job on a GitHub-hosted runner, such as `runs-on: ubuntu-latest`, or drive headless Chromium directly.",
+      ],
+    ] as const) {
+      const uses = yield* findSelfHosted(
+        tool,
+        path.dirname(path.dirname(workflowsRoot)),
+        workflowTexts,
       );
+      for (const { file, job, runner, use, through } of uses) {
+        const trail =
+          through.length > 0 ? ` through ${through.join(", ")}` : "";
+        pushFinding(
+          code,
+          "error",
+          `Job \`${job}\` can run on a self-hosted runner (\`${runner}\`) and uses ${use}${trail}. ${advice}`,
+          `.github/workflows/${file}`,
+        );
+      }
     }
 
     const expandedCiText = expandScriptCommands(combinedWorkflowText, scripts);
