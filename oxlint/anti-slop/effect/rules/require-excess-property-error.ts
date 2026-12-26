@@ -3,14 +3,12 @@ import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
 const DECODE_METHODS = new Set([
-  "decode",
   "decodeSync",
   "decodeEffect",
   "decodePromise",
   "decodeOption",
   "decodeExit",
   "decodeResult",
-  "decodeUnknown",
   "decodeUnknownSync",
   "decodeUnknownEffect",
   "decodeUnknownPromise",

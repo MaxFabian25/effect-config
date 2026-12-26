@@ -234,7 +234,8 @@ var DEFAULT_VENDOR_PREFIXES = [
   "@google-cloud/",
   "@vercel/",
   "@supabase/",
-  "@alchemy.run/"
+  "@alchemy.run/",
+  "alchemy/"
 ];
 var DEFAULT_VENDOR_EXACT = new Set(["alchemy"]);
 var DEFAULT_SCOPED_DIRS = ["src"];
@@ -316,7 +317,7 @@ var noCloudSdkInSrcRule = defineRule({
 
 // oxlint/anti-slop/rules/require-disable-comment-reason.ts
 var DISABLE_DIRECTIVE_RE = /^\s*(oxlint|eslint)-disable(?:-next-line|-line)?(?:\s+([\s\S]*))?$/u;
-var REASON_SEPARATOR_RE = /\s--\s+\S/u;
+var REASON_SEPARATOR_RE = /(?:^|\s)--\s+\S/u;
 var requireDisableCommentReasonRule = defineRule({
   meta: {
     type: "problem",
@@ -830,10 +831,10 @@ var noRunPromiseInEffectTestRule = defineRule({
   meta: {
     type: "problem",
     docs: {
-      description: "Disallow calling Effect.runPromise or Effect.runSync inside test(...) / it(...) callbacks in Vitest test files; use @effect/vitest it.effect / it.scoped / it.live instead. Scoped to files importing vitest, vite-plus/test, or @effect/vitest (excludes native bun:test files)."
+      description: "Disallow calling Effect.runPromise or Effect.runSync inside test(...) / it(...) callbacks in Vitest test files; use @effect/vitest it.effect / it.live instead. Scoped to files importing vitest, vite-plus/test, or @effect/vitest (excludes native bun:test files)."
     },
     messages: {
-      manualEffectRunInTest: "Avoid calling `Effect.{{method}}` inside a Vitest test callback. Use `it.effect`, `it.scoped`, or `it.live` from `@effect/vitest` instead."
+      manualEffectRunInTest: "Avoid calling `Effect.{{method}}` inside a Vitest test callback. Use `it.effect` or `it.live` from `@effect/vitest` instead."
     }
   },
   createOnce(context) {
@@ -1067,7 +1068,7 @@ var MODULES = {
   }),
   "util/types": CALCULATES
 };
-var BARE = /^(?:assert(?:\/strict)?|child_process|cluster|dgram|dns(?:\/promises)?|https|http2|inspector|module|net|perf_hooks|readline(?:\/promises)?|repl|stream(?:\/.+)?|timers(?:\/promises)?|tls|tty|v8|vm|worker_threads|zlib)$/u;
+var BARE = /^(?:assert(?:\/strict)?|child_process|cluster|console|constants|dgram|diagnostics_channel|dns(?:\/promises)?|domain|https|http2|inspector(?:\/promises)?|module|net|perf_hooks|readline(?:\/promises)?|repl|stream(?:\/.+)?|sys|timers(?:\/promises)?|tls|trace_events|tty|v8|vm|wasi|worker_threads|zlib)$/u;
 function runtimeModule(source) {
   if (source === undefined)
     return;
@@ -1455,14 +1456,12 @@ var requireEffectRule = defineRule({
 
 // oxlint/anti-slop/effect/rules/require-excess-property-error.ts
 var DECODE_METHODS = new Set([
-  "decode",
   "decodeSync",
   "decodeEffect",
   "decodePromise",
   "decodeOption",
   "decodeExit",
   "decodeResult",
-  "decodeUnknown",
   "decodeUnknownSync",
   "decodeUnknownEffect",
   "decodeUnknownPromise",

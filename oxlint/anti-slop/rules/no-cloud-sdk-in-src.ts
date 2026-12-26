@@ -12,6 +12,7 @@ const DEFAULT_VENDOR_PREFIXES = [
   "@vercel/",
   "@supabase/",
   "@alchemy.run/",
+  "alchemy/",
 ] as const;
 
 const DEFAULT_VENDOR_EXACT = new Set<string>(["alchemy"]);

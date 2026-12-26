@@ -71,9 +71,16 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
   test("clean fixture exercising all four rules passes with zero diagnostics", async () => {
     const res = await runOxlintFixture({
       "src/clean.ts": [
-        'import { Effect, Schema } from "effect";',
+        'import { Effect, Schema, SchemaGetter } from "effect";',
         "",
         "const User = Schema.Struct({ id: Schema.String });",
+        "",
+        "export const Trimmed = Schema.String.pipe(",
+        "  Schema.decode({",
+        "    decode: SchemaGetter.transform((s) => s.trim()),",
+        "    encode: SchemaGetter.transform((s) => s.trim()),",
+        "  }),",
+        ");",
         "",
         "export const fetchUser = (url: string) =>",
         "  Effect.tryPromise((signal) => fetch(url, { signal }));",
@@ -91,6 +98,9 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
         "// oxlint-disable-next-line eqeqeq -- explicit reason included",
         "export const same = (a: unknown, b: unknown) => a === b;",
         "",
+        "// oxlint-disable-next-line -- a reason without the name of a rule",
+        "export const equal = (a: unknown, b: unknown) => a == b;",
+        "",
       ].join("\n"),
       "infra/deploy.ts": [
         "// Outside src/, cloud/infra SDK specifiers are allowed.",
@@ -99,7 +109,7 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
       ].join("\n"),
     });
 
-    expect(res.exitCode).toBe(0);
+    expect(res.exitCode, res.output).toBe(0);
   });
 
   test("require-try-promise-abort-signal catches missing and unused signal params", async () => {
@@ -219,11 +229,13 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
       "src/bad.ts": [
         'import type { S3Client } from "@aws-sdk/client-s3";',
         "export type Client = S3Client;",
+        'export * as Cloudflare from "alchemy/Cloudflare";',
         "",
       ].join("\n"),
     });
     expect(bad.exitCode).toBe(1);
     expect(bad.output).toContain("no-cloud-sdk-in-src");
+    expect(bad.output).toContain("src/bad.ts:3:");
 
     const okOutsideSrc = await runOxlintFixture({
       "infra/adapter.ts": [
@@ -404,6 +416,8 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
     expect(bad.exitCode).toBe(1);
     expect(bad.output).toContain("no-run-promise-in-effect-test");
     expect(bad.output).toContain("it.effect");
+    // @effect/vitest 4 has no `it.scoped`, because `it.effect` is scoped.
+    expect(bad.output).not.toContain("it.scoped");
 
     const allowed = await runOxlintFixture({
       "tests/hooks.test.ts": [

@@ -912,7 +912,7 @@ function scanFileBoundaries(relPosix, source) {
     }
     if (tok.value === "Effect") {
       if (inVitestTest && member !== undefined && EFFECT_RUN_METHODS.has(member) && isPunct(tokens[i + 3], "(") && isInsideTestCall()) {
-        report(tok.at, "manual-effect-run-in-test", `Manual \`Effect.${member}(...)\` inside a test callback; use \`it.effect\`, \`it.scoped\`, or \`it.live\` from \`@effect/vitest\`.`);
+        report(tok.at, "manual-effect-run-in-test", `Manual \`Effect.${member}(...)\` inside a test callback; use \`it.effect\` or \`it.live\` from \`@effect/vitest\`.`);
       }
       continue;
     }
