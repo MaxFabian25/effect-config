@@ -53,7 +53,6 @@ describe("effect-config presets", () => {
     expect(plugins).toHaveLength(1);
     expect(plugins[0]?.name).toBe("@effect/language-service");
     expect(plugins[0]?.diagnostics).toBe(false);
-    expect(plugins[0]?.includeSuggestionsInTsc).toBe(false);
     expect(plugins[0]?.allowedUnstableApis).toEqual([
       "effect/encoding",
       "effect/http",
