@@ -382,6 +382,17 @@ describe("the names of the checks", () => {
     );
   });
 
+  test("the known parts of a name keep their order and don't overlap", () => {
+    const name = 'name: "lint ${{ vars.A }} on ${{ vars.B }} on"';
+    const workflows = { "ci.yml": workflow({ a: `${name}\n${RUNS}` }) };
+    expect(auditChecks(["Lint a on b on"], workflows)).toBe("");
+    for (const check of ["Lint a on", "a lint b on c on", "Lint a on b on c"]) {
+      expect(auditChecks([check], workflows)).toContain(
+        missing("lint ? on ? on"),
+      );
+    }
+  });
+
   test("what never runs for a pull request needs no check", () => {
     const workflows = {
       "push.yml": workflow(
