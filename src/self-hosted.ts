@@ -344,7 +344,7 @@ function unwrap(command: ReadonlyArray<string>): Started {
   }
 }
 
-interface ScriptCall {
+export interface ScriptCall {
   readonly names: ReadonlyArray<string>;
   readonly folder: string | undefined;
   /** What runs where no script has that name, such as `playwright test`. */
@@ -352,7 +352,9 @@ interface ScriptCall {
 }
 
 /** The scripts in `package.json` that a command starts. */
-function readScriptCall(words: ReadonlyArray<string>): ScriptCall | undefined {
+export function readScriptCall(
+  words: ReadonlyArray<string>,
+): ScriptCall | undefined {
   const [word = "", ...args] = words;
   const runner = baseName(word);
   if (!SCRIPT_RUNNERS.has(runner)) return undefined;
