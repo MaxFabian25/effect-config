@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Result } from "effect";
 import { RATCHET_FILE, readReport } from "../src/ratchet.ts";
-import { Sandbox } from "./sandbox.ts";
+import { BIN, Sandbox } from "./sandbox.ts";
 
 // Each run starts the linter, which a busy computer slows down.
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
@@ -602,6 +602,24 @@ export const b = Effect.gen(function* () {
     const failed = box.cli(["ratchet"], more);
     expect(failed.exitCode).toBe(1);
     expect(failed.output).toContain("  src/b.ts:1 ");
+  });
+
+  test("compares the whole repository in a hook that works in a subfolder", () => {
+    using box = repository({ "packages/a/a.ts": one, "packages/b/b.ts": two });
+    box.write({ "packages/a/a.ts": two });
+    // Git sets GIT_DIR for a hook in a linked worktree.
+    const hook = box.run(
+      [
+        "bash",
+        "-c",
+        'cd packages/a && "$0" --no-env-file "$1" ratchet',
+        process.execPath,
+        BIN,
+      ],
+      { GIT_DIR: path.join(box.root, ".git") },
+    );
+    expect(hook.exitCode).toBe(1);
+    expect(hook.output).toContain("  packages/a/a.ts:2 ");
   });
 
   test("needs a commit to compare with", () => {
