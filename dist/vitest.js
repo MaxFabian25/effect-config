@@ -26,7 +26,10 @@ function bunPool(modeAtLaunch, callerOptions) {
         if (mode === "test") {
           execArgv.push("--env-file=.env", "--env-file=.env.test", "--env-file=.env.test.local");
         } else {
-          Object.assign(env, loadEnv(mode, root));
+          for (const [name, value] of Object.entries(loadEnv(mode, root, ""))) {
+            if (!Object.hasOwn(worker.env, name))
+              env[name] = value;
+          }
           execArgv.push("--no-env-file");
         }
       }
