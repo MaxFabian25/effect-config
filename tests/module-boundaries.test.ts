@@ -150,6 +150,19 @@ describe("a baseline for a group with more cycles than the list holds", () => {
     ),
   );
 
+  it.effect("calls no cycle resolved when a new import fills the list", () =>
+    ratchetMesh(
+      // With this import, the search finds 250 other cycles first. The old ones all remain.
+      mesh(7, ["f1 -> f2"]),
+      mesh(7),
+      ({ status, output }) =>
+        Effect.sync(() => {
+          expect(status).toBe(1);
+          expect(output).not.toContain("tightened");
+        }),
+    ),
+  );
+
   it.effect("passes when an import goes, and then keeps it out", () =>
     ratchetMesh(
       mesh(7),
@@ -243,6 +256,12 @@ describe("a baseline for a group with more cycles than the list holds", () => {
         expect(status).toBe(1);
         expect(output.match(/^FAIL.*$/gmu)).toHaveLength(250);
         expect(output).toContain("INFO the list of cycles stops at 250");
+        const write = yield* runCli(
+          "--write-baseline",
+          path.join(dir, BASELINE),
+          dir,
+        );
+        expect(write.output).toContain("INFO the list of cycles stops at 250");
       }),
     ),
   );
