@@ -1,4 +1,4 @@
-/** Reads the JUnit report of Bun or Vitest: which test files passed, which failed and which skipped a test. */
+/** Reads the JUnit report of Bun or Vitest: which test files passed, which failed and which left a test out. */
 import * as path from "node:path";
 import { Result } from "effect";
 
@@ -6,8 +6,8 @@ export interface FileResults {
   /** Without a failure. */
   readonly passed: ReadonlySet<string>;
   readonly failed: ReadonlySet<string>;
-  /** With a test that didn't run, perhaps because this machine lacks what it needs. */
-  readonly skipped: ReadonlySet<string>;
+  /** With a skipped test or without any test, perhaps because this machine lacks what they need. */
+  readonly incomplete: ReadonlySet<string>;
 }
 
 const TAG =
@@ -47,6 +47,7 @@ export function readJunit(
   const seen = new Set<string>();
   const failed = new Set<string>();
   const skipped = new Set<string>();
+  const tested = new Set<string>();
   const open: Array<string | undefined> = [];
   let total = 0;
   for (const [, closes, tag = "", attributes = "", empty] of xml.matchAll(
@@ -79,6 +80,7 @@ export function readJunit(
           );
     if (file !== undefined) {
       seen.add(file);
+      if (tag === "testcase") tested.add(file);
       if (tag === "testsuite" && failures(attributes) > 0) failed.add(file);
     }
     if (tag === "testsuite" && !empty) open.push(file);
@@ -91,6 +93,6 @@ export function readJunit(
   return Result.succeed({
     passed: new Set([...seen].filter((file) => !failed.has(file))),
     failed,
-    skipped,
+    incomplete: skipped.union(seen.difference(tested)),
   });
 }

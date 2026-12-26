@@ -38,7 +38,7 @@ Version 0.5.0 asks for one change when you come from 0.4.0. Move every job that 
 Version 0.6.0 asks for these changes when you come from 0.5.0 and call `effect-verify.yml`:
 
 - Give the calling job the four rights that [the example](#add-it-to-a-repository) names. Without them GitHub refuses to start the workflow.
-- Move `branch`, `failure-note` and `issue-labels` from the job that calls `main-status.yml` to `effect-verify.yml`. Without `branch: master`, a repository on `master` no longer reports or moves `tested`. Then delete that job, because `effect-verify.yml` reports by itself now. Keep the job when your full run has other jobs too, and pass `report: false` to `effect-verify.yml`. Otherwise `tested` would move before the other jobs have passed.
+- Move `branch`, `failure-note` and `issue-labels` from the job that calls `main-status.yml` to `effect-verify.yml`. Without `branch: master`, a repository on `master` no longer reports or moves `tested`. Then delete that job, because `effect-verify.yml` reports by itself now. A job that has it under `needs`, such as a deployment, now names the job that calls `effect-verify.yml`. Keep the job when your full run has other jobs too, and pass `report: false` to `effect-verify.yml`. Otherwise `tested` would move before the other jobs have passed.
 - Require the check `verify / Effect verify` for a pull request, as before. On `main` the check is called `verify / Effect verify on main`.
 - Copy the new `concurrency` lines, so that a push to `main` replaces an older one that still waits.
 
@@ -339,7 +339,7 @@ By default a pull request runs the full `test-command`. List the test files in `
 
 The command runs each test only when it has to:
 
-- **On `main`,** it leaves out the files that ran and passed in a pull request on exactly the same content, system and `inputs`. When one file differs, everything runs. That full run is what finds a test that `select` misses. A file with a skipped test runs again, because the other machine may have what that test needs. The type check, lint, format, setup and workflow checks also run once per content, so give the workflow the same settings for every event.
+- **On `main`,** it leaves out the files that ran and passed in a pull request on exactly the same content, system and `inputs`. When one file differs, everything runs. That full run is what finds a test that `select` misses. A file with a skipped test or without any test runs again, because the other machine may have what those tests need. The type check, lint, format, setup and workflow checks also run once per content. A pass counts only for a run with the same version of the workflow and the same settings of these checks, so give the workflow the same settings for every event.
 - **On a later push to a pull request,** it also leaves out the files that passed for an earlier push, when `select` doesn't name them for the difference between the two.
 - **A failed file** runs once more by itself, unless the pull request changes that file. If it then passes, the run passes with a warning called "Unreliable test". When the report doesn't explain the failure, as after an uncaught error in Vitest, every file of the run counts as failed.
 - **A run by hand** runs everything.

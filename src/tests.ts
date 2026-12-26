@@ -344,7 +344,7 @@ const runFiles = Effect.fnUntraced(function* (
     yield* Console.error(`::error::After the tests: ${results.failure}.`);
     return unexplained;
   }
-  const { passed, skipped } = results.success;
+  const { incomplete, passed } = results.success;
   const failed = files.filter((file) => !passed.has(file));
   if (exitCode === 0 && failed.length > 0) {
     yield* Console.error(
@@ -356,7 +356,7 @@ const runFiles = Effect.fnUntraced(function* (
   if (exitCode !== 0 && (failed.length === 0 || config.runner === "vitest")) {
     return unexplained;
   }
-  return { passed: passed.difference(skipped), failed, exitCode };
+  return { passed: passed.difference(incomplete), failed, exitCode };
 }, Effect.scoped);
 
 /** Why the failed files get no second try, if they don't. */
