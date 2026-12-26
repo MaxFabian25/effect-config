@@ -92,8 +92,9 @@ runs:
 
             if (bad.length === 0) {
               for (const issue of issues) {
+                const failedAt = /^<!-- main-failed: (\S+) -->$/mu.exec(issue.body)?.[1];
                 // This run chose its tests before that failure was known, so it may have left the test out.
-                if (CHOSEN_AT && Date.parse(issue.created_at) > Date.parse(CHOSEN_AT)) {
+                if (CHOSEN_AT && Date.parse(failedAt) > Date.parse(CHOSEN_AT)) {
                   core.info(`#${issue.number} is newer than the choice of the tests, so the next push decides.`);
                 } else await close(issue, `${sha} passed: ${url}`);
               }
@@ -103,6 +104,7 @@ runs:
             const meaning = FAILURE_NOTE.trim() || "This report left `tested` where it was.";
             const body = [
               marker,
+              `<!-- main-failed: ${new Date().toISOString()} -->`,
               `The run on \`${BRANCH}\` did not pass at ${sha}: ${url}`,
               "",
               ...bad.map(([name, job]) => `- ${name}: ${job.result}`),

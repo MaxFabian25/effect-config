@@ -2238,7 +2238,11 @@ var Selection = Schema7.Union([
 var decodeSelection = Schema7.decodeUnknownResult(Selection, {
   onExcessProperty: "error"
 });
-var Kept = Schema7.Struct({ head: Schema7.String, at: Schema7.Finite });
+var Kept = Schema7.Struct({
+  head: Schema7.String,
+  at: Schema7.Finite,
+  reused: Schema7.optional(Schema7.Boolean)
+});
 var Passed = Schema7.Struct({
   tree: Schema7.String,
   base: Schema7.optional(Schema7.String),
@@ -2254,6 +2258,7 @@ var decodePassed = Schema7.decodeUnknownResult(Passed, {
 });
 var EARLIER = "EFFECT_TESTS_EARLIER";
 var RECORD = "EFFECT_TESTS_RECORD";
+var SETTINGS = "EFFECT_TESTS_SETTINGS";
 var LONGEST = 30 * 60 * 60 * 1000;
 var REPORT = {
   bun: (file) => ["--reporter=junit", `--reporter-outfile=${file}`],
@@ -2314,7 +2319,8 @@ function nameContent(place, config) {
       base: isPullRequest(place) ? yield* commit("HEAD^1^{commit}") : undefined,
       head: yield* commit(isPullRequest(place) ? "HEAD^2^{commit}" : "HEAD^{commit}"),
       system: `${process.platform}-${process.arch}`,
-      inputs
+      inputs: `${place.env[SETTINGS] ?? ""}
+${inputs}`
     };
   });
 }
@@ -2360,20 +2366,17 @@ function carry(place, config, wanted, known, sources) {
   }
   return carried;
 }
-var readMain = Effect5.fnUntraced(function* (place, folder, content, wanted, same) {
+var readMain = Effect5.fnUntraced(function* (place, folder, content, wanted) {
   const failed = new Set;
   const lost = yield* readText(path6.join(folder, "lost")).pipe(Effect5.option);
-  const records = yield* readRecords(folder);
+  const records = (yield* readRecords(folder)).map(Option2.filter((record) => record.failed !== undefined));
   if (Option2.isNone(lost) || records.some(Option2.isNone)) {
     return { failed, sources: [] };
   }
   const contains = (later, earlier) => Result8.isSuccess(git(place, "merge-base", "--is-ancestor", earlier, later));
   const all = records.flatMap(Option2.toArray);
   const usable = all.filter((record) => record.system === content.system && record.inputs === content.inputs && contains(content.head, record.head));
-  const passes = [
-    ...[...same].map((name) => ({ name, head: content.head })),
-    ...usable.flatMap(({ kept = {} }) => Object.entries(kept).map(([name, { head }]) => ({ name, head })))
-  ];
+  const passes = usable.flatMap(({ kept = {} }) => Object.entries(kept).filter(([, { reused }]) => reused !== true).map(([name, { head }]) => ({ name, head })));
   for (const { head, names } of [
     ...all.map((record) => ({ head: record.head, names: record.failed ?? [] })),
     ...lost.value.split(`
@@ -2418,7 +2421,7 @@ var plan = Effect5.fnUntraced(function* (place, config, wanted, known, content) 
       names: record.passed,
       commit: () => rebuild(place, record)
     }))
-  } : yield* readMain(place, path6.join(folder, "main"), content.success, wanted, passed);
+  } : yield* readMain(place, path6.join(folder, "main"), content.success, wanted);
   const same = passed.difference(failed);
   const carried = carry(place, config, wanted.filter((name) => !same.has(name)), known, sources);
   return {
@@ -2527,17 +2530,18 @@ var runTests = Effect5.fn("runTests")(function* (place, options) {
     const pass = record.kept?.[name];
     return pass === undefined ? [] : [[name, pass]];
   }));
-  const passesNow = Effect5.fnUntraced(function* (names) {
+  const passesNow = Effect5.fnUntraced(function* (names, reused) {
     if (Result8.isFailure(content))
       return;
     const pass = {
       head: content.success.head,
-      at: yield* Clock.currentTimeMillis
+      at: yield* Clock.currentTimeMillis,
+      reused
     };
     for (const name of names)
       kept.set(name, pass);
   });
-  yield* passesNow(same);
+  yield* passesNow(same, true);
   const keep = Effect5.fnUntraced(function* () {
     const file = place.env[RECORD] ?? "";
     if (file === "" || Result8.isFailure(content))
@@ -2559,8 +2563,9 @@ var runTests = Effect5.fn("runTests")(function* (place, options) {
       catch: (error) => failWith(String(error))
     });
   });
-  yield* keep();
   const now = run.filter((name) => files.includes(name));
+  if (now.length === 0 || !isPullRequest(place))
+    yield* keep();
   if (now.length > 0) {
     const before = git(place, "status", "--porcelain");
     const first = yield* runFiles(place, config, now);

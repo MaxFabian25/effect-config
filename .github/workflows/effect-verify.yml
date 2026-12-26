@@ -194,6 +194,8 @@ jobs:
       # what they allow it to leave out. Without an answer from GitHub, all runs.
       # With main-affected-only, each run on main also leaves its file under a name
       # that says nothing about the content, and a push fetches the newest of those.
+      # Which runs failed is something that GitHub's list of runs says, because a file
+      # is gone after a day and a rerun replaces it.
       - name: Find what has passed before
         id: passed
         if: ${{ hashFiles(format('{0}/.effect-tests.json', inputs.working-directory)) != '' }}
@@ -211,7 +213,6 @@ jobs:
             const { mkdirSync, rmSync, writeFileSync } = require("node:fs");
             const { inflateRawSync } = require("node:zlib");
             const { BRANCH, FOLDER, MAIN_AFFECTED_ONLY, RUNNER_TEMP, SETTINGS } = process.env;
-            const DAY = 24 * 60 * 60 * 1000; // as long as GitHub keeps the files
             const earlier = `${RUNNER_TEMP}/effect-tests`.replaceAll("\\", "/");
             rmSync(earlier, { recursive: true, force: true });
             mkdirSync(earlier, { recursive: true });
@@ -224,7 +225,8 @@ jobs:
             const folder = FOLDER.replaceAll(/[^\w-]+/g, "-");
             const place = `passed-${folder}-${system}-${settings}-`;
             core.setOutput("name", place + tree);
-            const onMain = MAIN_AFFECTED_ONLY === "true" ? `main-${folder}-${settings}` : "";
+            core.exportVariable("EFFECT_TESTS_SETTINGS", settings);
+            const onMain = MAIN_AFFECTED_ONLY === "true" ? `main-${system}-${folder}` : "";
             if (onMain) {
               core.setOutput("main", onMain);
               core.exportVariable("TESTS_CHOSEN_AT", new Date().toISOString());
@@ -258,12 +260,16 @@ jobs:
               const records = artifacts
                 .filter((one) => isOurs(one) && one.workflow_run.head_branch === BRANCH)
                 .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
-              // A rerun hides how its last try ended.
-              const lost = workflow_runs.filter(({ conclusion, event, id, run_attempt, updated_at }) =>
-                !event.startsWith("pull_request") &&
-                (["failure", "timed_out"].includes(conclusion) || (conclusion === null && run_attempt > 1)) &&
-                Date.now() - Date.parse(updated_at) < DAY && !records.some(({ workflow_run: run }) => run.id === id));
-              const texts = await Promise.all(records.slice(0, 10).map(download));
+              // Nobody starts a run again that has passed, so an earlier try of a rerun failed.
+              const failed = workflow_runs.filter(({ conclusion, event, run_attempt }) =>
+                !event.startsWith("pull_request") && (["failure", "timed_out"].includes(conclusion) || run_attempt > 1));
+              const names = (run) => (one) => one.workflow_run.id === run.id;
+              // A rerun may have replaced the file, except this one, which hasn't written its own yet.
+              const lost = failed.filter((run) =>
+                (run.run_attempt > 1 && run.id !== runId) || !records.some(names(run)));
+              const texts = await Promise.all(records
+                .filter((one, index) => index < 10 || failed.some((run) => names(run)(one)))
+                .map(download));
               mkdirSync(`${earlier}/main`);
               for (const [index, text] of texts.entries()) writeFileSync(`${earlier}/main/${index + 1}.json`, text);
               // The command trusts none of them without this file, so it comes last.

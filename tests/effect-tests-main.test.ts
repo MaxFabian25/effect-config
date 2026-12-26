@@ -45,6 +45,25 @@ describe("a push to main with the records of its earlier commits", () => {
       return this.push();
     }
 
+    /** The same, after every test has passed on this content before, such as in the pull request. */
+    mergePassed(
+      files: Readonly<Record<string, string>>,
+      env: Readonly<Record<string, string>> = {},
+    ) {
+      const { box } = this;
+      box.write(files);
+      box.commit();
+      const tree = box.git("rev-parse", "HEAD^{tree}");
+      const passed = box
+        .read(FIRST)
+        .replace(/"tree":"\w+"/u, `"tree":"${tree}"`)
+        .replace(/,"kept":.*/su, "}");
+      this.change = () => box.write({ ".git/earlier/1.json": passed });
+      const ran = this.start({ GITHUB_EVENT_NAME: "push", ...env });
+      this.change = () => {};
+      return ran;
+    }
+
     /** Runs an older commit, and then goes back to main. */
     at(commit: string, event: string) {
       const { box } = this;
@@ -113,6 +132,11 @@ describe("a push to main with the records of its earlier commits", () => {
       (box) => box.write({ ".git/earlier/main/1.json": '{"tree":"' }),
     ],
     [
+      "one of them is from a version of this package that names no failures",
+      (box) =>
+        box.write({ [FIRST]: box.read(FIRST).replace(',"failed":[]', "") }),
+    ],
+    [
       "the tests passed on another system",
       (box) =>
         box.write({
@@ -174,19 +198,58 @@ describe("a push to main with the records of its earlier commits", () => {
   test("counts what a pull request passed on the same content, now and for later pushes", () => {
     const { box, main } = start();
     using _ = box;
-    main.merge({ hidden: "broken" });
-    expect(main.start({ GITHUB_EVENT_NAME: "schedule" }).exitCode).toBe(1);
-    main.change = () => {
-      const tree = box.git("rev-parse", "HEAD^{tree}");
-      const { kept: _, ...passed } = JSON.parse(box.read(FIRST));
-      box.write({ ".git/earlier/1.json": JSON.stringify({ ...passed, tree }) });
-    };
-    expect(main.merge({ hidden: "", shared: "x" })).toMatchObject({
+    expect(main.mergePassed({ shared: "x" })).toMatchObject({
       exitCode: 0,
       files: [],
     });
-    main.change = () => {};
     expect(main.merge({ "docs/a.md": "x" }).files).toEqual([]);
+  });
+
+  test("repeats what failed, although it once passed on the same content", () => {
+    const { box, main } = start(
+      'if (process.env.DOWN) throw new Error("down");',
+    );
+    using _ = box;
+    const DOWN = { DOWN: "1" };
+    const push = { ...DOWN, GITHUB_EVENT_NAME: "push" };
+    const daily = main.start({ ...DOWN, GITHUB_EVENT_NAME: "schedule" });
+    expect(daily.exitCode).toBe(1);
+    box.write({ "src/b.txt": "x" });
+    box.commit();
+    expect(main.start(push).exitCode).toBe(1);
+    // This brings back the content on which every test had passed.
+    expect(main.mergePassed({ "src/b.txt": "" }, DOWN)).toMatchObject({
+      exitCode: 1,
+      files: ["a", "a"],
+    });
+    expect(main.merge({ "docs/a.md": "x" }).files).toEqual(["a", "plants"]);
+  });
+
+  test("repeats what an older commit failed after a newer one had reused a pass", () => {
+    const { box, main } = start();
+    using _ = box;
+    main.merge({ hidden: "broken" });
+    const older = box.git("rev-parse", "HEAD");
+    expect(main.mergePassed({ hidden: "" }).files).toEqual([]);
+    expect(main.at(older, "schedule").exitCode).toBe(1);
+    expect(main.merge({ "docs/a.md": "x" })).toMatchObject({
+      exitCode: 0,
+      files: ["a", "plants"],
+    });
+    expect(main.merge({ "docs/a.md": "y" }).files).toEqual([]);
+  });
+
+  test("repeats what failed in a run with another version of the workflow", () => {
+    const { box, main } = start();
+    using _ = box;
+    main.merge({ hidden: "broken" });
+    const newer = main.start({
+      EFFECT_TESTS_SETTINGS: "2",
+      GITHUB_EVENT_NAME: "push",
+    });
+    // No pass of the other version counts, so this ran everything.
+    expect(newer).toMatchObject({ exitCode: 1, files: ["a", "a", "b", "c"] });
+    expect(main.merge({ "docs/a.md": "x" }).files).toEqual(["a", "a"]);
   });
 
   test("repeats a failed command after the tests", () => {
@@ -270,5 +333,9 @@ describe("a push to main with the records of its earlier commits", () => {
     expect(daily).toMatchObject({ exitCode: -1, files: [], passed: [] });
     fs.rmSync(path.join(box.root, ".git/stop"));
     expect(main.merge({ "docs/a.md": "x" }).files).toEqual(EVERYTHING);
+    // An empty record of a pull request would only push an older one out of the newest five.
+    box.write({ ".git/stop": "" });
+    const env = box.pullRequest({ "src/a.txt": "x" });
+    expect(main.start(env)).toMatchObject({ exitCode: -1, record: "" });
   });
 });

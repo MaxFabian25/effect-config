@@ -369,7 +369,8 @@ The price is that `tested` can move to a commit with a fault that `select` misse
 
 - **A push** runs the tests that `select` names for the changes since the last run on `main`. It also runs those that last passed there more than 30 hours ago, so a daily run that stops can't go unnoticed.
 - **The daily run** and a run by hand run everything. When one of them fails, the issue opens even if a newer push has passed.
-- **A failed test** runs on each push until it passes on a later commit. The same holds for a test that a stopped run didn't get to. After a failed run that left no results, the next push runs everything.
+- **A failed test** runs on each push until it has run and passed on a later commit. The same holds for a test that a stopped run didn't get to.
+- **After a rerun on `main`,** the next push runs everything, because the rerun replaces what its first try left. The same holds after a failed run that left no results or ran on another system.
 - **Everything runs** when `select` fails or asks for it, when `inputs` prints something new, and after a change to the version or the settings of the workflow.
 
 `select` can name more tests on `main` than for a pull request, because only the daily run comes after it. `$GITHUB_EVENT_NAME` is `push` there.

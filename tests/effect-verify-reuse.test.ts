@@ -298,7 +298,6 @@ interface Listed {
   readonly event?: string;
   readonly conclusion: string | null;
   readonly run_attempt?: number;
-  readonly hoursAgo?: number;
 }
 
 describe("the search for what has passed before", () => {
@@ -381,19 +380,11 @@ describe("the search for what has passed before", () => {
                   branch === "topic"
                     ? [9, 8, 7].map((id) => ({ id }))
                     : runs.map(
-                        ({
-                          event = "push",
-                          hoursAgo = 1,
-                          run_attempt = 1,
-                          ...run
-                        }) => ({
+                        ({ event = "push", run_attempt = 1, ...run }) => ({
                           ...run,
                           event,
                           run_attempt,
                           head_sha: `commit${run.id}`,
-                          updated_at: new Date(
-                            Date.now() - hoursAgo * 3_600_000,
-                          ).toISOString(),
                         }),
                       ),
               },
@@ -603,7 +594,7 @@ describe("the search for what has passed before", () => {
   });
 
   describe("on main, when a push may leave out what no change reaches", () => {
-    const name = `main---${hash("docs off")}`;
+    const name = `main-${system}--`;
     const kept = (id: number, more: Partial<Artifact> = {}): Artifact => ({
       id,
       run: id,
@@ -638,38 +629,72 @@ describe("the search for what has passed before", () => {
       expect(Date.parse(env["TESTS_CHOSEN_AT"] ?? "")).toBeGreaterThan(
         Date.now() - 60_000,
       );
+      // The name of the file leaves these out, so the command has to compare them.
+      expect(env["EFFECT_TESTS_SETTINGS"]).toBe(hash("docs off"));
     });
 
-    test("takes nothing from another branch, a fork or other checks, or that has expired", async () => {
+    test("takes nothing from another branch, a fork or another system, or that has expired", async () => {
       const { onMain } = await search(
         "push",
         [
           kept(1, { branch: "topic" }),
           kept(2, { from: 2 }),
           kept(3, { expired: true }),
-          kept(4, { name: `main---${hash("docs on")}` }),
+          kept(4, { name: "main-other-x64--" }),
         ],
         { affected: "true" },
       );
       expect(onMain).toEqual({ lost: "" });
     });
 
-    test("names the failed runs of the last day that left no file", async () => {
-      const { onMain } = await search("push", [kept(2)], {
+    test("names the failed runs whose file is gone or can be from another try", async () => {
+      const { onMain } = await search(
+        "push",
+        [kept(2), kept(4), kept(7), kept(8, { expired: true })],
+        {
+          affected: "true",
+          runs: [
+            { id: 1, conclusion: "failure" },
+            { id: 2, conclusion: "failure" },
+            { id: 3, conclusion: "timed_out", event: "schedule" },
+            // The tries before these failed.
+            { id: 4, conclusion: "success", run_attempt: 2 },
+            { id: 5, conclusion: null, run_attempt: 2 },
+            { id: 6, conclusion: null },
+            // A newer run replaced it while it waited, so it tested nothing.
+            { id: 7, conclusion: "cancelled" },
+            { id: 8, conclusion: "failure" },
+            { id: 10, conclusion: "failure", event: "pull_request" },
+            passed(11),
+          ],
+        },
+      );
+      expect(onMain?.["lost"]).toBe(
+        "commit1\ncommit3\ncommit4\ncommit5\ncommit8\n",
+      );
+    });
+
+    test("reads what this very run failed in its try before", async () => {
+      const runs = [{ id: 9, conclusion: null, run_attempt: 2 }];
+      const options = { affected: "true", runs };
+      const again = await search("push", [kept(9)], options);
+      expect(again.onMain).toEqual({ lost: "", "1.json": '{"id":9}' });
+      const without = await search("push", [], options);
+      expect(without.onMain).toEqual({ lost: "commit9\n" });
+    });
+
+    test("fetches the file of each failed run, however many are newer", async () => {
+      const artifacts = Array.from({ length: 13 }, (_, id) => kept(id + 20));
+      const { onMain } = await search("push", artifacts, {
         affected: "true",
-        runs: [
-          { id: 1, conclusion: "failure" },
-          { id: 2, conclusion: "failure" },
-          { id: 3, conclusion: "timed_out", event: "schedule" },
-          { id: 4, conclusion: null, run_attempt: 2 },
-          { id: 5, conclusion: null },
-          { id: 6, conclusion: "cancelled" },
-          { id: 7, conclusion: "failure", hoursAgo: 25 },
-          { id: 8, conclusion: "failure", event: "pull_request" },
-          passed(9),
-        ],
+        runs: artifacts.map(({ run }) => ({
+          id: run,
+          conclusion: run === 21 ? "failure" : "success",
+        })),
       });
-      expect(onMain?.["lost"]).toBe("commit1\ncommit3\ncommit4\n");
+      expect(Object.keys(onMain ?? {})).toHaveLength(12);
+      expect(onMain?.["11.json"]).toBe('{"id":21}');
+      expect(onMain?.["lost"]).toBe("");
     });
 
     test("leaves its list of failed runs away when GitHub gives no whole answer", async () => {

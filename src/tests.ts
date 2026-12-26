@@ -63,7 +63,12 @@ const decodeSelection = Schema.decodeUnknownResult(Selection, {
 });
 
 /** The newest commit of main on which a name passed, and when, in milliseconds. */
-const Kept = Schema.Struct({ head: Schema.String, at: Schema.Finite });
+const Kept = Schema.Struct({
+  head: Schema.String,
+  at: Schema.Finite,
+  /** It didn't run there, because it had passed on the same content. That may have been before a failure that a revert brings back. */
+  reused: Schema.optional(Schema.Boolean),
+});
 
 /** What ran and passed on one content. `base` is there for a pull request. */
 const Passed = Schema.Struct({
@@ -87,6 +92,8 @@ const decodePassed = Schema.decodeUnknownResult(Passed, {
 /** Where the workflow puts the records of earlier runs, and where it picks up the one of this run. */
 const EARLIER = "EFFECT_TESTS_EARLIER";
 const RECORD = "EFFECT_TESTS_RECORD";
+/** Its version and settings, which say what ran before the tests. */
+const SETTINGS = "EFFECT_TESTS_SETTINGS";
 
 /** A pass on main counts for a day, with some time for a daily run that starts late. */
 const LONGEST = 30 * 60 * 60 * 1000;
@@ -199,7 +206,7 @@ function nameContent(
         isPullRequest(place) ? "HEAD^2^{commit}" : "HEAD^{commit}",
       ),
       system: `${process.platform}-${process.arch}`,
-      inputs,
+      inputs: `${place.env[SETTINGS] ?? ""}\n${inputs}`,
     };
   });
 }
@@ -288,24 +295,26 @@ function carry(
 }
 
 /**
- * What earlier runs on main say. A name fails until it passes on a later
- * commit, however old the commit is that failed and whenever its run ended. A
- * pass on the same commit answers nothing, because the test is then unreliable.
+ * What earlier runs on main say. A name fails until it runs on a later commit
+ * and passes, however old the commit is that failed and whenever its run ended.
+ * A pass on the same commit answers nothing, because the test is then unreliable.
  */
 const readMain = Effect.fnUntraced(function* (
   place: Place,
   folder: string,
   content: Content,
   wanted: ReadonlyArray<string>,
-  same: ReadonlySet<string>,
 ): Effect.fn.Return<{
   readonly failed: ReadonlySet<string>;
   readonly sources: ReadonlyArray<Source>;
 }> {
   const failed = new Set<string>();
-  // The commits whose run failed and left no record. The workflow writes this file last.
+  // The commits whose run failed without a record that says what did. The workflow writes this file last.
   const lost = yield* readText(path.join(folder, "lost")).pipe(Effect.option);
-  const records = yield* readRecords(folder);
+  // A record of an older version of this package says nothing about failures.
+  const records = (yield* readRecords(folder)).map(
+    Option.filter((record) => record.failed !== undefined),
+  );
   // A failure may stand in what is missing.
   if (Option.isNone(lost) || records.some(Option.isNone)) {
     return { failed, sources: [] };
@@ -319,12 +328,11 @@ const readMain = Effect.fnUntraced(function* (
       record.inputs === content.inputs &&
       contains(content.head, record.head),
   );
-  const passes = [
-    ...[...same].map((name) => ({ name, head: content.head })),
-    ...usable.flatMap(({ kept = {} }) =>
-      Object.entries(kept).map(([name, { head }]) => ({ name, head })),
-    ),
-  ];
+  const passes = usable.flatMap(({ kept = {} }) =>
+    Object.entries(kept)
+      .filter(([, { reused }]) => reused !== true)
+      .map(([name, { head }]) => ({ name, head })),
+  );
   for (const { head, names } of [
     ...all.map((record) => ({ head: record.head, names: record.failed ?? [] })),
     ...lost.value
@@ -412,7 +420,6 @@ const plan = Effect.fnUntraced(function* (
         path.join(folder, "main"),
         content.success,
         wanted,
-        passed,
       );
   const same = passed.difference(failed);
   const carried = carry(
@@ -593,15 +600,19 @@ export const runTests = Effect.fn("runTests")(function* (
     }),
   );
   /** Files in which a test was skipped count here too, because the runs on main see the same computer. */
-  const passesNow = Effect.fnUntraced(function* (names: Iterable<string>) {
+  const passesNow = Effect.fnUntraced(function* (
+    names: Iterable<string>,
+    reused?: true,
+  ) {
     if (Result.isFailure(content)) return;
     const pass = {
       head: content.success.head,
       at: yield* Clock.currentTimeMillis,
+      reused,
     };
     for (const name of names) kept.set(name, pass);
   });
-  yield* passesNow(same);
+  yield* passesNow(same, true);
   const keep = Effect.fnUntraced(function* () {
     const file = place.env[RECORD] ?? "";
     if (file === "" || Result.isFailure(content)) return;
@@ -622,9 +633,9 @@ export const runTests = Effect.fn("runTests")(function* (
     });
   });
 
-  // Without its end, this run has proved nothing about what it had to run.
-  yield* keep();
   const now = run.filter((name) => files.includes(name));
+  // When something stops this run, the next push to main still learns what it had to run.
+  if (now.length === 0 || !isPullRequest(place)) yield* keep();
   if (now.length > 0) {
     const before = git(place, "status", "--porcelain");
     const first = yield* runFiles(place, config, now);

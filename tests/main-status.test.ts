@@ -40,7 +40,6 @@ interface Issue {
   readonly number: number;
   readonly title: string;
   readonly user: { readonly login: string };
-  readonly created_at: string;
   body: string;
   state: "open" | "closed";
 }
@@ -94,6 +93,7 @@ type Script = (
   core: unknown,
   process: unknown,
   setTimeout: (done: () => void) => void,
+  Date: new () => Date,
 ) => Promise<void>;
 
 /** A repository whose commit N is tested by run N. */
@@ -116,7 +116,6 @@ class GitHub {
   failureNote = "";
   issueLabels = "";
   chosenAt = "";
-  /** The time of each new issue. */
   now = "2026-01-01T12:00:00Z";
   /** Of the newest issue. */
   labels: ReadonlyArray<string> = [];
@@ -268,14 +267,7 @@ class GitHub {
               this.labels = labels;
               const number = this.issues.length + 1;
               const user = { login: BOT };
-              this.issues.push({
-                number,
-                title,
-                user,
-                created_at: this.now,
-                body,
-                state: "open",
-              });
+              this.issues.push({ number, title, user, body, state: "open" });
             }),
           createComment: () => call(() => undefined),
           update: (change: {
@@ -364,14 +356,21 @@ class GitHub {
       CHOSEN_AT: this.chosenAt,
     };
     const execute = async (code: string) => {
-      const source = `export default async (github, context, core, process, setTimeout) => {${code}\n}`;
+      const { now } = this;
+      class Clock extends Date {
+        constructor() {
+          super(now);
+        }
+      }
+      const source = `export default async (github, context, core, process, setTimeout, Date) => {${code}\n}`;
       const loaded: unknown = await import(
         `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`
       );
       if (!isScript(loaded)) throw new Error("the script did not load");
-      await loaded.default(github, context, core, { env }, (done) => {
+      const wait = (done: () => void) => {
         this.waiting.push(done);
-      });
+      };
+      await loaded.default(github, context, core, { env }, wait, Clock);
     };
     if (job === "issue") {
       const inputs = {
@@ -598,7 +597,6 @@ describe("the issue about a failing main", () => {
       number: 1,
       title: "?",
       user: { login },
-      created_at: github.now,
       body,
       state: "open",
     });
@@ -637,14 +635,18 @@ describe("the issue about a failing main", () => {
   );
 
   test.each([
-    ["before the failure was known leaves the issue open", "11:59:59", 1],
-    ["afterwards closes it", "12:00:01", 0],
+    ["before the newest failure was known leaves the issue open", "12:09", 1],
+    ["afterwards closes it", "12:11", 0],
   ])("a push that chose its tests %s", async (_, time, open) => {
     const github = new GitHub();
-    const failed = github.addRun();
-    failed.verdict = "failure";
-    await github.settle(github.execute("issue", failed));
-    github.chosenAt = `2026-01-01T${time}Z`;
+    for (const now of ["12:00", "12:10"]) {
+      github.now = `2026-01-01T${now}:00Z`;
+      const failed = github.addRun();
+      failed.verdict = "failure";
+      await github.settle(github.execute("issue", failed));
+    }
+    expect(github.open()).toHaveLength(1);
+    github.chosenAt = `2026-01-01T${time}:00Z`;
     await github.settle(github.execute("issue", github.addRun()));
     expect(github.open()).toHaveLength(open);
   });
