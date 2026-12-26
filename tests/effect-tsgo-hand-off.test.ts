@@ -142,6 +142,7 @@ describe("other runs stay here", () => {
       ["oxlint", "src"],
       ["oxlint", "--type-aware", "-h"],
       ["oxlint", "--type-aware", "--fix"],
+      ["oxlint", "--type-aware", "--fix-suggestions"],
       ["--version"],
       ["get-exe-path"],
     ].map(named),
