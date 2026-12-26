@@ -1,26 +1,11 @@
 // src/github.ts
 import { spawn } from "node:child_process";
-import { Context, Effect, Layer, Predicate as Predicate2, Result as Result2, Schema } from "effect";
+import { Context, Effect, Layer, Result, Schema } from "effect";
 
-// src/jsonc.ts
-import { Result } from "effect";
-import { Jsonc } from "effect/encoding";
-function parseJsonc(input) {
-  return Result.mapError(Jsonc.parse(input, { allowTrailingComma: true }), (error) => error.message);
-}
-
-// src/package-names.ts
-import { Predicate } from "effect";
-function isRecord(value) {
-  return Predicate.isObject(value) && !Array.isArray(value);
-}
-var CONDITIONS = new Set(["node", "types", "import", "default"]);
-var SOURCE_CONDITIONS = new Set(["bun", "source"]);
-
-// src/github.ts
 class DoctorGitHubError extends Schema.TaggedError()("DoctorGitHubError", {
   repo: Schema.String,
-  message: Schema.String
+  message: Schema.String,
+  status: Schema.optional(Schema.Finite)
 }) {
 }
 
@@ -74,126 +59,130 @@ var runGhApi = Effect.fn("runGhApi")(function* (host, endpoint) {
     })
   });
 });
-function parseJsonObject(text) {
-  const parsed = parseJsonc(text);
-  if (Result2.isFailure(parsed) || !isRecord(parsed.success)) {
-    return;
-  }
-  return parsed.success;
-}
-function parseJsonArray(text) {
-  const parsed = parseJsonc(text);
-  if (Result2.isFailure(parsed) || !Array.isArray(parsed.success)) {
-    return;
-  }
-  const items = parsed.success;
-  return items;
-}
-var inspectGitHubViaGh = Effect.fn("inspectGitHubViaGh")(function* (target) {
-  const repoSlug = `${target.owner}/${target.repo}`;
-  const repoRes = yield* runGhApi(target.host, `repos/${repoSlug}`);
-  if (repoRes.exitCode !== 0) {
+var HTTP_STATUS_RE = /\(HTTP (\d{3})\)/u;
+var request = Effect.fn("request")(function* (host, endpoint, schema) {
+  const { exitCode, stdout, stderr } = yield* runGhApi(host, endpoint);
+  if (exitCode !== 0) {
+    const status = HTTP_STATUS_RE.exec(stderr)?.[1];
     return yield* new DoctorGitHubError({
-      repo: repoSlug,
-      message: repoRes.stderr.trim() || `gh api exited ${String(repoRes.exitCode)}`
+      repo: endpoint,
+      message: stderr.trim() || `gh api exited ${String(exitCode)}`,
+      status: status === undefined ? undefined : Number(status)
     });
   }
-  const repoObj = parseJsonObject(repoRes.stdout);
-  const defaultBranch = repoObj !== undefined && Predicate2.isString(repoObj.default_branch) ? repoObj.default_branch : "main";
-  let hasProtectionOrRuleset = false;
-  let requiresPullRequest = false;
-  const requiredChecks = new Set;
-  let note;
-  const protRes = yield* runGhApi(target.host, `repos/${repoSlug}/branches/${defaultBranch}/protection`);
-  if (protRes.exitCode === 0) {
-    const protObj = parseJsonObject(protRes.stdout);
-    if (protObj !== undefined) {
-      hasProtectionOrRuleset = true;
-      if (isRecord(protObj.required_pull_request_reviews)) {
-        requiresPullRequest = true;
-      }
-      if (isRecord(protObj.required_status_checks)) {
-        const contexts = protObj.required_status_checks.contexts;
-        if (Array.isArray(contexts)) {
-          for (const ctx of contexts) {
-            if (Predicate2.isString(ctx))
-              requiredChecks.add(ctx);
-          }
-        }
-        const checks = protObj.required_status_checks.checks;
-        if (Array.isArray(checks)) {
-          for (const entry of checks) {
-            if (isRecord(entry) && Predicate2.isString(entry.context)) {
-              requiredChecks.add(entry.context);
-            }
-          }
-        }
-      }
-    }
+  return yield* Schema.decodeEffect(Schema.fromJsonString(schema))(stdout).pipe(Effect.mapError((error) => new DoctorGitHubError({
+    repo: endpoint,
+    message: `unexpected answer from ${endpoint}: ${error.message}`
+  })));
+});
+var Checks = Schema.Array(Schema.Struct({ context: Schema.String }));
+var StatusChecks = Schema.Struct({
+  contexts: Schema.optional(Schema.Array(Schema.String)),
+  checks: Schema.optional(Checks)
+});
+var Repository = Schema.Struct({ default_branch: Schema.String });
+var Protection = Schema.Struct({
+  required_pull_request_reviews: Schema.optional(Schema.Unknown),
+  required_status_checks: Schema.optional(StatusChecks)
+});
+var Branch = Schema.Struct({
+  protection: Schema.Struct({
+    enabled: Schema.Boolean,
+    required_status_checks: Schema.optional(StatusChecks)
+  })
+});
+var Rules = Schema.Array(Schema.Struct({
+  type: Schema.String,
+  parameters: Schema.optional(Schema.Struct({ required_status_checks: Schema.optional(Checks) }))
+}));
+var listChecks = (required) => [
+  ...required?.contexts ?? [],
+  ...(required?.checks ?? []).map(({ context }) => context)
+];
+var isPlanLimit = (error) => error.status === 403 && /upgrade to github/iu.test(error.message);
+var NO_CLASSIC = {
+  isProtected: false,
+  requiresPullRequest: false,
+  checks: []
+};
+var readClassicProtection = Effect.fn("readClassicProtection")(function* (host, branchPath) {
+  const read = yield* Effect.result(request(host, `${branchPath}/protection`, Protection));
+  if (Result.isSuccess(read)) {
+    const protection = read.success;
+    return {
+      isProtected: true,
+      requiresPullRequest: protection.required_pull_request_reviews !== undefined,
+      checks: listChecks(protection.required_status_checks)
+    };
   }
-  const rulesetsRes = yield* runGhApi(target.host, `repos/${repoSlug}/rulesets`);
-  if (rulesetsRes.exitCode === 0) {
-    const summaries = parseJsonArray(rulesetsRes.stdout) ?? [];
-    for (const summary of summaries) {
-      if (!isRecord(summary))
-        continue;
-      if (summary.enforcement !== "active")
-        continue;
-      if (summary.target !== "branch")
-        continue;
-      const id = summary.id;
-      if (!Predicate2.isNumber(id))
-        continue;
-      const detailRes = yield* runGhApi(target.host, `repos/${repoSlug}/rulesets/${String(id)}`);
-      if (detailRes.exitCode !== 0)
-        continue;
-      const detail = parseJsonObject(detailRes.stdout);
-      if (detail === undefined)
-        continue;
-      hasProtectionOrRuleset = true;
-      const rules = Array.isArray(detail.rules) ? detail.rules : [];
-      for (const rule of rules) {
-        if (!isRecord(rule))
-          continue;
-        if (rule.type === "pull_request") {
-          requiresPullRequest = true;
-        }
-        if (rule.type === "required_status_checks" && isRecord(rule.parameters)) {
-          const rsc = rule.parameters.required_status_checks;
-          if (Array.isArray(rsc)) {
-            for (const entry of rsc) {
-              if (isRecord(entry) && Predicate2.isString(entry.context)) {
-                requiredChecks.add(entry.context);
-              }
-            }
-          }
-        }
-      }
+  const error = read.failure;
+  if (error.status === 404 && error.message.includes("Branch not protected")) {
+    return NO_CLASSIC;
+  }
+  if (isPlanLimit(error))
+    return NO_CLASSIC;
+  if (error.status !== 403 && error.status !== 404)
+    return yield* error;
+  const { protection } = yield* request(host, branchPath, Branch);
+  return protection.enabled ? {
+    isProtected: true,
+    requiresPullRequest: undefined,
+    checks: listChecks(protection.required_status_checks)
+  } : NO_CLASSIC;
+});
+var RULES_PER_PAGE = 100;
+var readRules = Effect.fn("readRules")(function* (host, rulesPath) {
+  const rules = [];
+  for (let page = 1;; page += 1) {
+    const read = yield* Effect.result(request(host, `${rulesPath}?per_page=${String(RULES_PER_PAGE)}&page=${String(page)}`, Rules));
+    if (Result.isFailure(read)) {
+      if (isPlanLimit(read.failure))
+        return;
+      return yield* read.failure;
     }
-  } else if (rulesetsRes.stderr.includes("403")) {
-    note = "GitHub rulesets API returned HTTP 403 (plan does not enable rulesets on this private repository).";
+    rules.push(...read.success);
+    if (read.success.length < RULES_PER_PAGE)
+      return rules;
+  }
+});
+var inspectGitHubViaGh = Effect.fn("inspectGitHubViaGh")(function* (target) {
+  const repoPath = `repos/${target.owner}/${target.repo}`;
+  const { default_branch: defaultBranch } = yield* request(target.host, repoPath, Repository);
+  const branch = encodeURIComponent(defaultBranch);
+  const [classic, found] = yield* Effect.all([
+    readClassicProtection(target.host, `${repoPath}/branches/${branch}`),
+    readRules(target.host, `${repoPath}/rules/branches/${branch}`)
+  ], { concurrency: 2 });
+  const rules = found ?? [];
+  const requiresPullRequest = rules.some(({ type }) => type === "pull_request") || classic.requiresPullRequest;
+  if (requiresPullRequest === undefined) {
+    return yield* new DoctorGitHubError({
+      repo: repoPath,
+      message: `only an administrator can see whether the classic protection of \`${defaultBranch}\` requires pull requests`
+    });
   }
   return {
     defaultBranch,
-    hasProtectionOrRuleset,
+    hasProtectionOrRuleset: classic.isProtected || rules.length > 0,
     requiresPullRequest,
-    requiredStatusChecks: [...requiredChecks],
-    note
+    requiredStatusChecks: [
+      ...new Set([
+        ...classic.checks,
+        ...rules.flatMap(({ type, parameters }) => type === "required_status_checks" ? (parameters?.required_status_checks ?? []).map(({ context }) => context) : [])
+      ])
+    ],
+    note: found === undefined ? "GitHub rulesets API returned HTTP 403 (plan does not enable rulesets on this private repository)." : undefined
   };
 });
 var TS_JOB_NAME_RE = /\b(typescript|effect|verify|check|lint)\b/iu;
-function findMissingTypeScriptStatusChecks(state, workflowJobNames) {
-  if (state.requiredStatusChecks.length === 0 || workflowJobNames.length === 0) {
+function fitsName(check, name) {
+  const parts = name.split("?").map((part) => part.replaceAll(/[\\^$.*+()[\]{}|]/gu, String.raw`\$&`));
+  return new RegExp(`^${parts.join(".*")}$`, "isu").test(check);
+}
+function findMissingTypeScriptStatusChecks(state, checkNames) {
+  if (state.requiredStatusChecks.length === 0)
     return [];
-  }
-  const requiredLower = new Set(state.requiredStatusChecks.map((name) => name.toLowerCase()));
-  const missing = [];
-  for (const jobName of workflowJobNames) {
-    if (TS_JOB_NAME_RE.test(jobName) && !requiredLower.has(jobName.toLowerCase())) {
-      missing.push(jobName);
-    }
-  }
-  return missing;
+  return checkNames.filter((name) => TS_JOB_NAME_RE.test(name) && !state.requiredStatusChecks.some((check) => fitsName(check, name)));
 }
 export {
   DoctorGitHub,

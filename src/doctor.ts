@@ -25,6 +25,7 @@ import { isRecord } from "./package-names.ts";
 import { PLAYWRIGHT, RUST } from "./self-hosted-tools.ts";
 import { findSelfHosted } from "./self-hosted.ts";
 import { getStringArray, readJsoncFile, resolveTsconfig } from "./tsconfig.ts";
+import { pullRequestChecks } from "./workflow-checks.ts";
 
 export { DoctorFileSystem, DoctorFsError, formatReport };
 export type { DirEntry, DoctorReport, Finding, RepoSummary, Severity };
@@ -644,54 +645,6 @@ function expandScriptCommands(
     }
   }
   return parts.join("\n");
-}
-
-function extractWorkflowJobNames(yamlText: string): ReadonlyArray<string> {
-  const names: Array<string> = [];
-  const lines = yamlText.split(/\r?\n/u);
-  let inJobs = false;
-  let currentJobId: string | undefined;
-  let currentJobNamed = false;
-
-  for (const line of lines) {
-    if (/^jobs:\s*$/u.test(line)) {
-      inJobs = true;
-      continue;
-    }
-    if (inJobs && /^[A-Za-z0-9_-]+:/u.test(line)) {
-      if (currentJobId !== undefined && !currentJobNamed) {
-        names.push(currentJobId);
-      }
-      inJobs = false;
-      currentJobId = undefined;
-      currentJobNamed = false;
-      continue;
-    }
-    if (!inJobs) continue;
-
-    const jobMatch = /^ {2}([A-Za-z0-9_-]+):\s*$/u.exec(line);
-    if (jobMatch !== null) {
-      if (currentJobId !== undefined && !currentJobNamed) {
-        names.push(currentJobId);
-      }
-      currentJobId = jobMatch[1];
-      currentJobNamed = false;
-      continue;
-    }
-
-    if (currentJobId !== undefined && !currentJobNamed) {
-      const nameMatch = /^ {4}name:\s*["']?([^"'#]+?)["']?\s*$/u.exec(line);
-      if (nameMatch !== null && nameMatch[1] !== undefined) {
-        names.push(nameMatch[1].trim());
-        currentJobNamed = true;
-      }
-    }
-  }
-
-  if (currentJobId !== undefined && !currentJobNamed) {
-    names.push(currentJobId);
-  }
-  return names;
 }
 
 const GIT_ORIGIN_URL_RE =
@@ -1605,21 +1558,15 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
     /\.(?:ya?ml)$/u.test(name),
   );
 
-  const workflowJobNames: Array<string> = [];
+  const workflowTexts = new Map<string, string>();
   if (workflowFiles.length > 0) {
     let combinedWorkflowText = "";
-    const workflowTexts = new Map<string, string>();
     for (const wfName of workflowFiles) {
       const wfText = yield* fsSvc
         .readText(path.join(workflowsRoot, wfName))
         .pipe(Effect.orElseSucceed(() => ""));
       combinedWorkflowText += `\n${removeCommentLines(wfText)}`;
       workflowTexts.set(wfName, wfText);
-      if (/\bpull_request\b|\bmerge_group\b/u.test(wfText)) {
-        for (const jobName of extractWorkflowJobNames(wfText)) {
-          workflowJobNames.push(jobName);
-        }
-      }
     }
 
     for (const [tool, code, advice] of [
@@ -1923,13 +1870,14 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
             } else {
               const missingTsChecks = findMissingTypeScriptStatusChecks(
                 state,
-                workflowJobNames,
+                pullRequestChecks(workflowTexts),
               );
+              const hasGap = missingTsChecks.some((name) => name.includes("?"));
               if (missingTsChecks.length > 0) {
                 pushFinding(
                   "github-ruleset-missing-ts-check",
                   "error",
-                  `GitHub required status checks on \`${state.defaultBranch}\` omit TypeScript/Effect CI job(s): ${missingTsChecks.join(", ")}.`,
+                  `GitHub required status checks on \`${state.defaultBranch}\` omit TypeScript/Effect CI job(s): ${missingTsChecks.join(", ")}.${hasGap ? " A `?` stands for a part of the name that only a run or another repository knows." : ""}`,
                 );
               }
             }

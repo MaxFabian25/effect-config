@@ -6,7 +6,6 @@
  */
 import * as path from "node:path";
 import { Effect, Option, Predicate, Result } from "effect";
-import * as Yaml from "effect/encoding/Yaml";
 import { CHECKS_FILE, parseChecks } from "./checks.ts";
 import { listCommands, parseTests, TESTS_FILE } from "./tests.ts";
 import {
@@ -35,6 +34,18 @@ import type { Tool } from "./self-hosted-tools.ts";
 import { Command, KEYWORDS, readCommands } from "./shell-commands.ts";
 import type { Shell as PlainShell } from "./shell-commands.ts";
 import { readJsoncFile } from "./tsconfig.ts";
+import {
+  asFields,
+  asList,
+  defaultOf,
+  LOCAL_WORKFLOW_RE,
+  readEvents,
+  readInputs,
+  readWorkflows,
+  readYaml,
+  SHARED_WORKFLOW_RE,
+} from "./workflows.ts";
+import type { Fields } from "./workflows.ts";
 
 export interface SelfHostedUse {
   /** The name of the workflow's file. */
@@ -51,7 +62,6 @@ export interface SelfHostedUse {
 type Shell = PlainShell | "powershell";
 type ToolUse = Pick<SelfHostedUse, "use" | "through">;
 type Found<A> = Effect.Effect<A | undefined, never, DoctorFileSystem>;
-type Fields = Readonly<Record<string, unknown>>;
 
 const OWN_LABEL_RE = /self-hosted/iu;
 /** GitHub's own runners. A larger one can have any name, mostly with the system's version in it. */
@@ -64,10 +74,6 @@ const CLOUD_LABEL_RE =
 const WINDOWS_LABEL_RE = /(?<![a-z])win(?:dows)?(?![a-z])/iu;
 const UNIX_LABEL_RE = /linux|ubuntu|macos|darwin/iu;
 const RUNNER_VARIABLE_RE = /^CI_(?:\w+_)?RUNNER$|SELF_HOSTED/u;
-/** These workflows take `CI_RUNNER` unless the caller names a runner. */
-const SHARED_WORKFLOW_RE =
-  /^MaxFabian25\/effect-config\/\.github\/workflows\/(effect-verify|run-tests)\.yml@/iu;
-const LOCAL_WORKFLOW_RE = /^\.\/\.github\/workflows\/([^/@]+)$/u;
 /** Actions that run the text of their input `command` or `run` on the runner. */
 const COMMAND_ACTION_RE =
   /^(?:nick-(?:fields|invision)\/retry|wandalen\/wretry\.action|gabrielbb\/xvfb-action|coactions\/setup-xvfb)@/iu;
@@ -228,10 +234,6 @@ const ELSEWHERE_RE =
 /** `-w` names a workspace for npm. For pnpm, it stands for the root. */
 const isElsewhereFlag = (flag: string, runner: string): boolean =>
   ELSEWHERE_RE.test(flag) && !(flag === "-w" && runner === "pnpm");
-
-const asFields = (value: unknown): Fields => (isRecord(value) ? value : {});
-const asList = (value: unknown): ReadonlyArray<unknown> =>
-  Array.isArray(value) ? value : [];
 
 function firstFound<A, B>(
   items: Iterable<A>,
@@ -486,16 +488,6 @@ function readFolder(setting: unknown, scope: Scope): string | undefined {
     : undefined;
 }
 
-/** The events that start a workflow, with their settings. */
-function readEvents(on: unknown): Fields {
-  const names = Predicate.isString(on)
-    ? [on]
-    : asList(on).filter(Predicate.isString);
-  return names.length === 0
-    ? asFields(on)
-    : Object.fromEntries(names.map((name) => [name, null]));
-}
-
 /**
  * How to read the script of a step, or undefined for one that is no shell's.
  * The first setting that isn't empty counts.
@@ -523,18 +515,7 @@ export const findSelfHosted = Effect.fn("findSelfHosted")(function* (
   workflowTexts: ReadonlyMap<string, string>,
 ) {
   const fsSvc = yield* DoctorFileSystem;
-  const readYaml = (text: string): Fields | undefined => {
-    const parsed = Yaml.parse(text);
-    return Result.isSuccess(parsed) && isRecord(parsed.success)
-      ? parsed.success
-      : undefined;
-  };
-  const workflows = new Map(
-    [...workflowTexts].flatMap(([file, text]) => {
-      const workflow = readYaml(text);
-      return workflow === undefined ? [] : [[file, workflow] as const];
-    }),
-  );
+  const workflows = readWorkflows(workflowTexts);
 
   const packages = new Map<string, Fields>();
   /** The `package.json` that a script runner uses in a folder. */
@@ -755,30 +736,6 @@ export const findSelfHosted = Effect.fn("findSelfHosted")(function* (
     );
 
   /** What a caller passes, or else the default. */
-  const readInputs = (
-    declared: unknown,
-    passed: unknown,
-    scope: Scope,
-    fallback: (input: Fields) => ReadonlyArray<Value>,
-  ): Values => {
-    const given = new Map(
-      Object.entries(asFields(passed)).map(
-        ([name, value]) => [name.toLowerCase(), value] as const,
-      ),
-    );
-    return new Map(
-      Object.entries(asFields(declared)).map(([name, input]) => {
-        const key = name.toLowerCase();
-        return [
-          key,
-          given.has(key)
-            ? evaluate(given.get(key), scope)
-            : fallback(asFields(input)),
-        ] as const;
-      }),
-    );
-  };
-
   const actions = new Map<string, Fields | undefined>();
   const readAction = Effect.fnUntraced(function* (folder: string) {
     if (actions.has(folder)) return actions.get(folder);
@@ -1074,11 +1031,3 @@ export const findSelfHosted = Effect.fn("findSelfHosted")(function* (
   }
   return findings;
 });
-
-/** What GitHub takes for an input that nobody passes. */
-function defaultOf(input: Fields): unknown {
-  const { default: value, type } = input;
-  if (value !== undefined && value !== null) return value;
-  if (type === "boolean") return false;
-  return type === "number" ? 0 : "";
-}

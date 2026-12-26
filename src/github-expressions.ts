@@ -22,6 +22,8 @@ export interface Scope {
   /** Undefined where nothing is known about them. A missing name is null. */
   readonly inputs: Values | undefined;
   readonly matrix: Values | undefined;
+  /** What the caller knows about the run. Any other name stays unknown. */
+  readonly run?: Readonly<Record<"github" | "needs", Values>>;
 }
 
 export const known = (value: unknown): Value => Value.Known({ value });
@@ -136,6 +138,10 @@ function lookUp(
   // The caller asks about steps only once it knows that the runner is self-hosted.
   if (context === "runner" && name === "environment") {
     return [known("self-hosted")];
+  }
+  if (context === "github" || context === "needs") {
+    const values = scope.run?.[context].get(name) ?? [UNKNOWN];
+    return values.map((value) => dig(value, rest));
   }
   if (context !== "inputs" && context !== "matrix") return [UNKNOWN];
   const values = scope[context];

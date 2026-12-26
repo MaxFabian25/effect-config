@@ -1,6 +1,6 @@
 // src/doctor.ts
 import * as path9 from "node:path";
-import { Effect as Effect8, Option as Option5, Predicate as Predicate7, Result as Result11 } from "effect";
+import { Effect as Effect8, Option as Option5, Predicate as Predicate8, Result as Result12 } from "effect";
 
 // src/docs.ts
 import * as path2 from "node:path";
@@ -979,10 +979,12 @@ var inspectDocsRepositories = Effect2.fn("inspectDocsRepositories")(function* (d
 
 // src/github.ts
 import { spawn as spawn2 } from "node:child_process";
-import { Context as Context2, Effect as Effect3, Layer as Layer2, Predicate as Predicate3, Result as Result3, Schema as Schema3 } from "effect";
+import { Context as Context2, Effect as Effect3, Layer as Layer2, Result as Result3, Schema as Schema3 } from "effect";
+
 class DoctorGitHubError extends Schema3.TaggedError()("DoctorGitHubError", {
   repo: Schema3.String,
-  message: Schema3.String
+  message: Schema3.String,
+  status: Schema3.optional(Schema3.Finite)
 }) {
 }
 
@@ -1036,126 +1038,130 @@ var runGhApi = Effect3.fn("runGhApi")(function* (host, endpoint) {
     })
   });
 });
-function parseJsonObject(text) {
-  const parsed = parseJsonc(text);
-  if (Result3.isFailure(parsed) || !isRecord(parsed.success)) {
-    return;
-  }
-  return parsed.success;
-}
-function parseJsonArray(text) {
-  const parsed = parseJsonc(text);
-  if (Result3.isFailure(parsed) || !Array.isArray(parsed.success)) {
-    return;
-  }
-  const items = parsed.success;
-  return items;
-}
-var inspectGitHubViaGh = Effect3.fn("inspectGitHubViaGh")(function* (target) {
-  const repoSlug = `${target.owner}/${target.repo}`;
-  const repoRes = yield* runGhApi(target.host, `repos/${repoSlug}`);
-  if (repoRes.exitCode !== 0) {
+var HTTP_STATUS_RE = /\(HTTP (\d{3})\)/u;
+var request = Effect3.fn("request")(function* (host, endpoint, schema) {
+  const { exitCode, stdout, stderr } = yield* runGhApi(host, endpoint);
+  if (exitCode !== 0) {
+    const status = HTTP_STATUS_RE.exec(stderr)?.[1];
     return yield* new DoctorGitHubError({
-      repo: repoSlug,
-      message: repoRes.stderr.trim() || `gh api exited ${String(repoRes.exitCode)}`
+      repo: endpoint,
+      message: stderr.trim() || `gh api exited ${String(exitCode)}`,
+      status: status === undefined ? undefined : Number(status)
     });
   }
-  const repoObj = parseJsonObject(repoRes.stdout);
-  const defaultBranch = repoObj !== undefined && Predicate3.isString(repoObj.default_branch) ? repoObj.default_branch : "main";
-  let hasProtectionOrRuleset = false;
-  let requiresPullRequest = false;
-  const requiredChecks = new Set;
-  let note;
-  const protRes = yield* runGhApi(target.host, `repos/${repoSlug}/branches/${defaultBranch}/protection`);
-  if (protRes.exitCode === 0) {
-    const protObj = parseJsonObject(protRes.stdout);
-    if (protObj !== undefined) {
-      hasProtectionOrRuleset = true;
-      if (isRecord(protObj.required_pull_request_reviews)) {
-        requiresPullRequest = true;
-      }
-      if (isRecord(protObj.required_status_checks)) {
-        const contexts = protObj.required_status_checks.contexts;
-        if (Array.isArray(contexts)) {
-          for (const ctx of contexts) {
-            if (Predicate3.isString(ctx))
-              requiredChecks.add(ctx);
-          }
-        }
-        const checks = protObj.required_status_checks.checks;
-        if (Array.isArray(checks)) {
-          for (const entry of checks) {
-            if (isRecord(entry) && Predicate3.isString(entry.context)) {
-              requiredChecks.add(entry.context);
-            }
-          }
-        }
-      }
-    }
+  return yield* Schema3.decodeEffect(Schema3.fromJsonString(schema))(stdout).pipe(Effect3.mapError((error) => new DoctorGitHubError({
+    repo: endpoint,
+    message: `unexpected answer from ${endpoint}: ${error.message}`
+  })));
+});
+var Checks = Schema3.Array(Schema3.Struct({ context: Schema3.String }));
+var StatusChecks = Schema3.Struct({
+  contexts: Schema3.optional(Schema3.Array(Schema3.String)),
+  checks: Schema3.optional(Checks)
+});
+var Repository = Schema3.Struct({ default_branch: Schema3.String });
+var Protection = Schema3.Struct({
+  required_pull_request_reviews: Schema3.optional(Schema3.Unknown),
+  required_status_checks: Schema3.optional(StatusChecks)
+});
+var Branch = Schema3.Struct({
+  protection: Schema3.Struct({
+    enabled: Schema3.Boolean,
+    required_status_checks: Schema3.optional(StatusChecks)
+  })
+});
+var Rules = Schema3.Array(Schema3.Struct({
+  type: Schema3.String,
+  parameters: Schema3.optional(Schema3.Struct({ required_status_checks: Schema3.optional(Checks) }))
+}));
+var listChecks = (required) => [
+  ...required?.contexts ?? [],
+  ...(required?.checks ?? []).map(({ context }) => context)
+];
+var isPlanLimit = (error) => error.status === 403 && /upgrade to github/iu.test(error.message);
+var NO_CLASSIC = {
+  isProtected: false,
+  requiresPullRequest: false,
+  checks: []
+};
+var readClassicProtection = Effect3.fn("readClassicProtection")(function* (host, branchPath) {
+  const read = yield* Effect3.result(request(host, `${branchPath}/protection`, Protection));
+  if (Result3.isSuccess(read)) {
+    const protection = read.success;
+    return {
+      isProtected: true,
+      requiresPullRequest: protection.required_pull_request_reviews !== undefined,
+      checks: listChecks(protection.required_status_checks)
+    };
   }
-  const rulesetsRes = yield* runGhApi(target.host, `repos/${repoSlug}/rulesets`);
-  if (rulesetsRes.exitCode === 0) {
-    const summaries = parseJsonArray(rulesetsRes.stdout) ?? [];
-    for (const summary of summaries) {
-      if (!isRecord(summary))
-        continue;
-      if (summary.enforcement !== "active")
-        continue;
-      if (summary.target !== "branch")
-        continue;
-      const id = summary.id;
-      if (!Predicate3.isNumber(id))
-        continue;
-      const detailRes = yield* runGhApi(target.host, `repos/${repoSlug}/rulesets/${String(id)}`);
-      if (detailRes.exitCode !== 0)
-        continue;
-      const detail = parseJsonObject(detailRes.stdout);
-      if (detail === undefined)
-        continue;
-      hasProtectionOrRuleset = true;
-      const rules = Array.isArray(detail.rules) ? detail.rules : [];
-      for (const rule of rules) {
-        if (!isRecord(rule))
-          continue;
-        if (rule.type === "pull_request") {
-          requiresPullRequest = true;
-        }
-        if (rule.type === "required_status_checks" && isRecord(rule.parameters)) {
-          const rsc = rule.parameters.required_status_checks;
-          if (Array.isArray(rsc)) {
-            for (const entry of rsc) {
-              if (isRecord(entry) && Predicate3.isString(entry.context)) {
-                requiredChecks.add(entry.context);
-              }
-            }
-          }
-        }
-      }
+  const error = read.failure;
+  if (error.status === 404 && error.message.includes("Branch not protected")) {
+    return NO_CLASSIC;
+  }
+  if (isPlanLimit(error))
+    return NO_CLASSIC;
+  if (error.status !== 403 && error.status !== 404)
+    return yield* error;
+  const { protection } = yield* request(host, branchPath, Branch);
+  return protection.enabled ? {
+    isProtected: true,
+    requiresPullRequest: undefined,
+    checks: listChecks(protection.required_status_checks)
+  } : NO_CLASSIC;
+});
+var RULES_PER_PAGE = 100;
+var readRules = Effect3.fn("readRules")(function* (host, rulesPath) {
+  const rules = [];
+  for (let page = 1;; page += 1) {
+    const read = yield* Effect3.result(request(host, `${rulesPath}?per_page=${String(RULES_PER_PAGE)}&page=${String(page)}`, Rules));
+    if (Result3.isFailure(read)) {
+      if (isPlanLimit(read.failure))
+        return;
+      return yield* read.failure;
     }
-  } else if (rulesetsRes.stderr.includes("403")) {
-    note = "GitHub rulesets API returned HTTP 403 (plan does not enable rulesets on this private repository).";
+    rules.push(...read.success);
+    if (read.success.length < RULES_PER_PAGE)
+      return rules;
+  }
+});
+var inspectGitHubViaGh = Effect3.fn("inspectGitHubViaGh")(function* (target) {
+  const repoPath = `repos/${target.owner}/${target.repo}`;
+  const { default_branch: defaultBranch } = yield* request(target.host, repoPath, Repository);
+  const branch = encodeURIComponent(defaultBranch);
+  const [classic, found] = yield* Effect3.all([
+    readClassicProtection(target.host, `${repoPath}/branches/${branch}`),
+    readRules(target.host, `${repoPath}/rules/branches/${branch}`)
+  ], { concurrency: 2 });
+  const rules = found ?? [];
+  const requiresPullRequest = rules.some(({ type }) => type === "pull_request") || classic.requiresPullRequest;
+  if (requiresPullRequest === undefined) {
+    return yield* new DoctorGitHubError({
+      repo: repoPath,
+      message: `only an administrator can see whether the classic protection of \`${defaultBranch}\` requires pull requests`
+    });
   }
   return {
     defaultBranch,
-    hasProtectionOrRuleset,
+    hasProtectionOrRuleset: classic.isProtected || rules.length > 0,
     requiresPullRequest,
-    requiredStatusChecks: [...requiredChecks],
-    note
+    requiredStatusChecks: [
+      ...new Set([
+        ...classic.checks,
+        ...rules.flatMap(({ type, parameters }) => type === "required_status_checks" ? (parameters?.required_status_checks ?? []).map(({ context }) => context) : [])
+      ])
+    ],
+    note: found === undefined ? "GitHub rulesets API returned HTTP 403 (plan does not enable rulesets on this private repository)." : undefined
   };
 });
 var TS_JOB_NAME_RE = /\b(typescript|effect|verify|check|lint)\b/iu;
-function findMissingTypeScriptStatusChecks(state, workflowJobNames) {
-  if (state.requiredStatusChecks.length === 0 || workflowJobNames.length === 0) {
+function fitsName(check, name) {
+  const parts = name.split("?").map((part) => part.replaceAll(/[\\^$.*+()[\]{}|]/gu, String.raw`\$&`));
+  return new RegExp(`^${parts.join(".*")}$`, "isu").test(check);
+}
+function findMissingTypeScriptStatusChecks(state, checkNames) {
+  if (state.requiredStatusChecks.length === 0)
     return [];
-  }
-  const requiredLower = new Set(state.requiredStatusChecks.map((name) => name.toLowerCase()));
-  const missing = [];
-  for (const jobName of workflowJobNames) {
-    if (TS_JOB_NAME_RE.test(jobName) && !requiredLower.has(jobName.toLowerCase())) {
-      missing.push(jobName);
-    }
-  }
-  return missing;
+  return checkNames.filter((name) => TS_JOB_NAME_RE.test(name) && !state.requiredStatusChecks.some((check) => fitsName(check, name)));
 }
 
 // src/source-reader.ts
@@ -1951,8 +1957,7 @@ var PLAYWRIGHT = {
 
 // src/self-hosted.ts
 import * as path8 from "node:path";
-import { Effect as Effect7, Option as Option4, Predicate as Predicate6, Result as Result10 } from "effect";
-import * as Yaml from "effect/encoding/Yaml";
+import { Effect as Effect7, Option as Option4, Predicate as Predicate6, Result as Result11 } from "effect";
 
 // src/checks.ts
 import * as fs3 from "node:fs";
@@ -2534,7 +2539,7 @@ ${name}: ${command}`);
 });
 
 // src/github-expressions.ts
-import { Array as Arr, Data, Equal, Option as Option3, Predicate as Predicate4, Schema as Schema8 } from "effect";
+import { Array as Arr, Data, Equal, Option as Option3, Predicate as Predicate3, Schema as Schema8 } from "effect";
 var Value = Data.taggedEnum();
 var isKnown = Value.$is("Known");
 var known = (value) => Value.Known({ value });
@@ -2583,16 +2588,16 @@ function truth(value) {
 function toNumber(value) {
   if (value === null)
     return 0;
-  if (Predicate4.isString(value) || Predicate4.isBoolean(value)) {
+  if (Predicate3.isString(value) || Predicate3.isBoolean(value)) {
     return Number(value);
   }
-  return Predicate4.isNumber(value) ? value : Number.NaN;
+  return Predicate3.isNumber(value) ? value : Number.NaN;
 }
 function areEqual(left, right) {
   if (!isKnown(left) || !isKnown(right))
     return UNKNOWN;
   const [a, b] = [left.value, right.value];
-  if (Predicate4.isString(a) && Predicate4.isString(b)) {
+  if (Predicate3.isString(a) && Predicate3.isString(b)) {
     return known(a.toLowerCase() === b.toLowerCase());
   }
   return known(toNumber(a) === toNumber(b));
@@ -2609,7 +2614,7 @@ function dig(value, names) {
     if (!isKnown(current) || name === undefined)
       return UNKNOWN;
     const parent = current.value;
-    const entries = Predicate4.isObjectOrArray(parent) ? Object.entries(parent) : [];
+    const entries = Predicate3.isObjectOrArray(parent) ? Object.entries(parent) : [];
     const entry = entries.find(([key]) => key.toLowerCase() === name);
     current = asValue(entry?.[1] ?? null);
   }
@@ -2625,6 +2630,10 @@ function lookUp(context, names, scope) {
   if (context === "runner" && name === "environment") {
     return [known("self-hosted")];
   }
+  if (context === "github" || context === "needs") {
+    const values = scope.run?.[context].get(name) ?? [UNKNOWN];
+    return values.map((value) => dig(value, rest));
+  }
   if (context !== "inputs" && context !== "matrix")
     return [UNKNOWN];
   const values = scope[context];
@@ -2639,7 +2648,7 @@ function formatText(args) {
     return part !== undefined && isKnown(part) && others.length === 0 ? toText(part.value) : "?";
   })) : template);
 }
-var isText = Predicate4.not(Predicate4.isObjectOrArray);
+var isText = Predicate3.not(Predicate3.isObjectOrArray);
 function ask(name, left, right) {
   if (!isKnown(left) || !isKnown(right))
     return UNKNOWN;
@@ -2793,7 +2802,7 @@ function evaluateExpression(source, scope) {
 function toText(value) {
   if (value === null || value === undefined)
     return "";
-  if (Predicate4.isString(value))
+  if (Predicate3.isString(value))
     return value;
   return Option3.getOrElse(printJson(value), () => "");
 }
@@ -2821,7 +2830,7 @@ function wholeExpression(text) {
   return others.length === 0 && match?.[0] === text.trim() ? match[1] : undefined;
 }
 function evaluate(setting, scope) {
-  if (!Predicate4.isString(setting))
+  if (!Predicate3.isString(setting))
     return [asValue(setting)];
   const source = wholeExpression(setting);
   if (source !== undefined)
@@ -2848,7 +2857,7 @@ function evaluateDeep(setting, scope, parents = []) {
 function canRun(condition, scope) {
   if (condition === undefined || condition === null)
     return true;
-  const source = Predicate4.isString(condition) ? wholeExpression(condition) ?? condition : undefined;
+  const source = Predicate3.isString(condition) ? wholeExpression(condition) ?? condition : undefined;
   if (source?.includes("${{") === true)
     return true;
   const values = source === undefined ? [known(condition)] : evaluateExpression(source, scope);
@@ -3392,9 +3401,9 @@ ${quote}@` : quote;
 // src/tsconfig.ts
 import * as fsp from "node:fs/promises";
 import * as path7 from "node:path";
-import { Effect as Effect6, Predicate as Predicate5, Result as Result9 } from "effect";
+import { Effect as Effect6, Predicate as Predicate4, Result as Result9 } from "effect";
 function getStringArray(value) {
-  return Array.isArray(value) ? value.filter(Predicate5.isString) : [];
+  return Array.isArray(value) ? value.filter(Predicate4.isString) : [];
 }
 var readJsoncFile = Effect6.fn("readJsoncFile")(function* (filePath) {
   const fsSvc = yield* DoctorFileSystem;
@@ -3481,7 +3490,7 @@ function withAbsoluteFolders(options, dir) {
   const result = { ...options };
   for (const key of ["baseUrl", "outDir", "declarationDir", "rootDir"]) {
     const folder = result[key];
-    if (Predicate5.isString(folder) && !folder.startsWith(CONFIG_DIR)) {
+    if (Predicate4.isString(folder) && !folder.startsWith(CONFIG_DIR)) {
       result[key] = path7.resolve(dir, folder);
     }
   }
@@ -3509,7 +3518,7 @@ var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect6.gen(function*
   const mergedOptions = {};
   let pathsDir;
   const unresolvedExtends = [];
-  const extList = Predicate5.isString(raw["extends"]) ? [raw["extends"]] : getStringArray(raw["extends"]);
+  const extList = Predicate4.isString(raw["extends"]) ? [raw["extends"]] : getStringArray(raw["extends"]);
   for (const ext of extList) {
     const resolvedExt = yield* resolveTsconfigExtendsPath(dir, ext);
     if (resolvedExt === undefined) {
@@ -3540,7 +3549,7 @@ var resolveTsconfigPaths = Effect6.fn("resolveTsconfigPaths")(function* (tsconfi
   const absolute = (folder, from) => path7.resolve(from, folder.replace(CONFIG_DIR, () => configDir));
   const folder = (key) => {
     const value = compilerOptions[key];
-    return Predicate5.isString(value) ? absolute(value, configDir) : undefined;
+    return Predicate4.isString(value) ? absolute(value, configDir) : undefined;
   };
   const aliases = new Map;
   const base = folder("baseUrl") ?? pathsDir ?? configDir;
@@ -3551,11 +3560,49 @@ var resolveTsconfigPaths = Effect6.fn("resolveTsconfigPaths")(function* (tsconfi
   const rootDir = folder("rootDir");
   const result = {
     aliases,
-    outDirs: [folder("outDir"), folder("declarationDir")].filter(Predicate5.isNotUndefined),
+    outDirs: [folder("outDir"), folder("declarationDir")].filter(Predicate4.isNotUndefined),
     rootDirs: rootDir === undefined ? [configDir, path7.join(configDir, "src")] : [rootDir]
   };
   return result;
 });
+
+// src/workflows.ts
+import { Predicate as Predicate5, Result as Result10 } from "effect";
+import * as Yaml from "effect/encoding/Yaml";
+var SHARED_WORKFLOW_RE = /^MaxFabian25\/effect-config\/\.github\/workflows\/(effect-verify|run-tests)\.yml@/iu;
+var LOCAL_WORKFLOW_RE = /^\.\/\.github\/workflows\/([^/@]+)$/u;
+var asFields = (value) => isRecord(value) ? value : {};
+var asList = (value) => Array.isArray(value) ? value : [];
+function readYaml(text) {
+  const parsed = Yaml.parse(text);
+  return Result10.isSuccess(parsed) && isRecord(parsed.success) ? parsed.success : undefined;
+}
+var readWorkflows = (texts) => new Map([...texts].flatMap(([file, text]) => {
+  const workflow = readYaml(text);
+  return workflow === undefined ? [] : [[file, workflow]];
+}));
+function readEvents(on) {
+  const names = Predicate5.isString(on) ? [on] : asList(on).filter(Predicate5.isString);
+  return names.length === 0 ? asFields(on) : Object.fromEntries(names.map((name) => [name, null]));
+}
+var readInputs = (declared, passed, scope, fallback) => {
+  const given = new Map(Object.entries(asFields(passed)).map(([name, value]) => [name.toLowerCase(), value]));
+  return new Map(Object.entries(asFields(declared)).map(([name, input]) => {
+    const key = name.toLowerCase();
+    return [
+      key,
+      given.has(key) ? evaluate(given.get(key), scope) : fallback(asFields(input))
+    ];
+  }));
+};
+function defaultOf(input) {
+  const { default: value, type } = input;
+  if (value !== undefined && value !== null)
+    return value;
+  if (type === "boolean")
+    return false;
+  return type === "number" ? 0 : "";
+}
 
 // src/self-hosted.ts
 var OWN_LABEL_RE = /self-hosted/iu;
@@ -3564,8 +3611,6 @@ var CLOUD_LABEL_RE = /^(?:(?:blacksmith|buildjet|codspeed|depot|namespace-profil
 var WINDOWS_LABEL_RE = /(?<![a-z])win(?:dows)?(?![a-z])/iu;
 var UNIX_LABEL_RE = /linux|ubuntu|macos|darwin/iu;
 var RUNNER_VARIABLE_RE = /^CI_(?:\w+_)?RUNNER$|SELF_HOSTED/u;
-var SHARED_WORKFLOW_RE = /^MaxFabian25\/effect-config\/\.github\/workflows\/(effect-verify|run-tests)\.yml@/iu;
-var LOCAL_WORKFLOW_RE = /^\.\/\.github\/workflows\/([^/@]+)$/u;
 var COMMAND_ACTION_RE = /^(?:nick-(?:fields|invision)\/retry|wandalen\/wretry\.action|gabrielbb\/xvfb-action|coactions\/setup-xvfb)@/iu;
 var WRAPPERS = new Map([
   ["sudo", /^(?:-[ugpCDRTUrth]|--(?:user|group|prompt|chdir|host))$/u],
@@ -3708,8 +3753,6 @@ var INSTALL_SCRIPTS = [
 ];
 var ELSEWHERE_RE = /^(?:--filter|--workspaces?|--recursive|--global|-[Frwg])(?:=|$)/u;
 var isElsewhereFlag = (flag, runner) => ELSEWHERE_RE.test(flag) && !(flag === "-w" && runner === "pnpm");
-var asFields = (value) => isRecord(value) ? value : {};
-var asList = (value) => Array.isArray(value) ? value : [];
 function firstFound(items, find) {
   return Effect7.gen(function* () {
     for (const item of items) {
@@ -3910,10 +3953,6 @@ function readFolder(setting, scope) {
   const [folder, ...others] = evaluate(setting ?? ".", scope);
   return folder !== undefined && isKnown(folder) && others.length === 0 ? enter(".", toText(folder.value) || ".") : undefined;
 }
-function readEvents(on) {
-  const names = Predicate6.isString(on) ? [on] : asList(on).filter(Predicate6.isString);
-  return names.length === 0 ? asFields(on) : Object.fromEntries(names.map((name) => [name, null]));
-}
 function readShell2(settings, scope) {
   for (const setting of settings) {
     const [shell = UNKNOWN] = evaluate(setting ?? "", scope);
@@ -3932,14 +3971,7 @@ function readShell2(settings, scope) {
 }
 var findSelfHosted = Effect7.fn("findSelfHosted")(function* (tool, root, workflowTexts) {
   const fsSvc = yield* DoctorFileSystem;
-  const readYaml = (text) => {
-    const parsed = Yaml.parse(text);
-    return Result10.isSuccess(parsed) && isRecord(parsed.success) ? parsed.success : undefined;
-  };
-  const workflows = new Map([...workflowTexts].flatMap(([file, text]) => {
-    const workflow = readYaml(text);
-    return workflow === undefined ? [] : [[file, workflow]];
-  }));
+  const workflows = readWorkflows(workflowTexts);
   const packages = new Map;
   const readScripts = Effect7.fnUntraced(function* (folder) {
     let current = folder;
@@ -4053,7 +4085,7 @@ var findSelfHosted = Effect7.fn("findSelfHosted")(function* (tool, root, workflo
     seen.add(file);
     const text = yield* fsSvc.readText(path8.join(root, file)).pipe(Effect7.orElseSucceed(() => ""));
     const config = parseChecks(text);
-    if (Result10.isFailure(config))
+    if (Result11.isFailure(config))
       return;
     return yield* firstFound(config.success.checks, ({ name, run }) => through(`check \`${name}\` in ${file}`, findInScript(run ?? "", folder, seen)));
   });
@@ -4064,7 +4096,7 @@ var findSelfHosted = Effect7.fn("findSelfHosted")(function* (tool, root, workflo
     seen.add(file);
     const text = yield* fsSvc.readText(path8.join(root, file)).pipe(Effect7.orElseSucceed(() => ""));
     const config = parseTests(text);
-    if (Result10.isFailure(config))
+    if (Result11.isFailure(config))
       return;
     return yield* firstFound(listCommands(config.success), (command) => through(file, findInScript(command, folder, seen)));
   });
@@ -4077,16 +4109,6 @@ var findSelfHosted = Effect7.fn("findSelfHosted")(function* (tool, root, workflo
     return searched.get(key);
   });
   const through = (step, found) => Effect7.map(found, (result) => result === undefined ? undefined : { use: result.use, through: [...result.through, step] });
-  const readInputs = (declared, passed, scope, fallback) => {
-    const given = new Map(Object.entries(asFields(passed)).map(([name, value]) => [name.toLowerCase(), value]));
-    return new Map(Object.entries(asFields(declared)).map(([name, input]) => {
-      const key = name.toLowerCase();
-      return [
-        key,
-        given.has(key) ? evaluate(given.get(key), scope) : fallback(asFields(input))
-      ];
-    }));
-  };
   const actions = new Map;
   const readAction = Effect7.fnUntraced(function* (folder) {
     if (actions.has(folder))
@@ -4264,13 +4286,93 @@ var findSelfHosted = Effect7.fn("findSelfHosted")(function* (tool, root, workflo
   }
   return findings;
 });
-function defaultOf(input) {
-  const { default: value, type } = input;
-  if (value !== undefined && value !== null)
-    return value;
-  if (type === "boolean")
-    return false;
-  return type === "number" ? 0 : "";
+
+// src/workflow-checks.ts
+import { Predicate as Predicate7 } from "effect";
+var SHARED_CHECKS = new Map([
+  ["effect-verify", "Effect verify"],
+  ["run-tests", "Test"]
+]);
+var EVENTS = new Map([
+  [
+    "pull_request",
+    new Map([
+      ["event_name", [known("pull_request")]],
+      ["ref", [known("refs/pull/1/merge")]]
+    ])
+  ],
+  ["merge_group", new Map([["event_name", [known("merge_group")]]])]
+]);
+function matrixSuffix(strategy, matrix) {
+  if (matrix === undefined)
+    return " (?)";
+  if (matrix.size === 0)
+    return "";
+  if (asFields(strategy["matrix"])["include"] !== undefined)
+    return " (?)";
+  const values = [...matrix.values()].map(([value, ...others]) => value !== undefined && isKnown(value) && others.length === 0 && !Predicate7.isObjectOrArray(value.value) ? toText(value.value) : "?");
+  return ` (${values.join(", ")})`;
+}
+var SKIPPED = [known({ result: "skipped" })];
+var RUNS_ANYWAY_RE = /\b(?:always|cancelled|failure)\s*\(/iu;
+function findSkipped(jobs, context, github) {
+  const skipped = new Map;
+  const isSkipped = (job) => {
+    const needs = [job["needs"]].flat().map((id) => toText(id).toLowerCase());
+    return needs.some((id) => skipped.has(id)) && !RUNS_ANYWAY_RE.test(toText(job["if"])) || !canRun(job["if"], {
+      ...context,
+      matrix: undefined,
+      run: { github, needs: skipped }
+    });
+  };
+  for (let size = -1;size !== skipped.size; ) {
+    size = skipped.size;
+    for (const [id, job] of Object.entries(jobs)) {
+      if (isSkipped(asFields(job)))
+        skipped.set(id.toLowerCase(), SKIPPED);
+    }
+  }
+  return skipped;
+}
+function pullRequestChecks(workflowTexts) {
+  const workflows = readWorkflows(workflowTexts);
+  const readJobs = (workflow, inputs, github, trail) => {
+    const jobs = asFields(workflow["jobs"]);
+    const needs = findSkipped(jobs, { inputs }, github);
+    const outer = { inputs, matrix: undefined, run: { github, needs } };
+    return Object.entries(jobs).flatMap(([id, value]) => {
+      if (needs.has(id.toLowerCase()))
+        return [];
+      const job = asFields(value);
+      const strategy = asFields(job["strategy"]);
+      return matrixRows(strategy, outer).flatMap((matrix) => {
+        const scope = { ...outer, matrix };
+        const setting = toText(job["name"]);
+        const names = setting.includes("${{") ? fillTexts(setting, scope) : [`${setting || id}${matrixSuffix(strategy, matrix)}`];
+        const { uses } = job;
+        if (!Predicate7.isString(uses))
+          return names;
+        const inner = readCalled(uses, job["with"], scope, github, trail);
+        return names.flatMap((name) => inner.map((check) => `${name} / ${check}`));
+      });
+    });
+  };
+  const readCalled = (uses, passed, scope, github, trail) => {
+    const shared = SHARED_WORKFLOW_RE.exec(uses)?.[1]?.toLowerCase() ?? "";
+    const file = LOCAL_WORKFLOW_RE.exec(uses)?.[1] ?? "";
+    if (trail.includes(file))
+      return [];
+    const called = workflows.get(file);
+    if (called === undefined)
+      return [SHARED_CHECKS.get(shared) ?? "?"];
+    const inputs = readInputs(asFields(readEvents(called["on"])["workflow_call"])["inputs"], passed, scope, (input) => evaluate(defaultOf(input), scope));
+    return readJobs(called, inputs, github, [...trail, file]);
+  };
+  const checks = [...workflows].flatMap(([file, workflow]) => Object.keys(readEvents(workflow["on"])).flatMap((event) => {
+    const github = EVENTS.get(event);
+    return github === undefined ? [] : readJobs(workflow, undefined, github, [file]);
+  }));
+  return [...new Set(checks)];
 }
 
 // src/doctor.ts
@@ -4311,7 +4413,7 @@ function getStringMap(value) {
   if (!isRecord(value))
     return result;
   for (const [key, entry] of Object.entries(value)) {
-    if (Predicate7.isString(entry)) {
+    if (Predicate8.isString(entry)) {
       result[key] = entry;
     }
   }
@@ -4451,15 +4553,15 @@ var readPackageJson = Effect8.fn("readPackageJson")(function* (filePath) {
     }
   }
   let repositoryUrl;
-  if (Predicate7.isString(raw.repository)) {
+  if (Predicate8.isString(raw.repository)) {
     repositoryUrl = raw.repository;
-  } else if (isRecord(raw.repository) && Predicate7.isString(raw.repository.url)) {
+  } else if (isRecord(raw.repository) && Predicate8.isString(raw.repository.url)) {
     repositoryUrl = raw.repository.url;
   }
   const info = {
     filePath,
-    name: Predicate7.isString(raw.name) ? raw.name : path9.basename(path9.dirname(filePath)),
-    packageManager: Predicate7.isString(raw.packageManager) ? raw.packageManager : undefined,
+    name: Predicate8.isString(raw.name) ? raw.name : path9.basename(path9.dirname(filePath)),
+    packageManager: Predicate8.isString(raw.packageManager) ? raw.packageManager : undefined,
     repositoryUrl,
     dependencies: getStringMap(raw.dependencies),
     devDependencies: getStringMap(raw.devDependencies),
@@ -4699,50 +4801,6 @@ function expandScriptCommands(text, scripts) {
   return parts.join(`
 `);
 }
-function extractWorkflowJobNames(yamlText) {
-  const names = [];
-  const lines = yamlText.split(/\r?\n/u);
-  let inJobs = false;
-  let currentJobId;
-  let currentJobNamed = false;
-  for (const line of lines) {
-    if (/^jobs:\s*$/u.test(line)) {
-      inJobs = true;
-      continue;
-    }
-    if (inJobs && /^[A-Za-z0-9_-]+:/u.test(line)) {
-      if (currentJobId !== undefined && !currentJobNamed) {
-        names.push(currentJobId);
-      }
-      inJobs = false;
-      currentJobId = undefined;
-      currentJobNamed = false;
-      continue;
-    }
-    if (!inJobs)
-      continue;
-    const jobMatch = /^ {2}([A-Za-z0-9_-]+):\s*$/u.exec(line);
-    if (jobMatch !== null) {
-      if (currentJobId !== undefined && !currentJobNamed) {
-        names.push(currentJobId);
-      }
-      currentJobId = jobMatch[1];
-      currentJobNamed = false;
-      continue;
-    }
-    if (currentJobId !== undefined && !currentJobNamed) {
-      const nameMatch = /^ {4}name:\s*["']?([^"'#]+?)["']?\s*$/u.exec(line);
-      if (nameMatch !== null && nameMatch[1] !== undefined) {
-        names.push(nameMatch[1].trim());
-        currentJobNamed = true;
-      }
-    }
-  }
-  if (currentJobId !== undefined && !currentJobNamed) {
-    names.push(currentJobId);
-  }
-  return names;
-}
 var GIT_ORIGIN_URL_RE = /\[remote\s+"origin"\][\s\S]*?^\s*url\s*=\s*(\S+)\s*$/mu;
 var readGitOriginUrl = Effect8.fn("readGitOriginUrl")(function* (repoDir) {
   const fsSvc = yield* DoctorFileSystem;
@@ -4776,7 +4834,7 @@ var inspectRepository = Effect8.fn("inspectRepository")(function* (rawDir, optio
     };
   }
   const rootPkgResult = yield* Effect8.result(readPackageJson(pkgPath));
-  if (Result11.isFailure(rootPkgResult)) {
+  if (Result12.isFailure(rootPkgResult)) {
     pushFinding("package-json-invalid", "error", rootPkgResult.failure.message, "package.json");
     return {
       path: repoDir,
@@ -4929,7 +4987,7 @@ var inspectRepository = Effect8.fn("inspectRepository")(function* (rawDir, optio
   const tsconfigPath = path9.join(repoDir, "tsconfig.json");
   if (yield* fsSvc.exists(tsconfigPath)) {
     const resolvedResult = yield* Effect8.result(resolveTsconfig(tsconfigPath));
-    if (Result11.isFailure(resolvedResult)) {
+    if (Result12.isFailure(resolvedResult)) {
       pushFinding("tsconfig-invalid", "error", resolvedResult.failure.message, "tsconfig.json");
     } else {
       const { compilerOptions, unresolvedExtends } = resolvedResult.success;
@@ -4982,7 +5040,7 @@ var inspectRepository = Effect8.fn("inspectRepository")(function* (rawDir, optio
   const oxlintPath = path9.join(repoDir, ".oxlintrc.json");
   if (yield* fsSvc.exists(oxlintPath)) {
     const oxlintResult = yield* Effect8.result(readJsoncFile(oxlintPath));
-    if (Result11.isFailure(oxlintResult)) {
+    if (Result12.isFailure(oxlintResult)) {
       pushFinding("oxlint-config-invalid", "error", oxlintResult.failure.message, ".oxlintrc.json");
     } else if (isRecord(oxlintResult.success)) {
       const cfg = oxlintResult.success;
@@ -5010,7 +5068,7 @@ var inspectRepository = Effect8.fn("inspectRepository")(function* (rawDir, optio
         }
       }
       if (allDepsFlat["effect-config"] !== undefined) {
-        const extendsList = Predicate7.isString(cfg.extends) ? [cfg.extends] : getStringArray(cfg.extends);
+        const extendsList = Predicate8.isString(cfg.extends) ? [cfg.extends] : getStringArray(cfg.extends);
         if (!extendsList.some((entry) => entry.includes("effect-config/oxlint/"))) {
           pushFinding("oxlint-extends-effect-config", "warn", 'effect-config is installed, but .oxlintrc.json does not extend `"./node_modules/effect-config/oxlint/base.json"`.', ".oxlintrc.json");
         }
@@ -5081,8 +5139,8 @@ var inspectRepository = Effect8.fn("inspectRepository")(function* (rawDir, optio
       pushFinding("vscode-ts7-settings-missing", "warn", 'Missing `.vscode/settings.json` configuring TypeScript 7 (`"js/ts.experimental.useTsgo": true` and `"js/ts.tsdk.path": "./node_modules/typescript/bin"`). Copy from `effect-config/vscode/settings.json`.', ".vscode/settings.json");
     } else {
       const vscodeResult = yield* Effect8.result(readJsoncFile(vscodeSettingsPath));
-      if (Result11.isFailure(vscodeResult) || !isRecord(vscodeResult.success)) {
-        pushFinding("vscode-ts7-settings-invalid", "warn", Result11.isFailure(vscodeResult) ? vscodeResult.failure.message : ".vscode/settings.json root must be a JSON object.", ".vscode/settings.json");
+      if (Result12.isFailure(vscodeResult) || !isRecord(vscodeResult.success)) {
+        pushFinding("vscode-ts7-settings-invalid", "warn", Result12.isFailure(vscodeResult) ? vscodeResult.failure.message : ".vscode/settings.json root must be a JSON object.", ".vscode/settings.json");
       } else {
         const settings = vscodeResult.success;
         const missingKeys = [];
@@ -5090,7 +5148,7 @@ var inspectRepository = Effect8.fn("inspectRepository")(function* (rawDir, optio
           missingKeys.push('"js/ts.experimental.useTsgo": true');
         }
         const tsdkPath = settings["js/ts.tsdk.path"];
-        if (!Predicate7.isString(tsdkPath) || !tsdkPath.includes("typescript/bin")) {
+        if (!Predicate8.isString(tsdkPath) || !tsdkPath.includes("typescript/bin")) {
           missingKeys.push('"js/ts.tsdk.path": "./node_modules/typescript/bin"');
         }
         if (missingKeys.length > 0) {
@@ -5148,20 +5206,14 @@ ${text}`;
   const workflowsRoot = (yield* fsSvc.exists(path9.join(repoDir, ".github", "workflows"))) ? path9.join(repoDir, ".github", "workflows") : parentHasGit ? path9.join(parentDir, ".github", "workflows") : path9.join(repoDir, ".github", "workflows");
   const emptyWfEntries = [];
   const workflowFiles = (yield* fsSvc.listDir(workflowsRoot).pipe(Effect8.orElseSucceed(() => emptyWfEntries))).filter((name) => /\.(?:ya?ml)$/u.test(name));
-  const workflowJobNames = [];
+  const workflowTexts = new Map;
   if (workflowFiles.length > 0) {
     let combinedWorkflowText = "";
-    const workflowTexts = new Map;
     for (const wfName of workflowFiles) {
       const wfText = yield* fsSvc.readText(path9.join(workflowsRoot, wfName)).pipe(Effect8.orElseSucceed(() => ""));
       combinedWorkflowText += `
 ${removeCommentLines(wfText)}`;
       workflowTexts.set(wfName, wfText);
-      if (/\bpull_request\b|\bmerge_group\b/u.test(wfText)) {
-        for (const jobName of extractWorkflowJobNames(wfText)) {
-          workflowJobNames.push(jobName);
-        }
-      }
     }
     for (const [tool, code, advice] of [
       [
@@ -5295,7 +5347,7 @@ ${allScriptsText}`);
         pushFinding("github-repository-url-missing", "warn", "Cannot audit GitHub rulesets because neither package.json `repository.url` nor `.git/config` origin URL could be parsed.", "package.json");
       } else {
         const ghResult = yield* Effect8.result(githubSvcOption.value.inspectDefaultBranchProtection(repoRef));
-        if (Result11.isFailure(ghResult)) {
+        if (Result12.isFailure(ghResult)) {
           pushFinding("github-audit-failed", "warn", `GitHub ruleset check failed for ${repoRef.owner}/${repoRef.repo}: ${ghResult.failure.message}`);
         } else {
           const state = ghResult.success;
@@ -5308,9 +5360,10 @@ ${allScriptsText}`);
             if (state.requiredStatusChecks.length === 0) {
               pushFinding("github-ruleset-no-status-checks", "error", `Default branch \`${state.defaultBranch}\` on ${repoRef.owner}/${repoRef.repo} has no required status checks.`);
             } else {
-              const missingTsChecks = findMissingTypeScriptStatusChecks(state, workflowJobNames);
+              const missingTsChecks = findMissingTypeScriptStatusChecks(state, pullRequestChecks(workflowTexts));
+              const hasGap = missingTsChecks.some((name) => name.includes("?"));
               if (missingTsChecks.length > 0) {
-                pushFinding("github-ruleset-missing-ts-check", "error", `GitHub required status checks on \`${state.defaultBranch}\` omit TypeScript/Effect CI job(s): ${missingTsChecks.join(", ")}.`);
+                pushFinding("github-ruleset-missing-ts-check", "error", `GitHub required status checks on \`${state.defaultBranch}\` omit TypeScript/Effect CI job(s): ${missingTsChecks.join(", ")}.${hasGap ? " A `?` stands for a part of the name that only a run or another repository knows." : ""}`);
               }
             }
           }
