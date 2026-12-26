@@ -16,7 +16,7 @@ import {
   parseExactBunPackageManager,
 } from "../src/doctor.ts";
 import { DoctorGitHub, parseGitHubRepositoryUrl } from "../src/github.ts";
-import type { GitHubProtectionState } from "../src/github.ts";
+import type { GitHubProtectionState, GitHubRepoRef } from "../src/github.ts";
 
 function makeMemoryFs(files: Readonly<Record<string, string>>) {
   const normalized = new Map<string, string>();
@@ -2622,6 +2622,90 @@ ${extra}
       expect(yield* findRust({ ...files, "package.json": clean })).toEqual([]);
       const found = yield* findRust({ ...files, "package.json": rust });
       expect(found).toHaveLength(1);
+    }),
+  );
+
+  test.each([
+    "https://github.com/o/r.git",
+    "git@github.com:o/r.git",
+    "ssh://git@github.com/o/r.git",
+    "ssh://git@github.com:22/o/r",
+    "git+ssh://git@github.com/o/r.git",
+    "github:o/r",
+    "o/r",
+  ])("reads the repository address %s", (address) => {
+    const expected = { host: "github.com", owner: "o", repo: "r" };
+    expect(parseGitHubRepositoryUrl(address)).toEqual(expected);
+  });
+
+  test.each(["", "gitlab:o/r", "../r", "/srv/o/r", "r"])(
+    "reads no repository from the address '%s'",
+    (address) => {
+      expect(parseGitHubRepositoryUrl(address)).toBeUndefined();
+    },
+  );
+
+  const ORIGIN = '[remote "origin"]\n\turl = git@github.com:origin/r.git\n';
+  it.effect.each<
+    readonly [
+      name: string,
+      repository: string | undefined,
+      files: Readonly<Record<string, string>>,
+      owner: string,
+    ]
+  >([
+    ["the short form", "github:short/r", { ".git/config": ORIGIN }, "short"],
+    [
+      "Git where package.json names another host",
+      "gitlab:other/r",
+      { ".git/config": ORIGIN },
+      "origin",
+    ],
+    [
+      "Git in a worktree",
+      undefined,
+      {
+        ".git": "gitdir: /main/.git/worktrees/repo\n",
+        "../main/.git/worktrees/repo/commondir": "../..\n",
+        "../main/.git/config": ORIGIN,
+      },
+      "origin",
+    ],
+    [
+      "Git in a submodule",
+      undefined,
+      {
+        ".git": "gitdir: ../main/.git/modules/repo\n",
+        "../main/.git/modules/repo/config": ORIGIN,
+      },
+      "origin",
+    ],
+  ])("audits the repository from %s", ([, repository, files, owner]) =>
+    Effect.gen(function* () {
+      const audited: Array<GitHubRepoRef> = [];
+      const all = makeCleanRepoFiles("/repo");
+      all["/repo/package.json"] = JSON.stringify({ name: "app", repository });
+      for (const [file, text] of Object.entries(files)) {
+        all[`/repo/${file}`] = text;
+      }
+      yield* inspectRepository("/repo", { github: true }).pipe(
+        Effect.provideService(DoctorFileSystem, makeMemoryFs(all)),
+        Effect.provideService(
+          DoctorGitHub,
+          DoctorGitHub.of({
+            inspectDefaultBranchProtection: (target) => {
+              audited.push(target);
+              return Effect.succeed({
+                defaultBranch: "main",
+                hasProtectionOrRuleset: false,
+                requiresPullRequest: false,
+                requiredStatusChecks: [],
+              });
+            },
+          }),
+        ),
+      );
+      expect(audited).toEqual([{ host: "github.com", owner, repo: "r" }]);
     }),
   );
 

@@ -40,28 +40,20 @@ export class DoctorGitHub extends Context.Service<
   );
 }
 
-const HTTPS_REPO_RE =
-  /^(?:git\+)?https?:\/\/([^/]+)\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/u;
-const SSH_REPO_RE = /^git@([^:]+):([^/]+)\/([^/]+?)(?:\.git)?$/u;
+const REPO_URL_RES: ReadonlyArray<RegExp> = [
+  /^(?:git\+)?https?:\/\/([^/]+)\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/u,
+  /^(?:git\+)?ssh:\/\/git@([^/:]+)(?::\d+)?\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/u,
+  /^git@([^:]+):([^/]+)\/([^/]+?)(?:\.git)?$/u,
+];
+/** npm's short form, `github:owner/name` or `owner/name`. */
+const SHORT_REPO_RE = /^(?:github:)?(\w[\w-]*)\/([\w.-]+)$/u;
 
 export function parseGitHubRepositoryUrl(
   rawUrl: string,
 ): GitHubRepoRef | undefined {
-  const trimmed = rawUrl.trim();
-  const httpsMatch = HTTPS_REPO_RE.exec(trimmed);
-  if (httpsMatch !== null) {
-    const host = httpsMatch[1];
-    const owner = httpsMatch[2];
-    const repo = httpsMatch[3];
-    if (host !== undefined && owner !== undefined && repo !== undefined) {
-      return { host, owner, repo };
-    }
-  }
-  const sshMatch = SSH_REPO_RE.exec(trimmed);
-  if (sshMatch !== null) {
-    const host = sshMatch[1];
-    const owner = sshMatch[2];
-    const repo = sshMatch[3];
+  const trimmed = rawUrl.trim().replace(SHORT_REPO_RE, "git@github.com:$1/$2");
+  for (const pattern of REPO_URL_RES) {
+    const [, host, owner, repo] = pattern.exec(trimmed) ?? [];
     if (host !== undefined && owner !== undefined && repo !== undefined) {
       return { host, owner, repo };
     }

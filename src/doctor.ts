@@ -848,20 +848,19 @@ const readGitOriginUrl = Effect.fn("readGitOriginUrl")(function* (
   repoDir: string,
 ) {
   const fsSvc = yield* DoctorFileSystem;
-  const candidates = [
-    path.join(repoDir, ".git", "config"),
-    path.join(path.dirname(repoDir), ".git", "config"),
-  ];
-  for (const candidate of candidates) {
-    if (yield* fsSvc.exists(candidate)) {
-      const text = yield* fsSvc
-        .readText(candidate)
-        .pipe(Effect.orElseSucceed(() => ""));
-      const match = GIT_ORIGIN_URL_RE.exec(text);
-      if (match !== null && match[1] !== undefined) {
-        return match[1];
-      }
-    }
+  const read = (...segments: ReadonlyArray<string>) =>
+    fsSvc
+      .readText(path.resolve(...segments))
+      .pipe(Effect.orElseSucceed(() => ""));
+  for (const dir of [repoDir, path.dirname(repoDir)]) {
+    // In a worktree or a submodule, `.git` is a file that names the folder.
+    const link = /^gitdir:\s*(.+)/u.exec(yield* read(dir, ".git"));
+    const gitDir = path.resolve(dir, link?.[1]?.trim() ?? ".git");
+    const commonDir = (yield* read(gitDir, "commondir")).trim();
+    const match = GIT_ORIGIN_URL_RE.exec(
+      yield* read(gitDir, commonDir, "config"),
+    );
+    if (match?.[1] !== undefined) return match[1];
   }
   return undefined;
 });
@@ -2063,12 +2062,9 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
   if (options?.github === true) {
     const githubSvcOption = yield* Effect.serviceOption(DoctorGitHub);
     if (Option.isSome(githubSvcOption)) {
-      const rawRepoUrl =
-        rootPkg.repositoryUrl ?? (yield* readGitOriginUrl(repoDir));
       const repoRef =
-        rawRepoUrl !== undefined
-          ? parseGitHubRepositoryUrl(rawRepoUrl)
-          : undefined;
+        parseGitHubRepositoryUrl(rootPkg.repositoryUrl ?? "") ??
+        parseGitHubRepositoryUrl((yield* readGitOriginUrl(repoDir)) ?? "");
       if (repoRef === undefined) {
         pushFinding(
           "github-repository-url-missing",
