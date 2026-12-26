@@ -77,6 +77,8 @@ describe("a push to main with the records of its earlier commits", () => {
       // The others didn't run on this content, so no other run may rely on it.
       passed: [B],
     });
+    // The workflow hands over only the newest records, so each has to pass on what the older ones said.
+    fs.rmSync(path.join(box.root, FIRST));
     expect(main.merge({ "docs/a.md": "x" }).files).toEqual([]);
     expect(main.merge({ "src/a.txt": "x", "plants/list": "x" }).files).toEqual([
       "a",
