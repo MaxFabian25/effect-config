@@ -232,12 +232,15 @@ export interface TsconfigPaths {
   readonly outDirs: ReadonlyArray<string>;
   /** The folders that a file in `outDirs` can have been built from. */
   readonly rootDirs: ReadonlyArray<string>;
+  /** Each name under `extends`, also of an inherited config, whose file is missing or unreadable. */
+  readonly unresolvedExtends: ReadonlyArray<string>;
 }
 
 export const resolveTsconfigPaths = Effect.fn("resolveTsconfigPaths")(
   function* (tsconfigPath: string) {
     const configDir = path.dirname(path.resolve(tsconfigPath));
-    const { compilerOptions, pathsDir } = yield* resolveTsconfig(tsconfigPath);
+    const { compilerOptions, pathsDir, unresolvedExtends } =
+      yield* resolveTsconfig(tsconfigPath);
     const absolute = (folder: string, from: string) =>
       path.resolve(
         from,
@@ -271,6 +274,7 @@ export const resolveTsconfigPaths = Effect.fn("resolveTsconfigPaths")(
         rootDir === undefined
           ? [configDir, path.join(configDir, "src")]
           : [rootDir],
+      unresolvedExtends,
     };
     return result;
   },
