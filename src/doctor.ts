@@ -14,6 +14,7 @@ import {
   findMissingTypeScriptStatusChecks,
   parseGitHubRepositoryUrl,
 } from "./github.ts";
+import { extractModuleImports } from "./import-reader.ts";
 import { extractBunfigLinker, inspectBunfig } from "./toml.ts";
 import { isRecord } from "./package-names.ts";
 import { PLAYWRIGHT, RUST } from "./self-hosted-tools.ts";
@@ -37,6 +38,13 @@ const RETIRED_EFFECT_UI_PACKAGES = new Set<string>([
   "@effect/ui-kit",
 ]);
 
+const LINT_TOOLCHAIN_PACKAGES = new Set<string>([
+  "@effect/tsgo",
+  "oxlint",
+  "oxlint-tsgolint",
+  "@oxlint/plugins",
+]);
+
 const KNOWN_TSGO_TSGOLINT_COMPAT: Readonly<
   Record<string, ReadonlyArray<string>>
 > = {
@@ -53,7 +61,7 @@ const EXACT_SEMVER_RE =
 const EXACT_BUN_PM_RE = /^bun@(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/u;
 const DOCKERFILE_ARG_RE = /^\s*ARG\s+([A-Za-z_][A-Za-z0-9_]*)=(.+?)\s*$/u;
 const DOCKERFILE_FROM_BUN_RE =
-  /^\s*FROM\s+(?:--\S+\s+)*(?:docker\.io\/)?oven\/bun:([^\s@]+)/iu;
+  /^\s*FROM\s+(?:--\S+\s+)*(?:docker\.io\/)?oven\/bun(?::([^\s@]+)|(?=\s|$))/iu;
 const BUN_IMAGE_TAG_SEMVER_RE =
   /^(\d+\.\d+\.\d+)(?:-(?:slim|debian|alpine|distroless))?$/u;
 const RETIRED_EFFECT_UI_TARBALL_RE = /pkg\.pr\.new\/Effect-TS\/ui\b/u;
@@ -104,8 +112,8 @@ export function extractDockerfileBunVersions(
       continue;
     }
     const fromMatch = DOCKERFILE_FROM_BUN_RE.exec(trimmed);
-    if (fromMatch?.[1] === undefined) continue;
-    const resolved = fromMatch[1].replace(
+    if (fromMatch === null) continue;
+    const resolved = (fromMatch[1] ?? "latest").replace(
       /\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/gu,
       (full, name: string) => args.get(name) ?? full,
     );
@@ -160,12 +168,8 @@ function isCoReleasedEffectPackage(pkgName: string): boolean {
 }
 
 function isRuleDisabled(value: unknown): boolean {
-  if (value === "off" || value === 0) return true;
-  if (Array.isArray(value) && value.length > 0) {
-    const first: unknown = value[0];
-    return first === "off" || first === 0;
-  }
-  return false;
+  const level: unknown = Array.isArray(value) ? value[0] : value;
+  return level === "off" || level === "allow" || level === 0;
 }
 
 const JS_ONLY_EXTENSIONS = new Set<string>(["js", "jsx", "mjs", "cjs"]);
@@ -232,6 +236,8 @@ interface PackageJsonInfo {
   readonly devDependencies: Record<string, string>;
   readonly scripts: Record<string, string>;
   readonly workspaces: ReadonlyArray<string>;
+  /** The versions by name for each spec, such as `catalog:` or `catalog:lint`. */
+  readonly catalogs: ReadonlyMap<string, Record<string, string>>;
 }
 
 const readPackageJson = Effect.fn("readPackageJson")(function* (
@@ -250,6 +256,19 @@ const readPackageJson = Effect.fn("readPackageJson")(function* (
     workspaces = getStringArray(raw.workspaces);
   } else if (isRecord(raw.workspaces)) {
     workspaces = getStringArray(raw.workspaces.packages);
+  }
+
+  const catalogs = new Map<string, Record<string, string>>();
+  for (const holder of [raw, raw.workspaces]) {
+    if (!isRecord(holder)) continue;
+    if (isRecord(holder.catalog)) {
+      catalogs.set("catalog:", getStringMap(holder.catalog));
+    }
+    if (isRecord(holder.catalogs)) {
+      for (const [name, versions] of Object.entries(holder.catalogs)) {
+        catalogs.set(`catalog:${name}`, getStringMap(versions));
+      }
+    }
   }
 
   let repositoryUrl: string | undefined;
@@ -275,9 +294,29 @@ const readPackageJson = Effect.fn("readPackageJson")(function* (
     devDependencies: getStringMap(raw.devDependencies),
     scripts: getStringMap(raw.scripts),
     workspaces,
+    catalogs,
   };
   return info;
 });
+
+/** Replaces each `catalog:` spec that the root's catalogs hold by its version. */
+function resolveCatalogs(
+  pkg: PackageJsonInfo,
+  catalogs: PackageJsonInfo["catalogs"],
+): PackageJsonInfo {
+  const resolve = (deps: Record<string, string>) =>
+    Object.fromEntries(
+      Object.entries(deps).map(([name, spec]) => [
+        name,
+        catalogs.get(spec.trim())?.[name] ?? spec,
+      ]),
+    );
+  return {
+    ...pkg,
+    dependencies: resolve(pkg.dependencies),
+    devDependencies: resolve(pkg.devDependencies),
+  };
+}
 
 const collectWorkspacePackageJsons = Effect.fn("collectWorkspacePackageJsons")(
   function* (repoDir: string, workspaces: ReadonlyArray<string>) {
@@ -480,158 +519,11 @@ export function isViteBoundarySpecifier(specifier: string): boolean {
   );
 }
 
-interface SimpleToken {
-  readonly kind: "ident" | "string" | "punct";
-  readonly value: string;
-}
-
-function tokenizeForImports(source: string): ReadonlyArray<SimpleToken> {
-  const tokens: Array<SimpleToken> = [];
-  const len = source.length;
-  let i = 0;
-
-  while (i < len) {
-    const ch = source[i];
-    if (ch === undefined) break;
-
-    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
-      i += 1;
-      continue;
-    }
-
-    if (ch === "/" && source[i + 1] === "/") {
-      i += 2;
-      while (i < len && source[i] !== "\n") {
-        i += 1;
-      }
-      continue;
-    }
-
-    if (ch === "/" && source[i + 1] === "*") {
-      i += 2;
-      while (i < len && !(source[i] === "*" && source[i + 1] === "/")) {
-        i += 1;
-      }
-      i += 2;
-      continue;
-    }
-
-    if (ch === '"' || ch === "'" || ch === "`") {
-      const quote = ch;
-      i += 1;
-      let value = "";
-      let hasInterpolation = false;
-      while (i < len) {
-        const c = source[i];
-        if (c === undefined) break;
-        if (c === "\\") {
-          const next = source[i + 1];
-          if (next !== undefined) {
-            value += next;
-            i += 2;
-            continue;
-          }
-          i += 1;
-          break;
-        }
-        if (quote === "`" && c === "$" && source[i + 1] === "{") {
-          hasInterpolation = true;
-          i += 2;
-          let depth = 1;
-          while (i < len && depth > 0) {
-            const inner = source[i];
-            if (inner === "{") depth += 1;
-            else if (inner === "}") depth -= 1;
-            i += 1;
-          }
-          continue;
-        }
-        if (c === quote) {
-          i += 1;
-          break;
-        }
-        value += c;
-        i += 1;
-      }
-      if (!hasInterpolation) {
-        tokens.push({ kind: "string", value });
-      } else {
-        tokens.push({ kind: "punct", value: "`" });
-      }
-      continue;
-    }
-
-    if (/[A-Za-z_$]/u.test(ch)) {
-      let end = i + 1;
-      while (end < len) {
-        const next = source[end];
-        if (next === undefined || !/[A-Za-z0-9_$]/u.test(next)) break;
-        end += 1;
-      }
-      tokens.push({ kind: "ident", value: source.slice(i, end) });
-      i = end;
-      continue;
-    }
-
-    tokens.push({ kind: "punct", value: ch });
-    i += 1;
-  }
-
-  return tokens;
-}
-
 export function extractImportedSpecifiers(
   source: string,
+  file = "source.ts",
 ): ReadonlyArray<string> {
-  const tokens = tokenizeForImports(source);
-  const specifiers: Array<string> = [];
-  const seen = new Set<string>();
-
-  const add = (value: string) => {
-    if (!seen.has(value)) {
-      seen.add(value);
-      specifiers.push(value);
-    }
-  };
-
-  for (let i = 0; i < tokens.length; i += 1) {
-    const tok = tokens[i];
-    if (tok === undefined || tok.kind !== "ident") continue;
-    const prev = tokens[i - 1];
-    if (prev !== undefined && prev.kind === "punct" && prev.value === ".") {
-      continue;
-    }
-
-    const next = tokens[i + 1];
-    if (next === undefined) continue;
-
-    if (tok.value === "from" && next.kind === "string") {
-      add(next.value);
-      continue;
-    }
-
-    if (tok.value === "import") {
-      if (next.kind === "string") {
-        add(next.value);
-        continue;
-      }
-      const arg = tokens[i + 2];
-      const afterArg = tokens[i + 3];
-      if (
-        next.kind === "punct" &&
-        next.value === "(" &&
-        arg !== undefined &&
-        arg.kind === "string" &&
-        afterArg !== undefined &&
-        afterArg.kind === "punct" &&
-        (afterArg.value === ")" || afterArg.value === ",")
-      ) {
-        add(arg.value);
-      }
-    }
-  }
-
-  return specifiers;
+  return extractModuleImports(source, file).map(({ specifier }) => specifier);
 }
 
 const findSourceFilesForViteBoundary = Effect.fn(
@@ -646,11 +538,11 @@ const findSourceFilesForViteBoundary = Effect.fn(
   ): Effect.Effect<void, never, DoctorFileSystem> =>
     Effect.gen(function* () {
       if (depth > 6) return;
-      const emptyEntries: ReadonlyArray<string> = [];
+      const emptyEntries: ReadonlyArray<DirEntry> = [];
       const entries = yield* fsSvc
-        .listDir(currentDir)
+        .readDirEntries(currentDir)
         .pipe(Effect.orElseSucceed(() => emptyEntries));
-      for (const entry of entries) {
+      for (const { name: entry, isDirectory, isSymbolicLink } of entries) {
         if (
           entry === "node_modules" ||
           entry === "dist" ||
@@ -665,11 +557,11 @@ const findSourceFilesForViteBoundary = Effect.fn(
           continue;
         }
         const fullPath = path.join(currentDir, entry);
-        if (SOURCE_FILE_EXT_RE.test(entry)) {
+        if (!isDirectory && SOURCE_FILE_EXT_RE.test(entry)) {
           if (!TEST_OR_DTS_FILE_RE.test(entry)) {
             found.push(fullPath);
           }
-        } else if (!entry.includes(".")) {
+        } else if (isDirectory || isSymbolicLink) {
           yield* walk(fullPath, depth + 1);
         }
       }
@@ -681,8 +573,13 @@ const findSourceFilesForViteBoundary = Effect.fn(
   return found.sort();
 });
 
+/** Takes whole lines out, because Docker continues a command below a comment. */
+function removeCommentLines(text: string): string {
+  return text.replace(/^[ \t]*#.*\n?/gmu, "");
+}
+
 function findProductionBunInstallsWithoutIgnoreScripts(text: string): boolean {
-  const unfolded = text.replace(/\\\r?\n/gu, " ");
+  const unfolded = removeCommentLines(text).replace(/\\\r?\n/gu, " ");
   for (const segment of unfolded.split(/\r?\n|&&|\|\||;/u)) {
     if (
       PRODUCTION_BUN_INSTALL_RE.test(segment) &&
@@ -706,13 +603,13 @@ const findDockerfiles = Effect.fn("findDockerfiles")(function* (
   ): Effect.Effect<void, never, DoctorFileSystem> =>
     Effect.gen(function* () {
       if (depth > 3) return;
-      const emptyEntries: ReadonlyArray<string> = [];
+      const emptyEntries: ReadonlyArray<DirEntry> = [];
       const entries = yield* fsSvc
-        .listDir(currentDir)
+        .readDirEntries(currentDir)
         .pipe(Effect.orElseSucceed(() => emptyEntries));
       // A nested `.git` marks another checkout, such as a worktree or a submodule.
-      if (depth > 0 && entries.includes(".git")) return;
-      for (const entry of entries) {
+      if (depth > 0 && entries.some(({ name }) => name === ".git")) return;
+      for (const { name: entry, isDirectory, isSymbolicLink } of entries) {
         if (
           entry === "node_modules" ||
           entry === "dist" ||
@@ -722,9 +619,12 @@ const findDockerfiles = Effect.fn("findDockerfiles")(function* (
           continue;
         }
         const fullPath = path.join(currentDir, entry);
-        if (entry === "Dockerfile" || entry.startsWith("Dockerfile.")) {
+        if (
+          !isDirectory &&
+          (entry === "Dockerfile" || entry.startsWith("Dockerfile."))
+        ) {
           found.push(fullPath);
-        } else if (!entry.includes(".")) {
+        } else if (isDirectory || isSymbolicLink) {
           yield* walk(fullPath, depth + 1);
         }
       }
@@ -746,16 +646,16 @@ const findUntypedJsTests = Effect.fn("findUntypedJsTests")(function* (
   ): Effect.Effect<void, never, DoctorFileSystem> =>
     Effect.gen(function* () {
       if (depth > 4) return;
-      const emptyEntries: ReadonlyArray<string> = [];
+      const emptyEntries: ReadonlyArray<DirEntry> = [];
       const entries = yield* fsSvc
-        .listDir(currentDir)
+        .readDirEntries(currentDir)
         .pipe(Effect.orElseSucceed(() => emptyEntries));
-      for (const entry of entries) {
+      for (const { name: entry, isDirectory, isSymbolicLink } of entries) {
         if (entry === "node_modules" || entry.startsWith(".")) continue;
         const fullPath = path.join(currentDir, entry);
-        if (UNTYPED_JS_TEST_RE.test(entry)) {
+        if (!isDirectory && UNTYPED_JS_TEST_RE.test(entry)) {
           found.push(path.relative(repoDir, fullPath));
-        } else if (!entry.includes(".")) {
+        } else if (isDirectory || isSymbolicLink) {
           yield* walk(fullPath, depth + 1);
         }
       }
@@ -928,11 +828,12 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
     } satisfies RepoSummary;
   }
 
-  const rootPkg = rootPkgResult.success;
-  const workspacePkgs = yield* collectWorkspacePackageJsons(
+  const { catalogs } = rootPkgResult.success;
+  const rootPkg = resolveCatalogs(rootPkgResult.success, catalogs);
+  const workspacePkgs = (yield* collectWorkspacePackageJsons(
     repoDir,
     rootPkg.workspaces,
-  );
+  )).map((pkg) => resolveCatalogs(pkg, catalogs));
   const allPkgs: ReadonlyArray<PackageJsonInfo> = [rootPkg, ...workspacePkgs];
 
   // Aggregate dependencies across root + workspaces (preserving file attribution)
@@ -974,6 +875,15 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
         continue;
       }
 
+      if (LINT_TOOLCHAIN_PACKAGES.has(depName) && !isExactSemver(spec)) {
+        pushFinding(
+          "lint-pin-range",
+          "error",
+          `${depName} uses "${spec}"; pin lint/compiler toolchain packages to exact versions.`,
+          relFile,
+        );
+      }
+
       if (isCoReleasedEffectPackage(depName)) {
         if (!isExactSemver(spec)) {
           pushFinding(
@@ -1010,26 +920,7 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
     );
   }
 
-  // 3. @effect/tsgo, oxlint, oxlint-tsgolint, @oxlint/plugins exact pins + lockstep compatibility
-  const lintToolchainPackages = [
-    "@effect/tsgo",
-    "oxlint",
-    "oxlint-tsgolint",
-    "@oxlint/plugins",
-  ] as const;
-
-  for (const toolPkg of lintToolchainPackages) {
-    const spec = allDepsFlat[toolPkg];
-    if (spec !== undefined && !isExactSemver(spec)) {
-      pushFinding(
-        "lint-pin-range",
-        "error",
-        `${toolPkg} uses "${spec}"; pin lint/compiler toolchain packages to exact versions.`,
-        "package.json",
-      );
-    }
-  }
-
+  // 3. @effect/tsgo, oxlint, oxlint-tsgolint, @oxlint/plugins lockstep compatibility
   const oxlintVersion = allDepsFlat.oxlint;
   const oxlintPluginsVersion = allDepsFlat["@oxlint/plugins"];
   if (
@@ -1187,6 +1078,7 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
             yield* fsSvc
               .readText(viteConfigPath)
               .pipe(Effect.orElseSucceed(() => "")),
+            viteConfigPath,
           )
         : [];
     const sourceFilePaths = yield* findSourceFilesForViteBoundary(pkgDir);
@@ -1200,7 +1092,7 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
         .pipe(Effect.orElseSucceed(() => ""));
       sourceFiles.push({
         fullPath,
-        specifiers: extractImportedSpecifiers(sourceText),
+        specifiers: extractImportedSpecifiers(sourceText, fullPath),
       });
     }
     pkgImportScans.set(pkg.filePath, {
@@ -1403,9 +1295,9 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
             const overrideRules = isRecord(override.rules)
               ? Object.values(override.rules)
               : [];
-            const disablesAnyRule =
-              overrideRules.length === 0 ||
-              overrideRules.some((value) => isRuleDisabled(value));
+            const disablesAnyRule = overrideRules.some((value) =>
+              isRuleDisabled(value),
+            );
             if (disablesAnyRule) {
               pushFinding(
                 "oxlint-grandfathering-override",
@@ -1785,7 +1677,7 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
       const wfText = yield* fsSvc
         .readText(path.join(workflowsRoot, wfName))
         .pipe(Effect.orElseSucceed(() => ""));
-      combinedWorkflowText += `\n${wfText}`;
+      combinedWorkflowText += `\n${removeCommentLines(wfText)}`;
       workflowTexts.set(wfName, wfText);
       if (/\bpull_request\b|\bmerge_group\b/u.test(wfText)) {
         for (const jobName of extractWorkflowJobNames(wfText)) {
