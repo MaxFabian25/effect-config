@@ -359,6 +359,67 @@ describe("effect-config boundaries audit", () => {
       }),
   );
 
+  const thrown = 'throw new Error("x");';
+  const inGen = (code: string) => `Effect.gen(function* () { ${code} });`;
+
+  it.effect.each<[string, string]>([
+    ["a short method", `return { plain() { ${thrown} } };`],
+    ["a method after a value", `return { a: 1, plain() { ${thrown} } };`],
+    ["a method with a type", `return { a<T>(b: T): { c: T } { ${thrown} } };`],
+    ["an async generator", `return { async *a() { ${thrown} } };`],
+    ["a getter", `return { get a() { ${thrown} } };`],
+    ["a method with a text as its name", `return { "a-b"() { ${thrown} } };`],
+    ["a calculated name", `return { [Symbol.iterator]() { ${thrown} } };`],
+    ["a class", `class A { b = 1; constructor() { ${thrown} } }`],
+    ["a private method", `class A { static #b(): void { ${thrown} } }`],
+    ["a method after a method", `return { a() {}, b() { ${thrown} } };`],
+  ])("takes a throw in %s for one in a plain function", ([_name, code]) =>
+    Effect.gen(function* () {
+      expect(yield* scan("src/a.ts", inGen(code))).toEqual([]);
+    }),
+  );
+
+  it.effect.each<[string, string]>([
+    ["if", `if (a) { ${thrown} }`],
+    ["for", `for (const a of b) { ${thrown} }`],
+    ["for await", `for await (const a of b) { ${thrown} }`],
+    ["while", `while (a) { ${thrown} }`],
+    ["with", `with (a) { ${thrown} }`],
+    ["switch", `switch (a) { case b(c): { ${thrown} } }`],
+    ["catch", `try { a(); } catch (b) { ${thrown} }`],
+    ["a choice", `const a = b ? c(d) : e\n if (f) { ${thrown} }`],
+    [
+      "a choice between two Effects",
+      `b ? yield* c(d) : yield* e(f)\n if (g) { ${thrown} }`,
+    ],
+    ["a type", `type A = { b(): string }\n if (c) { ${thrown} }`],
+    ["a short method", `const a = { b() { c(); } }; ${thrown}`],
+  ])("finds a throw in an Effect in or after %s", ([_name, code]) =>
+    Effect.gen(function* () {
+      const source = inGen(code);
+      const line = source.slice(0, source.indexOf("throw")).split("\n").length;
+      expect(yield* scan("src/a.ts", source)).toEqual([
+        `raw-throw-native-error@src/a.ts:${String(line)}`,
+      ]);
+    }),
+  );
+
+  it.effect("finds a manual run at the end of a pipe in a test", () =>
+    Effect.gen(function* () {
+      const source = [
+        'import { beforeAll, it } from "vitest";',
+        'it("a", () => Effect.void.pipe(Effect.runPromise));',
+        'it("b", () => pipe(Effect.void, Effect.runSync));',
+        "beforeAll(() => Effect.void.pipe(Effect.runPromise));",
+        'it("c", () => use(Effect.runPromise));',
+      ].join("\n");
+      expect(yield* scan("tests/a.test.ts", source)).toEqual([
+        "manual-effect-run-in-test@tests/a.test.ts:2",
+        "manual-effect-run-in-test@tests/a.test.ts:3",
+      ]);
+    }),
+  );
+
   it.effect("finds a manual run in a test with a table", () =>
     Effect.gen(function* () {
       const source = [
