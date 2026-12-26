@@ -2600,7 +2600,6 @@ ${name}: ${command}`);
     const exitCode = runShell(place, command);
     if (exitCode !== 0) {
       yield* Console2.error(`${name} failed.`);
-      yield* keep();
       return exitCode;
     }
     passed.add(name);

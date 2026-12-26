@@ -347,35 +347,36 @@ describe("the search for what has passed before", () => {
           }) =>
             answer(`jobs of ${wanted.run_id}`, {
               data: {
-                jobs: (
-                  runs.find(({ id }) => id === wanted.run_id)?.jobs ?? []
-                ).map(
-                  (
-                    {
-                      conclusion = "success",
-                      name = "verify / Effect verify on main",
-                      tests = "success",
-                      waited = false,
-                    },
-                    index,
-                  ) => ({
-                    id: wanted.run_id * 100 + index,
-                    name,
-                    conclusion,
-                    completed_at: new Date(
-                      Date.UTC(2026, 0, 1, wanted.run_id, index),
-                    ).toISOString(),
-                    steps: waited
-                      ? []
-                      : [
-                          { name: "Set up", conclusion: "success" },
-                          {
-                            name: "Run the tests that have to run",
-                            conclusion: tests,
-                          },
-                        ],
-                  }),
-                ),
+                jobs: (runs.find(({ id }) => id === wanted.run_id)?.jobs ?? [])
+                  // Without this filter, GitHub names only the newest try.
+                  .slice(wanted.filter === "all" ? 0 : -1)
+                  .map(
+                    (
+                      {
+                        conclusion = "success",
+                        name = "verify / Effect verify on main",
+                        tests = "success",
+                        waited = false,
+                      },
+                      index,
+                    ) => ({
+                      id: wanted.run_id * 100 + index,
+                      name,
+                      conclusion,
+                      completed_at: new Date(
+                        Date.UTC(2026, 0, 1, wanted.run_id, index),
+                      ).toISOString(),
+                      steps: waited
+                        ? []
+                        : [
+                            { name: "Set up", conclusion: "success" },
+                            {
+                              name: "Run the tests that have to run",
+                              conclusion: tests,
+                            },
+                          ],
+                    }),
+                  ),
               },
             }),
           downloadJobLogsForWorkflowRun: ({

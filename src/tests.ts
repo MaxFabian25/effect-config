@@ -679,8 +679,6 @@ export const runTests = Effect.fn("runTests")(function* (
     const exitCode = runShell(place, command);
     if (exitCode !== 0) {
       yield* Console.error(`${name} failed.`);
-      // A later run reads only the end of a long log.
-      yield* keep();
       return exitCode;
     }
     passed.add(name);

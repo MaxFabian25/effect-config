@@ -4116,7 +4116,6 @@ ${name}: ${command}`);
     const exitCode = runShell(place, command);
     if (exitCode !== 0) {
       yield* Console3.error(`${name} failed.`);
-      yield* keep();
       return exitCode;
     }
     passed.add(name);
@@ -8789,7 +8788,6 @@ ${name}: ${command}`);
     const exitCode = runShell(place, command);
     if (exitCode !== 0) {
       yield* Console6.error(`${name} failed.`);
-      yield* keep();
       return exitCode;
     }
     passed.add(name);
