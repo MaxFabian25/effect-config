@@ -23,7 +23,6 @@ import {
 } from "./ci.ts";
 import type { Place } from "./ci.ts";
 import { parseJsonc } from "./jsonc.ts";
-import type { FileResults } from "./junit.ts";
 import { readJunit } from "./junit.ts";
 
 export const TESTS_FILE = ".effect-tests.json";
@@ -302,13 +301,17 @@ const plan = Effect.fnUntraced(function* (
   };
 });
 
-interface Ran extends FileResults {
+interface Ran {
+  /** Files in which every test ran and passed. */
+  readonly passed: ReadonlySet<string>;
+  readonly failed: ReadonlyArray<string>;
   readonly exitCode: number;
 }
 
-const NOTHING: FileResults = { passed: new Set(), failed: new Set() };
-
-/** Runs these files once. The exit code and the report have to agree, or the run failed and proves nothing. */
+/**
+ * Runs these files once. When the report doesn't explain how the command
+ * ended, the failure may come from any file, so all of them count as failed.
+ */
 const runFiles = Effect.fnUntraced(function* (
   place: Place,
   config: TestsConfig,
@@ -332,28 +335,37 @@ const runFiles = Effect.fnUntraced(function* (
     Effect.flatMap((text) => Effect.fromResult(readJunit(text, place.cwd))),
     Effect.result,
   );
+  const unexplained: Ran = {
+    passed: new Set(),
+    failed: files,
+    exitCode: exitCode === 0 ? 1 : exitCode,
+  };
   if (Result.isFailure(results)) {
     yield* Console.error(`::error::After the tests: ${results.failure}.`);
-    return { ...NOTHING, exitCode: exitCode === 0 ? 1 : exitCode };
+    return unexplained;
   }
-  const { failed, passed } = results.success;
-  if (exitCode !== 0) return { passed, failed, exitCode };
-  const silent = files.filter((file) => !passed.has(file));
-  if (silent.length === 0) return { passed, failed, exitCode };
-  yield* Console.error(
-    `::error::The test command ended with 0, but its report shows no pass for ${silent.join(", ")}.`,
-  );
-  return { ...NOTHING, exitCode: 1 };
+  const { passed, skipped } = results.success;
+  const failed = files.filter((file) => !passed.has(file));
+  if (exitCode === 0 && failed.length > 0) {
+    yield* Console.error(
+      `::error::The test command ended with 0, but its report shows no pass for ${failed.join(", ")}.`,
+    );
+    return unexplained;
+  }
+  // Vitest's report leaves out an error that no test caught.
+  if (exitCode !== 0 && (failed.length === 0 || config.runner === "vitest")) {
+    return unexplained;
+  }
+  return { passed: passed.difference(skipped), failed, exitCode };
 }, Effect.scoped);
 
 /** Why the failed files get no second try, if they don't. */
 function whyNoSecondTry(
   place: Place,
   base: Result.Result<string, string>,
-  failed: ReadonlySet<string>,
+  failed: ReadonlyArray<string>,
   before: Result.Result<string, string>,
 ): string | undefined {
-  if (failed.size === 0) return "the report names no file that failed";
   const after = git(place, "status", "--porcelain");
   if (Result.isFailure(before) || Result.isFailure(after)) {
     return "Git can't read the checkout";
@@ -364,7 +376,7 @@ function whyNoSecondTry(
   if (!isPullRequest(place)) return undefined;
   const changed = Result.flatMap(base, (commit) => changedFiles(place, commit));
   if (Result.isFailure(changed)) return "the pull request's files are unknown";
-  const own = changed.success.find((file) => failed.has(file));
+  const own = changed.success.find((file) => failed.includes(file));
   return own === undefined ? undefined : `this pull request changes ${own}`;
 }
 
@@ -467,8 +479,8 @@ export const runTests = Effect.fn("runTests")(function* (
     for (const file of first.passed) if (known.has(file)) passed.add(file);
     yield* keep();
     if (first.exitCode !== 0) {
-      const again = now.filter((file) => first.failed.has(file));
-      const reason = whyNoSecondTry(place, base, new Set(again), before);
+      const again = first.failed;
+      const reason = whyNoSecondTry(place, base, again, before);
       if (reason !== undefined) {
         yield* Console.log(`::notice::No second try, because ${reason}.`);
         return first.exitCode;

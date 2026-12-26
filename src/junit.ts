@@ -1,14 +1,17 @@
-/** Reads the JUnit report of Bun or Vitest: which test files passed and which failed. */
+/** Reads the JUnit report of Bun or Vitest: which test files passed, which failed and which skipped a test. */
 import * as path from "node:path";
 import { Result } from "effect";
 
 export interface FileResults {
+  /** Without a failure. */
   readonly passed: ReadonlySet<string>;
   readonly failed: ReadonlySet<string>;
+  /** With a test that didn't run, perhaps because this machine lacks what it needs. */
+  readonly skipped: ReadonlySet<string>;
 }
 
 const TAG =
-  /<(\/?)(testsuites?|testcase|failure|error)\b((?:\s+[\w:.-]+="[^"]*")*)\s*(\/?)>/gu;
+  /<(\/?)(testsuites?|testcase|failure|error|skipped)\b((?:\s+[\w:.-]+="[^"]*")*)\s*(\/?)>/gu;
 const ENTITIES: Readonly<Record<string, string>> = {
   "&amp;": "&",
   "&lt;": "<",
@@ -43,6 +46,7 @@ export function readJunit(
   }
   const seen = new Set<string>();
   const failed = new Set<string>();
+  const skipped = new Set<string>();
   const open: Array<string | undefined> = [];
   let total = 0;
   for (const [, closes, tag = "", attributes = "", empty] of xml.matchAll(
@@ -57,8 +61,10 @@ export function readJunit(
       continue;
     }
     const around = open.at(-1);
-    if (tag === "failure" || tag === "error") {
-      if (around !== undefined) failed.add(around);
+    if (tag === "failure" || tag === "error" || tag === "skipped") {
+      if (around !== undefined) {
+        (tag === "skipped" ? skipped : failed).add(around);
+      }
       continue;
     }
     const named =
@@ -85,5 +91,6 @@ export function readJunit(
   return Result.succeed({
     passed: new Set([...seen].filter((file) => !failed.has(file))),
     failed,
+    skipped,
   });
 }

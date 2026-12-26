@@ -38,7 +38,7 @@ Version 0.5.0 asks for one change when you come from 0.4.0. Move every job that 
 Version 0.6.0 asks for these changes when you come from 0.5.0 and call `effect-verify.yml`:
 
 - Give the calling job the four rights that [the example](#add-it-to-a-repository) names. Without them GitHub refuses to start the workflow.
-- Delete the job that calls `main-status.yml` after it, because `effect-verify.yml` reports by itself now. Keep that job when your full run has other jobs too, and pass `report: false` to `effect-verify.yml`. Otherwise `tested` would move before the other jobs have passed.
+- Move `branch`, `failure-note` and `issue-labels` from the job that calls `main-status.yml` to `effect-verify.yml`. Without `branch: master`, a repository on `master` no longer reports or moves `tested`. Then delete that job, because `effect-verify.yml` reports by itself now. Keep the job when your full run has other jobs too, and pass `report: false` to `effect-verify.yml`. Otherwise `tested` would move before the other jobs have passed.
 - Require the check `verify / Effect verify` for a pull request, as before. On `main` the check is called `verify / Effect verify on main`.
 - Copy the new `concurrency` lines, so that a push to `main` replaces an older one that still waits.
 
@@ -256,9 +256,9 @@ Two settings matter besides the file. Issues have to be turned on, or a failing 
 
 First attempts on the same branch or pull request share a `concurrency` group. A new push cancels an older check of a pull request. On `main` it lets the running check finish and replaces one that still waits, because the newest commit contains the older ones. Each manual run and rerun gets its own group, so that it can't replace the newest push.
 
-The calling job grants four rights, because GitHub compares them with what the workflow can ask for in any run. The job for a pull request can only read. The job for `main` can write, but no step gets the token except those that report.
+The calling job grants four rights, because GitHub compares them with what the workflow can ask for in any run. The job for a pull request can only read. The job for `main` can write, and only its last steps, which report, get the token. They run after your code on the same machine, so code that wants to can still reach it. When your tests run code that you don't trust, pass `report: false` and report with `main-status.yml`, which has jobs of its own and waits for a runner again.
 
-`effect-verify.yml` reads Bun's version from `packageManager` in `<working-directory>/package.json` by default (failing closed if missing or mismatched; pass `bun-version` only to override), checks types, lint, format, dependencies, the repository's setup and its workflows, and then runs the tests. Set `combined-type-check: true` only after verifying that Oxlint covers every file included by `tsconfig.json`. Set `run-docs: true` to check the Markdown too, and `run-faults: true` to run `verify:faults`. The setup check fails in a repository without a `verify:faults` script, which plants errors and proves that the tests notice them. `run-doctor: false` leaves that check out. On a pull request it also runs [the ratchet](#move-existing-code-to-effect-with-a-count-that-only-falls-effect-config-ratchet), which `run-ratchet: false` leaves out.
+`effect-verify.yml` reads Bun's version from `packageManager` in `<working-directory>/package.json` by default (failing closed if missing or mismatched; pass `bun-version` only to override), checks types, lint, format, dependencies, the repository's setup and its workflows, and then runs the tests. Set `combined-type-check: true` only after verifying that Oxlint covers every file included by `tsconfig.json`. Set `run-docs: true` to check the Markdown too, and `run-faults: true` to run `verify:faults` every time. The setup check fails in a repository without a `verify:faults` script, which plants errors and proves that the tests notice them. `run-doctor: false` leaves that check out. On a pull request it also runs [the ratchet](#move-existing-code-to-effect-with-a-count-that-only-falls-effect-config-ratchet), which `run-ratchet: false` leaves out.
 
 In a repository with another language, or with several jobs, use `run-tests.yml` or jobs of your own, and report with `main-status.yml`:
 
@@ -330,18 +330,18 @@ By default a pull request runs the full `test-command`. List the test files in `
 }
 ```
 
-- **`run`** gets the options for a report and the chosen files added at its end. Set `"runner": "vitest"` when it starts Vitest. With `bun test`, keep `--parallel`, because Bun writes no report when a test ends its process without it.
+- **`run`** gets the options for a report and the chosen files added at its end. It may fail only because of a test, so put a coverage limit or another check under `also`. Set `"runner": "vitest"` when it starts Vitest. With `bun test`, keep `--parallel`, because Bun writes no report when a test ends its process without it.
 - **`select`** prints a JSON list of the test files that the difference between `$BASE_SHA` and the checkout can affect, or `{ "everything": "the reason" }`. Without it, every test runs.
-- **`also`** holds commands that run after the test files. `select` can name them too.
+- **`also`** holds commands that run after the test files. `select` can name them too. Name `verify:faults` here and leave out `run-faults`, so that it runs once per content.
 - **`inputs`** is a command that prints what the tests read from outside the checkout, such as the commit of another repository. A pass counts later only when it prints the same.
 
 `bunx --no-install effect-config tests` runs the same choice on your computer, and `--list` only names it.
 
 The command runs each test only when it has to:
 
-- **On `main`,** it leaves out the files that ran and passed in a pull request on exactly the same content, system and `inputs`. When one file differs, everything runs. That full run is what finds a test that `select` misses.
+- **On `main`,** it leaves out the files that ran and passed in a pull request on exactly the same content, system and `inputs`. When one file differs, everything runs. That full run is what finds a test that `select` misses. A file with a skipped test runs again, because the other machine may have what that test needs. The type check, lint, format, setup and workflow checks also run once per content, so give the workflow the same settings for every event.
 - **On a later push to a pull request,** it also leaves out the files that passed for an earlier push, when `select` doesn't name them for the difference between the two.
-- **A failed file** runs once more by itself, unless the pull request changes that file. If it then passes, the run passes with a warning called "Unreliable test".
+- **A failed file** runs once more by itself, unless the pull request changes that file. If it then passes, the run passes with a warning called "Unreliable test". When the report doesn't explain the failure, as after an uncaught error in Vitest, every file of the run counts as failed.
 - **A run by hand** runs everything.
 
 Each run keeps the names of the files that passed for one day as a small artifact. The run fails when the report and the exit code disagree or when a chosen file is missing from the report, so a broken test launcher can't hide a failure.

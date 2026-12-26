@@ -113,6 +113,9 @@ class GitHub {
   unavailableJob = "";
   runnerAvailable = false;
   failureNote = "";
+  issueLabels = "";
+  /** Of the newest issue. */
+  labels: ReadonlyArray<string> = [];
   ref = "refs/heads/main";
   readonly #random: () => number;
   readonly #faults: boolean;
@@ -248,8 +251,17 @@ class GitHub {
                 .filter(({ state }) => state === "open")
                 .map((item) => ({ ...item })),
             ),
-          create: ({ body, title }: { body: string; title: string }) =>
+          create: ({
+            body,
+            labels,
+            title,
+          }: {
+            body: string;
+            labels: ReadonlyArray<string>;
+            title: string;
+          }) =>
             call(() => {
+              this.labels = labels;
               const number = this.issues.length + 1;
               const user = { login: BOT };
               this.issues.push({ number, title, user, body, state: "open" });
@@ -336,6 +348,7 @@ class GitHub {
       DIAGNOSTIC_TITLE: this.diagnosticTitle,
       UNAVAILABLE_JOB: this.unavailableJob,
       FAILURE_NOTE: this.failureNote,
+      ISSUE_LABELS: this.issueLabels,
     };
     const execute = async (code: string) => {
       const source = `export default async (github, context, core, process, setTimeout) => {${code}\n}`;
@@ -525,6 +538,19 @@ describe("the issue about a failing main", () => {
       "https://example.com/owner/app/actions/runs/1",
     );
     expect(issue?.body).not.toContain("verify");
+  });
+
+  test.each([
+    ["", []],
+    ["urgent, from-ci ,", ["urgent", "from-ci"]],
+  ])("gives a new issue the labels in %j", async (labels, expected) => {
+    const github = new GitHub();
+    github.issueLabels = labels;
+    const run = github.addRun();
+    run.verdict = "failure";
+    await github.settle(github.execute("issue", run));
+    expect(github.open()).toHaveLength(1);
+    expect(github.labels).toEqual(expected);
   });
 
   const LEFT_TESTED = "This report left `tested` where it was.";

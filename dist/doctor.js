@@ -2155,7 +2155,7 @@ import { Console as Console2, Effect as Effect5, Option as Option2, Result as Re
 // src/junit.ts
 import * as path5 from "node:path";
 import { Result as Result7 } from "effect";
-var TAG = /<(\/?)(testsuites?|testcase|failure|error)\b((?:\s+[\w:.-]+="[^"]*")*)\s*(\/?)>/gu;
+var TAG = /<(\/?)(testsuites?|testcase|failure|error|skipped)\b((?:\s+[\w:.-]+="[^"]*")*)\s*(\/?)>/gu;
 var ENTITIES = {
   "&amp;": "&",
   "&lt;": "<",
@@ -2174,6 +2174,7 @@ function readJunit(text, cwd) {
   }
   const seen = new Set;
   const failed = new Set;
+  const skipped = new Set;
   const open = [];
   let total = 0;
   for (const [, closes, tag = "", attributes = "", empty] of xml.matchAll(TAG)) {
@@ -2187,9 +2188,10 @@ function readJunit(text, cwd) {
       continue;
     }
     const around = open.at(-1);
-    if (tag === "failure" || tag === "error") {
-      if (around !== undefined)
-        failed.add(around);
+    if (tag === "failure" || tag === "error" || tag === "skipped") {
+      if (around !== undefined) {
+        (tag === "skipped" ? skipped : failed).add(around);
+      }
       continue;
     }
     const named = attribute(attributes, "file") ?? around ?? (tag === "testsuite" ? attribute(attributes, "name") : undefined);
@@ -2207,7 +2209,8 @@ function readJunit(text, cwd) {
   }
   return Result7.succeed({
     passed: new Set([...seen].filter((file) => !failed.has(file))),
-    failed
+    failed,
+    skipped
   });
 }
 
@@ -2371,7 +2374,6 @@ var plan = Effect5.fnUntraced(function* (place, config, wanted, known, content) 
     carried
   };
 });
-var NOTHING = { passed: new Set, failed: new Set };
 var runFiles = Effect5.fnUntraced(function* (place, config, files) {
   const folder = yield* Effect5.acquireRelease(Effect5.try({
     try: () => fs4.mkdtempSync(path6.join(os.tmpdir(), "effect-tests-")),
@@ -2383,22 +2385,27 @@ var runFiles = Effect5.fnUntraced(function* (place, config, files) {
     ...files.map((file) => `./${file}`)
   ]);
   const results = yield* readText(report).pipe(Effect5.mapError(() => "the tests left no report"), Effect5.flatMap((text) => Effect5.fromResult(readJunit(text, place.cwd))), Effect5.result);
+  const unexplained = {
+    passed: new Set,
+    failed: files,
+    exitCode: exitCode === 0 ? 1 : exitCode
+  };
   if (Result8.isFailure(results)) {
     yield* Console2.error(`::error::After the tests: ${results.failure}.`);
-    return { ...NOTHING, exitCode: exitCode === 0 ? 1 : exitCode };
+    return unexplained;
   }
-  const { failed, passed } = results.success;
-  if (exitCode !== 0)
-    return { passed, failed, exitCode };
-  const silent = files.filter((file) => !passed.has(file));
-  if (silent.length === 0)
-    return { passed, failed, exitCode };
-  yield* Console2.error(`::error::The test command ended with 0, but its report shows no pass for ${silent.join(", ")}.`);
-  return { ...NOTHING, exitCode: 1 };
+  const { passed, skipped } = results.success;
+  const failed = files.filter((file) => !passed.has(file));
+  if (exitCode === 0 && failed.length > 0) {
+    yield* Console2.error(`::error::The test command ended with 0, but its report shows no pass for ${failed.join(", ")}.`);
+    return unexplained;
+  }
+  if (exitCode !== 0 && (failed.length === 0 || config.runner === "vitest")) {
+    return unexplained;
+  }
+  return { passed: passed.difference(skipped), failed, exitCode };
 }, Effect5.scoped);
 function whyNoSecondTry(place, base, failed, before) {
-  if (failed.size === 0)
-    return "the report names no file that failed";
   const after = git(place, "status", "--porcelain");
   if (Result8.isFailure(before) || Result8.isFailure(after)) {
     return "Git can't read the checkout";
@@ -2411,7 +2418,7 @@ function whyNoSecondTry(place, base, failed, before) {
   const changed = Result8.flatMap(base, (commit) => changedFiles(place, commit));
   if (Result8.isFailure(changed))
     return "the pull request's files are unknown";
-  const own = changed.success.find((file) => failed.has(file));
+  const own = changed.success.find((file) => failed.includes(file));
   return own === undefined ? undefined : `this pull request changes ${own}`;
 }
 var appendSummary = Effect5.fnUntraced(function* (place, text) {
@@ -2487,8 +2494,8 @@ var runTests = Effect5.fn("runTests")(function* (place, options) {
         passed.add(file);
     yield* keep();
     if (first.exitCode !== 0) {
-      const again = now.filter((file) => first.failed.has(file));
-      const reason = whyNoSecondTry(place, base, new Set(again), before);
+      const again = first.failed;
+      const reason = whyNoSecondTry(place, base, again, before);
       if (reason !== undefined) {
         yield* Console2.log(`::notice::No second try, because ${reason}.`);
         return first.exitCode;

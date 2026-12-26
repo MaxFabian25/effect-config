@@ -165,6 +165,18 @@ describe("what runs", () => {
     expect(ran.output).toContain("0 of 4 to run");
   });
 
+  test("is an error of the configuration's own command when it prints no inputs", () => {
+    using box = repository({}, { inputs: "true" });
+    const runs = new Runs(box);
+    for (const _ of ["first", "on the same content"]) {
+      expect(runs.push()).toMatchObject({
+        exitCode: 0,
+        files: ["a", "b", "c", "plants"],
+        record: "",
+      });
+    }
+  });
+
   test("is only named with --list", () => {
     using box = repository();
     const ran = new Runs(box).push("--list");
@@ -414,6 +426,50 @@ describe("a test file that fails", () => {
     expect(ran.passed).toEqual([B, C]);
   });
 
+  test("because of something else proves nothing about any file", () => {
+    using box = repository(
+      {},
+      { run: "bash launcher.sh bun test --parallel=2", also: {} },
+    );
+    box.write({ "launcher.sh": '"$@"\nexit 9\n' });
+    box.commit();
+    const runs = new Runs(box);
+    const files = ["a", "a", "b", "b", "c", "c"];
+    for (const _ of ["first", "on the same content"]) {
+      expect(runs.push()).toMatchObject({ exitCode: 9, files, passed: [] });
+    }
+  });
+
+  test("under Vitest may hide an uncaught error of another file, so all run again", () => {
+    using box = repository(
+      {},
+      { run: "bash vitest.sh", runner: "vitest", also: {} },
+    );
+    // Vitest ends with 1 for the error, and its report names only the test that failed.
+    box.write({
+      "vitest.sh": `report="\${3#--outputFile.junit=}"
+shift 3
+printf '%s\\n' "$@" >> .git/ran
+{
+  echo '<testsuites failures="1">'
+  for file in "$@"; do
+    case "$file" in *a.test.ts) failed=1 ;; *) failed=0 ;; esac
+    printf '<testsuite name="%s" failures="%s"></testsuite>\\n' "\${file#./}" "$failed"
+  done
+  echo '</testsuites>'
+} > "$report"
+exit 1
+`,
+    });
+    box.commit();
+    const files = [A, B, C].flatMap((file) => [`./${file}`, `./${file}`]);
+    expect(new Runs(box).push()).toMatchObject({
+      exitCode: 1,
+      files,
+      passed: [],
+    });
+  });
+
   test("while it loads never counts as passed", () => {
     using box = repository();
     box.write({ "tests/a.test.ts": 'throw new Error("load");\n' });
@@ -421,6 +477,17 @@ describe("a test file that fails", () => {
     const ran = new Runs(box).push();
     expect(ran).toMatchObject({ exitCode: 1, passed: [B, C] });
   });
+});
+
+test("a file with a skipped test passes, and runs again on the same content", () => {
+  using box = repository({ a: '}); test.skip("needs a tool", () => {' });
+  const runs = new Runs(box);
+  expect(runs.push()).toMatchObject({
+    exitCode: 0,
+    files: ["a", "b", "c", "plants"],
+    passed: ["plants", B, C],
+  });
+  expect(runs.push()).toMatchObject({ exitCode: 0, files: ["a"] });
 });
 
 describe("a test command that hides something", () => {

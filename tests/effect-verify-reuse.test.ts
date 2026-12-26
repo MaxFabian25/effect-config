@@ -80,6 +80,7 @@ describe("the two jobs of effect-verify.yml", () => {
     }
     expect(main?.outputs).toEqual({
       tested: `\${{ steps.${move?.id}.outputs.tested }}`,
+      reported: `\${{ steps.${report?.id}.outcome == 'success' }}`,
     });
     for (const [use, action] of [
       [move, "move-tested"],
@@ -94,6 +95,72 @@ describe("the two jobs of effect-verify.yml", () => {
         JSON.parse(results.replace("${{ job.status }}", "failure")),
       ).toEqual({ verify: { result: "failure" } });
     }
+  });
+
+  test("report from a job of its own when the run on main never got to its end", () => {
+    const issue = jobs["issue"];
+    const runs = (result: string, reported = "", report = true) =>
+      evaluate(issue?.if ?? "", {
+        inputs: { report },
+        needs: { main: { result, outputs: { reported } } },
+      });
+    expect(issue?.needs).toBe("main");
+    // Without `always()`, a failed job would skip it.
+    expect(issue?.if).toMatch(/^\$\{\{ always\(\) && /u);
+    for (const result of ["failure", "cancelled", "success"]) {
+      expect(runs(result), result).toBe("true");
+      expect(runs(result, "true"), result).toBe("false");
+      expect(runs(result, "", false), result).toBe("false");
+    }
+    // On a pull request.
+    expect(runs("skipped")).toBe("false");
+    expect(issue?.permissions).toEqual({ actions: "read", issues: "write" });
+    expect(issue?.["runs-on"]).toBe(main?.["runs-on"]);
+    const [checkout, report, ...others] = issue?.steps ?? [];
+    expect(others).toEqual([]);
+    const own = main?.steps?.slice(-3) ?? [];
+    expect(checkout).toEqual({ ...own[0], if: undefined });
+    expect(report?.uses).toBe(own[2]?.uses);
+    expect(report?.with).toEqual({
+      ...own[2]?.with,
+      results: "${{ toJSON(needs) }}",
+    });
+  });
+
+  test("run where the caller says, and main on a runner of its own when it has one", () => {
+    const takes = (inputs: Readonly<Record<string, string>>) =>
+      [pullRequest, main].map((job) =>
+        evaluate(job?.["runs-on"] ?? "", {
+          inputs,
+          vars: { CI_RUNNER: "own" },
+          github: { event: {} },
+        }),
+      );
+    expect(takes({})).toEqual(["own", "own"]);
+    expect(takes({ "runs-on": "fast" })).toEqual(["fast", "fast"]);
+    expect(takes({ "runs-on": "fast", "main-runs-on": "first" })).toEqual([
+      "fast",
+      "first",
+    ]);
+  });
+
+  test("start the caller's own commands only when they are given, and the last one only for a pull request", () => {
+    const starts = (name: string, event_name: string, inputs: object) =>
+      evaluate(step(name).if ?? "", {
+        inputs,
+        github: { event_name },
+        cancelled: () => false,
+      });
+    const last = "Run the last command of a pull request";
+    const given = { "pull-request-command": "true" };
+    expect(starts(last, "pull_request", given)).toBe("true");
+    expect(starts(last, "push", given)).toBe("false");
+    expect(starts(last, "pull_request", { "pull-request-command": "" })).toBe(
+      "false",
+    );
+    const faults = "Run planted-fault verification";
+    expect(starts(faults, "push", { "run-faults": true })).toBe("true");
+    expect(starts(faults, "push", { "run-faults": false })).toBe("false");
   });
 
   test("nothing hides a failure, except of the file for later runs", () => {
@@ -207,6 +274,8 @@ interface Artifact {
   readonly run: number;
   readonly expired?: boolean;
   readonly from?: number;
+  /** The repository that the run belongs to. */
+  readonly into?: number;
   readonly text: string;
 }
 
@@ -230,13 +299,13 @@ describe("the search for what has passed before", () => {
     const list = (found: ReadonlyArray<Artifact>) => ({
       data: {
         artifacts: found.map(
-          ({ expired = false, from = 1, id, name, run }) => ({
+          ({ expired = false, from = 1, id, into = 1, name, run }) => ({
             id,
             name,
             expired,
             workflow_run: {
               id: run,
-              repository_id: 1,
+              repository_id: into,
               head_repository_id: from,
             },
           }),
@@ -366,6 +435,7 @@ describe("the search for what has passed before", () => {
     const { files, outputs } = await search("push", [
       { id: 1, run: 3, name: own, text, from: 2 },
       { id: 2, run: 4, name: own, text, expired: true },
+      { id: 3, run: 5, name: own, text, into: 2 },
     ]);
     expect(files).toEqual([]);
     expect(outputs["same"]).toBe("false");

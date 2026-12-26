@@ -1,9 +1,9 @@
 name: Effect verify
 
 # A pull request runs the job `effect-verify`, which can only read. A run on the
-# main branch runs `main`, with the same steps and the right to report. GitHub
-# compares the rights of both jobs with the caller's, so the caller always grants
-# all of them.
+# main branch runs `main`, with the same steps and the right to report, and
+# `issue` when that job couldn't report. GitHub compares the rights of all jobs
+# with the caller's, so the caller always grants all of them.
 
 on:
   workflow_call:
@@ -70,6 +70,7 @@ on:
         type: boolean
         default: true
       run-faults:
+        description: "Run verify:faults after the tests, every time. Name it under `also` in .effect-tests.json instead, and it runs once per content"
         type: boolean
         default: false
       run-ratchet:
@@ -419,7 +420,7 @@ jobs:
         run: *with-a-second-try
 
       - name: Run planted-fault verification
-        if: ${{ inputs.run-faults && hashFiles(format('{0}/.effect-tests.json', inputs.working-directory)) == '' }}
+        if: ${{ inputs.run-faults }}
         timeout-minutes: ${{ fromJSON(env.TEST_STEP_MINUTES || inputs.test-timeout-minutes) }}
         run: bun run verify:faults
 
@@ -465,6 +466,7 @@ jobs:
           branch: ${{ inputs.branch }}
 
       - name: Open, update or close the issue
+        id: report
         if: ${{ always() && env.REPORTS == 'true' }}
         uses: ./.effect-config/.github/actions/report-main
         with:
@@ -487,4 +489,33 @@ jobs:
     defaults: *defaults
     outputs:
       tested: ${{ steps.move.outputs.tested }}
+      reported: ${{ steps.report.outcome == 'success' }}
     steps: *steps
+
+  # A job that never gets its runner, or loses it, can't report on itself.
+  issue:
+    name: Report a run that didn't
+    needs: main
+    if: ${{ always() && inputs.report && needs.main.result != 'skipped' && needs.main.outputs.reported != 'true' }}
+    permissions:
+      actions: read
+      issues: write
+    runs-on: ${{ inputs.main-runs-on || inputs.runs-on || vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      - name: Check out the actions of this workflow
+        timeout-minutes: 15
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .effect-config
+          sparse-checkout: .github/actions
+          persist-credentials: false
+      - name: Open, update or close the issue
+        uses: ./.effect-config/.github/actions/report-main
+        with:
+          results: ${{ toJSON(needs) }}
+          branch: ${{ inputs.branch }}
+          failure-note: ${{ inputs.failure-note }}
+          issue-labels: ${{ inputs.issue-labels }}
