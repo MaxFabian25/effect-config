@@ -23,6 +23,15 @@ interface Run {
   readonly reports: Array<boolean>;
   /** A waiting or dropped run has no jobs. A dropped one never gets any. */
   state: "waiting" | "testing" | "reporting" | "done" | "dropped";
+  /** What GitHub lists for it, when it isn't a run with main-status.yml. */
+  jobs?: ReadonlyArray<Job>;
+}
+
+interface Job {
+  readonly name: string;
+  readonly conclusion: string | null;
+  /** 0 or null until a machine takes the job. */
+  readonly runner_id: number | null;
 }
 
 /** What GitHub says about a run. While it works, it has no conclusion. */
@@ -223,6 +232,9 @@ class GitHub {
           }) =>
             call(() => {
               const other = this.runs[run_id - 1];
+              if (other?.jobs) {
+                return { total_count: other.jobs.length, jobs: other.jobs };
+              }
               if (
                 !other ||
                 other.state === "waiting" ||
@@ -714,6 +726,53 @@ describe("the issue about a failing main", () => {
       github.addRun("push", state);
       await github.settle(github.execute("issue", run));
       expect(github.open()).toHaveLength(1);
+    },
+  );
+
+  const own = readWorkflow("effect-verify.yml").jobs;
+  const tests = `verify / ${own["main"]?.name}`;
+  const reports = `verify / ${own["issue"]?.name}`;
+  test.each([
+    ["waits for a machine", 1, [[tests, null, 0]]],
+    [
+      "was cancelled while it waited for a machine",
+      1,
+      [
+        [tests, "cancelled", 0],
+        [reports, "cancelled", 0],
+      ],
+    ],
+    ["is testing", 0, [[tests, null, 5]]],
+    ["was cancelled in its tests", 0, [[tests, "cancelled", 5]]],
+    [
+      "never got a machine and reports that",
+      0,
+      [
+        [tests, "cancelled", 0],
+        [reports, null, 5],
+      ],
+    ],
+  ] as const)(
+    "beside a newer run of effect-verify.yml that %s, a failure leaves %i issues",
+    async (_, open, jobs) => {
+      const github = new GitHub();
+      const run = github.addRun();
+      run.verdict = "failure";
+      github.addRun("workflow_dispatch").jobs = [
+        // The job for pull requests, which GitHub lists as skipped.
+        {
+          name: "verify / Effect verify",
+          conclusion: "skipped",
+          runner_id: null,
+        },
+        ...jobs.map(([name, conclusion, runner_id]) => ({
+          name,
+          conclusion,
+          runner_id,
+        })),
+      ];
+      await github.settle(github.execute("issue", run));
+      expect(github.open()).toHaveLength(open);
     },
   );
 
