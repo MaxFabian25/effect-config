@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Console, Effect } from "effect";
+import { Console, Effect, Schema } from "effect";
 import {
   canonicalizeCycle,
   checkModuleBoundaries,
@@ -44,10 +44,7 @@ const runCli = Effect.fnUntraced(function* (...argv: ReadonlyArray<string>) {
   const print = (text: string) => {
     printed.push(text);
   };
-  const recorder: Console.Console = Object.assign(Object.create(console), {
-    log: print,
-    error: print,
-  });
+  const recorder: Console.Console = { ...console, log: print, error: print };
   const status = yield* runModuleBoundariesCli(argv).pipe(
     Effect.provideService(Console.Console, recorder),
   );
@@ -81,16 +78,21 @@ const writeFiles = (dir: string, files: Readonly<Record<string, string>>) =>
 const readBaseline = (dir: string) =>
   Effect.promise(() => fs.readFile(path.join(dir, BASELINE), "utf8"));
 
+const decodeBaseline = Schema.decodeUnknownSync(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
+  { onExcessProperty: "error" },
+);
+
 /** Leaves out the imports, which is the file that a version before `imports` wrote. */
 const makeBaselineOld = Effect.fnUntraced(function* (dir: string) {
-  const { imports, ...old } = JSON.parse(yield* readBaseline(dir));
+  const { imports, ...old } = decodeBaseline(yield* readBaseline(dir));
   expect(imports).toBeInstanceOf(Array);
   expect(old.cycles).toHaveLength(250);
   yield* writeFiles(dir, { [BASELINE]: JSON.stringify(old) });
 });
 
 /** Writes a baseline for `before`, changes the files to `after` and checks them. */
-const ratchetMesh = (
+const ratchetMesh = <E>(
   before: Readonly<Record<string, string>>,
   after: Readonly<Record<string, string>>,
   use: (
@@ -100,7 +102,7 @@ const ratchetMesh = (
     },
     dir: string,
     baseline: string,
-  ) => Effect.Effect<void, unknown>,
+  ) => Effect.Effect<void, E>,
   prepare: (dir: string) => Effect.Effect<void> = () => Effect.void,
 ) =>
   withFixture(
@@ -132,12 +134,13 @@ describe("a baseline for a group with more cycles than the list holds", () => {
 
   it.effect("fails on a new import, and names only that import", () =>
     ratchetMesh(
-      mesh(7, ["f7 -> f6"]),
+      // The search finds 250 cycles that start with `f1 -> f2`, so none through this import.
+      mesh(7, ["f1 -> f7"]),
       mesh(7),
       Effect.fnUntraced(function* ({ status, output }, dir, baseline) {
         expect(status, output).toBe(1);
         expect(output.match(/^FAIL.*$/gmu)).toEqual([
-          "FAIL [no-circular-dependency] src/f7.ts -> src/f6.ts (this new import closes a cycle)",
+          "FAIL [no-circular-dependency] src/f1.ts -> src/f7.ts (this new import closes a cycle)",
         ]);
         const before = yield* readBaseline(dir);
         const update = yield* runCli("--update-baseline", baseline, dir);
@@ -194,10 +197,10 @@ describe("a baseline for a group with more cycles than the list holds", () => {
         expect(output).not.toContain("stops at 250");
         const update = yield* runCli("--update-baseline", baseline, dir);
         expect(update.status, update.output).toBe(0);
-        const written = JSON.parse(yield* readBaseline(dir));
-        expect(written).not.toHaveProperty("imports");
+        const { imports, cycles } = decodeBaseline(yield* readBaseline(dir));
+        expect(imports).toBeUndefined();
         // Four files that all import each other have 6 cycles of two, 8 of three and 6 of four.
-        expect(written.cycles).toHaveLength(20);
+        expect(cycles).toHaveLength(20);
       }),
     ),
   );
@@ -279,7 +282,7 @@ describe("a baseline that an earlier version cut without its imports", () => {
   it.effect("passes when the group gets small enough for a full list", () =>
     ratchetMesh(
       mesh(7),
-      // The cycles among the last files come late in the search, so the old list lacks them.
+      // The old list holds only cycles through `f1`, so none of those that are left.
       { "src/f1.ts": "", "src/f2.ts": "", "src/f3.ts": "" },
       ({ status, output }) =>
         Effect.sync(() => {
@@ -291,7 +294,7 @@ describe("a baseline that an earlier version cut without its imports", () => {
 
   it.effect("points to an import that may be new", () =>
     ratchetMesh(
-      mesh(7, ["f7 -> f6"]),
+      mesh(7, ["f1 -> f7"]),
       mesh(7),
       Effect.fnUntraced(function* ({ status, output }, dir, baseline) {
         expect(status, output).toBe(0);
@@ -300,7 +303,7 @@ describe("a baseline that an earlier version cut without its imports", () => {
           baselinePath: baseline,
         });
         expect(report.ratchet?.uncheckedImports).toContain(
-          "src/f7.ts -> src/f6.ts",
+          "src/f1.ts -> src/f7.ts",
         );
       }),
       makeBaselineOld,

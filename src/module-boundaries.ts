@@ -70,6 +70,11 @@ const BaselineFileSchema = Schema.Struct({
   violations: Schema.Array(Schema.String),
   cycles: Schema.Array(Schema.String),
   sccs: Schema.optional(Schema.Array(Schema.String)),
+  /**
+   * Each import inside a group whose list of cycles was cut. Without a cut group the field is left
+   * out, because earlier versions refuse a baseline with a field that they don't know.
+   */
+  imports: Schema.optional(Schema.Array(Schema.String)),
 });
 
 export type ZoneRule = typeof ZoneRuleSchema.Type;
@@ -105,12 +110,24 @@ export interface ModuleCycle {
   readonly nodes: ReadonlyArray<string>;
 }
 
+/** A cyclic group where the search stopped at `MAX_CYCLES_PER_SCC`, so it may have more cycles. */
+export interface CutCycleGroup {
+  readonly files: ReadonlyArray<string>;
+  /** Each import from one of these files to another, as `from -> to`. */
+  readonly imports: ReadonlyArray<string>;
+}
+
 export interface BaselineRatchetResult {
   readonly baselinePath: string;
   readonly newViolations: ReadonlyArray<ModuleBoundaryViolation>;
   readonly newCycles: ReadonlyArray<ModuleCycle>;
   readonly staleViolations: ReadonlyArray<string>;
   readonly staleCycles: ReadonlyArray<string>;
+  /** Imports in a cut group that the baseline doesn't have. Each one closes a new cycle. */
+  readonly newImports: ReadonlyArray<string>;
+  readonly staleImports: ReadonlyArray<string>;
+  /** Imports that may be new, because an earlier version cut the list without recording them. */
+  readonly uncheckedImports: ReadonlyArray<string>;
 }
 
 export interface ModuleBoundaryReport {
@@ -121,6 +138,7 @@ export interface ModuleBoundaryReport {
   readonly violations: ReadonlyArray<ModuleBoundaryViolation>;
   readonly sccs: ReadonlyArray<ModuleScc>;
   readonly cycles: ReadonlyArray<ModuleCycle>;
+  readonly cutGroups: ReadonlyArray<CutCycleGroup>;
   readonly ratchet?: BaselineRatchetResult | undefined;
   readonly exitCode: number;
 }
@@ -833,6 +851,93 @@ export function findElementaryCycles(
   return [...byKey.values()].sort((a, b) => compareCodepoints(a.key, b.key));
 }
 
+/** The imports along `a -> b -> a`, which are `a -> b` and `b -> a`. */
+function importsAlong(cycleKey: string): ReadonlyArray<string> {
+  const files = cycleKey.split(" -> ");
+  return files.slice(1).map((to, i) => `${files[i] ?? ""} -> ${to}`);
+}
+
+function importsWithin(
+  scc: ModuleScc,
+  adjacency: ReadonlyMap<string, ReadonlyArray<string>>,
+): ReadonlyArray<string> {
+  const files = new Set(scc.nodes);
+  return scc.nodes.flatMap((from) =>
+    (adjacency.get(from) ?? [])
+      .filter((to) => files.has(to))
+      .map((to) => `${from} -> ${to}`),
+  );
+}
+
+/** Whether the search stopped in the group of `files`, given the first file of each cycle found. */
+function isCut(
+  files: ReadonlySet<string>,
+  cycleStarts: ReadonlyArray<string>,
+): boolean {
+  return (
+    cycleStarts.filter((start) => files.has(start)).length >= MAX_CYCLES_PER_SCC
+  );
+}
+
+/**
+ * Compares the cycles with those of the baseline. Which cycles a cut list holds changes with every
+ * import, so a cut group is compared by its imports. That misses nothing, because each import
+ * inside a cyclic group lies on a cycle: a new cycle needs an import that lay on none before.
+ */
+function compareCycles(
+  baseline: ModuleBoundaryBaseline,
+  cycles: ReadonlyArray<ModuleCycle>,
+  cutGroups: ReadonlyArray<CutCycleGroup>,
+  currentImports: ReadonlySet<string>,
+) {
+  const listed = new Set(baseline.cycles);
+  const recorded = new Set(baseline.imports);
+  const known = new Set([
+    ...recorded,
+    ...baseline.cycles.flatMap(importsAlong),
+  ]);
+
+  // Before `imports` existed, a baseline kept only the files of a cut group.
+  const cycleStarts = baseline.cycles.map((key) => key.split(" -> ")[0] ?? "");
+  const unrecordedGroups =
+    baseline.imports === undefined
+      ? (baseline.sccs ?? [])
+          .map((key) => new Set(key.split(" | ")))
+          .filter((files) => isCut(files, cycleStarts))
+      : [];
+  const mayBeOld = (key: string) => {
+    const [from = "", to = ""] = key.split(" -> ");
+    return unrecordedGroups.some((files) => files.has(from) && files.has(to));
+  };
+
+  const currentCycles = new Set(cycles.map((c) => c.key));
+  const cutFiles = new Set(cutGroups.flatMap((group) => group.files));
+  return {
+    newCycles: cycles.filter(
+      (c) =>
+        !cutFiles.has(c.nodes[0] ?? "") &&
+        !listed.has(c.key) &&
+        !importsAlong(c.key).every((key) => recorded.has(key) || mayBeOld(key)),
+    ),
+    staleCycles: [...listed]
+      .filter(
+        (cycle) =>
+          !currentCycles.has(cycle) &&
+          importsAlong(cycle).some((key) => !currentImports.has(key)),
+      )
+      .sort(),
+    newImports: cutGroups
+      .flatMap((group) => group.imports)
+      .filter((key) => !known.has(key) && !mayBeOld(key)),
+    staleImports: [...recorded]
+      .filter((key) => !currentImports.has(key))
+      .sort(),
+    uncheckedImports: [...currentImports].filter(
+      (key) => !known.has(key) && mayBeOld(key),
+    ),
+  };
+}
+
 export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
   function* (rootInput: string, options: CheckModuleBoundariesOptions = {}) {
     const givenRoot = path.resolve(rootInput);
@@ -1125,6 +1230,13 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
     const cycles = enforceAcyclic
       ? findElementaryCycles(cycleAdjacency, sccs)
       : [];
+    const cycleStarts = cycles.map((c) => c.nodes[0] ?? "");
+    const cutGroups = sccs
+      .filter((scc) => isCut(new Set(scc.nodes), cycleStarts))
+      .map((scc) => ({
+        files: scc.nodes,
+        imports: importsWithin(scc, cycleAdjacency),
+      }));
 
     let ratchet: BaselineRatchetResult | undefined;
     if (options.baselinePath !== undefined) {
@@ -1145,33 +1257,33 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
       const baselineViolationSet = new Set<string>(
         baselineDecoded.success.violations,
       );
-      const baselineCycleSet = new Set<string>(baselineDecoded.success.cycles);
       const currentViolationSet = new Set<string>(violations.map((v) => v.key));
-      const currentCycleSet = new Set<string>(cycles.map((c) => c.key));
 
       const newViolations = violations.filter(
         (v) => !baselineViolationSet.has(v.key),
       );
-      const newCycles = cycles.filter((c) => !baselineCycleSet.has(c.key));
       const staleViolations = [...baselineViolationSet]
         .filter((k) => !currentViolationSet.has(k))
-        .sort();
-      const staleCycles = [...baselineCycleSet]
-        .filter((k) => !currentCycleSet.has(k))
         .sort();
 
       ratchet = {
         baselinePath: resolvedBaseline,
         newViolations,
-        newCycles,
         staleViolations,
-        staleCycles,
+        ...compareCycles(
+          baselineDecoded.success,
+          cycles,
+          cutGroups,
+          new Set(sccs.flatMap((scc) => importsWithin(scc, cycleAdjacency))),
+        ),
       };
     }
 
     const failed =
       ratchet !== undefined
-        ? ratchet.newViolations.length > 0 || ratchet.newCycles.length > 0
+        ? ratchet.newViolations.length > 0 ||
+          ratchet.newCycles.length > 0 ||
+          ratchet.newImports.length > 0
         : violations.length > 0 || cycles.length > 0;
 
     const report: ModuleBoundaryReport = {
@@ -1182,12 +1294,28 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
       violations,
       sccs,
       cycles,
+      cutGroups,
       ratchet,
       exitCode: failed ? 1 : 0,
     };
     return report;
   },
 );
+
+/** Says where the list of cycles was cut, and which imports the baseline can't judge. */
+function cutNotes(report: ModuleBoundaryReport): ReadonlyArray<string> {
+  const notes = report.cutGroups.map(
+    ({ files, imports }) =>
+      `INFO the list of cycles stops at ${String(MAX_CYCLES_PER_SCC)} for a group of ${String(files.length)} files, the first of which is ${files[0] ?? ""}. A baseline compares the group's ${String(imports.length)} imports instead.`,
+  );
+  const unchecked = report.ratchet?.uncheckedImports.length ?? 0;
+  if (unchecked > 0) {
+    notes.push(
+      `INFO ${String(unchecked)} import(s) may be new, because an earlier version cut the baseline's list of cycles. Read them under ratchet.uncheckedImports in the --json output, then accept them via --update-baseline.`,
+    );
+  }
+  return notes;
+}
 
 export function formatModuleBoundaryReport(
   report: ModuleBoundaryReport,
@@ -1197,7 +1325,7 @@ export function formatModuleBoundaryReport(
 
   if (report.ratchet !== undefined) {
     const r = report.ratchet;
-    if (r.newViolations.length === 0 && r.newCycles.length === 0) {
+    if (report.exitCode === 0) {
       lines.push(
         `PASS module-boundaries (${String(report.filesScanned)} files, ${String(report.workspacesDetected)} workspaces, ${modeLabel}, 0 new violations, 0 new cycles; baseline=${r.baselinePath})`,
       );
@@ -1210,10 +1338,24 @@ export function formatModuleBoundaryReport(
       for (const c of r.newCycles) {
         lines.push(`FAIL [no-circular-dependency] ${c.key}`);
       }
+      for (const key of r.newImports) {
+        lines.push(
+          `FAIL [no-circular-dependency] ${key} (this new import closes a cycle)`,
+        );
+      }
     }
-    if (r.staleViolations.length > 0 || r.staleCycles.length > 0) {
+    lines.push(...cutNotes(report));
+    if (
+      r.staleViolations.length > 0 ||
+      r.staleCycles.length > 0 ||
+      r.staleImports.length > 0
+    ) {
+      const resolvedImports =
+        r.staleImports.length > 0
+          ? `, ${String(r.staleImports.length)} resolved import(s)`
+          : "";
       lines.push(
-        `INFO baseline can be tightened (${String(r.staleViolations.length)} resolved violation(s), ${String(r.staleCycles.length)} resolved cycle(s)) via --update-baseline.`,
+        `INFO baseline can be tightened (${String(r.staleViolations.length)} resolved violation(s), ${String(r.staleCycles.length)} resolved cycle(s)${resolvedImports}) via --update-baseline.`,
       );
     }
     return lines.join("\n");
@@ -1237,6 +1379,7 @@ export function formatModuleBoundaryReport(
   for (const c of report.cycles) {
     lines.push(`FAIL [no-circular-dependency] ${c.key}`);
   }
+  lines.push(...cutNotes(report));
   return lines.join("\n");
 }
 
@@ -1250,6 +1393,9 @@ const writeBaseline = Effect.fnUntraced(function* (
     violations: report.violations.map((v) => v.key),
     cycles: report.cycles.map((c) => c.key),
     sccs: report.sccs.map((s) => s.key),
+    ...(report.cutGroups.length > 0 && {
+      imports: report.cutGroups.flatMap((group) => group.imports),
+    }),
   };
   const failed = (error: unknown) =>
     new ModuleBoundaryError({
@@ -1429,7 +1575,10 @@ export const runModuleBoundariesCli = Effect.fn("runModuleBoundariesCli")(
         yield* Console.log(JSON.stringify(report, null, 2));
       } else {
         yield* Console.log(
-          `Wrote module-boundaries baseline to ${target} (${String(snapshot.violations.length)} violation(s), ${String(snapshot.cycles.length)} cycle(s)).`,
+          [
+            `Wrote module-boundaries baseline to ${target} (${String(snapshot.violations.length)} violation(s), ${String(snapshot.cycles.length)} cycle(s)).`,
+            ...cutNotes(report),
+          ].join("\n"),
         );
       }
       return 0;
@@ -1450,7 +1599,10 @@ export const runModuleBoundariesCli = Effect.fn("runModuleBoundariesCli")(
         yield* Console.log(JSON.stringify(report, null, 2));
       } else {
         yield* Console.log(
-          `Updated module-boundaries baseline at ${target} (${String(snapshot.violations.length)} violation(s), ${String(snapshot.cycles.length)} cycle(s)).`,
+          [
+            `Updated module-boundaries baseline at ${target} (${String(snapshot.violations.length)} violation(s), ${String(snapshot.cycles.length)} cycle(s)).`,
+            ...cutNotes(report),
+          ].join("\n"),
         );
       }
       return 0;
