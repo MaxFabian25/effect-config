@@ -429,13 +429,14 @@ What both do:
 - **GitHub's runners pass**, such as `ubuntu-latest`, `macos-15`, `windows-latest` and a larger one called `team-ubuntu-24.04`. So do rented ones, such as `depot-ubuntu-24.04`.
 - **They follow** scripts in `package.json`, composite actions and workflows of the same repository, the commands that you give `effect-verify.yml` and `run-tests.yml`, and `.effect-checks.json`.
 - **They leave out what can't run**, such as a step with `if: matrix.rust` in a row of the matrix without `rust`.
-- **They don't look into** other files that a command starts, such as `scripts/build.sh`, a `Makefile` or a test that imports `playwright`, and they pass a runner that it can't tell, such as `group: builders`.
+- **They don't look into** other files that a command starts, such as `scripts/build.sh`, a `Makefile` or a test that imports `playwright`. Of the actions from other repositories, they read the command only for a few, such as `nick-fields/retry`.
+- **They pass a runner that they can't tell**, such as `group: builders`.
 
 A `Cargo.toml` or a script that calls `cargo` or `playwright` can stay for use by hand, as long as no such job starts it.
 
 Both checks are new in 0.5.0, and both report errors. A repository that still has such a job can go on in two ways until it's rewritten:
 
-- **Move the job** to a runner of GitHub with `runs-on: ubuntu-latest`. It passes from then on.
+- **Move the job** to a runner of GitHub with `runs-on: ubuntu-latest`. It passes from then on. For a job that calls `effect-verify.yml` or `run-tests.yml`, put `runs-on: ubuntu-latest` below `with`.
 - **Stay on 0.4.0** with `"effect-config": "0.4.0"` in `package.json`, and update once the job is gone.
 
 ## Check a repository's Markdown (`effect-config docs`)

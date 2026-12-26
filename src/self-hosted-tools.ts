@@ -1,5 +1,7 @@
 /** The tools that a self-hosted runner must not use, and what counts as using them. */
 
+import { baseName, findVerb, takesNext } from "./command-flags.ts";
+
 export interface Tool {
   /** How a command without wrappers such as `sudo` uses the tool, or undefined. */
   readonly describe: (words: ReadonlyArray<string>) => string | undefined;
@@ -12,12 +14,9 @@ export interface Tool {
 /** What only tells something. */
 const LOOK_RE = /^(?:--version|-v?Vv?|--help|-h)$/u;
 
-export function baseName(word: string): string {
-  return word
-    .slice(Math.max(word.lastIndexOf("/"), word.lastIndexOf("\\")) + 1)
-    .toLowerCase()
-    .replace(/\.exe$/u, "");
-}
+/** Flags of an installation that take a folder or a group. */
+const INSTALL_VALUE_RE =
+  /^(?:--(?:group|without|only|project|directory|target|extra)|-G)$/u;
 
 /** The package that a package manager installs, or undefined. */
 function describeInstall(
@@ -29,7 +28,15 @@ function describeInstall(
   const [word = "", ...args] = words;
   const name = baseName(word);
   const install = args.findIndex((arg) => installs.test(arg));
-  const item = args.slice(install + 1).find((arg) => packages.test(arg));
+  const isValue = (flag: string): boolean =>
+    takesNext(flag, name) ||
+    INSTALL_VALUE_RE.test(flag) ||
+    // For uv, a package follows.
+    (flag === "--with" && name === "poetry");
+  const item = args.find(
+    (arg, at) =>
+      at > install && packages.test(arg) && !isValue(args[at - 1] ?? ""),
+  );
   // `npm run i18n add playwright` starts a script.
   const isScript = args.slice(0, Math.max(install, 0)).includes("run");
   return managers.has(name) && install !== -1 && !isScript && item !== undefined
@@ -95,12 +102,17 @@ export const RUST: Tool = {
     /^(?:swatinem\/rust-cache|dtolnay\/rust-toolchain|actions-rust-lang\/setup-rust-toolchain|actions-rs\/[\w-]+|moonrepo\/setup-rust)(?=@)/iu,
 };
 
-/** `playwright`, `@playwright/test@1.60.0` and `node_modules/playwright/cli.js`. */
+/** A version can come from a command or a variable, as in `@$(jq -r .v ui/v.json)`. */
+const VERSION_RE = /(?<=\w)@(?:\$\(.*\)|\$\{.*\}|`.*`|[^\\/]*)/su;
+/** `playwright`, `@playwright/test` and `node_modules/playwright/cli.js`. */
 const PLAYWRIGHT_RE =
-  /(?:^|[\\/])(?:@playwright[\\/]test|playwright(?:-core)?)(?:@[^\\/]*)?(?:[\\/]cli(?:\.[cm]?js)?|\.ps1|\.cmd|\.exe)?$/iu;
+  /(?:^|[\\/]|^npm:)(?:@playwright[\\/]test|playwright(?:-core)?)(?:[\\/]cli(?:\.[cm]?js)?|\.ps1|\.cmd|\.exe)?$/iu;
+/** The files of Playwright that an interpreter can start. */
+const PLAYWRIGHT_FILE_RE =
+  /[\\/]cli(?:\.[cm]?js)?$|[\\/]\.?bin[\\/]playwright$|\.ps1$/iu;
 /** Other commands that start Playwright, whatever follows. */
 const PLAYWRIGHT_WRAPPER_RE =
-  /(?:^|[\\/])(?:@playwright[\\/](?:mcp|cli)|playwright-(?:cli|mcp|test)|test-storybook)(?:@[^\\/]*)?$/iu;
+  /(?:^|[\\/])(?:@playwright[\\/](?:mcp|cli)|playwright-(?:cli|mcp|test)|test-storybook)$/iu;
 /** What starts no browser and installs none. */
 const PLAYWRIGHT_LOOKS = new Set<string>([
   "help",
@@ -132,15 +144,23 @@ function describePlaywright(words: ReadonlyArray<string>): string | undefined {
   if (INTERPRETER_RE.test(baseName(word))) {
     // `node node_modules/playwright/cli.js`, `python -m playwright`
     const flag = args.findIndex((arg) => /^-f(?:ile)?$/iu.test(arg));
+    const first = flag === -1 ? findVerb(words, 0) - 1 : flag + 1;
+    // `deno run -A npm:playwright install`
     const file =
-      flag === -1 ? args.findIndex((arg) => !arg.startsWith("-")) : flag + 1;
+      args[first] === "run" && baseName(word) === "deno"
+        ? findVerb(words, first + 1) - 1
+        : first;
     const path = args[file] ?? "";
-    const isModule = args[file - 1] === "-m";
-    if (isModule || /[\\/]|\.ps1$/u.test(path)) {
+    const isStarted =
+      args[file - 1] === "-m" ||
+      path.startsWith("npm:") ||
+      PLAYWRIGHT_FILE_RE.test(path);
+    if (isStarted) {
       word = path;
       args = args.slice(file + 1);
     }
   }
+  word = word.replace(VERSION_RE, "");
   if (PLAYWRIGHT_WRAPPER_RE.test(word)) {
     return args.some((arg) => LOOK_RE.test(arg)) ? undefined : `\`${word}\``;
   }
