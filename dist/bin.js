@@ -10215,6 +10215,18 @@ ${name}: ${command}`);
 });
 
 // src/bin.ts
+var FLAGS = {
+  doctor: [
+    "--json",
+    "--strict",
+    "--github",
+    "--docs",
+    "--max-agents-bytes",
+    "--allow-public-guides"
+  ],
+  docs: ["--json", "--strict", "--max-agents-bytes", "--allow-public-guides"],
+  boundaries: ["--json", "--strict"]
+};
 function parseCliArgs(argv) {
   let command = "doctor";
   let json = false;
@@ -10238,6 +10250,10 @@ function parseCliArgs(argv) {
     const arg = argv[i];
     if (arg === undefined)
       break;
+    if (FLAGS.doctor.includes(arg) && !FLAGS[command].includes(arg)) {
+      error = `\`effect-config ${command}\` doesn't use ${arg}, only ${FLAGS[command].join(", ")}.`;
+      break;
+    }
     if (arg === "--json") {
       json = true;
     } else if (arg === "--strict") {
@@ -10274,6 +10290,10 @@ function parseCliArgs(argv) {
     }
     i += 1;
   }
+  const docsFlag = allowPublicGuides ? "--allow-public-guides" : maxAgentsBytes === undefined ? undefined : "--max-agents-bytes";
+  if (command === "doctor" && !docs && docsFlag !== undefined) {
+    error ??= `Without --docs, \`effect-config\` doesn't use ${docsFlag}.`;
+  }
   return {
     command,
     json,
@@ -10289,8 +10309,8 @@ function parseCliArgs(argv) {
 }
 var USAGE = [
   "Usage:",
-  "  effect-config [options] [dir...]",
-  "  effect-config docs [options] [dir...]",
+  "  effect-config [--json] [--strict] [--github] [--docs [--max-agents-bytes <N>] [--allow-public-guides]] [dir...]",
+  "  effect-config docs [--json] [--strict] [--max-agents-bytes <N>] [--allow-public-guides] [dir...]",
   "  effect-config boundaries [--json] [--strict] [dir...]",
   "  effect-config module-boundaries [options] [dir]",
   "  effect-config ratchet [--all]",
@@ -10311,7 +10331,7 @@ var USAGE = [
   "  tests                    Run the test files in .effect-tests.json that a change can affect and that have not passed yet",
   "  tsgo                     Run the bundled @effect/tsgo CLI with effect-config's bundled toolchain on NODE_PATH",
   "",
-  "Options:",
+  "Options (each command refuses those that it doesn't use):",
   "  --docs                   Also run Markdown doc checks alongside TypeScript/Effect checks",
   "  --json                   Output machine-readable JSON",
   "  --strict                 Exit with code 1 when warnings or findings are present",

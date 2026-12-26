@@ -44,6 +44,11 @@ Version 0.6.0 asks for these changes when you come from 0.5.0 and call `effect-v
 
 The next version asks for one change when you come from 0.6.0 and call `effect-verify.yml`. Move its commit and the package in the same step, because the workflow now runs [`effect-config audit`](#stop-a-change-that-brings-in-a-security-notice-effect-config-audit), and 0.6.0 doesn't have that command. A new notice about a package that you already have no longer fails a run, so look for those on a schedule.
 
+The next version also ends with exit code 2 when `effect-config`, `effect-config docs` or `effect-config boundaries` gets a flag that it doesn't use. Before, `effect-config docs --github` passed without the GitHub audit. If a script or workflow now fails with this error, take the flag out, or call the command that uses it:
+
+- `--github` and `--docs` belong to `effect-config` without a subcommand.
+- `--max-agents-bytes` and `--allow-public-guides` belong to `effect-config docs` and `effect-config --docs`.
+
 For repositories that also install `vite-plus` (hosted web apps), keep `overrides` for `oxlint` and `@oxlint/plugins` matching `effect-config` when `vite-plus` pins a newer `oxlint` than `@effect/tsgo` supports.
 
 ## TypeScript presets and TS 7 editor setup
