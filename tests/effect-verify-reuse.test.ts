@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from "vite-plus/test";
 import * as fs from "node:fs";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { crc32, deflateRawSync } from "node:zlib";
@@ -282,14 +283,16 @@ interface Artifact {
 describe("the search for what has passed before", () => {
   const TREE = "a".repeat(40);
   const system = `${process.platform}-${process.arch}`;
-  const own = `passed---${system}-${TREE}`;
+  const hash = (settings: string) =>
+    createHash("sha256").update(settings).digest("hex").slice(0, 12);
+  const own = `passed---${system}-${hash("docs off")}-${TREE}`;
   const record = (tree = TREE, on = system) =>
     JSON.stringify({ tree, system: on, passed: [] });
 
   const search = async (
     event: string,
     artifacts: ReadonlyArray<Artifact>,
-    { broken = false, folder = ".", packed = true } = {},
+    { broken = false, folder = ".", packed = true, settings = "docs off" } = {},
   ) => {
     using box = new Sandbox({});
     const outputs: Record<string, string> = {};
@@ -382,7 +385,7 @@ describe("the search for what has passed before", () => {
       {
         platform: process.platform,
         arch: process.arch,
-        env: { FOLDER: folder, RUNNER_TEMP: box.root },
+        env: { FOLDER: folder, RUNNER_TEMP: box.root, SETTINGS: settings },
       },
     );
     const earlier = env["EFFECT_TESTS_EARLIER"] ?? "";
@@ -460,7 +463,37 @@ describe("the search for what has passed before", () => {
 
   test("keeps the records of two folders apart", async () => {
     const { outputs } = await search("push", [], { folder: "apps/web" });
-    expect(outputs["name"]).toBe(`passed-apps-web-${system}-${TREE}`);
+    expect(outputs["name"]).toBe(
+      `passed-apps-web-${system}-${hash("docs off")}-${TREE}`,
+    );
+  });
+
+  test("takes nothing from a run with other checks, such as a rerun with an older CI file", async () => {
+    const artifacts = [{ id: 1, run: 9, name: own, text: record() }];
+    for (const event of ["push", "pull_request"]) {
+      const { files, outputs } = await search(event, artifacts, {
+        settings: "docs on",
+      });
+      expect(files).toEqual([]);
+      expect(outputs["same"]).toBe("false");
+    }
+    // Each setting of a step that the same content leaves out, and what those steps need.
+    const settings =
+      step("Find what has passed before").env?.["SETTINGS"] ?? "";
+    expect(settings).toContain("job.workflow_sha");
+    const gates = (main?.steps ?? [])
+      .filter((one) => one.if?.includes("steps.passed.outputs.same"))
+      .flatMap((one) => [...(one.if ?? "").matchAll(/inputs\.[\w-]+/gu)])
+      .map(([name]) => name);
+    expect(new Set(gates).size).toBe(6);
+    for (const name of [
+      ...gates,
+      "inputs.working-directory",
+      "inputs.bun-version",
+      "inputs.setup-command",
+    ]) {
+      expect(settings).toContain(name);
+    }
   });
 
   test("hands over the name and the file that the command writes", () => {

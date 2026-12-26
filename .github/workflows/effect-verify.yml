@@ -195,11 +195,15 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           FOLDER: ${{ inputs.working-directory }}
+          # A rerun keeps the CI file of its first try and still merges into the
+          # newest main, so a record also names the checks that ran before it.
+          SETTINGS: ${{ toJSON(job.workflow_sha) }} ${{ toJSON(inputs.working-directory) }} ${{ toJSON(inputs.bun-version) }} ${{ toJSON(inputs.setup-command) }} ${{ toJSON(inputs.check-command) }} ${{ inputs.combined-type-check }} ${{ inputs.run-format }} ${{ inputs.run-doctor }} ${{ inputs.run-docs }} ${{ inputs.run-actionlint }}
         with:
           script: |
+            const { createHash } = require("node:crypto");
             const { mkdirSync, rmSync, writeFileSync } = require("node:fs");
             const { inflateRawSync } = require("node:zlib");
-            const { FOLDER, RUNNER_TEMP } = process.env;
+            const { FOLDER, RUNNER_TEMP, SETTINGS } = process.env;
             const earlier = `${RUNNER_TEMP}/effect-tests`.replaceAll("\\", "/");
             rmSync(earlier, { recursive: true, force: true });
             mkdirSync(earlier, { recursive: true });
@@ -208,7 +212,8 @@ jobs:
             const { stdout } = await exec.getExecOutput("git", ["rev-parse", "--verify", "HEAD^{tree}"], { silent: true });
             const tree = stdout.trim();
             const system = `${process.platform}-${process.arch}`;
-            const place = `passed-${FOLDER.replaceAll(/[^\w-]+/g, "-")}-${system}-`;
+            const settings = createHash("sha256").update(SETTINGS).digest("hex").slice(0, 12);
+            const place = `passed-${FOLDER.replaceAll(/[^\w-]+/g, "-")}-${system}-${settings}-`;
             core.setOutput("name", place + tree);
             const { eventName, payload, repo, runId } = context;
             // Someone who starts a run by hand wants to see every test run.
