@@ -1,5 +1,10 @@
 name: Effect verify
 
+# A pull request runs the job `effect-verify`, which can only read. A run on the
+# main branch runs `main`, with the same steps and the right to report. GitHub
+# compares the rights of both jobs with the caller's, so the caller always grants
+# all of them.
+
 on:
   workflow_call:
     inputs:
@@ -18,14 +23,34 @@ on:
         description: "Empty takes the repository variable CI_RUNNER, then ubuntu-latest"
         type: string
         default: ""
+      main-runs-on:
+        description: "The runner on the main branch. Empty takes the same one as a pull request"
+        type: string
+        default: ""
+      branch:
+        description: "The main branch"
+        type: string
+        default: "main"
       timeout-minutes:
         description: "The whole job, with its wait for a shared runner"
         type: number
         default: 240
       test-timeout-minutes:
-        description: "Each step that runs tests or checks"
+        description: "Each step that runs tests or checks. A step can change it for the later ones: TEST_STEP_MINUTES in $GITHUB_ENV"
         type: number
         default: 45
+      setup-command:
+        description: "Installs what the checks and tests need, after the packages"
+        type: string
+        default: ""
+      check-command:
+        description: "Replaces the type check and the lint. It runs every time, because later steps may need what it sets"
+        type: string
+        default: ""
+      pull-request-command:
+        description: "Runs last on a pull request, also after a failed test. It finds a token that can only read in $GITHUB_TOKEN"
+        type: string
+        default: ""
       run-doctor:
         type: boolean
         default: true
@@ -52,16 +77,31 @@ on:
         type: boolean
         default: true
       test-command:
-        description: "The full suite, with any cache of earlier results off"
+        description: "The full suite, with any cache of earlier results off. A repository with .effect-tests.json runs that instead"
         type: string
         default: "bun test"
       pull-request-test-command:
         description: "The tests that a pull request can affect, compared with $BASE_SHA. Empty runs test-command"
         type: string
         default: ""
+      report:
+        description: "On the main branch, move `tested` and keep the issue. Turn it off when the full run has other jobs, and let main-status.yml report on all of them"
+        type: boolean
+        default: true
+      failure-note:
+        description: "What a failure on the main branch means in this repository, as the first sentence of the issue's advice"
+        type: string
+        default: ""
+      issue-labels:
+        description: "Labels for the issue about a failing main branch, with commas between them"
+        type: string
+        default: ""
+    outputs:
+      tested:
+        description: "true when the `tested` branch is at this commit"
+        value: ${{ jobs.main.outputs.tested }}
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   # The files of tests, by their usual names. A pull request that changes one
@@ -71,19 +111,41 @@ env:
 jobs:
   effect-verify:
     name: Effect verify
+    if: ${{ github.event_name == 'pull_request' || github.ref != format('refs/heads/{0}', inputs.branch) }}
+    permissions:
+      actions: read # for what earlier runs have passed
+      contents: read
+      pull-requests: read # for pull-request-command
     # A fork's code never reaches a self-hosted runner through CI_RUNNER.
     runs-on: ${{ inputs.runs-on || (github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest') || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
-    defaults:
+    defaults: &defaults
       run:
         working-directory: ${{ inputs.working-directory }}
-    steps:
+    steps: &steps
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # A pull request's merge commit and both its parents.
-          fetch-depth: 2
+          ref: ${{ github.event.pull_request.head.sha }}
+          # The merge below needs the common ancestor.
+          fetch-depth: 0
+
+      # GitHub merges a pull request when its branch changes, and not when main
+      # does. A run that waited for a runner, or a rerun, would test that older
+      # main. The base of a stacked pull request is gone once its parent merged.
+      - name: Merge the pull request into the newest main
+        if: ${{ github.event_name == 'pull_request' }}
+        working-directory: .
+        env:
+          BASE: origin/${{ github.base_ref }}
+          MAIN: origin/${{ inputs.branch }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          base="$(git rev-parse --verify --quiet "$BASE^{commit}" || git rev-parse --verify "$MAIN^{commit}")"
+          git checkout --quiet --detach "$base"
+          git -c user.name=tests -c user.email=tests@localhost merge --quiet --no-ff -m "Merge $HEAD_SHA into $base" "$HEAD_SHA"
+          echo "::notice::Tests $HEAD_SHA merged into $base"
 
       - name: Set up Bun
         timeout-minutes: 15
@@ -114,8 +176,91 @@ jobs:
         timeout-minutes: 15
         run: bun install --frozen-lockfile
 
+      - name: Set up
+        if: ${{ inputs.setup-command != '' }}
+        timeout-minutes: ${{ inputs.test-timeout-minutes }}
+        env:
+          SETUP_CMD: ${{ inputs.setup-command }}
+        run: bash -euo pipefail -c "$SETUP_CMD"
+
+      # Each run keeps a small file for a day that names the tests that passed and
+      # the content they ran on. This step fetches those with this very content and,
+      # on a pull request, those of its earlier pushes. `effect-config tests` decides
+      # what they allow it to leave out. Without an answer from GitHub, all runs.
+      - name: Find what has passed before
+        id: passed
+        timeout-minutes: 5
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          FOLDER: ${{ inputs.working-directory }}
+        with:
+          script: |
+            const { mkdirSync, rmSync, writeFileSync } = require("node:fs");
+            const { inflateRawSync } = require("node:zlib");
+            const { FOLDER, RUNNER_TEMP } = process.env;
+            const earlier = `${RUNNER_TEMP}/effect-tests`.replaceAll("\\", "/");
+            rmSync(earlier, { recursive: true, force: true });
+            mkdirSync(earlier, { recursive: true });
+            core.exportVariable("EFFECT_TESTS_EARLIER", earlier);
+            core.exportVariable("EFFECT_TESTS_RECORD", `${earlier}/record/passed.json`);
+            const { stdout } = await exec.getExecOutput("git", ["rev-parse", "--verify", "HEAD^{tree}"], { silent: true });
+            const tree = stdout.trim();
+            const system = `${process.platform}-${process.arch}`;
+            const place = `passed-${FOLDER.replaceAll(/[^\w-]+/g, "-")}-${system}-`;
+            core.setOutput("name", place + tree);
+            const { eventName, payload, repo, runId } = context;
+            // Someone who starts a run by hand wants to see every test run.
+            if (eventName !== "pull_request" && eventName !== "push") return;
+
+            /** The first file of a zip, whose directory at the end holds the sizes. */
+            const unzip = (zip) => {
+              const end = zip.lastIndexOf(Buffer.from([0x50, 0x4b, 5, 6]));
+              const entry = zip.readUInt32LE(end + 16);
+              const at = zip.readUInt32LE(entry + 42);
+              const start = at + 30 + zip.readUInt16LE(at + 26) + zip.readUInt16LE(at + 28);
+              const data = zip.subarray(start, start + zip.readUInt32LE(entry + 20));
+              return (zip.readUInt16LE(entry + 10) === 0 ? data : inflateRawSync(data)).toString("utf8");
+            };
+            try {
+              const { actions } = github.rest;
+              const found = (await actions.listArtifactsForRepo({ ...repo, name: place + tree, per_page: 10 })).data.artifacts;
+              if (payload.pull_request) {
+                const { workflow_id } = (await actions.getWorkflowRun({ ...repo, run_id: runId })).data;
+                const runs = (await actions.listWorkflowRuns({
+                  ...repo, workflow_id, branch: payload.pull_request.head.ref, event: "pull_request", per_page: 10,
+                })).data.workflow_runs;
+                const lists = await Promise.all(runs.filter(({ id }) => id !== runId).map(async ({ id }) =>
+                  (await actions.listWorkflowRunArtifacts({ ...repo, run_id: id, per_page: 100 })).data.artifacts));
+                found.push(...lists.flat());
+              }
+              // A fork's run must not say what has passed here.
+              const own = found.filter(({ expired, id, name, workflow_run: run }, index) =>
+                !expired && name.startsWith(place) && run?.repository_id === payload.repository.id &&
+                run.head_repository_id === payload.repository.id && found.findIndex((other) => other.id === id) === index);
+              let same = false;
+              for (const [index, { id }] of own.slice(0, 5).entries()) {
+                const { data } = await actions.downloadArtifact({ ...repo, artifact_id: id, archive_format: "zip" });
+                const text = unzip(Buffer.from(data));
+                const record = JSON.parse(text);
+                writeFileSync(`${earlier}/${index + 1}.json`, text);
+                same ||= record.tree === tree && record.system === system;
+              }
+              core.info(`${Math.min(own.length, 5)} earlier results${same ? ", one of them for this very content" : ""}.`);
+              // A run writes its record after the steps before the tests have passed.
+              core.setOutput("same", String(same));
+            } catch (error) {
+              core.info(`Earlier results can't be read, so nothing is left out: ${error.message}`);
+            }
+
+      - name: Run the repository's own type check and lint
+        if: ${{ inputs.check-command != '' }}
+        timeout-minutes: 15
+        env:
+          CHECK_CMD: ${{ inputs.check-command }}
+        run: bash -euo pipefail -c "$CHECK_CMD"
+
       - name: Check Effect types and lint (single pass)
-        if: ${{ inputs.combined-type-check }}
+        if: ${{ inputs.combined-type-check && inputs.check-command == '' && steps.passed.outputs.same != 'true' }}
         run: |
           d="$PWD"
           while [ ! -f "$d/node_modules/effect-config/dist/effect-tsgo.js" ] && [ "$d" != "/" ]; do
@@ -129,7 +274,7 @@ jobs:
           fi
 
       - name: Check Effect types
-        if: ${{ !inputs.combined-type-check }}
+        if: ${{ !inputs.combined-type-check && inputs.check-command == '' && steps.passed.outputs.same != 'true' }}
         run: |
           d="$PWD"
           while [ ! -f "$d/node_modules/effect-config/dist/effect-tsgo.js" ] && [ "$d" != "/" ]; do
@@ -143,7 +288,7 @@ jobs:
           fi
 
       - name: Lint with Oxlint and @effect/tsgo
-        if: ${{ !inputs.combined-type-check }}
+        if: ${{ !inputs.combined-type-check && inputs.check-command == '' && steps.passed.outputs.same != 'true' }}
         run: |
           d="$PWD"
           while [ ! -f "$d/node_modules/effect-config/dist/effect-tsgo.js" ] && [ "$d" != "/" ]; do
@@ -162,7 +307,7 @@ jobs:
         run: bunx --no-install --bun effect-config ratchet
 
       - name: Check formatting with bun fmt
-        if: ${{ inputs.run-format }}
+        if: ${{ inputs.run-format && steps.passed.outputs.same != 'true' }}
         run: |
           if bun -e "const p=await Bun.file('./package.json').json(); process.exit(p.scripts?.['format:check'] ? 0 : 1)"; then
             bun run format:check
@@ -178,15 +323,15 @@ jobs:
         run: bun audit --audit-level="$AUDIT_LEVEL"
 
       - name: Audit repository contract with effect-doctor
-        if: ${{ inputs.run-doctor }}
+        if: ${{ inputs.run-doctor && steps.passed.outputs.same != 'true' }}
         run: bunx --no-install --bun effect-doctor --strict .
 
       - name: Audit Markdown docs contract with effect-doctor docs
-        if: ${{ inputs.run-docs }}
+        if: ${{ inputs.run-docs && steps.passed.outputs.same != 'true' }}
         run: bunx --no-install --bun effect-doctor docs --strict "$GITHUB_WORKSPACE"
 
       - name: Validate GitHub Actions workflows with actionlint
-        if: ${{ inputs.run-actionlint }}
+        if: ${{ inputs.run-actionlint && steps.passed.outputs.same != 'true' }}
         timeout-minutes: 15
         working-directory: .
         run: |
@@ -221,7 +366,7 @@ jobs:
           fi
 
       - name: Run the checks whose paths changed
-        timeout-minutes: ${{ inputs.test-timeout-minutes }}
+        timeout-minutes: ${{ fromJSON(env.TEST_STEP_MINUTES || inputs.test-timeout-minutes) }}
         env:
           # With --bun, every `node` that a check starts would be Bun.
           TEST_CMD: if [ -f .effect-checks.json ]; then bunx --no-install effect-config checks; fi
@@ -256,14 +401,87 @@ jobs:
           echo "::warning title=Unreliable test::The second try passed. The log of the first try names the failure."
           echo "**Unreliable:** \`$TEST_CMD\` failed, and passed on the second try. The log of the first try names the failure." >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Run the tests that have to run
+        if: ${{ hashFiles(format('{0}/.effect-tests.json', inputs.working-directory)) != '' }}
+        timeout-minutes: ${{ fromJSON(env.TEST_STEP_MINUTES || inputs.test-timeout-minutes) }}
+        # With --bun, every `node` that a test starts would be Bun.
+        run: bunx --no-install effect-config tests
+
       - name: Run test suite
-        timeout-minutes: ${{ inputs.test-timeout-minutes }}
+        if: ${{ hashFiles(format('{0}/.effect-tests.json', inputs.working-directory)) == '' }}
+        timeout-minutes: ${{ fromJSON(env.TEST_STEP_MINUTES || inputs.test-timeout-minutes) }}
         env:
           TEST_CMD: ${{ steps.base.outputs.sha != '' && inputs.pull-request-test-command || inputs.test-command }}
           BASE_SHA: ${{ steps.base.outputs.sha }}
         run: *with-a-second-try
 
       - name: Run planted-fault verification
-        if: ${{ inputs.run-faults }}
-        timeout-minutes: ${{ inputs.test-timeout-minutes }}
+        if: ${{ inputs.run-faults && hashFiles(format('{0}/.effect-tests.json', inputs.working-directory)) == '' }}
+        timeout-minutes: ${{ fromJSON(env.TEST_STEP_MINUTES || inputs.test-timeout-minutes) }}
         run: bun run verify:faults
+
+      - name: Keep what has passed
+        if: ${{ always() && steps.passed.outputs.name != '' }}
+        timeout-minutes: 5
+        # Without this file, later runs only test more.
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.passed.outputs.name }}
+          path: ${{ env.EFFECT_TESTS_RECORD }}
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 1
+
+      - name: Run the last command of a pull request
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && inputs.pull-request-command != '' }}
+        timeout-minutes: 15
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          LAST_CMD: ${{ inputs.pull-request-command }}
+        run: bash -euo pipefail -c "$LAST_CMD"
+
+      # In this job, because a job of its own would wait for a runner again.
+      - name: Check out the actions of this workflow
+        if: ${{ always() && env.REPORTS == 'true' }}
+        timeout-minutes: 15
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .effect-config
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Move `tested` to the commit that passed
+        id: move
+        if: ${{ env.REPORTS == 'true' }}
+        uses: ./.effect-config/.github/actions/move-tested
+        with:
+          results: '{"verify":{"result":"${{ job.status }}"}}'
+          branch: ${{ inputs.branch }}
+
+      - name: Open, update or close the issue
+        if: ${{ always() && env.REPORTS == 'true' }}
+        uses: ./.effect-config/.github/actions/report-main
+        with:
+          results: '{"verify":{"result":"${{ job.status }}"}}'
+          branch: ${{ inputs.branch }}
+          failure-note: ${{ inputs.failure-note }}
+          issue-labels: ${{ inputs.issue-labels }}
+
+  main:
+    name: Effect verify on main
+    if: ${{ github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', inputs.branch) }}
+    permissions:
+      actions: read
+      contents: write # to move `tested`
+      issues: write # to keep one issue open while the branch fails
+    runs-on: ${{ inputs.main-runs-on || inputs.runs-on || vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    env:
+      REPORTS: ${{ inputs.report }}
+    defaults: *defaults
+    outputs:
+      tested: ${{ steps.move.outputs.tested }}
+    steps: *steps

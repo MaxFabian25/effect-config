@@ -18,6 +18,7 @@ import { DoctorGitHub } from "./github.ts";
 import { runModuleBoundariesCli } from "./module-boundaries.ts";
 import type { RatchetError } from "./ratchet.ts";
 import { runRatchet } from "./ratchet.ts";
+import { runTests } from "./tests.ts";
 
 interface CliArgs {
   readonly command: "doctor" | "docs" | "boundaries";
@@ -117,6 +118,7 @@ const USAGE = [
   "  effect-config module-boundaries [options] [dir]",
   "  effect-config ratchet [--all]",
   "  effect-config checks [--base <revision>] [--all] [--list]",
+  "  effect-config tests [--base <revision>] [--all] [--list]",
   "  effect-config tsgo <args...>",
   "",
   "Inspect one or more repositories for TypeScript/Effect 4 config drift, boundary hygiene, module boundaries, or Markdown doc hygiene.",
@@ -127,6 +129,7 @@ const USAGE = [
   "  module-boundaries        Check workspace entry-point encapsulation, package.json DAG seams, and circular dependencies with optional baseline ratchets",
   "  ratchet                  Fail when a change adds code that can fail without being an Effect (--all counts it in every file)",
   "  checks                   Run the commands in .effect-checks.json whose paths a change touches",
+  "  tests                    Run the test files in .effect-tests.json that a change can affect and that have not passed yet",
   "  tsgo                     Run the bundled @effect/tsgo CLI with effect-config's bundled toolchain on NODE_PATH",
   "",
   "Options:",
@@ -193,13 +196,14 @@ const runCli = Effect.fn("effect-doctor")(function* (args: CliArgs) {
 const usageError = (message: string) =>
   Effect.as(Console.error(`Error: ${message}\n\n${USAGE}`), 2);
 
-/** `effect-config checks`, or undefined for another command. */
+/** `effect-config checks` or `effect-config tests`, or undefined for another command. */
 function checksCommand(
   argv: ReadonlyArray<string>,
 ): Effect.Effect<number, CiError> | undefined {
   const [name, ...args] = argv;
   if (args.includes("--help") || args.includes("-h")) return undefined;
-  if (name !== "checks") return undefined;
+  const run = { checks: runChecks, tests: runTests }[name ?? ""];
+  if (run === undefined) return undefined;
   const place: Place = { cwd: process.cwd(), env: process.env };
   const parsed = Result.try(() =>
     parseArgs({
@@ -212,7 +216,7 @@ function checksCommand(
     }),
   );
   return Result.isSuccess(parsed)
-    ? runChecks(place, {
+    ? run(place, {
         ...parsed.success.values,
         base: parsed.success.values.base,
       })

@@ -23,7 +23,7 @@ import { parseJsonc } from "./jsonc.ts";
 export const CHECKS_FILE = ".effect-checks.json";
 
 // Node.js and Bun read a leading "!" differently, and in "ignore" it could skip every check. Both read "!(docs)/**" alike.
-const Globs = Schema.Array(
+export const Globs = Schema.Array(
   Schema.NonEmptyString.check(
     Schema.makeFilter((glob) =>
       /^!(?!\()/u.test(glob) ? "a pattern can't start with !" : undefined,
@@ -57,7 +57,7 @@ export interface Selected {
 const GLOBAL =
   /(?:^|\/)(?:\.github\/(?:workflows|actions)\/.+|\.cargo\/[^/]+|package\.json|bunfig\.toml|bun\.lockb?|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|\.npmrc|[jt]sconfig[^/]*\.json|vite\.config\.\w+|Cargo\.(?:toml|lock)|rust-toolchain(?:\.toml)?|pyproject\.toml|uv\.lock|poetry\.lock|requirements[^/]*\.txt|setup\.(?:py|cfg)|Package\.(?:swift|resolved)|go\.(?:mod|sum)|\.?mise\.toml|\.tool-versions|\.gitattributes|\.gitmodules|\.effect-checks\.json)$/u;
 
-function matches(globs: ReadonlyArray<string>) {
+export function matches(globs: ReadonlyArray<string>) {
   return (file: string) =>
     globs.some((glob) => path.posix.matchesGlob(file, glob));
 }
@@ -150,9 +150,9 @@ export const branchBase = (place: Place): Result.Result<string, string> =>
   );
 
 /** The commit to compare with, or why there is none. */
-function findBase(
+export function findBase(
   place: Place,
-  { all, base }: ChecksOptions,
+  { all, base }: Pick<ChecksOptions, "all" | "base">,
 ): Result.Result<string, string> {
   if (all) return Result.fail("--all was given");
   if (base === undefined) {

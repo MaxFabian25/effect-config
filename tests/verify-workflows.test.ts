@@ -55,17 +55,20 @@ describe.each(WORKFLOWS)("%s", (workflow, job) => {
   };
 
   test("can only read", () => {
-    expect(readWorkflow(workflow).permissions).toEqual({ contents: "read" });
-    expect(definition().permissions).toBeUndefined();
+    const own = definition().permissions ?? readWorkflow(workflow).permissions;
+    expect(own["contents"]).toBe("read");
+    expect(new Set(Object.values(own))).toEqual(new Set(["read"]));
   });
 
-  test("checks out both parents and leaves no token behind", () => {
-    const checkout = definition().steps?.find(({ uses }) =>
-      uses?.startsWith("actions/checkout@"),
-    );
-    expect(checkout?.with?.["persist-credentials"]).toBe(false);
-    // A pull request's merge and both its parents.
-    expect(checkout?.with?.["fetch-depth"]).toBe(2);
+  test("leaves no token behind", () => {
+    const checkouts =
+      definition().steps?.filter(({ uses }) =>
+        uses?.startsWith("actions/checkout@"),
+      ) ?? [];
+    expect(checkouts.length).toBeGreaterThan(0);
+    for (const checkout of checkouts) {
+      expect(checkout.with?.["persist-credentials"]).toBe(false);
+    }
   });
 
   test("finds a pull request's base only in GitHub's merge commit", () => {
@@ -277,8 +280,14 @@ describe.each(WORKFLOWS)("%s", (workflow, job) => {
       []) {
       if (/^Install|^Set up (?:uv|Node|Bun$)|bun audit|actionlint/u.test(name))
         expect(limit).toBe(15);
-      if (/test suite|checks whose|planted-fault|^Set up$/u.test(name))
-        expect(limit).toBe("${{ inputs.test-timeout-minutes }}");
+      if (
+        /test suite|have to run|checks whose|planted-fault|^Set up$/u.test(name)
+      )
+        expect(limit).toBe(
+          workflow === "run-tests.yml" || name === "Set up"
+            ? "${{ inputs.test-timeout-minutes }}"
+            : "${{ fromJSON(env.TEST_STEP_MINUTES || inputs.test-timeout-minutes) }}",
+        );
     }
   });
 });
@@ -494,6 +503,11 @@ describe("the tools that run-tests.yml installs", () => {
   );
 });
 
+test("run-tests.yml checks out a pull request's merge and both its parents", () => {
+  const checkout = readStep("run-tests.yml", "test", "Check out repository");
+  expect(checkout.with?.["fetch-depth"]).toBe(2);
+});
+
 test("every step with a second try runs the same script", () => {
   const steps = [
     readStep("effect-verify.yml", "effect-verify", "Run test suite"),
@@ -515,24 +529,24 @@ describe("this repository's ci.yml", () => {
   const group = String(concurrency?.["group"]);
 
   test.each([
-    ["pull_request", 1, true],
-    ["pull_request", 2, false],
-    ["push", 1, false],
-    ["push", 2, false],
-    ["workflow_dispatch", 1, false],
-    ["workflow_dispatch", 2, false],
+    ["pull_request", 1, true, true],
+    ["pull_request", 2, false, false],
+    ["push", 1, true, false],
+    ["push", 2, false, false],
+    ["workflow_dispatch", 1, false, false],
+    ["workflow_dispatch", 2, false, false],
   ] as const)(
-    "%s attempt %i can replace a pending run: %s",
-    (event_name, run_attempt, firstPR) => {
+    "%s attempt %i can replace a waiting run: %s, and a running one: %s",
+    (event_name, run_attempt, replaces, cancels) => {
       const ref =
         event_name === "pull_request" ? "refs/pull/3/merge" : "refs/heads/main";
       const github = { event_name, run_attempt, run_id: 7, ref };
       expect(evaluate(group.slice(group.indexOf("$")), { github })).toBe(
-        firstPR ? ref : "7",
+        replaces ? ref : "7",
       );
       expect(
         evaluate(String(concurrency?.["cancel-in-progress"]), { github }),
-      ).toBe(String(firstPR));
+      ).toBe(String(cancels));
     },
   );
 
@@ -643,9 +657,12 @@ describe("effect-verify.yml Bun version resolution and combined-type-check", () 
     const evalIf = (
       step: { readonly if?: string | undefined },
       combined: boolean,
+      own = "",
+      same = "false",
     ) =>
       evaluate(step.if ?? "true", {
-        inputs: { "combined-type-check": combined },
+        inputs: { "combined-type-check": combined, "check-command": own },
+        steps: { passed: { outputs: { same } } },
       });
 
     expect(evalIf(singlePass, false)).toBe("false");
@@ -655,6 +672,13 @@ describe("effect-verify.yml Bun version resolution and combined-type-check", () 
     expect(evalIf(singlePass, true)).toBe("true");
     expect(evalIf(tscStep, true)).toBe("false");
     expect(evalIf(lintStep, true)).toBe("false");
+    for (const step of [singlePass, tscStep, lintStep]) {
+      for (const combined of [true, false]) {
+        // The caller's own command replaces them, and the same content has passed them.
+        expect(evalIf(step, combined, "bun run check")).toBe("false");
+        expect(evalIf(step, combined, "", "true")).toBe("false");
+      }
+    }
 
     // Execute the exact workflow dispatch shell logic with a stub bunx binary in both bundled
     // (root and nested working-directory) and legacy (no dist/effect-tsgo.js) repositories.

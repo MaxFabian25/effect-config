@@ -17,15 +17,41 @@ export interface Place {
   readonly env: Readonly<Record<string, string | undefined>>;
 }
 
-/** Runs a Bash command, shows its output and returns its exit code. */
-export function runShell(place: Place, command: string): number {
-  const ran = spawnSync("bash", ["-euo", "pipefail", "-c", command], {
+/** Runs a Bash command, which finds `args` in "$@". Its errors are always shown. */
+const bash = (
+  place: Place,
+  command: string,
+  args: ReadonlyArray<string>,
+  output: "inherit" | "pipe",
+) =>
+  spawnSync("bash", ["-euo", "pipefail", "-c", command, "bash", ...args], {
     cwd: place.cwd,
     env: place.env,
-    stdio: "inherit",
+    encoding: "utf8",
+    stdio: [output === "pipe" ? "ignore" : "inherit", output, "inherit"],
+    maxBuffer: 256 * 1024 * 1024,
   });
+
+/** Runs a Bash command, shows its output and returns its exit code. */
+export const runShell = (
+  place: Place,
+  command: string,
+  args: ReadonlyArray<string> = [],
+): number =>
   // Without a status, a signal ended the command or Bash did not start.
-  return ran.status ?? 1;
+  bash(place, command, args, "inherit").status ?? 1;
+
+/** What a Bash command prints. */
+export function readShell(
+  place: Place,
+  command: string,
+): Result.Result<string, string> {
+  const ran = bash(place, command, [], "pipe");
+  return ran.status === 0
+    ? Result.succeed(ran.stdout)
+    : Result.fail(
+        `${command}: ${ran.error?.message ?? `exit code ${ran.status ?? ran.signal}`}`,
+      );
 }
 
 export function git(

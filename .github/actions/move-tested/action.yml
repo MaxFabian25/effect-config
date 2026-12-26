@@ -1,0 +1,83 @@
+name: Move the tested branch
+description: "Move `tested` forward to the commit that passed. It needs the right `contents: write`."
+inputs:
+  results:
+    description: "`toJSON(needs)`, or the same form for one job"
+    required: true
+  branch:
+    default: main
+outputs:
+  tested:
+    description: "true when the `tested` branch is at this commit"
+    value: ${{ steps.move.outputs.tested }}
+runs:
+  using: composite
+  steps:
+    - id: move
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        RESULTS: ${{ inputs.results }}
+        BRANCH: ${{ inputs.branch }}
+      with:
+        script: |
+          const { RESULTS, BRANCH } = process.env;
+          const jobs = Object.values(JSON.parse(RESULTS));
+          const { repo, sha } = context;
+          core.setOutput("tested", "false");
+          if (context.ref !== `refs/heads/${BRANCH}`) return;
+          if (jobs.length === 0 || jobs.some((job) => job.result !== "success")) {
+            return core.info("The full run did not pass, so `tested` stays where it is.");
+          }
+
+          async function move(lastTry) {
+            const ref = "heads/tested";
+            let refused;
+            try {
+              // GitHub refuses a move that is not forward, so a run that ends late can't take the branch back.
+              await github.rest.git.updateRef({ ...repo, ref, sha, force: false });
+              return "true";
+            } catch (error) {
+              refused = error;
+            }
+            const found = await github.rest.git.getRef({ ...repo, ref }).catch((error) => {
+              if (error.status === 404) return undefined;
+              throw error;
+            });
+            if (found === undefined) {
+              try {
+                await github.rest.git.createRef({ ...repo, ref: `refs/${ref}`, sha });
+                return "true";
+              } catch (error) {
+                refused = error;
+              }
+            } else {
+              const at = found.data.object.sha;
+              if (at === sha) return "true";
+              const { status } = (await github.rest.repos.compareCommits({ ...repo, base: sha, head: at })).data;
+              if (status === "ahead") {
+                core.info(`\`tested\` is already at the newer ${at}.`);
+                return "false";
+              }
+              if (status !== "behind") throw refused;
+            }
+            // The move is forward, so GitHub was busy, another run just made the
+            // branch, or GitHub refuses each time, such as for a workflow change.
+            if (lastTry) {
+              const newest = (await github.rest.repos.getCommit({ ...repo, ref: BRANCH })).data.sha;
+              if (newest !== sha) {
+                core.info(`GitHub refused the move (${refused.message}). The run of the newer ${newest} moves the branch.`);
+                return "false";
+              }
+            }
+            throw refused;
+          }
+
+          for (let attempt = 1; ; attempt += 1) {
+            try {
+              return core.setOutput("tested", await move(attempt === 4));
+            } catch (error) {
+              if (attempt === 4) throw error;
+              core.info(`Try ${attempt} failed: ${error.message}`);
+              await new Promise((resolve) => setTimeout(resolve, attempt * 10_000));
+            }
+          }

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vite-plus/test";
 import { Predicate } from "effect";
-import { evaluate, readStep, readWorkflow } from "./workflow.ts";
+import { evaluate, readAction, readStep, readWorkflow } from "./workflow.ts";
 
 /**
  * Runs the scripts of main-status.yml against a GitHub in memory. Every API
@@ -57,11 +57,18 @@ const incident = readStep(
   "issue",
   "Open, update or close the issue",
 );
-const script = (job: string, step: string) =>
-  String(readStep("main-status.yml", job, step).with?.["script"]);
+const move = readStep(
+  "main-status.yml",
+  "tested",
+  "Move `tested` to the commit that passed",
+);
+const ACTIONS = {
+  issue: readAction("report-main"),
+  tested: readAction("move-tested"),
+};
 const SCRIPTS = {
-  issue: String(incident.with?.["script"]),
-  tested: script("tested", "Move `tested` to the commit that passed"),
+  issue: String(ACTIONS.issue.step.with?.["script"]),
+  tested: String(ACTIONS.tested.step.with?.["script"]),
 };
 
 const httpError = (status: number, message: string) =>
@@ -989,10 +996,30 @@ describe("the permissions of main-status.yml", () => {
     ["diagnostic-title", "DIAGNOSTIC_TITLE"],
     ["unavailable-job", "UNAVAILABLE_JOB"],
     ["failure-note", "FAILURE_NOTE"],
+    ["issue-labels", "ISSUE_LABELS"],
   ])("only the issue job receives the optional %s", (input, variable) => {
+    const passed = `\${{ inputs.${input} }}`;
     expect(on.workflow_call?.inputs?.[input]?.default).toBe("");
-    expect(incident.env?.[variable]).toBe(`\${{ inputs.${input} }}`);
-    expect(jobs["tested"]?.steps?.[0]?.env?.[variable]).toBeUndefined();
+    expect(incident.with?.[input]).toBe(passed);
+    expect(ACTIONS.issue.step.env?.[variable]).toBe(passed);
+    expect(ACTIONS.tested.inputs).not.toContain(input);
+  });
+
+  test("both jobs pass their action nothing that it doesn't take", () => {
+    for (const [step, action] of [
+      [incident, ACTIONS.issue],
+      [move, ACTIONS.tested],
+    ] as const) {
+      expect(Object.keys(step.with ?? {}).sort()).toEqual(
+        [...action.inputs].sort(),
+      );
+      for (const input of ["results", "branch"]) {
+        expect(step.with?.[input]).toBe(`\${{ inputs.${input} }}`);
+        expect(action.step.env?.[input.toUpperCase()]).toBe(
+          `\${{ inputs.${input} }}`,
+        );
+      }
+    }
   });
 
   test("the reports of one workflow wait for each other", () => {
@@ -1010,7 +1037,7 @@ describe("the permissions of main-status.yml", () => {
       UNAVAILABLE_JOB: "unavailable-job",
     })) {
       expect(coverage.env?.[name]).toBe(`\${{ inputs.${input} }}`);
-      expect(incident.env?.[name]).toBe(coverage.env?.[name]);
+      expect(incident.with?.[input]).toBe(coverage.env?.[name]);
     }
   });
 
@@ -1018,10 +1045,21 @@ describe("the permissions of main-status.yml", () => {
     for (const job of Object.values(jobs)) {
       // Without it, a failed job would skip the report about itself.
       expect(job.if?.startsWith("always() && ")).toBe(true);
-      const uses = job.steps?.map((step) => step.uses?.split("@")[0]);
-      expect(uses?.length).toBeGreaterThan(0);
-      expect(new Set(uses)).toEqual(new Set(["actions/github-script"]));
-      expect(job.steps?.some((step) => step.run !== undefined)).toBe(false);
+      expect(job.steps?.length).toBeGreaterThan(0);
+      for (const { run, uses = "", with: options } of job.steps ?? []) {
+        expect(run).toBeUndefined();
+        if (uses.startsWith("actions/github-script@")) continue;
+        if (uses.startsWith("./.effect-config/.github/actions/")) continue;
+        expect(uses).toMatch(/^actions\/checkout@/u);
+        // The commit of this workflow, beside the clone that a self-hosted runner keeps.
+        expect(options).toEqual({
+          repository: "${{ job.workflow_repository }}",
+          ref: "${{ job.workflow_sha }}",
+          path: ".effect-config",
+          "sparse-checkout": ".github/actions",
+          "persist-credentials": false,
+        });
+      }
       const runs = (event_name: string, ref: string) =>
         evaluate(job.if ?? "", {
           inputs: { branch: "main" },
