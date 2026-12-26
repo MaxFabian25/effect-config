@@ -2360,9 +2360,8 @@ function carry(place, config, wanted, known, sources) {
   }
   return carried;
 }
-var readMain = Effect5.fnUntraced(function* (place, content, wanted, same) {
+var readMain = Effect5.fnUntraced(function* (place, folder, content, wanted, same) {
   const failed = new Set;
-  const folder = path6.join(place.env[EARLIER] ?? "", "main");
   const lost = yield* readText(path6.join(folder, "lost")).pipe(Effect5.option);
   const records = yield* readRecords(folder);
   if (Option2.isNone(lost) || records.some(Option2.isNone)) {
@@ -2400,7 +2399,8 @@ var readMain = Effect5.fnUntraced(function* (place, content, wanted, same) {
 });
 var plan = Effect5.fnUntraced(function* (place, config, wanted, known, content) {
   const reuses = ["pull_request", "push"].includes(place.env["GITHUB_EVENT_NAME"] ?? "");
-  if (!reuses || Result8.isFailure(content)) {
+  const folder = place.env[EARLIER] ?? "";
+  if (!reuses || folder === "" || Result8.isFailure(content)) {
     return {
       run: wanted,
       same: new Set,
@@ -2409,8 +2409,7 @@ var plan = Effect5.fnUntraced(function* (place, config, wanted, known, content) 
     };
   }
   const { inputs, system, tree } = content.success;
-  const folder = place.env[EARLIER] ?? "";
-  const earlier = (folder === "" ? [] : yield* readRecords(folder)).flatMap(Option2.toArray).filter((record) => record.system === system && record.inputs === inputs);
+  const earlier = (yield* readRecords(folder)).flatMap(Option2.toArray).filter((record) => record.system === system && record.inputs === inputs);
   const passed = new Set(earlier.filter((record) => record.tree === tree).flatMap((record) => record.passed).filter((name) => known.has(name)));
   const { failed, sources } = isPullRequest(place) ? {
     failed: new Set,
@@ -2419,7 +2418,7 @@ var plan = Effect5.fnUntraced(function* (place, config, wanted, known, content) 
       names: record.passed,
       commit: () => rebuild(place, record)
     }))
-  } : yield* readMain(place, content.success, wanted, passed);
+  } : yield* readMain(place, path6.join(folder, "main"), content.success, wanted, passed);
   const same = passed.difference(failed);
   const carried = carry(place, config, wanted.filter((name) => !same.has(name)), known, sources);
   return {

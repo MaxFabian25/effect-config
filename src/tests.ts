@@ -294,6 +294,7 @@ function carry(
  */
 const readMain = Effect.fnUntraced(function* (
   place: Place,
+  folder: string,
   content: Content,
   wanted: ReadonlyArray<string>,
   same: ReadonlySet<string>,
@@ -302,7 +303,6 @@ const readMain = Effect.fnUntraced(function* (
   readonly sources: ReadonlyArray<Source>;
 }> {
   const failed = new Set<string>();
-  const folder = path.join(place.env[EARLIER] ?? "", "main");
   // The commits whose run failed and left no record. The workflow writes this file last.
   const lost = yield* readText(path.join(folder, "lost")).pipe(Effect.option);
   const records = yield* readRecords(folder);
@@ -377,7 +377,8 @@ const plan = Effect.fnUntraced(function* (
   const reuses = ["pull_request", "push"].includes(
     place.env["GITHUB_EVENT_NAME"] ?? "",
   );
-  if (!reuses || Result.isFailure(content)) {
+  const folder = place.env[EARLIER] ?? "";
+  if (!reuses || folder === "" || Result.isFailure(content)) {
     return {
       run: wanted,
       same: new Set(),
@@ -386,8 +387,7 @@ const plan = Effect.fnUntraced(function* (
     };
   }
   const { inputs, system, tree } = content.success;
-  const folder = place.env[EARLIER] ?? "";
-  const earlier = (folder === "" ? [] : yield* readRecords(folder))
+  const earlier = (yield* readRecords(folder))
     .flatMap(Option.toArray)
     .filter((record) => record.system === system && record.inputs === inputs);
   const passed = new Set(
@@ -407,7 +407,13 @@ const plan = Effect.fnUntraced(function* (
             commit: () => rebuild(place, record),
           })),
       }
-    : yield* readMain(place, content.success, wanted, passed);
+    : yield* readMain(
+        place,
+        path.join(folder, "main"),
+        content.success,
+        wanted,
+        passed,
+      );
   const same = passed.difference(failed);
   const carried = carry(
     place,

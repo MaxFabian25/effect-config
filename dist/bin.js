@@ -3876,9 +3876,8 @@ function carry(place, config, wanted, known, sources) {
   }
   return carried;
 }
-var readMain = Effect9.fnUntraced(function* (place, content, wanted, same) {
+var readMain = Effect9.fnUntraced(function* (place, folder, content, wanted, same) {
   const failed = new Set;
-  const folder = path10.join(place.env[EARLIER] ?? "", "main");
   const lost = yield* readText(path10.join(folder, "lost")).pipe(Effect9.option);
   const records = yield* readRecords(folder);
   if (Option2.isNone(lost) || records.some(Option2.isNone)) {
@@ -3916,7 +3915,8 @@ var readMain = Effect9.fnUntraced(function* (place, content, wanted, same) {
 });
 var plan = Effect9.fnUntraced(function* (place, config, wanted, known, content) {
   const reuses = ["pull_request", "push"].includes(place.env["GITHUB_EVENT_NAME"] ?? "");
-  if (!reuses || Result12.isFailure(content)) {
+  const folder = place.env[EARLIER] ?? "";
+  if (!reuses || folder === "" || Result12.isFailure(content)) {
     return {
       run: wanted,
       same: new Set,
@@ -3925,8 +3925,7 @@ var plan = Effect9.fnUntraced(function* (place, config, wanted, known, content) 
     };
   }
   const { inputs, system, tree } = content.success;
-  const folder = place.env[EARLIER] ?? "";
-  const earlier = (folder === "" ? [] : yield* readRecords(folder)).flatMap(Option2.toArray).filter((record) => record.system === system && record.inputs === inputs);
+  const earlier = (yield* readRecords(folder)).flatMap(Option2.toArray).filter((record) => record.system === system && record.inputs === inputs);
   const passed = new Set(earlier.filter((record) => record.tree === tree).flatMap((record) => record.passed).filter((name) => known.has(name)));
   const { failed, sources } = isPullRequest(place) ? {
     failed: new Set,
@@ -3935,7 +3934,7 @@ var plan = Effect9.fnUntraced(function* (place, config, wanted, known, content) 
       names: record.passed,
       commit: () => rebuild(place, record)
     }))
-  } : yield* readMain(place, content.success, wanted, passed);
+  } : yield* readMain(place, path10.join(folder, "main"), content.success, wanted, passed);
   const same = passed.difference(failed);
   const carried = carry(place, config, wanted.filter((name) => !same.has(name)), known, sources);
   return {
@@ -8547,9 +8546,8 @@ function carry2(place, config, wanted, known, sources) {
   }
   return carried;
 }
-var readMain2 = Effect15.fnUntraced(function* (place, content, wanted, same) {
+var readMain2 = Effect15.fnUntraced(function* (place, folder, content, wanted, same) {
   const failed = new Set;
-  const folder = path17.join(place.env[EARLIER2] ?? "", "main");
   const lost = yield* readText2(path17.join(folder, "lost")).pipe(Effect15.option);
   const records = yield* readRecords3(folder);
   if (Option6.isNone(lost) || records.some(Option6.isNone)) {
@@ -8587,7 +8585,8 @@ var readMain2 = Effect15.fnUntraced(function* (place, content, wanted, same) {
 });
 var plan2 = Effect15.fnUntraced(function* (place, config, wanted, known, content) {
   const reuses = ["pull_request", "push"].includes(place.env["GITHUB_EVENT_NAME"] ?? "");
-  if (!reuses || Result18.isFailure(content)) {
+  const folder = place.env[EARLIER2] ?? "";
+  if (!reuses || folder === "" || Result18.isFailure(content)) {
     return {
       run: wanted,
       same: new Set,
@@ -8596,8 +8595,7 @@ var plan2 = Effect15.fnUntraced(function* (place, config, wanted, known, content
     };
   }
   const { inputs, system, tree } = content.success;
-  const folder = place.env[EARLIER2] ?? "";
-  const earlier = (folder === "" ? [] : yield* readRecords3(folder)).flatMap(Option6.toArray).filter((record) => record.system === system && record.inputs === inputs);
+  const earlier = (yield* readRecords3(folder)).flatMap(Option6.toArray).filter((record) => record.system === system && record.inputs === inputs);
   const passed = new Set(earlier.filter((record) => record.tree === tree).flatMap((record) => record.passed).filter((name) => known.has(name)));
   const { failed, sources } = isPullRequest(place) ? {
     failed: new Set,
@@ -8606,7 +8604,7 @@ var plan2 = Effect15.fnUntraced(function* (place, config, wanted, known, content
       names: record.passed,
       commit: () => rebuild2(place, record)
     }))
-  } : yield* readMain2(place, content.success, wanted, passed);
+  } : yield* readMain2(place, path17.join(folder, "main"), content.success, wanted, passed);
   const same = passed.difference(failed);
   const carried = carry2(place, config, wanted.filter((name) => !same.has(name)), known, sources);
   return {
