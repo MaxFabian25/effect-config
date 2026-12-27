@@ -151,10 +151,7 @@ function prependRuntimeOption(
 }
 
 export function extractEffectTsgoBin(pkgJson: unknown): string {
-  if (!isRecord(pkgJson)) {
-    throw new Error("@effect/tsgo/package.json root must be a JSON object.");
-  }
-  const bin = pkgJson["bin"];
+  const bin = isRecord(pkgJson) ? pkgJson["bin"] : undefined;
   if (isRecord(bin)) {
     const entry = bin["effect-tsgo"];
     if (typeof entry === "string" && entry.length > 0) {
@@ -346,13 +343,11 @@ function isTrustedResolution(
   return false;
 }
 
-function readInstalledPkg(
-  requireFn: NodeJS.Require,
-  packageJsonPath: string,
-): InstalledPkg | undefined {
-  const parsed = loadJson(requireFn, packageJsonPath);
+/** Throws for a file that can't be read, so that @effect/tsgo's own command reports it. */
+function readInstalledPkg(packageJsonPath: string): InstalledPkg {
+  const parsed: unknown = requireFrom(packageJsonPath)(packageJsonPath);
   if (!isRecord(parsed) || typeof parsed["version"] !== "string") {
-    return undefined;
+    throw new Error(`${packageJsonPath} does not contain a version.`);
   }
   const binRaw = parsed["bin"];
   const bin =
@@ -360,40 +355,50 @@ function readInstalledPkg(
   return { packageJsonPath, version: parsed["version"], bin };
 }
 
-function resolvePackage(
-  fromRequire: NodeJS.Require,
+/** The `node_modules` folders that Node.js searches from `from`, nearest first. */
+function nodeModulesAbove(from: string): Array<string> {
+  const dirs: Array<string> = [];
+  for (let dir = from; ; dir = path.dirname(dir)) {
+    if (path.basename(dir) !== "node_modules") {
+      dirs.push(path.join(dir, "node_modules"));
+    }
+    if (dir === path.dirname(dir)) return dirs;
+  }
+}
+
+function findPackageJson(
+  dirs: ReadonlyArray<string>,
   pkgName: string,
+): string | undefined {
+  const found = dirs
+    .map((dir) => path.join(dir, pkgName, "package.json"))
+    .find(pathExists);
+  return found === undefined ? undefined : realPath(found);
+}
+
+/**
+ * Looks on disk only. In a folder without packages, `require.resolve` makes Bun
+ * download the package, and it can't see the NODE_PATH that only the child gets.
+ */
+function resolvePackage(
+  from: string,
+  pkgName: string,
+  nodePath: ReadonlyArray<string>,
   realProjectRoot: string,
   bundledDirs: ReadonlyArray<string>,
   realBundledDirs: ReadonlyArray<string>,
 ): InstalledPkg | undefined {
-  const request = `${pkgName}/package.json`;
-  const guarded = GUARDED_PACKAGES.has(pkgName) && bundledDirs.length > 0;
-  let untrustedFallback: string | undefined;
-  try {
-    const resolved = fromRequire.resolve(request);
-    if (
-      !guarded ||
-      isTrustedResolution(resolved, realProjectRoot, realBundledDirs)
-    ) {
-      return readInstalledPkg(fromRequire, resolved);
-    }
-    untrustedFallback = resolved;
-  } catch {
-    // Fall through to bundledDirs for guarded toolchain packages.
-  }
-  if (!guarded) return undefined;
-  for (const dir of bundledDirs) {
-    try {
-      const resolved = fromRequire.resolve(request, { paths: [dir] });
-      return readInstalledPkg(fromRequire, resolved);
-    } catch {
-      // Try next bundled directory.
-    }
-  }
-  return untrustedFallback === undefined
-    ? undefined
-    : readInstalledPkg(fromRequire, untrustedFallback);
+  const found = findPackageJson(
+    [...nodeModulesAbove(from), ...nodePath],
+    pkgName,
+  );
+  if (found === undefined) return undefined;
+  const trusted =
+    !GUARDED_PACKAGES.has(pkgName) ||
+    isTrustedResolution(found, realProjectRoot, realBundledDirs);
+  return readInstalledPkg(
+    trusted ? found : (findPackageJson(bundledDirs, pkgName) ?? found),
+  );
 }
 
 function packageBinPath(
@@ -499,12 +504,16 @@ function resolveDirectProxy(options: {
 
   const realProjectRoot = safeRealPath(options.projectRoot);
   const realBundledDirs = options.bundledDirs.map(safeRealPath);
-  const cwdRequire = requireFrom(path.join(options.cwd, "noop.js"));
+  const cwdScope = safeRealPath(options.cwd);
+  const nodePath = (options.env["NODE_PATH"] ?? "")
+    .split(path.delimiter)
+    .filter((dir) => dir.length > 0);
 
-  const findInScope = (scope: NodeJS.Require, pkgName: string) =>
+  const findInScope = (scope: string, pkgName: string) =>
     resolvePackage(
       scope,
       pkgName,
+      nodePath,
       realProjectRoot,
       options.bundledDirs,
       realBundledDirs,
@@ -515,7 +524,7 @@ function resolveDirectProxy(options: {
     let installedTs: string | undefined;
     if (invocation.version === undefined) {
       for (const pkgName of TYPESCRIPT_PACKAGES) {
-        const found = findInScope(cwdRequire, pkgName);
+        const found = findInScope(cwdScope, pkgName);
         if (found !== undefined && isNativeTypescriptVersion(found.version)) {
           installedTs = found.version;
           break;
@@ -547,11 +556,11 @@ function resolveDirectProxy(options: {
   }
 
   const glibc = isGlibc();
-  const vitePlusPkg = findInScope(cwdRequire, "vite-plus");
+  const vitePlusPkg = findInScope(cwdScope, "vite-plus");
   const scopes =
     vitePlusPkg === undefined
-      ? [cwdRequire]
-      : [cwdRequire, requireFrom(vitePlusPkg.packageJsonPath)];
+      ? [cwdScope]
+      : [cwdScope, path.dirname(vitePlusPkg.packageJsonPath)];
 
   const findInstalledTsrs = (vitePlusFirst: boolean): string | undefined => {
     const ordered = vitePlusFirst ? [...scopes].reverse() : scopes;
@@ -792,14 +801,19 @@ export function bundledEffectTsgo(options: BundledRun): {
     }
   }
 
-  const direct = resolveDirectProxy({
-    args: options.args,
-    cwd,
-    env: nextEnv,
-    bundledDirs,
-    projectRoot,
-    tsgoPkgJsonPath,
-  });
+  let direct: ReturnType<typeof resolveDirectProxy>;
+  try {
+    direct = resolveDirectProxy({
+      args: options.args,
+      cwd,
+      env: nextEnv,
+      bundledDirs,
+      projectRoot,
+      tsgoPkgJsonPath,
+    });
+  } catch {
+    // @effect/tsgo's own command reports what can't be read.
+  }
   if (direct !== undefined) {
     return direct;
   }

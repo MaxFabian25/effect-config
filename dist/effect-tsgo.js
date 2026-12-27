@@ -137,10 +137,7 @@ function prependRuntimeOption(existing, option, marker) {
   return `${option} ${existing}`;
 }
 function extractEffectTsgoBin(pkgJson) {
-  if (!isRecord(pkgJson)) {
-    throw new Error("@effect/tsgo/package.json root must be a JSON object.");
-  }
-  const bin = pkgJson["bin"];
+  const bin = isRecord(pkgJson) ? pkgJson["bin"] : undefined;
   if (isRecord(bin)) {
     const entry = bin["effect-tsgo"];
     if (typeof entry === "string" && entry.length > 0) {
@@ -264,35 +261,35 @@ function isTrustedResolution(resolved, realProjectRoot, realBundledDirs) {
   }
   return false;
 }
-function readInstalledPkg(requireFn, packageJsonPath) {
-  const parsed = loadJson(requireFn, packageJsonPath);
+function readInstalledPkg(packageJsonPath) {
+  const parsed = requireFrom(packageJsonPath)(packageJsonPath);
   if (!isRecord(parsed) || typeof parsed["version"] !== "string") {
-    return;
+    throw new Error(`${packageJsonPath} does not contain a version.`);
   }
   const binRaw = parsed["bin"];
   const bin = typeof binRaw === "string" || isRecord(binRaw) ? binRaw : undefined;
   return { packageJsonPath, version: parsed["version"], bin };
 }
-function resolvePackage(fromRequire, pkgName, realProjectRoot, bundledDirs, realBundledDirs) {
-  const request = `${pkgName}/package.json`;
-  const guarded = GUARDED_PACKAGES.has(pkgName) && bundledDirs.length > 0;
-  let untrustedFallback;
-  try {
-    const resolved = fromRequire.resolve(request);
-    if (!guarded || isTrustedResolution(resolved, realProjectRoot, realBundledDirs)) {
-      return readInstalledPkg(fromRequire, resolved);
+function nodeModulesAbove(from) {
+  const dirs = [];
+  for (let dir = from;; dir = path.dirname(dir)) {
+    if (path.basename(dir) !== "node_modules") {
+      dirs.push(path.join(dir, "node_modules"));
     }
-    untrustedFallback = resolved;
-  } catch {}
-  if (!guarded)
-    return;
-  for (const dir of bundledDirs) {
-    try {
-      const resolved = fromRequire.resolve(request, { paths: [dir] });
-      return readInstalledPkg(fromRequire, resolved);
-    } catch {}
+    if (dir === path.dirname(dir))
+      return dirs;
   }
-  return untrustedFallback === undefined ? undefined : readInstalledPkg(fromRequire, untrustedFallback);
+}
+function findPackageJson(dirs, pkgName) {
+  const found = dirs.map((dir) => path.join(dir, pkgName, "package.json")).find(pathExists);
+  return found === undefined ? undefined : realPath(found);
+}
+function resolvePackage(from, pkgName, nodePath, realProjectRoot, bundledDirs, realBundledDirs) {
+  const found = findPackageJson([...nodeModulesAbove(from), ...nodePath], pkgName);
+  if (found === undefined)
+    return;
+  const trusted = !GUARDED_PACKAGES.has(pkgName) || isTrustedResolution(found, realProjectRoot, realBundledDirs);
+  return readInstalledPkg(trusted ? found : findPackageJson(bundledDirs, pkgName) ?? found);
 }
 function packageBinPath(installed, binName) {
   const raw = typeof installed.bin === "string" ? installed.bin : isRecord(installed.bin) ? installed.bin[binName] : undefined;
@@ -361,15 +358,16 @@ function resolveDirectProxy(options) {
     return;
   const realProjectRoot = safeRealPath(options.projectRoot);
   const realBundledDirs = options.bundledDirs.map(safeRealPath);
-  const cwdRequire = requireFrom(path.join(options.cwd, "noop.js"));
-  const findInScope = (scope, pkgName) => resolvePackage(scope, pkgName, realProjectRoot, options.bundledDirs, realBundledDirs);
+  const cwdScope = safeRealPath(options.cwd);
+  const nodePath = (options.env["NODE_PATH"] ?? "").split(path.delimiter).filter((dir) => dir.length > 0);
+  const findInScope = (scope, pkgName) => resolvePackage(scope, pkgName, nodePath, realProjectRoot, options.bundledDirs, realBundledDirs);
   if (invocation.tool === "tsc") {
     if (invocation.tsrsLint !== undefined)
       return;
     let installedTs;
     if (invocation.version === undefined) {
       for (const pkgName of TYPESCRIPT_PACKAGES) {
-        const found = findInScope(cwdRequire, pkgName);
+        const found = findInScope(cwdScope, pkgName);
         if (found !== undefined && isNativeTypescriptVersion(found.version)) {
           installedTs = found.version;
           break;
@@ -391,8 +389,8 @@ function resolveDirectProxy(options) {
     };
   }
   const glibc = isGlibc();
-  const vitePlusPkg = findInScope(cwdRequire, "vite-plus");
-  const scopes = vitePlusPkg === undefined ? [cwdRequire] : [cwdRequire, requireFrom(vitePlusPkg.packageJsonPath)];
+  const vitePlusPkg = findInScope(cwdScope, "vite-plus");
+  const scopes = vitePlusPkg === undefined ? [cwdScope] : [cwdScope, path.dirname(vitePlusPkg.packageJsonPath)];
   const findInstalledTsrs = (vitePlusFirst) => {
     const ordered = vitePlusFirst ? [...scopes].reverse() : scopes;
     for (const scope of ordered) {
@@ -541,14 +539,17 @@ function bundledEffectTsgo(options) {
       nextEnv["BUN_OPTIONS"] = prependRuntimeOption(nextEnv["BUN_OPTIONS"], `"--preload=${normalizedGuard}"`, normalizedGuard);
     }
   }
-  const direct = resolveDirectProxy({
-    args: options.args,
-    cwd,
-    env: nextEnv,
-    bundledDirs,
-    projectRoot,
-    tsgoPkgJsonPath
-  });
+  let direct;
+  try {
+    direct = resolveDirectProxy({
+      args: options.args,
+      cwd,
+      env: nextEnv,
+      bundledDirs,
+      projectRoot,
+      tsgoPkgJsonPath
+    });
+  } catch {}
   if (direct !== undefined) {
     return direct;
   }

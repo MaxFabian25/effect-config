@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vite-plus/test";
+import { describe, expect, test, vi } from "vite-plus/test";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -13,6 +13,8 @@ import {
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const DIST_BIN = path.join(ROOT, "dist", "effect-tsgo.js");
+
+vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 
 function makeTempDir(prefix: string): string {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -487,6 +489,55 @@ describe("effect-tsgo bundled launcher", () => {
       expect(fallback.command).toBe(process.execPath);
       expect(fallback.args[0]).toContain("effect-tsgo.cjs");
       expect(fallback.args.slice(1)).toEqual(fallbackArgs);
+    }
+  });
+
+  test("downloads nothing in a folder without packages", () => {
+    const tmp = makeTempDir("ec-tsgo-empty-");
+    try {
+      const cwd = path.join(tmp, "project");
+      const cache = path.join(tmp, "cache");
+      fs.mkdirSync(cwd);
+      fs.mkdirSync(cache);
+      for (const args of [
+        ["tsc", "--version"],
+        ["tsrs", "--version"],
+        ["oxlint", "--version"],
+      ]) {
+        const run = spawnSync(process.execPath, [DIST_BIN, ...args], {
+          cwd,
+          env: {
+            ...process.env,
+            NODE_PATH: undefined,
+            BUN_INSTALL_CACHE_DIR: cache,
+          },
+          encoding: "utf8",
+          timeout: 60_000,
+        });
+        expect(run.status, run.stdout + run.stderr).toBe(0);
+        expect(fs.readdirSync(cache), args.join(" ")).toEqual([]);
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("lets @effect/tsgo report an installed package.json that is cut off", () => {
+    const tmp = makeTempDir("ec-tsgo-cut-off-");
+    try {
+      const pkg = path.join(tmp, "node_modules", "typescript");
+      fs.mkdirSync(pkg, { recursive: true });
+      fs.writeFileSync(path.join(tmp, "package.json"), "{}");
+      fs.writeFileSync(path.join(pkg, "package.json"), '{ "version": "7.');
+      const run = bundledEffectTsgo({
+        entryUrl: pathToFileURL(DIST_BIN).href,
+        args: ["tsc", "--noEmit"],
+        env: process.env,
+        cwd: tmp,
+      });
+      expect(run.args[0]).toContain("effect-tsgo.cjs");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 });
