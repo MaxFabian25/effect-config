@@ -8556,7 +8556,7 @@ ${MODULE_BOUNDARIES_USAGE}`);
 });
 
 // src/ratchet.ts
-import { spawnSync as spawnSync3 } from "node:child_process";
+import { spawn as spawn4, spawnSync as spawnSync3 } from "node:child_process";
 import * as fs9 from "node:fs";
 import * as os2 from "node:os";
 import * as path16 from "node:path";
@@ -9147,32 +9147,61 @@ var readReport = (stdout) => Result17.flatMap(Result17.mapError(parseJsonc(stdou
 var lint = Effect14.fn("lint")(function* (files, settings, env) {
   if (files.size === 0)
     return { found: [], unreadable: [] };
-  const run = yield* Effect14.acquireUseRelease(attempt("make a folder for copies", () => fs9.mkdtempSync(path16.join(os2.tmpdir(), "effect-ratchet-"))), (copies) => attempt("run Oxlint", () => {
-    for (const [file, text] of [...files, ...OWN_FILES]) {
-      const target = path16.join(copies, file);
-      fs9.mkdirSync(path16.dirname(target), { recursive: true });
-      fs9.writeFileSync(target, text.replace(/(?<=\b(?:eslint|oxlint)-)disable/gu, "ignored"));
-    }
-    const command = bundledEffectTsgo2({
-      entryUrl: import.meta.url,
-      args: [
-        "oxlint",
-        `--config=${path16.join(packageRoot, "oxlint", "ratchet.json")}`,
-        "--format=json",
-        "--no-error-on-unmatched-pattern",
-        "--no-ignore=vcs",
-        `--ignore-path=${NOTHING_SKIPPED}`,
-        ...[...NEVER_COUNTED, ...settings.ignore ?? []].map((glob) => `--ignore-pattern=${glob}`),
-        "."
-      ],
-      env,
-      cwd: copies
+  const run = yield* Effect14.acquireUseRelease(attempt("make a folder for copies", () => fs9.mkdtempSync(path16.join(os2.tmpdir(), "effect-ratchet-"))), (copies) => Effect14.gen(function* () {
+    const command = yield* attempt("prepare Oxlint copies", () => {
+      for (const [file, text] of [...files, ...OWN_FILES]) {
+        const target = path16.join(copies, file);
+        fs9.mkdirSync(path16.dirname(target), { recursive: true });
+        fs9.writeFileSync(target, text.replace(/(?<=\b(?:eslint|oxlint)-)disable/gu, "ignored"));
+      }
+      return bundledEffectTsgo2({
+        entryUrl: import.meta.url,
+        args: [
+          "oxlint",
+          `--config=${path16.join(packageRoot, "oxlint", "ratchet.json")}`,
+          "--format=json",
+          "--no-error-on-unmatched-pattern",
+          "--no-ignore=vcs",
+          `--ignore-path=${NOTHING_SKIPPED}`,
+          ...[...NEVER_COUNTED, ...settings.ignore ?? []].map((glob) => `--ignore-pattern=${glob}`),
+          "."
+        ],
+        env,
+        cwd: copies
+      });
     });
-    return spawnSync3(command.command, command.args, {
-      cwd: command.cwd,
-      env: command.env,
-      encoding: "utf8",
-      maxBuffer: 1024 * 1024 * 1024
+    return yield* Effect14.tryPromise({
+      try: (signal) => {
+        const { promise, resolve } = Promise.withResolvers();
+        const proc = spawn4(command.command, [...command.args], {
+          cwd: command.cwd,
+          env: command.env,
+          signal,
+          stdio: ["ignore", "pipe", "pipe"]
+        });
+        const outChunks = [];
+        const errChunks = [];
+        proc.stdout.on("data", (chunk) => outChunks.push(chunk));
+        proc.stderr.on("data", (chunk) => errChunks.push(chunk));
+        proc.once("error", (error) => {
+          resolve({
+            stdout: Buffer.concat(outChunks).toString("utf8"),
+            stderr: Buffer.concat(errChunks).toString("utf8"),
+            error
+          });
+        });
+        proc.once("close", () => {
+          resolve({
+            stdout: Buffer.concat(outChunks).toString("utf8"),
+            stderr: Buffer.concat(errChunks).toString("utf8"),
+            error: undefined
+          });
+        });
+        return promise;
+      },
+      catch: (cause) => new RatchetError({
+        message: `Cannot run Oxlint: ${ownText(cause)}`
+      })
     });
   }), (copies) => Effect14.sync(() => fs9.rmSync(copies, { recursive: true, force: true })));
   const report = yield* orFail(Result17.mapError(readReport(run.stdout), (reason) => run.error?.message ?? (run.stderr.trim() || run.stdout.trim().slice(0, 2000) || reason)), "Oxlint gave no report");
@@ -9208,10 +9237,66 @@ var readNow = (root, files) => attempt("read the changed files", () => {
   const isFile = (file) => fs9.lstatSync(path16.join(root, file), { throwIfNoEntry: false })?.isFile();
   return new Map(files.filter(isFile).map((file) => [file, fs9.readFileSync(path16.join(root, file), "utf8")]));
 });
-var readBefore = (project, base, files) => Effect14.sync(() => new Map(files.flatMap((file) => {
-  const text = git(project, "show", `${base}:${file}`);
-  return Result17.isSuccess(text) ? [[file, text.success]] : [];
-})));
+var CAT_FILE_HEADER_RE = /^[0-9a-f]{40,} (\S+) (\d+)$/u;
+function parseCatFileBatch(files, output) {
+  const result = new Map;
+  let offset = 0;
+  for (const file of files) {
+    if (offset >= output.length)
+      break;
+    const nl = output.indexOf(10, offset);
+    if (nl === -1)
+      break;
+    const header = output.subarray(offset, nl).toString("utf8");
+    offset = nl + 1;
+    const match = CAT_FILE_HEADER_RE.exec(header);
+    if (match === null)
+      continue;
+    const type = match[1];
+    const size = Number(match[2]);
+    if (!Number.isSafeInteger(size) || size < 0 || offset + size > output.length) {
+      break;
+    }
+    if (type === "blob") {
+      result.set(file, output.subarray(offset, offset + size).toString("utf8"));
+    }
+    offset += size + 1;
+  }
+  return result;
+}
+var readBefore = (project, base, files) => Effect14.try({
+  try: () => {
+    if (files.length === 0)
+      return new Map;
+    const batchable = files.filter((file) => !/\s/u.test(file));
+    const fallback = files.filter((file) => /\s/u.test(file));
+    const out = new Map;
+    let remaining = fallback;
+    if (batchable.length > 0) {
+      const ran = spawnSync3("git", ["cat-file", "--batch"], {
+        cwd: project.cwd,
+        env: gitEnvironment(project.env),
+        input: batchable.map((file) => `${base}:${file}
+`).join(""),
+        maxBuffer: 256 * 1024 * 1024
+      });
+      if (ran.status === 0 && Buffer.isBuffer(ran.stdout)) {
+        for (const [file, text] of parseCatFileBatch(batchable, ran.stdout)) {
+          out.set(file, text);
+        }
+      } else {
+        remaining = files;
+      }
+    }
+    for (const file of remaining) {
+      const text = git(project, "show", `${base}:${file}`);
+      if (Result17.isSuccess(text))
+        out.set(file, text.success);
+    }
+    return out;
+  },
+  catch: () => new Map
+}).pipe(Effect14.orElseSucceed(() => new Map));
 function unpaired(before, now, key) {
   const left = new Map;
   for (const place of before) {
@@ -9255,8 +9340,9 @@ var runRatchet = Effect14.fn("runRatchet")(function* ({ cwd, env }, { all }) {
   const base = yield* orFail(isPullRequest(project) ? pullRequestBase(project) : branchBase2(project), "There is no commit to compare with");
   const changed = yield* orFail(changedFiles(project, base), "Cannot list the changed files");
   const files = changed.map((file) => file.replaceAll("\\", "/")).filter(counts);
-  const before = yield* lint(yield* readBefore(project, base, files), settings, env);
-  const now = yield* lint(yield* readNow(root, files), settings, env);
+  const beforeFiles = yield* readBefore(project, base, files);
+  const nowFiles = yield* readNow(root, files);
+  const [before, now] = yield* Effect14.all([lint(beforeFiles, settings, env), lint(nowFiles, settings, env)], { concurrency: 2 });
   const broken = now.unreadable[0];
   if (broken !== undefined) {
     return yield* new RatchetError({

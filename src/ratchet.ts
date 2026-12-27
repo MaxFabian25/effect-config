@@ -4,7 +4,7 @@
  * of a change as they were and as they are, and fails when there is more of it,
  * or more `throw` statements alone.
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -20,6 +20,7 @@ import {
 } from "./ci.ts";
 import type { Place as Project } from "./ci.ts";
 import { bundledEffectTsgo } from "./effect-tsgo-env.ts";
+import { gitEnvironment } from "./git-env.ts";
 import { parseJsonc } from "./jsonc.ts";
 
 export const RATCHET_FILE = ".effect-ratchet.json";
@@ -143,38 +144,72 @@ const lint = Effect.fn("lint")(function* (
       fs.mkdtempSync(path.join(os.tmpdir(), "effect-ratchet-")),
     ),
     (copies) =>
-      attempt("run Oxlint", () => {
-        for (const [file, text] of [...files, ...OWN_FILES]) {
-          const target = path.join(copies, file);
-          fs.mkdirSync(path.dirname(target), { recursive: true });
-          fs.writeFileSync(
-            target,
-            text.replace(/(?<=\b(?:eslint|oxlint)-)disable/gu, "ignored"),
-          );
-        }
-        const command = bundledEffectTsgo({
-          entryUrl: import.meta.url,
-          args: [
-            "oxlint",
-            `--config=${path.join(packageRoot, "oxlint", "ratchet.json")}`,
-            "--format=json",
-            "--no-error-on-unmatched-pattern",
-            // A temporary folder can lie in one that Git ignores.
-            "--no-ignore=vcs",
-            `--ignore-path=${NOTHING_SKIPPED}`,
-            ...[...NEVER_COUNTED, ...(settings.ignore ?? [])].map(
-              (glob) => `--ignore-pattern=${glob}`,
-            ),
-            ".",
-          ],
-          env,
-          cwd: copies,
+      Effect.gen(function* () {
+        const command = yield* attempt("prepare Oxlint copies", () => {
+          for (const [file, text] of [...files, ...OWN_FILES]) {
+            const target = path.join(copies, file);
+            fs.mkdirSync(path.dirname(target), { recursive: true });
+            fs.writeFileSync(
+              target,
+              text.replace(/(?<=\b(?:eslint|oxlint)-)disable/gu, "ignored"),
+            );
+          }
+          return bundledEffectTsgo({
+            entryUrl: import.meta.url,
+            args: [
+              "oxlint",
+              `--config=${path.join(packageRoot, "oxlint", "ratchet.json")}`,
+              "--format=json",
+              "--no-error-on-unmatched-pattern",
+              // A temporary folder can lie in one that Git ignores.
+              "--no-ignore=vcs",
+              `--ignore-path=${NOTHING_SKIPPED}`,
+              ...[...NEVER_COUNTED, ...(settings.ignore ?? [])].map(
+                (glob) => `--ignore-pattern=${glob}`,
+              ),
+              ".",
+            ],
+            env,
+            cwd: copies,
+          });
         });
-        return spawnSync(command.command, command.args, {
-          cwd: command.cwd,
-          env: command.env,
-          encoding: "utf8",
-          maxBuffer: 1024 * 1024 * 1024,
+        return yield* Effect.tryPromise({
+          try: (signal) => {
+            const { promise, resolve } = Promise.withResolvers<{
+              readonly stdout: string;
+              readonly stderr: string;
+              readonly error: Error | undefined;
+            }>();
+            const proc = spawn(command.command, [...command.args], {
+              cwd: command.cwd,
+              env: command.env,
+              signal,
+              stdio: ["ignore", "pipe", "pipe"],
+            });
+            const outChunks: Array<Buffer> = [];
+            const errChunks: Array<Buffer> = [];
+            proc.stdout.on("data", (chunk: Buffer) => outChunks.push(chunk));
+            proc.stderr.on("data", (chunk: Buffer) => errChunks.push(chunk));
+            proc.once("error", (error) => {
+              resolve({
+                stdout: Buffer.concat(outChunks).toString("utf8"),
+                stderr: Buffer.concat(errChunks).toString("utf8"),
+                error,
+              });
+            });
+            proc.once("close", () => {
+              resolve({
+                stdout: Buffer.concat(outChunks).toString("utf8"),
+                stderr: Buffer.concat(errChunks).toString("utf8"),
+                error: undefined,
+              });
+            });
+            return promise;
+          },
+          catch: (cause) =>
+            new RatchetError({
+              message: `Cannot run Oxlint: ${ownText(cause)}`,
+            }),
         });
       }),
     (copies) =>
@@ -253,21 +288,77 @@ const readNow = (root: string, files: ReadonlyArray<string>) =>
     );
   });
 
+const CAT_FILE_HEADER_RE = /^[0-9a-f]{40,} (\S+) (\d+)$/u;
+
+/** Parses `git cat-file --batch` binary output in byte offsets so multi-byte UTF-8 stays intact. */
+function parseCatFileBatch(
+  files: ReadonlyArray<string>,
+  output: Buffer,
+): Map<string, string> {
+  const result = new Map<string, string>();
+  let offset = 0;
+  for (const file of files) {
+    if (offset >= output.length) break;
+    const nl = output.indexOf(0x0a, offset);
+    if (nl === -1) break;
+    const header = output.subarray(offset, nl).toString("utf8");
+    offset = nl + 1;
+    const match = CAT_FILE_HEADER_RE.exec(header);
+    if (match === null) continue;
+    const type = match[1];
+    const size = Number(match[2]);
+    if (
+      !Number.isSafeInteger(size) ||
+      size < 0 ||
+      offset + size > output.length
+    ) {
+      break;
+    }
+    if (type === "blob") {
+      result.set(file, output.subarray(offset, offset + size).toString("utf8"));
+    }
+    offset += size + 1;
+  }
+  return result;
+}
+
 /** The files as they were in the commit `base`. */
 const readBefore = (
   project: Project,
   base: string,
   files: ReadonlyArray<string>,
-) =>
-  Effect.sync(
-    (): Files =>
-      new Map(
-        files.flatMap((file) => {
-          const text = git(project, "show", `${base}:${file}`);
-          return Result.isSuccess(text) ? [[file, text.success]] : [];
-        }),
-      ),
-  );
+): Effect.Effect<Files> =>
+  Effect.try({
+    try: (): Files => {
+      if (files.length === 0) return new Map();
+      // `git cat-file --batch` splits each input line on whitespace, so paths with whitespace use `git show`.
+      const batchable = files.filter((file) => !/\s/u.test(file));
+      const fallback = files.filter((file) => /\s/u.test(file));
+      const out = new Map<string, string>();
+      let remaining: ReadonlyArray<string> = fallback;
+      if (batchable.length > 0) {
+        const ran = spawnSync("git", ["cat-file", "--batch"], {
+          cwd: project.cwd,
+          env: gitEnvironment(project.env),
+          input: batchable.map((file) => `${base}:${file}\n`).join(""),
+          maxBuffer: 256 * 1024 * 1024,
+        });
+        if (ran.status === 0 && Buffer.isBuffer(ran.stdout)) {
+          for (const [file, text] of parseCatFileBatch(batchable, ran.stdout)) {
+            out.set(file, text);
+          }
+        } else {
+          remaining = files;
+        }
+      }
+      for (const file of remaining) {
+        const text = git(project, "show", `${base}:${file}`);
+        if (Result.isSuccess(text)) out.set(file, text.success);
+      }
+      return out;
+    },
+    catch: () => new Map<string, string>(),
+  }).pipe(Effect.orElseSucceed((): Files => new Map()));
 
 /** Pairs each place in `now` with one in `before` that has the same key. Returns the places without a partner. */
 function unpaired(
@@ -353,12 +444,12 @@ export const runRatchet = Effect.fn("runRatchet")(function* (
   const files = changed
     .map((file) => file.replaceAll("\\", "/"))
     .filter(counts);
-  const before = yield* lint(
-    yield* readBefore(project, base, files),
-    settings,
-    env,
+  const beforeFiles = yield* readBefore(project, base, files);
+  const nowFiles = yield* readNow(root, files);
+  const [before, now] = yield* Effect.all(
+    [lint(beforeFiles, settings, env), lint(nowFiles, settings, env)],
+    { concurrency: 2 },
   );
-  const now = yield* lint(yield* readNow(root, files), settings, env);
   const broken = now.unreadable[0];
   if (broken !== undefined) {
     return yield* new RatchetError({

@@ -714,4 +714,30 @@ export const b = Effect.gen(function* () {
     );
     expect(Result.isSuccess(report)).toBe(true);
   });
+
+  test("compares batches with multi-byte UTF-8 files, added files, and filenames containing spaces", () => {
+    using box = repository({
+      "src/utf8.ts": `// åøæ … 🚀\n${one}`,
+      "src/after.ts": `${one}`,
+      "src/with space.ts": `${one}`,
+    });
+    box.write({
+      "src/utf8.ts": `// åøæ … 🚀\n${one}export const x = 1;\n`,
+      "src/after.ts": `${one}export const y = 2;\n`,
+      "src/with space.ts": `${one}export const z = 3;\n`,
+      "src/added.ts": "export const fresh = 1;\n",
+    });
+    const ok = box.cli(["ratchet"]);
+    expect(ok.exitCode, ok.output).toBe(0);
+    expect(ok.output).toContain(
+      "3 place(s) in the changed files are outside Effect, before 3",
+    );
+
+    box.write({ "src/after.ts": two });
+    const bad = box.cli(["ratchet"]);
+    expect(bad.exitCode, bad.output).toBe(1);
+    expect(bad.output).toContain(
+      "4 place(s) in the changed files are outside Effect, before 3",
+    );
+  });
 });
