@@ -1,16 +1,20 @@
-import { describe, expect, test } from "vite-plus/test";
+import { describe, expect, test, vi } from "vite-plus/test";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   appendNodePath,
+  bundledEffectTsgo,
   extractEffectTsgoBin,
   resolveBundledNodeModules,
 } from "../src/effect-tsgo-env.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const DIST_BIN = path.join(ROOT, "dist", "effect-tsgo.js");
+
+vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 
 function makeTempDir(prefix: string): string {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -395,6 +399,143 @@ describe("effect-tsgo bundled launcher", () => {
       expect(tsrsLintRes.status, tsrsLintRes.stdout + tsrsLintRes.stderr).toBe(
         0,
       );
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("bundledEffectTsgo dispatches proxy commands directly and falls back for non-proxy or invalid commands", () => {
+    const entryUrl = pathToFileURL(DIST_BIN).href;
+
+    const tsc = bundledEffectTsgo({
+      entryUrl,
+      args: ["tsc", "--noEmit"],
+      env: process.env,
+      cwd: ROOT,
+    });
+    expect(path.basename(tsc.command)).toMatch(/^tsc(?:\.exe)?$/u);
+    expect(tsc.args).toEqual(["--noEmit"]);
+
+    const tscTagged = bundledEffectTsgo({
+      entryUrl,
+      args: ["tsc@latest", "--version"],
+      env: process.env,
+      cwd: ROOT,
+    });
+    expect(path.basename(tscTagged.command)).toMatch(/^tsc(?:\.exe)?$/u);
+    expect(tscTagged.args).toEqual(["--version"]);
+
+    const tsrs = bundledEffectTsgo({
+      entryUrl,
+      args: ["tsrs", "--noEmit"],
+      env: process.env,
+      cwd: ROOT,
+    });
+    expect(path.basename(tsrs.command)).toMatch(/^tsrs(?:\.exe)?$/u);
+    expect(tsrs.args).toEqual(["--noEmit"]);
+
+    const oxlint = bundledEffectTsgo({
+      entryUrl,
+      args: ["oxlint", "--type-aware"],
+      env: process.env,
+      cwd: ROOT,
+    });
+    expect(oxlint.command).toBe(process.execPath);
+    expect(oxlint.args[0]).toContain(`${path.sep}oxlint${path.sep}`);
+    expect(oxlint.args[0]).not.toContain("effect-tsgo.cjs");
+    expect(oxlint.args.slice(1)).toEqual(["--type-aware"]);
+    expect(oxlint.env["EFFECT_TSGO_OXLINT_BINDING"]).toBeDefined();
+    expect(oxlint.env["EFFECT_TSGO_TSGOLINT_PATH"]).toBeDefined();
+    expect(oxlint.env["NODE_OPTIONS"]).toContain("oxlint-bridge.cjs");
+    expect(oxlint.env["BUN_OPTIONS"]).toContain("oxlint-bridge.cjs");
+
+    const tsrsLint = bundledEffectTsgo({
+      entryUrl,
+      args: ["--tsrs-lint", "oxlint", "--type-aware"],
+      env: process.env,
+      cwd: ROOT,
+    });
+    expect(tsrsLint.env["EFFECT_TSGO_TSGOLINT_MODE"]).toBe("tsrs");
+    expect(tsrsLint.env["EFFECT_TSGO_TSGOLINT_PATH"]).toMatch(
+      /tsrs(?:\.exe)?$/u,
+    );
+
+    const vp = bundledEffectTsgo({
+      entryUrl,
+      args: ["vp", "check"],
+      env: process.env,
+      cwd: ROOT,
+    });
+    expect(vp.command).toBe(process.execPath);
+    expect(vp.args[0]).toContain("vite-plus");
+    expect(vp.args[0]).not.toContain("effect-tsgo.cjs");
+    expect(vp.args.slice(1)).toEqual(["check"]);
+    expect(vp.env["EFFECT_TSGO_OXLINT_BINDING"]).toBeDefined();
+
+    // Non-proxy commands and unsupported versions fall back to @effect/tsgo's CLI.
+    for (const fallbackArgs of [
+      ["--version"],
+      ["patch", "--typescript"],
+      ["tsc@0.0.0-unsupported", "--noEmit"],
+      ["--tsrs-lint", "tsc", "--noEmit"],
+      ["oxlint@1.0.0", "--version"],
+    ]) {
+      const fallback = bundledEffectTsgo({
+        entryUrl,
+        args: fallbackArgs,
+        env: process.env,
+        cwd: ROOT,
+      });
+      expect(fallback.command).toBe(process.execPath);
+      expect(fallback.args[0]).toContain("effect-tsgo.cjs");
+      expect(fallback.args.slice(1)).toEqual(fallbackArgs);
+    }
+  });
+
+  test("downloads nothing in a folder without packages", () => {
+    const tmp = makeTempDir("ec-tsgo-empty-");
+    try {
+      const cwd = path.join(tmp, "project");
+      const cache = path.join(tmp, "cache");
+      fs.mkdirSync(cwd);
+      fs.mkdirSync(cache);
+      for (const args of [
+        ["tsc", "--version"],
+        ["tsrs", "--version"],
+        ["oxlint", "--version"],
+      ]) {
+        const run = spawnSync(process.execPath, [DIST_BIN, ...args], {
+          cwd,
+          env: {
+            ...process.env,
+            NODE_PATH: undefined,
+            BUN_INSTALL_CACHE_DIR: cache,
+          },
+          encoding: "utf8",
+          timeout: 60_000,
+        });
+        expect(run.status, run.stdout + run.stderr).toBe(0);
+        expect(fs.readdirSync(cache), args.join(" ")).toEqual([]);
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("lets @effect/tsgo report an installed package.json that is cut off", () => {
+    const tmp = makeTempDir("ec-tsgo-cut-off-");
+    try {
+      const pkg = path.join(tmp, "node_modules", "typescript");
+      fs.mkdirSync(pkg, { recursive: true });
+      fs.writeFileSync(path.join(tmp, "package.json"), "{}");
+      fs.writeFileSync(path.join(pkg, "package.json"), '{ "version": "7.');
+      const run = bundledEffectTsgo({
+        entryUrl: pathToFileURL(DIST_BIN).href,
+        args: ["tsc", "--noEmit"],
+        env: process.env,
+        cwd: tmp,
+      });
+      expect(run.args[0]).toContain("effect-tsgo.cjs");
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
