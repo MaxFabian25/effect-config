@@ -202,6 +202,127 @@ describe("effect-doctor", () => {
   );
 
   it.effect(
+    "reads supported oxlint-tsgolint versions from matching platform upstream.json without reading effect-tsgo.cjs",
+    () => {
+      const files = makeCleanRepoFiles("/repo");
+      files["/repo/package.json"] = manifest({
+        name: "upstream-only",
+        dependencies: { effect: "4.2.2" },
+        devDependencies: {
+          "@effect/tsgo": "0.99.0",
+          oxlint: "1.98.0",
+          "@oxlint/plugins": "1.98.0",
+          "oxlint-tsgolint": "7.1.1000",
+        },
+      });
+      files["/repo/node_modules/@effect/tsgo/package.json"] = JSON.stringify({
+        name: "@effect/tsgo",
+        version: "0.99.0",
+      });
+      const platformDir = `/repo/node_modules/@effect/tsgo-${process.platform}-${process.arch}`;
+      files[`${platformDir}/package.json`] = JSON.stringify({
+        name: `@effect/tsgo-${process.platform}-${process.arch}`,
+        version: "0.99.0",
+      });
+      files[`${platformDir}/lib/upstream.json`] = JSON.stringify({
+        schemaVersion: 5,
+        components: {
+          "oxlint-tsgolint": {
+            "7.1.2000": {},
+          },
+        },
+      });
+
+      return Effect.gen(function* () {
+        const summary = yield* inspectRepository("/repo");
+        const finding = summary.findings.find(
+          (f) => f.code === "tsgo-tsgolint-incompatible",
+        );
+        expect(finding?.message).toContain("7.1.2000");
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files)));
+    },
+  );
+
+  it.effect.each([
+    ["stale version", "0.74.1"],
+    ["missing manifest", undefined],
+  ] as const)(
+    "ignores platform upstream.json and falls back to effect-tsgo.cjs when platform package.json has %s",
+    ([, platformVersion]) => {
+      const files = makeCleanRepoFiles("/repo");
+      files["/repo/package.json"] = manifest({
+        name: "stale-platform",
+        dependencies: { effect: "4.2.2" },
+        devDependencies: {
+          "@effect/tsgo": "0.99.0",
+          oxlint: "1.98.0",
+          "@oxlint/plugins": "1.98.0",
+          "oxlint-tsgolint": "7.1.2000",
+        },
+      });
+      files["/repo/node_modules/@effect/tsgo/package.json"] = JSON.stringify({
+        name: "@effect/tsgo",
+        version: "0.99.0",
+      });
+      files["/repo/node_modules/@effect/tsgo/dist/effect-tsgo.cjs"] = [
+        "var components = {",
+        '\t"oxlint-tsgolint": {',
+        '\t\t"7.1.2000": {}',
+        "\t}",
+        "};",
+      ].join("\n");
+      const platformDir = `/repo/node_modules/@effect/tsgo-${process.platform}-${process.arch}`;
+      if (platformVersion !== undefined) {
+        files[`${platformDir}/package.json`] = JSON.stringify({
+          name: `@effect/tsgo-${process.platform}-${process.arch}`,
+          version: platformVersion,
+        });
+      }
+      files[`${platformDir}/lib/upstream.json`] = JSON.stringify({
+        schemaVersion: 5,
+        components: {
+          "oxlint-tsgolint": {
+            "7.0.2009": {},
+          },
+        },
+      });
+
+      return Effect.gen(function* () {
+        const summary = yield* inspectRepository("/repo");
+        expect(
+          summary.findings.some((f) => f.code === "tsgo-tsgolint-incompatible"),
+        ).toBe(false);
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files)));
+    },
+  );
+
+  it.effect.each([
+    [
+      "multiline dynamic import",
+      'export const x = import(\n  "virt\\\nual:secret"\n);\n',
+    ],
+    [
+      "multiline from clause",
+      'import { x } from\n  "v\\ite";\nexport const y = x;\n',
+    ],
+    [
+      "multiline require with CRLF",
+      'export const x = require(\n  "virt\\\r\nual:secret"\n);\n',
+    ],
+    ["escaped template literal", "export const x = import(\n  `v\\ite`\n);\n"],
+  ] as const)("catches %s despite the fast pre-filter", ([, code]) => {
+    const files = makeCleanRepoFiles("/repo");
+    files["/repo/src/escaped.ts"] = code;
+
+    return Effect.gen(function* () {
+      const summary = yield* inspectRepository("/repo");
+      expect(
+        summary.findings.some((f) => f.code === "vite-import-outside-entry"),
+      ).toBe(true);
+    }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files)));
+  });
+
+  it.effect(
     "detects retired @effect/ui*, archived pkg.pr.new tarballs, @effect/ui-devtools parity, and multi-repo effect version drift",
     () => {
       const files: Record<string, string> = {

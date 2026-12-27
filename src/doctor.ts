@@ -200,6 +200,16 @@ function isJsBoundaryGlob(glob: string): boolean {
   return false;
 }
 
+function extractUpstreamTsgolintVersions(
+  raw: unknown,
+): ReadonlyArray<string> | undefined {
+  if (!isRecord(raw) || !isRecord(raw["components"])) return undefined;
+  const tsgolint = raw["components"]["oxlint-tsgolint"];
+  if (!isRecord(tsgolint)) return undefined;
+  const versions = Object.keys(tsgolint);
+  return versions.length > 0 ? versions : undefined;
+}
+
 function extractTsgoSupportedTsgolintVersions(
   bundleText: string,
 ): ReadonlyArray<string> | undefined {
@@ -406,25 +416,55 @@ const findSupportedTsgolintVersions = Effect.fn(
       "tsgo",
       "package.json",
     );
-    const bundlePath = path.join(
-      searchDir,
-      "node_modules",
-      "@effect",
-      "tsgo",
-      "dist",
-      "effect-tsgo.cjs",
-    );
-    if ((yield* fsSvc.exists(pkgPath)) && (yield* fsSvc.exists(bundlePath))) {
+    if (yield* fsSvc.exists(pkgPath)) {
       const pkgRaw = yield* readJsoncFile(pkgPath).pipe(
         Effect.orElseSucceed(() => undefined),
       );
       if (isRecord(pkgRaw) && pkgRaw.version === declaredTsgoVersion) {
-        const bundleText = yield* fsSvc
-          .readText(bundlePath)
-          .pipe(Effect.orElseSucceed(() => ""));
-        const extracted = extractTsgoSupportedTsgolintVersions(bundleText);
-        if (extracted !== undefined) {
-          return extracted;
+        const platformDir = path.join(
+          searchDir,
+          "node_modules",
+          "@effect",
+          `tsgo-${process.platform}-${process.arch}`,
+        );
+        const platformPkgPath = path.join(platformDir, "package.json");
+        const upstreamPath = path.join(platformDir, "lib", "upstream.json");
+        if (
+          (yield* fsSvc.exists(platformPkgPath)) &&
+          (yield* fsSvc.exists(upstreamPath))
+        ) {
+          const platformPkgRaw = yield* readJsoncFile(platformPkgPath).pipe(
+            Effect.orElseSucceed(() => undefined),
+          );
+          if (
+            isRecord(platformPkgRaw) &&
+            platformPkgRaw.version === declaredTsgoVersion
+          ) {
+            const upstreamRaw = yield* readJsoncFile(upstreamPath).pipe(
+              Effect.orElseSucceed(() => undefined),
+            );
+            const fromUpstream = extractUpstreamTsgolintVersions(upstreamRaw);
+            if (fromUpstream !== undefined) {
+              return fromUpstream;
+            }
+          }
+        }
+        const bundlePath = path.join(
+          searchDir,
+          "node_modules",
+          "@effect",
+          "tsgo",
+          "dist",
+          "effect-tsgo.cjs",
+        );
+        if (yield* fsSvc.exists(bundlePath)) {
+          const bundleText = yield* fsSvc
+            .readText(bundlePath)
+            .pipe(Effect.orElseSucceed(() => ""));
+          const extracted = extractTsgoSupportedTsgolintVersions(bundleText);
+          if (extracted !== undefined) {
+            return extracted;
+          }
         }
       }
     }
@@ -505,6 +545,25 @@ export function isViteBoundarySpecifier(specifier: string): boolean {
     specifier.startsWith("vite/") ||
     specifier.startsWith("virtual:") ||
     specifier.startsWith("@tailwindcss/vite/")
+  );
+}
+
+/**
+ * Every specifier checked by `isEffectUiSpecifier`, `isEffectUiDevtoolsSpecifier`,
+ * and `isViteBoundarySpecifier` contains one of these substrings.
+ */
+const RELEVANT_IMPORT_HINT_RE = /vite|virtual:|effect\/ui|@effect\/ui/u;
+
+/**
+ * Sound pre-filter matching `src/source-reader.ts`'s string/template escape handling:
+ * a string or template literal can only decode to a Vite/UI specifier without matching
+ * literally if it contains a backslash escape or line continuation.
+ */
+function mayContainRelevantImport(sourceText: string): boolean {
+  if (RELEVANT_IMPORT_HINT_RE.test(sourceText)) return true;
+  if (!sourceText.includes("\\")) return false;
+  return RELEVANT_IMPORT_HINT_RE.test(
+    sourceText.replace(/\\(?:\r\n|\r|\n)?/gu, ""),
   );
 }
 
@@ -1038,6 +1097,9 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
       const sourceText = yield* fsSvc
         .readText(fullPath)
         .pipe(Effect.orElseSucceed(() => ""));
+      if (!mayContainRelevantImport(sourceText)) {
+        continue;
+      }
       sourceFiles.push({
         fullPath,
         specifiers: extractImportedSpecifiers(sourceText, fullPath),
