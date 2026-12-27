@@ -7,10 +7,25 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Console, Effect, Schema } from "effect";
+import { Console, Effect, Layer, Schema } from "effect";
 import basePreset from "../oxlint/base.json" with { type: "json" };
 import strictPreset from "../oxlint/strict-boundaries.json" with { type: "json" };
 import { dependencies } from "../package.json" with { type: "json" };
+import {
+  formatBoundaryAuditReport,
+  inspectBoundaryRepositories,
+} from "../src/boundaries.ts";
+import { inspectDocsRepositories } from "../src/docs.ts";
+import {
+  DoctorFileSystem,
+  formatReport,
+  inspectRepositories,
+} from "../src/doctor.ts";
+import { DoctorGitHub } from "../src/github.ts";
+import {
+  checkModuleBoundaries,
+  formatModuleBoundaryReport,
+} from "../src/module-boundaries.ts";
 import { LINT_PLANTS } from "./lint-plants.ts";
 
 class FaultHarnessError extends Schema.TaggedError<
@@ -676,6 +691,40 @@ const missedLintPlants = Effect.gen(function* () {
   ];
 });
 
+const runInProcess = Effect.fn("runInProcess")(function* (
+  kind: Exclude<Kind, "oxlint" | "tsgo">,
+  dir: string,
+): Effect.fn.Return<CommandResult, never, DoctorFileSystem | DoctorGitHub> {
+  if (kind === "doctor") {
+    const report = yield* inspectRepositories([dir], { strict: true });
+    return { exitCode: report.exitCode, output: formatReport(report) };
+  }
+  if (kind === "docs") {
+    const report = yield* inspectDocsRepositories([dir], { strict: true });
+    return { exitCode: report.exitCode, output: formatReport(report) };
+  }
+  if (kind === "boundaries") {
+    return yield* inspectBoundaryRepositories([dir], { strict: true }).pipe(
+      Effect.map((report): CommandResult => ({
+        exitCode: report.exitCode,
+        output: formatBoundaryAuditReport(report),
+      })),
+      Effect.catchTag("BoundaryAuditError", (error) =>
+        Effect.succeed({ exitCode: 2, output: error.message }),
+      ),
+    );
+  }
+  return yield* checkModuleBoundaries(dir, { strict: true }).pipe(
+    Effect.map((report): CommandResult => ({
+      exitCode: report.exitCode,
+      output: formatModuleBoundaryReport(report),
+    })),
+    Effect.catchTag("ModuleBoundaryError", (error) =>
+      Effect.succeed({ exitCode: 2, output: error.message }),
+    ),
+  );
+});
+
 /** Plants one fault in a fixture of its own. Says what went wrong unless the aimed check catches it. */
 const missedPlant = Effect.fn("missedPlant")(function* (plant: PlantCase) {
   const files: Record<string, string> = { ...baseFixtureFiles() };
@@ -697,7 +746,10 @@ const missedPlant = Effect.fn("missedPlant")(function* (plant: PlantCase) {
 
   const plantDir = yield* createTempFixture(files);
   try {
-    const res = yield* runCmd(commandFor(plant.kind, plantDir), plantDir);
+    const res =
+      plant.kind === "oxlint" || plant.kind === "tsgo"
+        ? yield* runCmd(commandFor(plant.kind, plantDir), plantDir)
+        : yield* runInProcess(plant.kind, plantDir);
     return res.exitCode !== 0 && res.output.includes(plant.expectedSubstring)
       ? undefined
       : `${plant.id}: MISSED (exit=${String(res.exitCode)}, expected "${plant.expectedSubstring}")\n${res.output.slice(0, 400)}`;
@@ -709,8 +761,15 @@ const missedPlant = Effect.fn("missedPlant")(function* (plant: PlantCase) {
 const main = Effect.gen(function* () {
   const cleanDir = yield* createTempFixture(baseFixtureFiles());
   try {
-    for (const kind of KINDS) {
-      const res = yield* runCmd(commandFor(kind, cleanDir), cleanDir);
+    const cleanResults = yield* Effect.forEach(
+      KINDS,
+      (kind) =>
+        runCmd(commandFor(kind, cleanDir), cleanDir).pipe(
+          Effect.map((res) => ({ kind, res })),
+        ),
+      { concurrency: "unbounded" },
+    );
+    for (const { kind, res } of cleanResults) {
       if (res.exitCode !== 0) {
         yield* Console.error(
           `CLEAN ${kind.toUpperCase()} FAILED:\n${res.output}`,
@@ -722,11 +781,12 @@ const main = Effect.gen(function* () {
     yield* removeDir(cleanDir);
   }
 
-  const missed = yield* Effect.forEach(PLANTS, missedPlant, {
-    concurrency: 4,
-  });
+  const [lintFailures, missed] = yield* Effect.all(
+    [missedLintPlants, Effect.forEach(PLANTS, missedPlant, { concurrency: 4 })],
+    { concurrency: 2 },
+  );
   const failures = [
-    ...(yield* missedLintPlants),
+    ...lintFailures,
     ...missed.filter((failure) => failure !== undefined),
   ];
   const total =
@@ -747,4 +807,7 @@ const main = Effect.gen(function* () {
   return 0;
 });
 
-process.exitCode = await Effect.runPromise(main);
+const runtimeLayer = Layer.merge(DoctorFileSystem.live, DoctorGitHub.live);
+process.exitCode = await Effect.runPromise(
+  main.pipe(Effect.provide(runtimeLayer)),
+);
