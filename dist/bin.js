@@ -6842,20 +6842,50 @@ var TOOLCHAIN_PACKAGES = [
   "typescript",
   "@effect/tsgo"
 ];
+var GUARDED_PACKAGES = new Set(TOOLCHAIN_PACKAGES);
+var TYPESCRIPT_PACKAGES = ["typescript", "@typescript/native"];
+var TSRS_REPLACEMENT_TARGETS = new Set([
+  "darwin-arm64",
+  "darwin-x64",
+  "linux-x64-gnu",
+  "linux-arm64-gnu",
+  "win32-x64",
+  "win32-arm64"
+]);
+function requireFrom(location) {
+  return createRequire(location);
+}
+function pathExists(target) {
+  return fs6.existsSync(target);
+}
+function realPath(target) {
+  return fs6.realpathSync(target);
+}
+function safeRealPath(target) {
+  try {
+    return realPath(target);
+  } catch {
+    return path13.resolve(target);
+  }
+}
+function isWithinDir(candidate, dir) {
+  const rel = path13.relative(dir, candidate);
+  return rel === "" || !rel.startsWith("..") && !path13.isAbsolute(rel);
+}
 function addUniqueDir(dirs, dir) {
-  if (dir.length > 0 && !dirs.includes(dir) && fs6.existsSync(dir)) {
+  if (dir.length > 0 && !dirs.includes(dir) && pathExists(dir)) {
     dirs.push(dir);
   }
 }
 function resolveBundledNodeModules(pkgRoot) {
-  const realPkgRoot = fs6.realpathSync(pkgRoot);
+  const realPkgRoot = realPath(pkgRoot);
   const candidates = [
     path13.join(realPkgRoot, "node_modules"),
     path13.dirname(realPkgRoot)
   ];
   const dirs = [];
   for (const dir of candidates) {
-    if (fs6.existsSync(path13.join(dir, "oxlint")) || fs6.existsSync(path13.join(dir, "typescript"))) {
+    if (pathExists(path13.join(dir, "oxlint")) || pathExists(path13.join(dir, "typescript"))) {
       dirs.push(dir);
     }
   }
@@ -6863,9 +6893,9 @@ function resolveBundledNodeModules(pkgRoot) {
   for (const dir of baseDirs) {
     for (const pkg of TOOLCHAIN_PACKAGES) {
       const pkgDir = path13.join(dir, ...pkg.split("/"));
-      if (!fs6.existsSync(pkgDir))
+      if (!pathExists(pkgDir))
         continue;
-      const realPkgDir = fs6.realpathSync(pkgDir);
+      const realPkgDir = realPath(pkgDir);
       const nestedNodeModules = path13.join(realPkgDir, "node_modules");
       addUniqueDir(dirs, nestedNodeModules);
       const parentNodeModules = pkg.startsWith("@") ? path13.dirname(path13.dirname(realPkgDir)) : path13.dirname(realPkgDir);
@@ -6877,8 +6907,8 @@ function resolveBundledNodeModules(pkgRoot) {
   return dirs;
 }
 function resolveProjectRoot(pkgRoot, cwd) {
-  const realCwd = fs6.realpathSync(cwd);
-  const realPkgRoot = fs6.realpathSync(pkgRoot);
+  const realCwd = realPath(cwd);
+  const realPkgRoot = realPath(pkgRoot);
   const sep = path13.sep;
   const marker = `${sep}node_modules${sep}`;
   const markerIdx = realPkgRoot.indexOf(marker);
@@ -6922,16 +6952,379 @@ function extractEffectTsgoBin(pkgJson) {
   }
   throw new Error("@effect/tsgo/package.json does not declare an effect-tsgo bin entry.");
 }
+function parseProxyInvocation(argv) {
+  const arg0 = argv[0];
+  let tsrsLint;
+  if (arg0 === "--tsrs-lint") {
+    tsrsLint = { version: undefined };
+  } else if (arg0 !== undefined && arg0.startsWith("--tsrs-lint=")) {
+    tsrsLint = { version: arg0.slice(12) };
+  }
+  const [first, ...args] = tsrsLint === undefined ? argv : argv.slice(1);
+  if (first === undefined)
+    return;
+  const sep = first.indexOf("@");
+  const tool = sep === -1 ? first : first.slice(0, sep);
+  if (tool !== "tsc" && tool !== "tsrs" && tool !== "oxlint" && tool !== "vp") {
+    return;
+  }
+  return {
+    tool,
+    version: sep === -1 ? undefined : first.slice(sep + 1),
+    tsrsLint,
+    args
+  };
+}
+function isGlibc() {
+  if (process.platform !== "linux")
+    return false;
+  const reportApi = process.report;
+  const report = typeof reportApi?.getReport === "function" ? reportApi.getReport() : undefined;
+  return isRecord2(report) && isRecord2(report["header"]) && typeof report["header"]["glibcVersionRuntime"] === "string";
+}
+function toRecordOfRecords(value) {
+  if (!isRecord2(value))
+    return;
+  const out = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (isRecord2(entry))
+      out[key] = entry;
+  }
+  return out;
+}
+function loadJson(requireFn, filePath) {
+  try {
+    return requireFn(filePath);
+  } catch {
+    return;
+  }
+}
+function loadUpstreamManifest(requireFromTsgo, platformDir) {
+  const raw = loadJson(requireFromTsgo, path13.join(platformDir, "lib", "upstream.json"));
+  if (!isRecord2(raw) || raw["schemaVersion"] !== 5)
+    return;
+  const tags = toRecordOfRecords(raw["tags"]);
+  const components = toRecordOfRecords(raw["components"]);
+  if (tags === undefined || components === undefined)
+    return;
+  return { tags, components };
+}
+function selectVersion(upstream, component, requested, installed) {
+  const compMap = upstream.components[component];
+  const tagMap = upstream.tags[component];
+  if (compMap === undefined || tagMap === undefined)
+    return;
+  if (requested !== undefined) {
+    if (requested === "")
+      return;
+    const tagVal = Object.hasOwn(tagMap, requested) ? tagMap[requested] : undefined;
+    const resolved = typeof tagVal === "string" ? tagVal : requested;
+    return Object.hasOwn(compMap, resolved) ? resolved : undefined;
+  }
+  if (installed !== undefined && Object.hasOwn(compMap, installed)) {
+    return installed;
+  }
+  const latest = tagMap["latest"];
+  return typeof latest === "string" && Object.hasOwn(compMap, latest) ? latest : undefined;
+}
+function packagedComponentPath(platformDir, upstream, component, version, fileName) {
+  const latestTs = upstream.tags["typescript"]?.["latest"];
+  if (component === "typescript" && version === latestTs) {
+    return path13.join(platformDir, "lib", fileName);
+  }
+  return path13.join(platformDir, "artifacts", component, version, fileName);
+}
+function toExecutablePath(filePath) {
+  return process.platform === "win32" && filePath.length >= 248 ? path13.win32.toNamespacedPath(filePath) : filePath;
+}
+function ensureExecutable(filePath) {
+  if (!pathExists(filePath))
+    return false;
+  if (process.platform === "win32")
+    return true;
+  try {
+    fs6.accessSync(filePath, fs6.constants.X_OK);
+    return true;
+  } catch {
+    try {
+      fs6.chmodSync(filePath, 493);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+function isTrustedResolution(resolved, realProjectRoot, realBundledDirs) {
+  const resolvedAbs = path13.resolve(resolved);
+  const resolvedReal = safeRealPath(resolved);
+  if (realProjectRoot.length > 0 && (isWithinDir(resolvedAbs, realProjectRoot) || isWithinDir(resolvedReal, realProjectRoot))) {
+    return true;
+  }
+  for (const dir of realBundledDirs) {
+    if (isWithinDir(resolvedAbs, dir) || isWithinDir(resolvedReal, dir)) {
+      return true;
+    }
+  }
+  return false;
+}
+function readInstalledPkg(requireFn, packageJsonPath) {
+  const parsed = loadJson(requireFn, packageJsonPath);
+  if (!isRecord2(parsed) || typeof parsed["version"] !== "string") {
+    return;
+  }
+  const binRaw = parsed["bin"];
+  const bin = typeof binRaw === "string" || isRecord2(binRaw) ? binRaw : undefined;
+  return { packageJsonPath, version: parsed["version"], bin };
+}
+function resolvePackage(fromRequire, pkgName, realProjectRoot, bundledDirs, realBundledDirs) {
+  const request = `${pkgName}/package.json`;
+  const guarded = GUARDED_PACKAGES.has(pkgName) && bundledDirs.length > 0;
+  let untrustedFallback;
+  try {
+    const resolved = fromRequire.resolve(request);
+    if (!guarded || isTrustedResolution(resolved, realProjectRoot, realBundledDirs)) {
+      return readInstalledPkg(fromRequire, resolved);
+    }
+    untrustedFallback = resolved;
+  } catch {}
+  if (!guarded)
+    return;
+  for (const dir of bundledDirs) {
+    try {
+      const resolved = fromRequire.resolve(request, { paths: [dir] });
+      return readInstalledPkg(fromRequire, resolved);
+    } catch {}
+  }
+  return untrustedFallback === undefined ? undefined : readInstalledPkg(fromRequire, untrustedFallback);
+}
+function packageBinPath(installed, binName) {
+  const raw = typeof installed.bin === "string" ? installed.bin : isRecord2(installed.bin) ? installed.bin[binName] : undefined;
+  if (typeof raw !== "string" || raw.length === 0)
+    return;
+  return path13.resolve(path13.dirname(installed.packageJsonPath), raw);
+}
+function isNativeTypescriptVersion(version) {
+  const match = /^\s*(\d+)/u.exec(version);
+  return match !== null && Number(match[1]) >= 7;
+}
+function oxlintPlatformTarget(glibc) {
+  const { platform, arch } = process;
+  if (arch !== "x64" && arch !== "arm64")
+    return;
+  if (platform !== "linux" && platform !== "darwin" && platform !== "win32") {
+    return;
+  }
+  const packageTarget = `${platform}-${arch}`;
+  const codeTarget = platform === "linux" ? `${packageTarget}-${glibc ? "gnu" : "musl"}` : packageTarget;
+  const oxlintTarget = platform === "win32" ? `${codeTarget}-msvc` : codeTarget;
+  return {
+    oxlintBinding: `oxlint.${oxlintTarget}.node`,
+    tsgolintExecutable: platform === "win32" ? "tsgolint.exe" : "tsgolint"
+  };
+}
+function tsrsReplacementPath(platformDir, upstream, version, env, glibc) {
+  const { platform, arch } = process;
+  if (platform === "linux" && !glibc)
+    return;
+  const target = platform === "linux" ? `${platform}-${arch}-gnu` : `${platform}-${arch}`;
+  if (!TSRS_REPLACEMENT_TARGETS.has(target))
+    return;
+  const exeName = platform === "win32" ? "tsrs.exe" : "tsrs";
+  const overrideDir = env["EFFECT_TSGO_TSRS_DIR"];
+  if (overrideDir !== undefined && overrideDir.length > 0) {
+    if (!path13.isAbsolute(overrideDir))
+      return;
+  }
+  const exe = overrideDir !== undefined && overrideDir.length > 0 ? path13.join(overrideDir, version, exeName) : packagedComponentPath(platformDir, upstream, "tsrs", version, exeName);
+  if (!pathExists(path13.join(path13.dirname(exe), "lib.d.ts")))
+    return;
+  if (!ensureExecutable(exe))
+    return;
+  return toExecutablePath(exe);
+}
+function normalizePreload(filePath) {
+  const normalized = process.platform === "win32" ? filePath.replaceAll("\\", "/") : filePath;
+  return /["\\]/u.test(normalized) ? undefined : normalized;
+}
+function resolveDirectProxy(options) {
+  const invocation = parseProxyInvocation(options.args);
+  if (invocation === undefined)
+    return;
+  const requireFromTsgo = requireFrom(options.tsgoPkgJsonPath);
+  const platformPkgName = `@effect/tsgo-${process.platform}-${process.arch}`;
+  let platformPkgJsonPath;
+  try {
+    platformPkgJsonPath = requireFromTsgo.resolve(`${platformPkgName}/package.json`);
+  } catch {
+    return;
+  }
+  const platformDir = path13.dirname(platformPkgJsonPath);
+  const upstream = loadUpstreamManifest(requireFromTsgo, platformDir);
+  if (upstream === undefined)
+    return;
+  const realProjectRoot = safeRealPath(options.projectRoot);
+  const realBundledDirs = options.bundledDirs.map(safeRealPath);
+  const cwdRequire = requireFrom(path13.join(options.cwd, "noop.js"));
+  const findInScope = (scope, pkgName) => resolvePackage(scope, pkgName, realProjectRoot, options.bundledDirs, realBundledDirs);
+  if (invocation.tool === "tsc") {
+    if (invocation.tsrsLint !== undefined)
+      return;
+    let installedTs;
+    if (invocation.version === undefined) {
+      for (const pkgName of TYPESCRIPT_PACKAGES) {
+        const found = findInScope(cwdRequire, pkgName);
+        if (found !== undefined && isNativeTypescriptVersion(found.version)) {
+          installedTs = found.version;
+          break;
+        }
+      }
+    }
+    const ver = selectVersion(upstream, "typescript", invocation.version, installedTs);
+    if (ver === undefined)
+      return;
+    const exeName = process.platform === "win32" ? "tsc.exe" : "tsc";
+    const exe = packagedComponentPath(platformDir, upstream, "typescript", ver, exeName);
+    if (!ensureExecutable(exe))
+      return;
+    return {
+      command: toExecutablePath(exe),
+      args: invocation.args,
+      cwd: options.cwd,
+      env: options.env
+    };
+  }
+  const glibc = isGlibc();
+  const vitePlusPkg = findInScope(cwdRequire, "vite-plus");
+  const scopes = vitePlusPkg === undefined ? [cwdRequire] : [cwdRequire, requireFrom(vitePlusPkg.packageJsonPath)];
+  const findInstalledTsrs = (vitePlusFirst) => {
+    const ordered = vitePlusFirst ? [...scopes].reverse() : scopes;
+    for (const scope of ordered) {
+      const found = findInScope(scope, "tsrs");
+      if (found !== undefined)
+        return found.version;
+    }
+    return;
+  };
+  if (invocation.tool === "tsrs") {
+    if (invocation.tsrsLint !== undefined)
+      return;
+    const installedTsrs = invocation.version === undefined ? findInstalledTsrs(false) : undefined;
+    const ver = selectVersion(upstream, "tsrs", invocation.version, installedTsrs);
+    if (ver === undefined)
+      return;
+    const exe = tsrsReplacementPath(platformDir, upstream, ver, options.env, glibc);
+    if (exe === undefined)
+      return;
+    return {
+      command: exe,
+      args: invocation.args,
+      cwd: options.cwd,
+      env: options.env
+    };
+  }
+  if (invocation.version !== undefined)
+    return;
+  if (process.platform === "linux" && !glibc)
+    return;
+  const target = oxlintPlatformTarget(glibc);
+  if (target === undefined)
+    return;
+  if (invocation.tool === "vp" && vitePlusPkg === undefined)
+    return;
+  let oxlintPkg;
+  let tsgolintPkg;
+  for (const scope of scopes) {
+    const foundOxlint = findInScope(scope, "oxlint");
+    if (foundOxlint !== undefined) {
+      oxlintPkg = foundOxlint;
+      tsgolintPkg = findInScope(scope, "oxlint-tsgolint");
+      break;
+    }
+  }
+  if (oxlintPkg === undefined)
+    return;
+  const oxlintComp = upstream.components["oxlint"];
+  if (oxlintComp === undefined || !Object.hasOwn(oxlintComp, oxlintPkg.version)) {
+    return;
+  }
+  const binding = packagedComponentPath(platformDir, upstream, "oxlint", oxlintPkg.version, target.oxlintBinding);
+  if (!pathExists(binding))
+    return;
+  const installedTsrs = findInstalledTsrs(invocation.tool === "vp");
+  const tsrsIsLinter = invocation.tsrsLint === undefined && tsgolintPkg === undefined && installedTsrs !== undefined;
+  let tsrsBinary;
+  if (installedTsrs !== undefined) {
+    const tsrsComp = upstream.components["tsrs"];
+    if (tsrsComp !== undefined && Object.hasOwn(tsrsComp, installedTsrs)) {
+      tsrsBinary = tsrsReplacementPath(platformDir, upstream, installedTsrs, options.env, glibc);
+    }
+    if (tsrsIsLinter && tsrsBinary === undefined)
+      return;
+  }
+  let linter;
+  if (invocation.tsrsLint !== undefined) {
+    if (invocation.tsrsLint.version === "")
+      return;
+    const ver = selectVersion(upstream, "tsrs", invocation.tsrsLint.version, invocation.tsrsLint.version === undefined ? findInstalledTsrs(false) : undefined);
+    if (ver === undefined)
+      return;
+    const exe = tsrsReplacementPath(platformDir, upstream, ver, options.env, glibc);
+    if (exe === undefined)
+      return;
+    linter = { kind: "tsrs", executable: exe };
+  } else if (tsrsIsLinter && tsrsBinary !== undefined) {
+    linter = { kind: "tsrs", executable: tsrsBinary };
+  } else if (tsgolintPkg !== undefined) {
+    const tsgolintComp = upstream.components["oxlint-tsgolint"];
+    if (tsgolintComp === undefined || !Object.hasOwn(tsgolintComp, tsgolintPkg.version)) {
+      return;
+    }
+    const exe = packagedComponentPath(platformDir, upstream, "oxlint-tsgolint", tsgolintPkg.version, target.tsgolintExecutable);
+    if (!ensureExecutable(exe))
+      return;
+    linter = { kind: "tsgolint", executable: toExecutablePath(exe) };
+  }
+  let bridgePath;
+  try {
+    bridgePath = requireFromTsgo.resolve("@effect/tsgo/oxlint-bridge");
+  } catch {
+    return;
+  }
+  const normalizedBridge = normalizePreload(bridgePath);
+  if (normalizedBridge === undefined)
+    return;
+  const targetBin = invocation.tool === "vp" ? vitePlusPkg !== undefined ? packageBinPath(vitePlusPkg, "vp") : undefined : packageBinPath(oxlintPkg, "oxlint");
+  if (targetBin === undefined)
+    return;
+  const nextEnv = { ...options.env };
+  if (linter !== undefined) {
+    delete nextEnv["EFFECT_TSGO_TSGOLINT_MODE"];
+    nextEnv["EFFECT_TSGO_TSGOLINT_PATH"] = linter.executable;
+    if (linter.kind === "tsrs") {
+      nextEnv["EFFECT_TSGO_TSGOLINT_MODE"] = "tsrs";
+    }
+  }
+  nextEnv["EFFECT_TSGO_OXLINT_BINDING"] = binding;
+  if (tsrsBinary !== undefined) {
+    nextEnv["TSRS_BINARY"] = tsrsBinary;
+  }
+  nextEnv["NODE_OPTIONS"] = prependRuntimeOption(nextEnv["NODE_OPTIONS"], `--require "${normalizedBridge}"`, normalizedBridge);
+  nextEnv["BUN_OPTIONS"] = prependRuntimeOption(nextEnv["BUN_OPTIONS"], `"--preload=${normalizedBridge}"`, normalizedBridge);
+  return {
+    command: process.execPath,
+    args: [targetBin, ...invocation.args],
+    cwd: options.cwd,
+    env: nextEnv
+  };
+}
 function bundledEffectTsgo(options) {
   const here = path13.dirname(fileURLToPath(options.entryUrl));
   const pkgRoot = path13.resolve(here, "..");
   const cwd = options.cwd ?? process.cwd();
   const bundledDirs = resolveBundledNodeModules(pkgRoot);
   const projectRoot = resolveProjectRoot(pkgRoot, cwd);
-  const requireFromHere = createRequire(options.entryUrl);
+  const requireFromHere = requireFrom(options.entryUrl);
   const tsgoPkgJsonPath = requireFromHere.resolve("@effect/tsgo/package.json");
-  const tsgoPkgJson = requireFromHere(tsgoPkgJsonPath);
-  const tsgoBin = path13.resolve(path13.dirname(tsgoPkgJsonPath), extractEffectTsgoBin(tsgoPkgJson));
   const nextEnv = { ...options.env };
   const nextNodePath = appendNodePath(options.env["NODE_PATH"], bundledDirs);
   if (nextNodePath !== undefined) {
@@ -6941,16 +7334,29 @@ function bundledEffectTsgo(options) {
     path13.join(here, "effect-tsgo-guard.cjs"),
     path13.join(pkgRoot, "dist", "effect-tsgo-guard.cjs")
   ];
-  const guardPath = guardCandidates.find((candidate) => fs6.existsSync(candidate));
+  const guardPath = guardCandidates.find(pathExists);
   if (bundledDirs.length > 0 && guardPath !== undefined) {
-    const normalizedGuard = process.platform === "win32" ? guardPath.replaceAll("\\", "/") : guardPath;
-    if (!/["\\]/u.test(normalizedGuard)) {
+    const normalizedGuard = normalizePreload(guardPath);
+    if (normalizedGuard !== undefined) {
       nextEnv["EFFECT_CONFIG_BUNDLED_NODE_MODULES"] = bundledDirs.join(path13.delimiter);
       nextEnv["EFFECT_CONFIG_PROJECT_ROOT"] = projectRoot;
       nextEnv["NODE_OPTIONS"] = prependRuntimeOption(nextEnv["NODE_OPTIONS"], `--require "${normalizedGuard}"`, normalizedGuard);
       nextEnv["BUN_OPTIONS"] = prependRuntimeOption(nextEnv["BUN_OPTIONS"], `"--preload=${normalizedGuard}"`, normalizedGuard);
     }
   }
+  const direct = resolveDirectProxy({
+    args: options.args,
+    cwd,
+    env: nextEnv,
+    bundledDirs,
+    projectRoot,
+    tsgoPkgJsonPath
+  });
+  if (direct !== undefined) {
+    return direct;
+  }
+  const tsgoPkgJson = requireFromHere(tsgoPkgJsonPath);
+  const tsgoBin = path13.resolve(path13.dirname(tsgoPkgJsonPath), extractEffectTsgoBin(tsgoPkgJson));
   return {
     command: process.execPath,
     args: [tsgoBin, ...options.args],
@@ -6960,6 +7366,11 @@ function bundledEffectTsgo(options) {
 }
 function runBundledEffectTsgo(options) {
   const { command, args, cwd, env } = bundledEffectTsgo(options);
+  if (process.platform !== "win32" && options.cwd === undefined && typeof process.execve === "function") {
+    try {
+      process.execve(command, [command, ...args], env);
+    } catch {}
+  }
   return exitStatus(spawnSync2(command, args, { cwd, env, stdio: "inherit" }));
 }
 
@@ -8126,20 +8537,50 @@ var TOOLCHAIN_PACKAGES2 = [
   "typescript",
   "@effect/tsgo"
 ];
+var GUARDED_PACKAGES2 = new Set(TOOLCHAIN_PACKAGES2);
+var TYPESCRIPT_PACKAGES2 = ["typescript", "@typescript/native"];
+var TSRS_REPLACEMENT_TARGETS2 = new Set([
+  "darwin-arm64",
+  "darwin-x64",
+  "linux-x64-gnu",
+  "linux-arm64-gnu",
+  "win32-x64",
+  "win32-arm64"
+]);
+function requireFrom2(location) {
+  return createRequire2(location);
+}
+function pathExists2(target) {
+  return fs8.existsSync(target);
+}
+function realPath2(target) {
+  return fs8.realpathSync(target);
+}
+function safeRealPath2(target) {
+  try {
+    return realPath2(target);
+  } catch {
+    return path15.resolve(target);
+  }
+}
+function isWithinDir2(candidate, dir) {
+  const rel = path15.relative(dir, candidate);
+  return rel === "" || !rel.startsWith("..") && !path15.isAbsolute(rel);
+}
 function addUniqueDir2(dirs, dir) {
-  if (dir.length > 0 && !dirs.includes(dir) && fs8.existsSync(dir)) {
+  if (dir.length > 0 && !dirs.includes(dir) && pathExists2(dir)) {
     dirs.push(dir);
   }
 }
 function resolveBundledNodeModules2(pkgRoot) {
-  const realPkgRoot = fs8.realpathSync(pkgRoot);
+  const realPkgRoot = realPath2(pkgRoot);
   const candidates = [
     path15.join(realPkgRoot, "node_modules"),
     path15.dirname(realPkgRoot)
   ];
   const dirs = [];
   for (const dir of candidates) {
-    if (fs8.existsSync(path15.join(dir, "oxlint")) || fs8.existsSync(path15.join(dir, "typescript"))) {
+    if (pathExists2(path15.join(dir, "oxlint")) || pathExists2(path15.join(dir, "typescript"))) {
       dirs.push(dir);
     }
   }
@@ -8147,9 +8588,9 @@ function resolveBundledNodeModules2(pkgRoot) {
   for (const dir of baseDirs) {
     for (const pkg of TOOLCHAIN_PACKAGES2) {
       const pkgDir = path15.join(dir, ...pkg.split("/"));
-      if (!fs8.existsSync(pkgDir))
+      if (!pathExists2(pkgDir))
         continue;
-      const realPkgDir = fs8.realpathSync(pkgDir);
+      const realPkgDir = realPath2(pkgDir);
       const nestedNodeModules = path15.join(realPkgDir, "node_modules");
       addUniqueDir2(dirs, nestedNodeModules);
       const parentNodeModules = pkg.startsWith("@") ? path15.dirname(path15.dirname(realPkgDir)) : path15.dirname(realPkgDir);
@@ -8161,8 +8602,8 @@ function resolveBundledNodeModules2(pkgRoot) {
   return dirs;
 }
 function resolveProjectRoot2(pkgRoot, cwd) {
-  const realCwd = fs8.realpathSync(cwd);
-  const realPkgRoot = fs8.realpathSync(pkgRoot);
+  const realCwd = realPath2(cwd);
+  const realPkgRoot = realPath2(pkgRoot);
   const sep = path15.sep;
   const marker = `${sep}node_modules${sep}`;
   const markerIdx = realPkgRoot.indexOf(marker);
@@ -8206,16 +8647,379 @@ function extractEffectTsgoBin2(pkgJson) {
   }
   throw new Error("@effect/tsgo/package.json does not declare an effect-tsgo bin entry.");
 }
+function parseProxyInvocation2(argv) {
+  const arg0 = argv[0];
+  let tsrsLint;
+  if (arg0 === "--tsrs-lint") {
+    tsrsLint = { version: undefined };
+  } else if (arg0 !== undefined && arg0.startsWith("--tsrs-lint=")) {
+    tsrsLint = { version: arg0.slice(12) };
+  }
+  const [first, ...args] = tsrsLint === undefined ? argv : argv.slice(1);
+  if (first === undefined)
+    return;
+  const sep = first.indexOf("@");
+  const tool = sep === -1 ? first : first.slice(0, sep);
+  if (tool !== "tsc" && tool !== "tsrs" && tool !== "oxlint" && tool !== "vp") {
+    return;
+  }
+  return {
+    tool,
+    version: sep === -1 ? undefined : first.slice(sep + 1),
+    tsrsLint,
+    args
+  };
+}
+function isGlibc2() {
+  if (process.platform !== "linux")
+    return false;
+  const reportApi = process.report;
+  const report = typeof reportApi?.getReport === "function" ? reportApi.getReport() : undefined;
+  return isRecord3(report) && isRecord3(report["header"]) && typeof report["header"]["glibcVersionRuntime"] === "string";
+}
+function toRecordOfRecords2(value) {
+  if (!isRecord3(value))
+    return;
+  const out = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (isRecord3(entry))
+      out[key] = entry;
+  }
+  return out;
+}
+function loadJson2(requireFn, filePath) {
+  try {
+    return requireFn(filePath);
+  } catch {
+    return;
+  }
+}
+function loadUpstreamManifest2(requireFromTsgo, platformDir) {
+  const raw = loadJson2(requireFromTsgo, path15.join(platformDir, "lib", "upstream.json"));
+  if (!isRecord3(raw) || raw["schemaVersion"] !== 5)
+    return;
+  const tags = toRecordOfRecords2(raw["tags"]);
+  const components = toRecordOfRecords2(raw["components"]);
+  if (tags === undefined || components === undefined)
+    return;
+  return { tags, components };
+}
+function selectVersion2(upstream, component, requested, installed) {
+  const compMap = upstream.components[component];
+  const tagMap = upstream.tags[component];
+  if (compMap === undefined || tagMap === undefined)
+    return;
+  if (requested !== undefined) {
+    if (requested === "")
+      return;
+    const tagVal = Object.hasOwn(tagMap, requested) ? tagMap[requested] : undefined;
+    const resolved = typeof tagVal === "string" ? tagVal : requested;
+    return Object.hasOwn(compMap, resolved) ? resolved : undefined;
+  }
+  if (installed !== undefined && Object.hasOwn(compMap, installed)) {
+    return installed;
+  }
+  const latest = tagMap["latest"];
+  return typeof latest === "string" && Object.hasOwn(compMap, latest) ? latest : undefined;
+}
+function packagedComponentPath2(platformDir, upstream, component, version, fileName) {
+  const latestTs = upstream.tags["typescript"]?.["latest"];
+  if (component === "typescript" && version === latestTs) {
+    return path15.join(platformDir, "lib", fileName);
+  }
+  return path15.join(platformDir, "artifacts", component, version, fileName);
+}
+function toExecutablePath2(filePath) {
+  return process.platform === "win32" && filePath.length >= 248 ? path15.win32.toNamespacedPath(filePath) : filePath;
+}
+function ensureExecutable2(filePath) {
+  if (!pathExists2(filePath))
+    return false;
+  if (process.platform === "win32")
+    return true;
+  try {
+    fs8.accessSync(filePath, fs8.constants.X_OK);
+    return true;
+  } catch {
+    try {
+      fs8.chmodSync(filePath, 493);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+function isTrustedResolution2(resolved, realProjectRoot, realBundledDirs) {
+  const resolvedAbs = path15.resolve(resolved);
+  const resolvedReal = safeRealPath2(resolved);
+  if (realProjectRoot.length > 0 && (isWithinDir2(resolvedAbs, realProjectRoot) || isWithinDir2(resolvedReal, realProjectRoot))) {
+    return true;
+  }
+  for (const dir of realBundledDirs) {
+    if (isWithinDir2(resolvedAbs, dir) || isWithinDir2(resolvedReal, dir)) {
+      return true;
+    }
+  }
+  return false;
+}
+function readInstalledPkg2(requireFn, packageJsonPath) {
+  const parsed = loadJson2(requireFn, packageJsonPath);
+  if (!isRecord3(parsed) || typeof parsed["version"] !== "string") {
+    return;
+  }
+  const binRaw = parsed["bin"];
+  const bin = typeof binRaw === "string" || isRecord3(binRaw) ? binRaw : undefined;
+  return { packageJsonPath, version: parsed["version"], bin };
+}
+function resolvePackage2(fromRequire, pkgName, realProjectRoot, bundledDirs, realBundledDirs) {
+  const request = `${pkgName}/package.json`;
+  const guarded = GUARDED_PACKAGES2.has(pkgName) && bundledDirs.length > 0;
+  let untrustedFallback;
+  try {
+    const resolved = fromRequire.resolve(request);
+    if (!guarded || isTrustedResolution2(resolved, realProjectRoot, realBundledDirs)) {
+      return readInstalledPkg2(fromRequire, resolved);
+    }
+    untrustedFallback = resolved;
+  } catch {}
+  if (!guarded)
+    return;
+  for (const dir of bundledDirs) {
+    try {
+      const resolved = fromRequire.resolve(request, { paths: [dir] });
+      return readInstalledPkg2(fromRequire, resolved);
+    } catch {}
+  }
+  return untrustedFallback === undefined ? undefined : readInstalledPkg2(fromRequire, untrustedFallback);
+}
+function packageBinPath2(installed, binName) {
+  const raw = typeof installed.bin === "string" ? installed.bin : isRecord3(installed.bin) ? installed.bin[binName] : undefined;
+  if (typeof raw !== "string" || raw.length === 0)
+    return;
+  return path15.resolve(path15.dirname(installed.packageJsonPath), raw);
+}
+function isNativeTypescriptVersion2(version) {
+  const match = /^\s*(\d+)/u.exec(version);
+  return match !== null && Number(match[1]) >= 7;
+}
+function oxlintPlatformTarget2(glibc) {
+  const { platform, arch } = process;
+  if (arch !== "x64" && arch !== "arm64")
+    return;
+  if (platform !== "linux" && platform !== "darwin" && platform !== "win32") {
+    return;
+  }
+  const packageTarget = `${platform}-${arch}`;
+  const codeTarget = platform === "linux" ? `${packageTarget}-${glibc ? "gnu" : "musl"}` : packageTarget;
+  const oxlintTarget = platform === "win32" ? `${codeTarget}-msvc` : codeTarget;
+  return {
+    oxlintBinding: `oxlint.${oxlintTarget}.node`,
+    tsgolintExecutable: platform === "win32" ? "tsgolint.exe" : "tsgolint"
+  };
+}
+function tsrsReplacementPath2(platformDir, upstream, version, env, glibc) {
+  const { platform, arch } = process;
+  if (platform === "linux" && !glibc)
+    return;
+  const target = platform === "linux" ? `${platform}-${arch}-gnu` : `${platform}-${arch}`;
+  if (!TSRS_REPLACEMENT_TARGETS2.has(target))
+    return;
+  const exeName = platform === "win32" ? "tsrs.exe" : "tsrs";
+  const overrideDir = env["EFFECT_TSGO_TSRS_DIR"];
+  if (overrideDir !== undefined && overrideDir.length > 0) {
+    if (!path15.isAbsolute(overrideDir))
+      return;
+  }
+  const exe = overrideDir !== undefined && overrideDir.length > 0 ? path15.join(overrideDir, version, exeName) : packagedComponentPath2(platformDir, upstream, "tsrs", version, exeName);
+  if (!pathExists2(path15.join(path15.dirname(exe), "lib.d.ts")))
+    return;
+  if (!ensureExecutable2(exe))
+    return;
+  return toExecutablePath2(exe);
+}
+function normalizePreload2(filePath) {
+  const normalized = process.platform === "win32" ? filePath.replaceAll("\\", "/") : filePath;
+  return /["\\]/u.test(normalized) ? undefined : normalized;
+}
+function resolveDirectProxy2(options) {
+  const invocation = parseProxyInvocation2(options.args);
+  if (invocation === undefined)
+    return;
+  const requireFromTsgo = requireFrom2(options.tsgoPkgJsonPath);
+  const platformPkgName = `@effect/tsgo-${process.platform}-${process.arch}`;
+  let platformPkgJsonPath;
+  try {
+    platformPkgJsonPath = requireFromTsgo.resolve(`${platformPkgName}/package.json`);
+  } catch {
+    return;
+  }
+  const platformDir = path15.dirname(platformPkgJsonPath);
+  const upstream = loadUpstreamManifest2(requireFromTsgo, platformDir);
+  if (upstream === undefined)
+    return;
+  const realProjectRoot = safeRealPath2(options.projectRoot);
+  const realBundledDirs = options.bundledDirs.map(safeRealPath2);
+  const cwdRequire = requireFrom2(path15.join(options.cwd, "noop.js"));
+  const findInScope = (scope, pkgName) => resolvePackage2(scope, pkgName, realProjectRoot, options.bundledDirs, realBundledDirs);
+  if (invocation.tool === "tsc") {
+    if (invocation.tsrsLint !== undefined)
+      return;
+    let installedTs;
+    if (invocation.version === undefined) {
+      for (const pkgName of TYPESCRIPT_PACKAGES2) {
+        const found = findInScope(cwdRequire, pkgName);
+        if (found !== undefined && isNativeTypescriptVersion2(found.version)) {
+          installedTs = found.version;
+          break;
+        }
+      }
+    }
+    const ver = selectVersion2(upstream, "typescript", invocation.version, installedTs);
+    if (ver === undefined)
+      return;
+    const exeName = process.platform === "win32" ? "tsc.exe" : "tsc";
+    const exe = packagedComponentPath2(platformDir, upstream, "typescript", ver, exeName);
+    if (!ensureExecutable2(exe))
+      return;
+    return {
+      command: toExecutablePath2(exe),
+      args: invocation.args,
+      cwd: options.cwd,
+      env: options.env
+    };
+  }
+  const glibc = isGlibc2();
+  const vitePlusPkg = findInScope(cwdRequire, "vite-plus");
+  const scopes = vitePlusPkg === undefined ? [cwdRequire] : [cwdRequire, requireFrom2(vitePlusPkg.packageJsonPath)];
+  const findInstalledTsrs = (vitePlusFirst) => {
+    const ordered = vitePlusFirst ? [...scopes].reverse() : scopes;
+    for (const scope of ordered) {
+      const found = findInScope(scope, "tsrs");
+      if (found !== undefined)
+        return found.version;
+    }
+    return;
+  };
+  if (invocation.tool === "tsrs") {
+    if (invocation.tsrsLint !== undefined)
+      return;
+    const installedTsrs = invocation.version === undefined ? findInstalledTsrs(false) : undefined;
+    const ver = selectVersion2(upstream, "tsrs", invocation.version, installedTsrs);
+    if (ver === undefined)
+      return;
+    const exe = tsrsReplacementPath2(platformDir, upstream, ver, options.env, glibc);
+    if (exe === undefined)
+      return;
+    return {
+      command: exe,
+      args: invocation.args,
+      cwd: options.cwd,
+      env: options.env
+    };
+  }
+  if (invocation.version !== undefined)
+    return;
+  if (process.platform === "linux" && !glibc)
+    return;
+  const target = oxlintPlatformTarget2(glibc);
+  if (target === undefined)
+    return;
+  if (invocation.tool === "vp" && vitePlusPkg === undefined)
+    return;
+  let oxlintPkg;
+  let tsgolintPkg;
+  for (const scope of scopes) {
+    const foundOxlint = findInScope(scope, "oxlint");
+    if (foundOxlint !== undefined) {
+      oxlintPkg = foundOxlint;
+      tsgolintPkg = findInScope(scope, "oxlint-tsgolint");
+      break;
+    }
+  }
+  if (oxlintPkg === undefined)
+    return;
+  const oxlintComp = upstream.components["oxlint"];
+  if (oxlintComp === undefined || !Object.hasOwn(oxlintComp, oxlintPkg.version)) {
+    return;
+  }
+  const binding = packagedComponentPath2(platformDir, upstream, "oxlint", oxlintPkg.version, target.oxlintBinding);
+  if (!pathExists2(binding))
+    return;
+  const installedTsrs = findInstalledTsrs(invocation.tool === "vp");
+  const tsrsIsLinter = invocation.tsrsLint === undefined && tsgolintPkg === undefined && installedTsrs !== undefined;
+  let tsrsBinary;
+  if (installedTsrs !== undefined) {
+    const tsrsComp = upstream.components["tsrs"];
+    if (tsrsComp !== undefined && Object.hasOwn(tsrsComp, installedTsrs)) {
+      tsrsBinary = tsrsReplacementPath2(platformDir, upstream, installedTsrs, options.env, glibc);
+    }
+    if (tsrsIsLinter && tsrsBinary === undefined)
+      return;
+  }
+  let linter;
+  if (invocation.tsrsLint !== undefined) {
+    if (invocation.tsrsLint.version === "")
+      return;
+    const ver = selectVersion2(upstream, "tsrs", invocation.tsrsLint.version, invocation.tsrsLint.version === undefined ? findInstalledTsrs(false) : undefined);
+    if (ver === undefined)
+      return;
+    const exe = tsrsReplacementPath2(platformDir, upstream, ver, options.env, glibc);
+    if (exe === undefined)
+      return;
+    linter = { kind: "tsrs", executable: exe };
+  } else if (tsrsIsLinter && tsrsBinary !== undefined) {
+    linter = { kind: "tsrs", executable: tsrsBinary };
+  } else if (tsgolintPkg !== undefined) {
+    const tsgolintComp = upstream.components["oxlint-tsgolint"];
+    if (tsgolintComp === undefined || !Object.hasOwn(tsgolintComp, tsgolintPkg.version)) {
+      return;
+    }
+    const exe = packagedComponentPath2(platformDir, upstream, "oxlint-tsgolint", tsgolintPkg.version, target.tsgolintExecutable);
+    if (!ensureExecutable2(exe))
+      return;
+    linter = { kind: "tsgolint", executable: toExecutablePath2(exe) };
+  }
+  let bridgePath;
+  try {
+    bridgePath = requireFromTsgo.resolve("@effect/tsgo/oxlint-bridge");
+  } catch {
+    return;
+  }
+  const normalizedBridge = normalizePreload2(bridgePath);
+  if (normalizedBridge === undefined)
+    return;
+  const targetBin = invocation.tool === "vp" ? vitePlusPkg !== undefined ? packageBinPath2(vitePlusPkg, "vp") : undefined : packageBinPath2(oxlintPkg, "oxlint");
+  if (targetBin === undefined)
+    return;
+  const nextEnv = { ...options.env };
+  if (linter !== undefined) {
+    delete nextEnv["EFFECT_TSGO_TSGOLINT_MODE"];
+    nextEnv["EFFECT_TSGO_TSGOLINT_PATH"] = linter.executable;
+    if (linter.kind === "tsrs") {
+      nextEnv["EFFECT_TSGO_TSGOLINT_MODE"] = "tsrs";
+    }
+  }
+  nextEnv["EFFECT_TSGO_OXLINT_BINDING"] = binding;
+  if (tsrsBinary !== undefined) {
+    nextEnv["TSRS_BINARY"] = tsrsBinary;
+  }
+  nextEnv["NODE_OPTIONS"] = prependRuntimeOption2(nextEnv["NODE_OPTIONS"], `--require "${normalizedBridge}"`, normalizedBridge);
+  nextEnv["BUN_OPTIONS"] = prependRuntimeOption2(nextEnv["BUN_OPTIONS"], `"--preload=${normalizedBridge}"`, normalizedBridge);
+  return {
+    command: process.execPath,
+    args: [targetBin, ...invocation.args],
+    cwd: options.cwd,
+    env: nextEnv
+  };
+}
 function bundledEffectTsgo2(options) {
   const here = path15.dirname(fileURLToPath2(options.entryUrl));
   const pkgRoot = path15.resolve(here, "..");
   const cwd = options.cwd ?? process.cwd();
   const bundledDirs = resolveBundledNodeModules2(pkgRoot);
   const projectRoot = resolveProjectRoot2(pkgRoot, cwd);
-  const requireFromHere = createRequire2(options.entryUrl);
+  const requireFromHere = requireFrom2(options.entryUrl);
   const tsgoPkgJsonPath = requireFromHere.resolve("@effect/tsgo/package.json");
-  const tsgoPkgJson = requireFromHere(tsgoPkgJsonPath);
-  const tsgoBin = path15.resolve(path15.dirname(tsgoPkgJsonPath), extractEffectTsgoBin2(tsgoPkgJson));
   const nextEnv = { ...options.env };
   const nextNodePath = appendNodePath2(options.env["NODE_PATH"], bundledDirs);
   if (nextNodePath !== undefined) {
@@ -8225,16 +9029,29 @@ function bundledEffectTsgo2(options) {
     path15.join(here, "effect-tsgo-guard.cjs"),
     path15.join(pkgRoot, "dist", "effect-tsgo-guard.cjs")
   ];
-  const guardPath = guardCandidates.find((candidate) => fs8.existsSync(candidate));
+  const guardPath = guardCandidates.find(pathExists2);
   if (bundledDirs.length > 0 && guardPath !== undefined) {
-    const normalizedGuard = process.platform === "win32" ? guardPath.replaceAll("\\", "/") : guardPath;
-    if (!/["\\]/u.test(normalizedGuard)) {
+    const normalizedGuard = normalizePreload2(guardPath);
+    if (normalizedGuard !== undefined) {
       nextEnv["EFFECT_CONFIG_BUNDLED_NODE_MODULES"] = bundledDirs.join(path15.delimiter);
       nextEnv["EFFECT_CONFIG_PROJECT_ROOT"] = projectRoot;
       nextEnv["NODE_OPTIONS"] = prependRuntimeOption2(nextEnv["NODE_OPTIONS"], `--require "${normalizedGuard}"`, normalizedGuard);
       nextEnv["BUN_OPTIONS"] = prependRuntimeOption2(nextEnv["BUN_OPTIONS"], `"--preload=${normalizedGuard}"`, normalizedGuard);
     }
   }
+  const direct = resolveDirectProxy2({
+    args: options.args,
+    cwd,
+    env: nextEnv,
+    bundledDirs,
+    projectRoot,
+    tsgoPkgJsonPath
+  });
+  if (direct !== undefined) {
+    return direct;
+  }
+  const tsgoPkgJson = requireFromHere(tsgoPkgJsonPath);
+  const tsgoBin = path15.resolve(path15.dirname(tsgoPkgJsonPath), extractEffectTsgoBin2(tsgoPkgJson));
   return {
     command: process.execPath,
     args: [tsgoBin, ...options.args],
