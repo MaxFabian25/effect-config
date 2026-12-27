@@ -5989,14 +5989,21 @@ var findSupportedTsgolintVersions = Effect11.fn("findSupportedTsgolintVersions")
         return;
       }));
       if (isRecord(pkgRaw) && pkgRaw.version === declaredTsgoVersion) {
-        const upstreamPath = path12.join(searchDir, "node_modules", "@effect", `tsgo-${process.platform}-${process.arch}`, "lib", "upstream.json");
-        if (yield* fsSvc.exists(upstreamPath)) {
-          const upstreamRaw = yield* readJsoncFile(upstreamPath).pipe(Effect11.orElseSucceed(() => {
+        const platformDir = path12.join(searchDir, "node_modules", "@effect", `tsgo-${process.platform}-${process.arch}`);
+        const platformPkgPath = path12.join(platformDir, "package.json");
+        const upstreamPath = path12.join(platformDir, "lib", "upstream.json");
+        if ((yield* fsSvc.exists(platformPkgPath)) && (yield* fsSvc.exists(upstreamPath))) {
+          const platformPkgRaw = yield* readJsoncFile(platformPkgPath).pipe(Effect11.orElseSucceed(() => {
             return;
           }));
-          const fromUpstream = extractUpstreamTsgolintVersions(upstreamRaw);
-          if (fromUpstream !== undefined) {
-            return fromUpstream;
+          if (isRecord(platformPkgRaw) && platformPkgRaw.version === declaredTsgoVersion) {
+            const upstreamRaw = yield* readJsoncFile(upstreamPath).pipe(Effect11.orElseSucceed(() => {
+              return;
+            }));
+            const fromUpstream = extractUpstreamTsgolintVersions(upstreamRaw);
+            if (fromUpstream !== undefined) {
+              return fromUpstream;
+            }
           }
         }
         const bundlePath = path12.join(searchDir, "node_modules", "@effect", "tsgo", "dist", "effect-tsgo.cjs");
@@ -6067,7 +6074,14 @@ function isEffectUiDevtoolsSpecifier(specifier) {
 function isViteBoundarySpecifier(specifier) {
   return VITE_BOUNDARY_EXACT_SPECIFIERS.has(specifier) || specifier.startsWith("vite/") || specifier.startsWith("virtual:") || specifier.startsWith("@tailwindcss/vite/");
 }
-var RELEVANT_IMPORT_HINT_RE = /vite|virtual:|effect\/ui|@effect\/ui|(?:from|import|require)[^;\n]*\\/u;
+var RELEVANT_IMPORT_HINT_RE = /vite|virtual:|effect\/ui|@effect\/ui/u;
+function mayContainRelevantImport(sourceText) {
+  if (RELEVANT_IMPORT_HINT_RE.test(sourceText))
+    return true;
+  if (!sourceText.includes("\\"))
+    return false;
+  return RELEVANT_IMPORT_HINT_RE.test(sourceText.replace(/\\(?:\r\n|\r|\n)?/gu, ""));
+}
 function extractImportedSpecifiers(source, file = "source.ts") {
   return extractModuleImports(source, file).map(({ specifier }) => specifier);
 }
@@ -6363,7 +6377,7 @@ var inspectRepository = Effect11.fn("inspectRepository")(function* (rawDir, opti
     const sourceFiles = [];
     for (const fullPath of sourceFilePaths) {
       const sourceText = yield* fsSvc.readText(fullPath).pipe(Effect11.orElseSucceed(() => ""));
-      if (!RELEVANT_IMPORT_HINT_RE.test(sourceText)) {
+      if (!mayContainRelevantImport(sourceText)) {
         continue;
       }
       sourceFiles.push({
