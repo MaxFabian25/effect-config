@@ -188,6 +188,53 @@ test("expands .env.test with caller NODE_ENV", () => {
     expect(res.output).toMatch(/Tests\s+1 passed/);
   });
 
+  it("built dist/run-tests.js --mode loads every name of that mode's .env files", () => {
+    const distRunner = path.join(root, "dist", "run-tests.js");
+    const distPreset = path.join(root, "dist", "vitest.js");
+
+    using project = new Sandbox({
+      ".env": "DATABASE_URL=from-env\nBASE_ONLY=from-env\n",
+      ".env.review": [
+        "DATABASE_URL=from-review/$NODE_ENV",
+        "VITE_API=from-review",
+        "FROM_SHELL=from-review",
+        "VITE_FROM_CONFIG=from-review",
+        "BROWSER=from-review",
+        "BUN_OPTIONS=--smol",
+        "",
+      ].join("\n"),
+      "package.json": JSON.stringify({
+        name: "consumer-mode-env",
+        type: "module",
+      }),
+      "vite.config.ts": `import { defineConfig } from "vite-plus";
+import { bunVitest } from ${JSON.stringify(distPreset)};
+export default defineConfig(bunVitest({ test: { env: { VITE_FROM_CONFIG: "from-config" } } }));
+`,
+      "mode-env.test.ts": `import { expect, test } from "vite-plus/test";
+test("reads .env.review", () => {
+  const names = ["DATABASE_URL", "BASE_ONLY", "VITE_API", "FROM_SHELL", "VITE_FROM_CONFIG", "BROWSER", "BUN_OPTIONS"];
+  expect(Object.fromEntries(names.map((name) => [name, process.env[name]]))).toEqual({
+    DATABASE_URL: "from-review/test",
+    BASE_ONLY: "from-env",
+    VITE_API: "from-review",
+    FROM_SHELL: "from-shell",
+    VITE_FROM_CONFIG: "from-config",
+    BROWSER: "from-review",
+    BUN_OPTIONS: undefined,
+  });
+});
+`,
+    });
+    linkTestPackages(project);
+    const res = project.run(
+      [process.execPath, "--no-env-file", distRunner, "--mode", "review"],
+      { FROM_SHELL: "from-shell", NO_COLOR: "1" },
+    );
+    expect(res.exitCode, res.output).toBe(0);
+    expect(res.output).toMatch(/Tests\s+1 passed/);
+  });
+
   it("isolated mode with documented effect-test launcher restores caller BUN_OPTIONS preload for worker and child", () => {
     const distRunner = path.join(root, "dist", "run-tests.js");
     const distPreset = path.join(root, "dist", "vitest.js");
