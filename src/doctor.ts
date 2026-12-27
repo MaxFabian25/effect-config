@@ -200,6 +200,16 @@ function isJsBoundaryGlob(glob: string): boolean {
   return false;
 }
 
+function extractUpstreamTsgolintVersions(
+  raw: unknown,
+): ReadonlyArray<string> | undefined {
+  if (!isRecord(raw) || !isRecord(raw["components"])) return undefined;
+  const tsgolint = raw["components"]["oxlint-tsgolint"];
+  if (!isRecord(tsgolint)) return undefined;
+  const versions = Object.keys(tsgolint);
+  return versions.length > 0 ? versions : undefined;
+}
+
 function extractTsgoSupportedTsgolintVersions(
   bundleText: string,
 ): ReadonlyArray<string> | undefined {
@@ -406,25 +416,44 @@ const findSupportedTsgolintVersions = Effect.fn(
       "tsgo",
       "package.json",
     );
-    const bundlePath = path.join(
-      searchDir,
-      "node_modules",
-      "@effect",
-      "tsgo",
-      "dist",
-      "effect-tsgo.cjs",
-    );
-    if ((yield* fsSvc.exists(pkgPath)) && (yield* fsSvc.exists(bundlePath))) {
+    if (yield* fsSvc.exists(pkgPath)) {
       const pkgRaw = yield* readJsoncFile(pkgPath).pipe(
         Effect.orElseSucceed(() => undefined),
       );
       if (isRecord(pkgRaw) && pkgRaw.version === declaredTsgoVersion) {
-        const bundleText = yield* fsSvc
-          .readText(bundlePath)
-          .pipe(Effect.orElseSucceed(() => ""));
-        const extracted = extractTsgoSupportedTsgolintVersions(bundleText);
-        if (extracted !== undefined) {
-          return extracted;
+        const upstreamPath = path.join(
+          searchDir,
+          "node_modules",
+          "@effect",
+          `tsgo-${process.platform}-${process.arch}`,
+          "lib",
+          "upstream.json",
+        );
+        if (yield* fsSvc.exists(upstreamPath)) {
+          const upstreamRaw = yield* readJsoncFile(upstreamPath).pipe(
+            Effect.orElseSucceed(() => undefined),
+          );
+          const fromUpstream = extractUpstreamTsgolintVersions(upstreamRaw);
+          if (fromUpstream !== undefined) {
+            return fromUpstream;
+          }
+        }
+        const bundlePath = path.join(
+          searchDir,
+          "node_modules",
+          "@effect",
+          "tsgo",
+          "dist",
+          "effect-tsgo.cjs",
+        );
+        if (yield* fsSvc.exists(bundlePath)) {
+          const bundleText = yield* fsSvc
+            .readText(bundlePath)
+            .pipe(Effect.orElseSucceed(() => ""));
+          const extracted = extractTsgoSupportedTsgolintVersions(bundleText);
+          if (extracted !== undefined) {
+            return extracted;
+          }
         }
       }
     }
@@ -507,6 +536,13 @@ export function isViteBoundarySpecifier(specifier: string): boolean {
     specifier.startsWith("@tailwindcss/vite/")
   );
 }
+
+/**
+ * Every specifier checked by `isEffectUiSpecifier`, `isEffectUiDevtoolsSpecifier`,
+ * and `isViteBoundarySpecifier` contains one of these substrings (or a string escape).
+ */
+const RELEVANT_IMPORT_HINT_RE =
+  /vite|virtual:|effect\/ui|@effect\/ui|(?:from|import|require)[^;\n]*\\/u;
 
 export function extractImportedSpecifiers(
   source: string,
@@ -1038,6 +1074,9 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
       const sourceText = yield* fsSvc
         .readText(fullPath)
         .pipe(Effect.orElseSucceed(() => ""));
+      if (!RELEVANT_IMPORT_HINT_RE.test(sourceText)) {
+        continue;
+      }
       sourceFiles.push({
         fullPath,
         specifiers: extractImportedSpecifiers(sourceText, fullPath),

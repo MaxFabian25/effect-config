@@ -5839,6 +5839,15 @@ function isJsBoundaryGlob(glob) {
   }
   return false;
 }
+function extractUpstreamTsgolintVersions(raw) {
+  if (!isRecord(raw) || !isRecord(raw["components"]))
+    return;
+  const tsgolint = raw["components"]["oxlint-tsgolint"];
+  if (!isRecord(tsgolint))
+    return;
+  const versions = Object.keys(tsgolint);
+  return versions.length > 0 ? versions : undefined;
+}
 function extractTsgoSupportedTsgolintVersions(bundleText) {
   const marker = "var components = {";
   const start = bundleText.indexOf(marker);
@@ -5975,16 +5984,28 @@ var findSupportedTsgolintVersions = Effect11.fn("findSupportedTsgolintVersions")
   let searchDir = repoDir;
   for (let depth = 0;depth < 6; depth += 1) {
     const pkgPath = path12.join(searchDir, "node_modules", "@effect", "tsgo", "package.json");
-    const bundlePath = path12.join(searchDir, "node_modules", "@effect", "tsgo", "dist", "effect-tsgo.cjs");
-    if ((yield* fsSvc.exists(pkgPath)) && (yield* fsSvc.exists(bundlePath))) {
+    if (yield* fsSvc.exists(pkgPath)) {
       const pkgRaw = yield* readJsoncFile(pkgPath).pipe(Effect11.orElseSucceed(() => {
         return;
       }));
       if (isRecord(pkgRaw) && pkgRaw.version === declaredTsgoVersion) {
-        const bundleText = yield* fsSvc.readText(bundlePath).pipe(Effect11.orElseSucceed(() => ""));
-        const extracted = extractTsgoSupportedTsgolintVersions(bundleText);
-        if (extracted !== undefined) {
-          return extracted;
+        const upstreamPath = path12.join(searchDir, "node_modules", "@effect", `tsgo-${process.platform}-${process.arch}`, "lib", "upstream.json");
+        if (yield* fsSvc.exists(upstreamPath)) {
+          const upstreamRaw = yield* readJsoncFile(upstreamPath).pipe(Effect11.orElseSucceed(() => {
+            return;
+          }));
+          const fromUpstream = extractUpstreamTsgolintVersions(upstreamRaw);
+          if (fromUpstream !== undefined) {
+            return fromUpstream;
+          }
+        }
+        const bundlePath = path12.join(searchDir, "node_modules", "@effect", "tsgo", "dist", "effect-tsgo.cjs");
+        if (yield* fsSvc.exists(bundlePath)) {
+          const bundleText = yield* fsSvc.readText(bundlePath).pipe(Effect11.orElseSucceed(() => ""));
+          const extracted = extractTsgoSupportedTsgolintVersions(bundleText);
+          if (extracted !== undefined) {
+            return extracted;
+          }
         }
       }
     }
@@ -6046,6 +6067,7 @@ function isEffectUiDevtoolsSpecifier(specifier) {
 function isViteBoundarySpecifier(specifier) {
   return VITE_BOUNDARY_EXACT_SPECIFIERS.has(specifier) || specifier.startsWith("vite/") || specifier.startsWith("virtual:") || specifier.startsWith("@tailwindcss/vite/");
 }
+var RELEVANT_IMPORT_HINT_RE = /vite|virtual:|effect\/ui|@effect\/ui|(?:from|import|require)[^;\n]*\\/u;
 function extractImportedSpecifiers(source, file = "source.ts") {
   return extractModuleImports(source, file).map(({ specifier }) => specifier);
 }
@@ -6341,6 +6363,9 @@ var inspectRepository = Effect11.fn("inspectRepository")(function* (rawDir, opti
     const sourceFiles = [];
     for (const fullPath of sourceFilePaths) {
       const sourceText = yield* fsSvc.readText(fullPath).pipe(Effect11.orElseSucceed(() => ""));
+      if (!RELEVANT_IMPORT_HINT_RE.test(sourceText)) {
+        continue;
+      }
       sourceFiles.push({
         fullPath,
         specifiers: extractImportedSpecifiers(sourceText, fullPath)

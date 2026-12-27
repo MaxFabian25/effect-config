@@ -202,6 +202,61 @@ describe("effect-doctor", () => {
   );
 
   it.effect(
+    "reads supported oxlint-tsgolint versions from platform upstream.json without reading effect-tsgo.cjs",
+    () => {
+      const files = makeCleanRepoFiles("/repo");
+      files["/repo/package.json"] = manifest({
+        name: "upstream-only",
+        dependencies: { effect: "4.2.2" },
+        devDependencies: {
+          "@effect/tsgo": "0.99.0",
+          oxlint: "1.98.0",
+          "@oxlint/plugins": "1.98.0",
+          "oxlint-tsgolint": "7.1.1000",
+        },
+      });
+      files["/repo/node_modules/@effect/tsgo/package.json"] = JSON.stringify({
+        name: "@effect/tsgo",
+        version: "0.99.0",
+      });
+      files[
+        `/repo/node_modules/@effect/tsgo-${process.platform}-${process.arch}/lib/upstream.json`
+      ] = JSON.stringify({
+        schemaVersion: 5,
+        components: {
+          "oxlint-tsgolint": {
+            "7.1.2000": {},
+          },
+        },
+      });
+
+      return Effect.gen(function* () {
+        const summary = yield* inspectRepository("/repo");
+        const finding = summary.findings.find(
+          (f) => f.code === "tsgo-tsgolint-incompatible",
+        );
+        expect(finding?.message).toContain("7.1.2000");
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files)));
+    },
+  );
+
+  it.effect(
+    "catches line-continued virtual: imports in source files despite the fast pre-filter",
+    () => {
+      const files = makeCleanRepoFiles("/repo");
+      files["/repo/src/continued.ts"] =
+        'import { x } from "virt\\\nual:secret";\nexport const y = x;\n';
+
+      return Effect.gen(function* () {
+        const summary = yield* inspectRepository("/repo");
+        expect(
+          summary.findings.some((f) => f.code === "vite-import-outside-entry"),
+        ).toBe(true);
+      }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files)));
+    },
+  );
+
+  it.effect(
     "detects retired @effect/ui*, archived pkg.pr.new tarballs, @effect/ui-devtools parity, and multi-repo effect version drift",
     () => {
       const files: Record<string, string> = {
