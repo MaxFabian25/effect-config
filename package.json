@@ -126,7 +126,7 @@
     "@effect/vitest": "4.2.2",
     "@types/bun": "1.5.0",
     "effect": "4.2.2",
-    "vite-plus": "1.11.1"
+    "vite-plus": "1.12.0"
   },
   "overrides": {
     "@oxlint/plugins": "$@oxlint/plugins",
