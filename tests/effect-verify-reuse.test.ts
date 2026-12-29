@@ -88,6 +88,7 @@ describe("the two jobs of effect-verify.yml", () => {
     }
     expect(main?.outputs).toEqual({
       tested: `\${{ steps.${move?.id}.outputs.tested }}`,
+      "chosen-at": report?.with?.["chosen-at"],
       reported: `\${{ steps.${report?.id}.outcome == 'success' }}`,
     });
     for (const [use, action] of [
@@ -685,7 +686,13 @@ describe("the search for what has passed before", () => {
     const find = step("Find what has passed before");
     expect(find.if).toBe(step("Run the tests that have to run").if);
     const report = step("Open, update or close the issue");
-    expect(report.with?.["chosen-at"]).toBe("${{ env.TESTS_CHOSEN_AT }}");
+    expect(report.with?.["chosen-at"]).toBe(
+      `\${{ steps.${find.id}.outputs.chosen-at }}`,
+    );
+    const { outputs } = readWorkflow(WORKFLOW).on.workflow_call ?? {};
+    expect(outputs?.["chosen-at"]?.value).toBe(
+      "${{ jobs.main.outputs.chosen-at }}",
+    );
   });
 
   describe("on main, when a push may leave out what no change reaches", () => {
@@ -695,7 +702,7 @@ describe("the search for what has passed before", () => {
     });
 
     test("hands over the records of main, the newest first", async () => {
-      const { env, files, onMain } = await search(
+      const { files, onMain, outputs } = await search(
         "push",
         [
           {
@@ -714,7 +721,7 @@ describe("the search for what has passed before", () => {
       );
       expect(files).toEqual([]);
       expect(onMain).toEqual(["7", "6", "4", ""]);
-      expect(Date.parse(env["TESTS_CHOSEN_AT"] ?? "")).toBeGreaterThan(
+      expect(Date.parse(outputs["chosen-at"] ?? "")).toBeGreaterThan(
         Date.now() - 60_000,
       );
     });
@@ -824,30 +831,30 @@ describe("the search for what has passed before", () => {
           { affected: "true", broken },
         );
         expect(onMain ?? []).not.toContain("");
-        expect(outputs).toEqual({ same: "false" });
+        expect(outputs).toMatchObject({ same: "false" });
         expect(said).toContain("so more tests run");
       }
     });
 
     test("asks nothing for a daily run, which still names the time", async () => {
       const options = { affected: "true" };
-      const { asked, env, onMain } = await search(
+      const { asked, onMain, outputs } = await search(
         "schedule",
         [passed(3)],
         options,
       );
       expect(asked).toEqual([]);
       expect(onMain).toBeUndefined();
-      expect(env["TESTS_CHOSEN_AT"]).toBeDefined();
+      expect(outputs["chosen-at"]).toBeDefined();
     });
 
     test("does none of this when it is off", async () => {
-      const { asked, env, onMain } = await search("push", [passed(3)], {
+      const { asked, onMain, outputs } = await search("push", [passed(3)], {
         affected: "false",
       });
       expect(asked).not.toContain("runs of main");
       expect(onMain).toBeUndefined();
-      expect(env["TESTS_CHOSEN_AT"]).toBeUndefined();
+      expect(outputs["chosen-at"]).toBeUndefined();
     });
   });
 });

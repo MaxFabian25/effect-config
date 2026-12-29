@@ -2,7 +2,7 @@ import { describe, expect, test, vi } from "vite-plus/test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Sandbox } from "./sandbox.ts";
-import { A, B, CONFIG, repository, Runs } from "./test-runs.ts";
+import { A, B, C, CONFIG, repository, Runs } from "./test-runs.ts";
 
 // These start processes, which a busy computer slows down.
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
@@ -83,7 +83,8 @@ describe("a push to main with the records of its earlier commits", () => {
     box.write({ hidden: "" });
     box.commit();
     const main = new Main(box);
-    expect(main.push()).toMatchObject({ exitCode: 0, files: EVERYTHING });
+    const files = "daily" in config ? ["a", "b", "c"] : EVERYTHING;
+    expect(main.push()).toMatchObject({ exitCode: 0, files });
     return { box, main };
   };
 
@@ -321,6 +322,65 @@ describe("a push to main with the records of its earlier commits", () => {
     expect(main.merge({ "docs/a.md": "x" })).toMatchObject({
       exitCode: 1,
       files: ["plants"],
+    });
+  });
+
+  describe("with a command that only the daily run needs", () => {
+    const DAILY = {
+      also: { plants: "echo plants >> .git/ran; test ! -e .git/down" },
+      daily: ["plants"],
+    };
+
+    test("leaves it out where nothing carries it over, and doesn't call it passed", () => {
+      const { box, main } = start(HIDDEN, DAILY);
+      using _ = box;
+      expect(main.merge({ shared: "x", "plants/list": "x" })).toMatchObject({
+        exitCode: 0,
+        files: ["a", "b", "c"],
+        passed: [A, B, C],
+      });
+      const newVersion = main.start({
+        EFFECT_TESTS_SETTINGS: "2",
+        GITHUB_EVENT_NAME: "push",
+      });
+      expect(newVersion.files).toEqual(["a", "b", "c"]);
+      expect(newVersion.output).toContain("Left to the daily run (1)\nplants");
+      expect(newVersion.output).toContain(
+        "3 of 4 to run, 0 passed before, 1 left to the daily run, 0 not affected.",
+      );
+      expect(newVersion.record).not.toContain("plants");
+      for (const event of ["schedule", "workflow_dispatch"]) {
+        const ran = main.start({ GITHUB_EVENT_NAME: event });
+        expect(ran.files, event).toEqual(EVERYTHING);
+      }
+    });
+
+    test("repeats it from its failure to its next pass, over pushes that left it out", () => {
+      const { box, main } = start(HIDDEN, DAILY);
+      using _ = box;
+      expect(main.merge({ shared: "x" }).files).toEqual(["a", "b", "c"]);
+      box.write({ ".git/down": "" });
+      expect(main.start({ GITHUB_EVENT_NAME: "schedule" }).exitCode).toBe(1);
+      for (const text of ["x", "y"]) {
+        expect(main.merge({ "docs/a.md": text })).toMatchObject({
+          exitCode: 1,
+          files: ["plants"],
+        });
+      }
+      fs.rmSync(path.join(box.root, ".git/down"));
+      expect(main.merge({ "docs/a.md": "z" })).toMatchObject({
+        exitCode: 0,
+        files: ["plants"],
+      });
+      expect(main.merge({ shared: "y" }).files).toEqual(["a", "b", "c"]);
+    });
+
+    test("runs it when the records can't say whether it failed", () => {
+      const { box, main } = start(HIDDEN, DAILY);
+      using _ = box;
+      main.change = () =>
+        fs.rmSync(path.join(box.root, ".git/earlier/main/lost"));
+      expect(main.merge({ shared: "x" }).files).toEqual(EVERYTHING);
     });
   });
 

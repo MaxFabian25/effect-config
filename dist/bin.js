@@ -3743,6 +3743,7 @@ var TestsConfig = Schema10.Struct({
   runner: Schema10.optional(Schema10.Literals(["bun", "vitest"])),
   select: Schema10.optional(Schema10.NonEmptyString),
   also: Schema10.optional(Schema10.Record(Schema10.NonEmptyString, Schema10.NonEmptyString)),
+  daily: Schema10.optional(Schema10.Array(Schema10.NonEmptyString)),
   inputs: Schema10.optional(Schema10.NonEmptyString),
   selectInputs: Schema10.optional(Schema10.Boolean)
 });
@@ -3792,7 +3793,13 @@ var readText = (file) => Effect9.try({
   catch: (error) => failWith(String(error))
 });
 var encodePassed = Schema10.encodeEffect(Schema10.fromJsonString(Passed));
-var parseTests = (text) => Result12.mapError(Result12.flatMap(parseJsonc(text), (value) => Result12.mapError(decodeConfig3(value), (error) => error.message)), (message) => `${TESTS_FILE}: ${message}`);
+var parseTests = (text) => Result12.mapError(Result12.gen(function* () {
+  const value = yield* parseJsonc(text);
+  const config = yield* Result12.mapError(decodeConfig3(value), (error) => error.message);
+  const { also = {}, daily = [] } = config;
+  const unknown = daily.find((name) => !Object.hasOwn(also, name));
+  return unknown === undefined ? config : yield* Result12.fail(`"daily" names ${unknown}, which "also" lacks`);
+}), (message) => `${TESTS_FILE}: ${message}`);
 var listCommands = ({
   also,
   inputs = "",
@@ -3899,7 +3906,7 @@ var readMain = Effect9.fnUntraced(function* (place, config, folder, content, wan
   const lost = yield* readText(path10.join(folder, "lost")).pipe(Effect9.option);
   const records = (yield* readRecords(folder)).map(Option2.filter((record) => record.failed !== undefined));
   if (Option2.isNone(lost) || records.some(Option2.isNone)) {
-    return { failed, sources: [] };
+    return { failed, sources: [], complete: false };
   }
   const contains = (later, earlier) => Result12.isSuccess(git(place, "merge-base", "--is-ancestor", earlier, later));
   const all = records.flatMap(Option2.toArray);
@@ -3926,7 +3933,8 @@ var readMain = Effect9.fnUntraced(function* (place, config, folder, content, wan
       record,
       names: Object.entries(record.kept ?? {}).filter(([name, { at, ran = "" }]) => now - at < LONGEST && failures.every(({ later, names }) => !names.has(name) || later.has(ran))).map(([name]) => name),
       commit: () => Result12.succeed(record.head)
-    }))
+    })),
+    complete: true
   };
 });
 var plan = Effect9.fnUntraced(function* (place, config, wanted, known, content) {
@@ -3937,14 +3945,16 @@ var plan = Effect9.fnUntraced(function* (place, config, wanted, known, content) 
       run: wanted,
       same: new Map,
       carried: new Map,
-      failed: new Set
+      failed: new Set,
+      leftToDaily: new Set
     };
   }
   const { inputs, tree } = content.success;
   const isSame = (record) => record.tree === tree && record.inputs === inputs;
   const earlier = (yield* readRecords(folder)).flatMap(Option2.toArray).filter(comparable(config, content.success));
   const passed = new Set(earlier.filter(isSame).flatMap((record) => record.passed).filter((name) => known.has(name)));
-  const { failed, sources } = isPullRequest(place) ? {
+  const { complete, failed, sources } = isPullRequest(place) ? {
+    complete: false,
     failed: new Set,
     sources: earlier.filter((record) => !isSame(record)).map((record) => ({
       record,
@@ -3957,11 +3967,14 @@ var plan = Effect9.fnUntraced(function* (place, config, wanted, known, content) 
     sources.map(({ record }) => record.kept?.[name]?.ran).find((ran) => ran !== undefined)
   ]));
   const carried = carry(place, config, wanted.filter((name) => !same.has(name)), known, content.success, sources);
+  const open = wanted.filter((name) => !same.has(name) && !carried.has(name));
+  const leftToDaily = new Set(complete ? open.filter((name) => config.daily?.includes(name) && !failed.has(name)) : []);
   return {
-    run: wanted.filter((name) => !same.has(name) && !carried.has(name)),
+    run: open.filter((name) => !leftToDaily.has(name)),
     same,
     carried,
-    failed
+    failed,
+    leftToDaily
   };
 });
 var runFiles = Effect9.fnUntraced(function* (place, config, files) {
@@ -4050,12 +4063,13 @@ var runTests = Effect9.fn("runTests")(function* (place, options) {
   if (Result12.isFailure(content) && isPullRequest(place)) {
     yield* Console3.log(`Every pass counts only here: ${content.failure}.`);
   }
-  const { carried, failed, run, same } = yield* plan(place, config, wanted, known, content);
+  const { carried, failed, leftToDaily, run, same } = yield* plan(place, config, wanted, known, content);
   yield* listNames("Passed on exactly this content", wanted.filter((name) => same.has(name)));
   yield* listNames("Passed for an earlier push, and the change since can't affect them", carried.keys());
   yield* listNames("Failed on main, and not passed on a later commit", failed);
+  yield* listNames("Left to the daily run", leftToDaily);
   yield* listNames("To run", run);
-  yield* Console3.log(`${run.length} of ${known.size} to run, ${wanted.length - run.length} passed before, ${known.size - wanted.length} not affected.`);
+  yield* Console3.log(`${run.length} of ${known.size} to run, ${wanted.length - run.length - leftToDaily.size} passed before, ${leftToDaily.size} left to the daily run, ${known.size - wanted.length} not affected.`);
   if (options.list)
     return 0;
   const passed = new Set(same.keys());
@@ -9383,6 +9397,7 @@ var TestsConfig2 = Schema15.Struct({
   runner: Schema15.optional(Schema15.Literals(["bun", "vitest"])),
   select: Schema15.optional(Schema15.NonEmptyString),
   also: Schema15.optional(Schema15.Record(Schema15.NonEmptyString, Schema15.NonEmptyString)),
+  daily: Schema15.optional(Schema15.Array(Schema15.NonEmptyString)),
   inputs: Schema15.optional(Schema15.NonEmptyString),
   selectInputs: Schema15.optional(Schema15.Boolean)
 });
@@ -9432,7 +9447,13 @@ var readText2 = (file) => Effect15.try({
   catch: (error) => failWith2(String(error))
 });
 var encodePassed2 = Schema15.encodeEffect(Schema15.fromJsonString(Passed2));
-var parseTests2 = (text) => Result18.mapError(Result18.flatMap(parseJsonc(text), (value) => Result18.mapError(decodeConfig4(value), (error) => error.message)), (message) => `${TESTS_FILE2}: ${message}`);
+var parseTests2 = (text) => Result18.mapError(Result18.gen(function* () {
+  const value = yield* parseJsonc(text);
+  const config = yield* Result18.mapError(decodeConfig4(value), (error) => error.message);
+  const { also = {}, daily = [] } = config;
+  const unknown = daily.find((name) => !Object.hasOwn(also, name));
+  return unknown === undefined ? config : yield* Result18.fail(`"daily" names ${unknown}, which "also" lacks`);
+}), (message) => `${TESTS_FILE2}: ${message}`);
 function select2(place, command, base, known, baseInputs = "") {
   if (command === undefined) {
     return { everything: `${TESTS_FILE2} has no "select"` };
@@ -9528,7 +9549,7 @@ var readMain2 = Effect15.fnUntraced(function* (place, config, folder, content, w
   const lost = yield* readText2(path17.join(folder, "lost")).pipe(Effect15.option);
   const records = (yield* readRecords3(folder)).map(Option6.filter((record) => record.failed !== undefined));
   if (Option6.isNone(lost) || records.some(Option6.isNone)) {
-    return { failed, sources: [] };
+    return { failed, sources: [], complete: false };
   }
   const contains = (later, earlier) => Result18.isSuccess(git(place, "merge-base", "--is-ancestor", earlier, later));
   const all = records.flatMap(Option6.toArray);
@@ -9555,7 +9576,8 @@ var readMain2 = Effect15.fnUntraced(function* (place, config, folder, content, w
       record,
       names: Object.entries(record.kept ?? {}).filter(([name, { at, ran = "" }]) => now - at < LONGEST2 && failures.every(({ later, names }) => !names.has(name) || later.has(ran))).map(([name]) => name),
       commit: () => Result18.succeed(record.head)
-    }))
+    })),
+    complete: true
   };
 });
 var plan2 = Effect15.fnUntraced(function* (place, config, wanted, known, content) {
@@ -9566,14 +9588,16 @@ var plan2 = Effect15.fnUntraced(function* (place, config, wanted, known, content
       run: wanted,
       same: new Map,
       carried: new Map,
-      failed: new Set
+      failed: new Set,
+      leftToDaily: new Set
     };
   }
   const { inputs, tree } = content.success;
   const isSame = (record) => record.tree === tree && record.inputs === inputs;
   const earlier = (yield* readRecords3(folder)).flatMap(Option6.toArray).filter(comparable2(config, content.success));
   const passed = new Set(earlier.filter(isSame).flatMap((record) => record.passed).filter((name) => known.has(name)));
-  const { failed, sources } = isPullRequest(place) ? {
+  const { complete, failed, sources } = isPullRequest(place) ? {
+    complete: false,
     failed: new Set,
     sources: earlier.filter((record) => !isSame(record)).map((record) => ({
       record,
@@ -9586,11 +9610,14 @@ var plan2 = Effect15.fnUntraced(function* (place, config, wanted, known, content
     sources.map(({ record }) => record.kept?.[name]?.ran).find((ran) => ran !== undefined)
   ]));
   const carried = carry2(place, config, wanted.filter((name) => !same.has(name)), known, content.success, sources);
+  const open = wanted.filter((name) => !same.has(name) && !carried.has(name));
+  const leftToDaily = new Set(complete ? open.filter((name) => config.daily?.includes(name) && !failed.has(name)) : []);
   return {
-    run: wanted.filter((name) => !same.has(name) && !carried.has(name)),
+    run: open.filter((name) => !leftToDaily.has(name)),
     same,
     carried,
-    failed
+    failed,
+    leftToDaily
   };
 });
 var runFiles2 = Effect15.fnUntraced(function* (place, config, files) {
@@ -9679,12 +9706,13 @@ var runTests2 = Effect15.fn("runTests")(function* (place, options) {
   if (Result18.isFailure(content) && isPullRequest(place)) {
     yield* Console6.log(`Every pass counts only here: ${content.failure}.`);
   }
-  const { carried, failed, run, same } = yield* plan2(place, config, wanted, known, content);
+  const { carried, failed, leftToDaily, run, same } = yield* plan2(place, config, wanted, known, content);
   yield* listNames2("Passed on exactly this content", wanted.filter((name) => same.has(name)));
   yield* listNames2("Passed for an earlier push, and the change since can't affect them", carried.keys());
   yield* listNames2("Failed on main, and not passed on a later commit", failed);
+  yield* listNames2("Left to the daily run", leftToDaily);
   yield* listNames2("To run", run);
-  yield* Console6.log(`${run.length} of ${known.size} to run, ${wanted.length - run.length} passed before, ${known.size - wanted.length} not affected.`);
+  yield* Console6.log(`${run.length} of ${known.size} to run, ${wanted.length - run.length - leftToDaily.size} passed before, ${leftToDaily.size} left to the daily run, ${known.size - wanted.length} not affected.`);
   if (options.list)
     return 0;
   const passed = new Set(same.keys());
