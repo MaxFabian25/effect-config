@@ -1149,6 +1149,7 @@ describe("the permissions of main-status.yml", () => {
     ["unavailable-job", "UNAVAILABLE_JOB"],
     ["failure-note", "FAILURE_NOTE"],
     ["issue-labels", "ISSUE_LABELS"],
+    ["chosen-at", "CHOSEN_AT"],
   ])("only the issue job receives the optional %s", (input, variable) => {
     const passed = `\${{ inputs.${input} }}`;
     expect(on.workflow_call?.inputs?.[input]?.default).toBe("");
@@ -1157,14 +1158,13 @@ describe("the permissions of main-status.yml", () => {
     expect(ACTIONS.tested.inputs).not.toContain(input);
   });
 
-  test("both jobs pass their action all that it takes, except when the tests were chosen", () => {
+  test("both jobs pass their action all that it takes", () => {
     for (const [step, action] of [
       [incident, ACTIONS.issue],
       [move, ACTIONS.tested],
     ] as const) {
-      // Each run that this workflow reports on is a full one.
       expect(Object.keys(step.with ?? {}).sort()).toEqual(
-        action.inputs.filter((name) => name !== "chosen-at").sort(),
+        [...action.inputs].sort(),
       );
       for (const input of ["results", "branch"]) {
         expect(step.with?.[input]).toBe(`\${{ inputs.${input} }}`);

@@ -36,6 +36,10 @@ on:
         description: "Labels for a new issue, with commas between them"
         type: string
         default: ""
+      chosen-at:
+        description: "The output `chosen-at` of effect-verify.yml. With it, a failing daily run opens the issue even if a newer push has passed"
+        type: string
+        default: ""
       runs-on:
         description: "Empty takes the repository variable CI_RUNNER, then ubuntu-latest"
         type: string
@@ -108,6 +112,7 @@ jobs:
           unavailable-job: ${{ inputs.unavailable-job }}
           failure-note: ${{ inputs.failure-note }}
           issue-labels: ${{ inputs.issue-labels }}
+          chosen-at: ${{ inputs.chosen-at }}
 
   tested:
     name: Move the tested branch

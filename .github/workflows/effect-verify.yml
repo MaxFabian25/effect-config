@@ -105,6 +105,9 @@ on:
       tested:
         description: "true when the `tested` branch is at this commit"
         value: ${{ jobs.main.outputs.tested }}
+      chosen-at:
+        description: "When a run on the main branch chose its tests, if main-affected-only is on. Give it to main-status.yml"
+        value: ${{ jobs.main.outputs.chosen-at }}
 
 permissions: {}
 
@@ -222,7 +225,7 @@ jobs:
             const settings = createHash("sha256").update(SETTINGS).digest("hex").slice(0, 12);
             core.exportVariable("EFFECT_TESTS_SETTINGS", settings);
             const onMain = MAIN_AFFECTED_ONLY === "true";
-            if (onMain) core.exportVariable("TESTS_CHOSEN_AT", new Date().toISOString());
+            if (onMain) core.setOutput("chosen-at", new Date().toISOString());
             const { eventName, payload, repo, runId, sha } = context;
             // With the run's number, because a test's output can hold the line of another run.
             core.exportVariable("EFFECT_TESTS_RECORD", `${folder}:${runId}`);
@@ -502,7 +505,7 @@ jobs:
           branch: ${{ inputs.branch }}
           failure-note: ${{ inputs.failure-note }}
           issue-labels: ${{ inputs.issue-labels }}
-          chosen-at: ${{ env.TESTS_CHOSEN_AT }}
+          chosen-at: ${{ steps.passed.outputs.chosen-at }}
 
   main:
     name: Effect verify on main
@@ -520,6 +523,7 @@ jobs:
     defaults: *defaults
     outputs:
       tested: ${{ steps.move.outputs.tested }}
+      chosen-at: ${{ steps.passed.outputs.chosen-at }}
       reported: ${{ steps.report.outcome == 'success' }}
     steps: *steps
 

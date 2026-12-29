@@ -43,6 +43,8 @@ const TestsConfig = Schema.Struct({
   also: Schema.optional(
     Schema.Record(Schema.NonEmptyString, Schema.NonEmptyString),
   ),
+  /** Names of `also` that a push to main leaves to the daily run, unless they fail there. */
+  daily: Schema.optional(Schema.Array(Schema.NonEmptyString)),
   /** Prints what the tests read outside the checkout, such as the commit of another repository. */
   inputs: Schema.optional(Schema.NonEmptyString),
   /**
@@ -132,9 +134,18 @@ const encodePassed = Schema.encodeEffect(Schema.fromJsonString(Passed));
 
 export const parseTests = (text: string): Result.Result<TestsConfig, string> =>
   Result.mapError(
-    Result.flatMap(parseJsonc(text), (value) =>
-      Result.mapError(decodeConfig(value), (error) => error.message),
-    ),
+    Result.gen(function* () {
+      const value = yield* parseJsonc(text);
+      const config = yield* Result.mapError(
+        decodeConfig(value),
+        (error) => error.message,
+      );
+      const { also = {}, daily = [] } = config;
+      const unknown = daily.find((name) => !Object.hasOwn(also, name));
+      return unknown === undefined
+        ? config
+        : yield* Result.fail(`"daily" names ${unknown}, which "also" lacks`);
+    }),
     (message) => `${TESTS_FILE}: ${message}`,
   );
 
@@ -363,6 +374,8 @@ const readMain = Effect.fnUntraced(function* (
 ): Effect.fn.Return<{
   readonly failed: ReadonlySet<string>;
   readonly sources: ReadonlyArray<Source>;
+  /** Whether `failed` is complete. */
+  readonly complete: boolean;
 }> {
   const failed = new Set<string>();
   const failures: Array<{
@@ -377,7 +390,7 @@ const readMain = Effect.fnUntraced(function* (
   );
   // A failure may stand in what is missing.
   if (Option.isNone(lost) || records.some(Option.isNone)) {
-    return { failed, sources: [] };
+    return { failed, sources: [], complete: false };
   }
   const contains = (later: string, earlier: string) =>
     Result.isSuccess(git(place, "merge-base", "--is-ancestor", earlier, later));
@@ -426,6 +439,7 @@ const readMain = Effect.fnUntraced(function* (
         .map(([name]) => name),
       commit: () => Result.succeed(record.head),
     })),
+    complete: true,
   };
 });
 
@@ -437,6 +451,8 @@ interface Plan {
   readonly carried: ReadonlyMap<string, Passed>;
   /** Names that failed on main and have not passed on a later commit. */
   readonly failed: ReadonlySet<string>;
+  /** Names that this push neither runs nor counts as passed. */
+  readonly leftToDaily: ReadonlySet<string>;
 }
 
 const plan = Effect.fnUntraced(function* (
@@ -457,6 +473,7 @@ const plan = Effect.fnUntraced(function* (
       same: new Map(),
       carried: new Map(),
       failed: new Set(),
+      leftToDaily: new Set(),
     };
   }
   const { inputs, tree } = content.success;
@@ -471,8 +488,9 @@ const plan = Effect.fnUntraced(function* (
       .flatMap((record) => record.passed)
       .filter((name) => known.has(name)),
   );
-  const { failed, sources } = isPullRequest(place)
+  const { complete, failed, sources } = isPullRequest(place)
     ? {
+        complete: false,
         failed: new Set<string>(),
         sources: earlier
           .filter((record) => !isSame(record))
@@ -505,11 +523,18 @@ const plan = Effect.fnUntraced(function* (
     content.success,
     sources,
   );
+  const open = wanted.filter((name) => !same.has(name) && !carried.has(name));
+  const leftToDaily = new Set(
+    complete
+      ? open.filter((name) => config.daily?.includes(name) && !failed.has(name))
+      : [],
+  );
   return {
-    run: wanted.filter((name) => !same.has(name) && !carried.has(name)),
+    run: open.filter((name) => !leftToDaily.has(name)),
     same,
     carried,
     failed,
+    leftToDaily,
   };
 });
 
@@ -646,7 +671,7 @@ export const runTests = Effect.fn("runTests")(function* (
   if (Result.isFailure(content) && isPullRequest(place)) {
     yield* Console.log(`Every pass counts only here: ${content.failure}.`);
   }
-  const { carried, failed, run, same } = yield* plan(
+  const { carried, failed, leftToDaily, run, same } = yield* plan(
     place,
     config,
     wanted,
@@ -662,9 +687,10 @@ export const runTests = Effect.fn("runTests")(function* (
     carried.keys(),
   );
   yield* listNames("Failed on main, and not passed on a later commit", failed);
+  yield* listNames("Left to the daily run", leftToDaily);
   yield* listNames("To run", run);
   yield* Console.log(
-    `${run.length} of ${known.size} to run, ${wanted.length - run.length} passed before, ${known.size - wanted.length} not affected.`,
+    `${run.length} of ${known.size} to run, ${wanted.length - run.length - leftToDaily.size} passed before, ${leftToDaily.size} left to the daily run, ${known.size - wanted.length} not affected.`,
   );
   if (options.list) return 0;
 

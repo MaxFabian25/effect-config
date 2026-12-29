@@ -369,9 +369,20 @@ jobs:
 The price is that `tested` can move to a commit with a fault that `select` missed, until the daily run finds it. Leave this off where such a fault must not get that far.
 
 - **A push** runs the tests that `select` names for the changes since the last run on `main`. It also runs those that last passed there more than 30 hours ago, so a daily run that stops can't go unnoticed.
-- **The daily run** and a run by hand run everything. When one of them fails, the issue opens even if a newer push has passed.
+- **The daily run** and a run by hand run everything. When one of them fails, the issue opens even if a newer push has passed. When `main-status.yml` reports instead (`report: false`), pass the time on to it for this: `chosen-at: ${{ needs.verify.outputs.chosen-at }}`, where `verify` is your job that calls `effect-verify.yml`.
 - **A failed test** runs on each push until it has run and passed on a later commit. The same holds for a test that a stopped run didn't get to. After a run that failed or was stopped in its tests and left no results, such as one that lost its runner, the next push runs everything.
 - **Everything runs** when `select` fails or asks for it, when `inputs` prints something new without `selectInputs`, and after a change to the version or the settings of the workflow.
+
+To keep a slow command out of every push, name it under `daily` too:
+
+```json
+{
+  "also": { "verify:faults": "bun run verify:faults" },
+  "daily": ["verify:faults"]
+}
+```
+
+A push then leaves it to the daily run, also after a change to the workflow and when its last pass is older than 30 hours. After a failure or a stopped run, each push runs it until it has passed on a later commit, so the issue stays open that long. When the earlier results of `main` can't be read, a push runs it too, unless it has passed on exactly this content, such as in the pull request. A pull request still runs it when `select` names it.
 
 `select` can name more tests on `main` than for a pull request, because only the daily run comes after it. `$GITHUB_EVENT_NAME` is `push` there.
 

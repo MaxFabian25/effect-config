@@ -74,6 +74,11 @@ describe("what runs", () => {
     ["no configuration", undefined, "ENOENT"],
     ["an unknown key", JSON.stringify({ ...CONFIG, extra: 1 }), "extra"],
     [
+      "a daily command that doesn't exist",
+      JSON.stringify({ ...CONFIG, daily: ["plant"] }),
+      '"daily" names plant',
+    ],
+    [
       "patterns that match nothing",
       JSON.stringify({ ...CONFIG, files: ["x"] }),
       "matches no file",
