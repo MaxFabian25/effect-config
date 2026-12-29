@@ -382,7 +382,7 @@ To keep a slow command out of every push, name it under `daily` too:
 }
 ```
 
-A push then leaves it to the daily run, also after a change to the workflow and when its last pass is older than 30 hours. After a failure or a stopped run, each push runs it until it has passed on a later commit, so the issue stays open that long. It runs too when the earlier results can't be read. A pull request still runs it when `select` names it.
+A push then leaves it to the daily run, also after a change to the workflow and when its last pass is older than 30 hours. After a failure or a stopped run, each push runs it until it has passed on a later commit, so the issue stays open that long. When the earlier results of `main` can't be read, a push runs it too, unless it has passed on exactly this content, such as in the pull request. A pull request still runs it when `select` names it.
 
 `select` can name more tests on `main` than for a pull request, because only the daily run comes after it. `$GITHUB_EVENT_NAME` is `push` there.
 

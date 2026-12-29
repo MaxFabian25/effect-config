@@ -375,12 +375,19 @@ describe("a push to main with the records of its earlier commits", () => {
       expect(main.merge({ shared: "y" }).files).toEqual(["a", "b", "c"]);
     });
 
-    test("runs it when the records can't say whether it failed", () => {
+    test("runs it when the records can't say whether it failed, unless it passed on the same content", () => {
       const { box, main } = start(HIDDEN, DAILY);
       using _ = box;
-      main.change = () =>
+      const unreadable = () =>
         fs.rmSync(path.join(box.root, ".git/earlier/main/lost"));
-      expect(main.merge({ shared: "x" }).files).toEqual(EVERYTHING);
+      main.change = unreadable;
+      const ran = main.merge({ shared: "x" });
+      expect(ran.files).toEqual(EVERYTHING);
+      main.change = () => {
+        unreadable();
+        box.write({ ".git/earlier/1.json": ran.record });
+      };
+      expect(main.push().files).toEqual([]);
     });
   });
 
