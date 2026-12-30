@@ -56,7 +56,7 @@ jobs:
         run: bun run format:check
 
       - name: Audit locked dependencies with bun audit
-        run: bun audit --audit-level=high
+        run: bun src/bin.ts audit
 
       - name: Run effect-doctor on self
         run: |
