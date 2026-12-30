@@ -19,6 +19,7 @@ const Job = Schema.Struct({
   "runs-on": Schema.optional(Schema.String),
   name: Schema.optional(Schema.String),
   if: Schema.optional(Schema.String),
+  "continue-on-error": Schema.optional(Schema.Unknown),
   needs: Schema.optional(Schema.Unknown),
   permissions: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   concurrency: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),

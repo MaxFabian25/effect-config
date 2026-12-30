@@ -271,7 +271,7 @@ jobs:
              */
             async function fetchCommits(records) {
               // A log isn't trusted to hold only names of commits.
-              const named = [...new Set(records.flatMap(({ base, head }) => [base, head]))].filter((name) => /^[0-9a-f]{40}$/u.test(name));
+              const named = [...new Set(records.flatMap(({ base, head, pair }) => [base, ...(pair ?? [head])]))].filter((name) => /^[0-9a-f]{40}$/u.test(name));
               if (named.length === 0) return;
               const quiet = { silent: true, ignoreReturnCode: true };
               const here = await exec.getExecOutput("git", ["rev-list", "--ignore-missing", "--no-walk", ...named], quiet);

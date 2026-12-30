@@ -66,7 +66,7 @@ const UNIX_LABEL_RE = /linux|ubuntu|macos|darwin/iu;
 const RUNNER_VARIABLE_RE = /^CI_(?:\w+_)?RUNNER$|SELF_HOSTED/u;
 /** These workflows take `CI_RUNNER` unless the caller names a runner. */
 const SHARED_WORKFLOW_RE =
-  /^MaxFabian25\/effect-config\/\.github\/workflows\/(effect-verify|run-tests)\.yml@/iu;
+  /^MaxFabian25\/effect-config\/\.github\/workflows\/(effect-verify|run-tests)(?:-pairs)?\.yml@/iu;
 const LOCAL_WORKFLOW_RE = /^\.\/\.github\/workflows\/([^/@]+)$/u;
 /** Actions that run the text of their input `command` or `run` on the runner. */
 const COMMAND_ACTION_RE =

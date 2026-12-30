@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { Console, Effect, Schema } from "effect";
+import { makePairs } from "./pairs.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const DIST = path.join(ROOT, "dist");
@@ -139,6 +140,30 @@ const main = Effect.gen(function* () {
       catch: toBuildError,
     });
   }
+  const workflows = path.join(ROOT, ".github", "workflows");
+  const [source = "", extra = ""] = yield* Effect.forEach(
+    [
+      path.join(workflows, "effect-verify.yml"),
+      path.join(import.meta.dirname, "effect-verify-pairs.yml"),
+    ],
+    (file) =>
+      Effect.tryPromise({
+        try: (signal) => fs.readFile(file, { encoding: "utf8", signal }),
+        catch: toBuildError,
+      }),
+    { concurrency: 2 },
+  );
+  const pairs = yield* Effect.fromResult(makePairs(source, extra)).pipe(
+    Effect.mapError(toBuildError),
+  );
+  yield* Effect.tryPromise({
+    try: (signal) =>
+      fs.writeFile(path.join(workflows, "effect-verify-pairs.yml"), pairs, {
+        encoding: "utf8",
+        signal,
+      }),
+    catch: toBuildError,
+  });
   yield* Console.log(
     "Built dist/ JS artifacts for Node, Bun, and editor LSPs.",
   );

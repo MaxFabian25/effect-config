@@ -286,6 +286,7 @@ describe("the search for what has passed before", () => {
       readonly tree?: string;
       readonly base?: string;
       readonly head?: string;
+      readonly pair?: ReadonlyArray<string>;
     } = {},
   ) =>
     JSON.stringify({
@@ -723,6 +724,18 @@ describe("the search for what has passed before", () => {
       });
       // Nothing is missing now.
       expect((await search("push", runs, more)).fetches).toEqual([]);
+    });
+
+    test("fetches both commits of a pair, and not the one that joined them", async () => {
+      using at = merged();
+      const pair = { ...at, head: "c".repeat(40), pair: [at.head, at.base] };
+      const ran = await search(
+        "push",
+        [ofPull(3, [{ log: log(record("pull", pair)) }])],
+        { affected: "true", checkout: at.checkout, server: at.url },
+      );
+      expect(ran.said).toContain("Fetched 1 commits");
+      expect(has(at.checkout, at.head)).toBe(true);
     });
 
     test("goes on without a commit that GitHub no longer has", async () => {

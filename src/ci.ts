@@ -85,10 +85,13 @@ export function isPullRequest(place: Place): boolean {
   return place.env["GITHUB_EVENT_NAME"] === "pull_request";
 }
 
+/** The commits of two pull requests that this run tests together, with a space between them. */
+export const PAIR = "EFFECT_TESTS_PAIR";
+
 /**
  * The commit that a pull request's run compares with: the first parent of the
  * merge that GitHub checked out. The second parent must be the pull request's
- * head. Otherwise HEAD^1 is only the branch's previous commit, and the
+ * head, or the commit that joins it with its partner's. Otherwise HEAD^1 is only the branch's previous commit, and the
  * comparison would miss the rest of the change.
  */
 export function pullRequestBase(place: Place): Result.Result<string, string> {
@@ -106,7 +109,15 @@ export function pullRequestBase(place: Place): Result.Result<string, string> {
       () =>
         "the checkout is not the pull request's merge with both parents (fetch-depth: 2)",
     );
-    if (parents.trim() !== pull_request.head.sha) {
+    const { sha } = pull_request.head;
+    const pair = place.env[PAIR] ?? "";
+    const isOwn =
+      pair === ""
+        ? parents.trim() === sha
+        : pair.startsWith(`${sha} `) &&
+          (yield* git(place, "log", "-1", "--format=%P", "HEAD^2")).trim() ===
+            pair;
+    if (!isOwn) {
       return yield* Result.fail(
         "the checked-out merge is not one of this pull request's head",
       );

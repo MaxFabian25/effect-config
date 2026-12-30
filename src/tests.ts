@@ -24,6 +24,7 @@ import {
   listFiles,
   readShell,
   runShell,
+  PAIR,
 } from "./ci.ts";
 import type { Place } from "./ci.ts";
 import { parseJsonc } from "./jsonc.ts";
@@ -89,6 +90,8 @@ const Passed = Schema.Struct({
   tree: Schema.String,
   base: Schema.optional(Schema.String),
   head: Schema.String,
+  /** The commits of two pull requests that ran together. Only that run had the commit `head`, which joins them. */
+  pair: Schema.optional(Schema.Array(Schema.String)),
   system: Schema.String,
   inputs: Schema.String,
   passed: Schema.Array(Schema.String),
@@ -205,6 +208,7 @@ interface Content {
   readonly tree: string;
   readonly base: string | undefined;
   readonly head: string;
+  readonly pair?: ReadonlyArray<string>;
   readonly system: string;
   /** The workflow's settings in the first line, and what `inputs` printed after it. */
   readonly inputs: string;
@@ -244,7 +248,9 @@ function nameContent(
     if (config.inputs !== undefined && inputs === "") {
       return yield* Result.fail(`"inputs" printed nothing`);
     }
+    const pair = place.env[PAIR] ?? "";
     return {
+      ...(pair !== "" && { pair: pair.split(" ") }),
       tree: yield* commit("HEAD^{tree}"),
       base: isPullRequest(place) ? yield* commit("HEAD^1^{commit}") : undefined,
       head: yield* commit(
@@ -281,27 +287,43 @@ const readRecords = Effect.fnUntraced(function* (
 
 /**
  * A commit with the content that a pull request's earlier run tested, for a
- * selection to compare with. Git merges the same two commits to the same tree.
+ * selection to compare with. Git merges the same commits to the same tree.
  */
 function rebuild(
   place: Place,
-  { base, head, tree }: Passed,
+  { base, head, pair, tree }: Passed,
 ): Result.Result<string, string> {
+  const merge = (one: string, other: string) =>
+    Result.map(git(place, "merge-tree", "--write-tree", one, other), (merged) =>
+      merged.trim(),
+    );
+  const commit = (content: string, ...parents: ReadonlyArray<string>) =>
+    Result.map(
+      git(
+        place,
+        "-c",
+        "user.name=tests",
+        "-c",
+        "user.email=tests@localhost",
+        "commit-tree",
+        content,
+        ...parents.flatMap((parent) => ["-p", parent]),
+        "-m",
+        "Content of an earlier run",
+      ),
+      (sha) => sha.trim(),
+    );
   return Result.gen(function* () {
     if (base === undefined) return yield* Result.fail("it has no base");
-    const merged = yield* git(place, "merge-tree", "--write-tree", base, head);
-    if (merged.trim() !== tree) {
+    const [first, second] = pair ?? [];
+    const tested =
+      first === undefined || second === undefined
+        ? head
+        : yield* commit(yield* merge(first, second), first, second);
+    if ((yield* merge(base, tested)) !== tree) {
       return yield* Result.fail("its content can't be made again");
     }
-    const identity = ["user.name=tests", "user.email=tests@localhost"];
-    return (yield* git(
-      place,
-      ...identity.flatMap((pair) => ["-c", pair]),
-      "commit-tree",
-      tree,
-      "-m",
-      "Content of an earlier run",
-    )).trim();
+    return yield* commit(tree);
   });
 }
 
