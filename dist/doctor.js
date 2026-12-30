@@ -4295,9 +4295,6 @@ var findSelfHosted = Effect7.fn("findSelfHosted")(function* (tool, root, workflo
       if (canRun(passed["run-format"], scope)) {
         scripts.push("bun run format:check");
       }
-      if (canRun(passed["run-faults"] ?? false, scope)) {
-        scripts.push("bun run verify:faults");
-      }
     }
     const found = yield* firstFound(scripts, (script) => search(script, folder));
     return found && { ...found, runner: runner ?? "vars.CI_RUNNER" };
@@ -5328,7 +5325,6 @@ ${removeCommentLines(wfText)}`;
     const reusableDisablesFormat = usesReusableVerify && /run-format:\s*false\b/u.test(combinedWorkflowText);
     const reusableDisablesAudit = usesReusableVerify && /run-audit:\s*false\b/u.test(combinedWorkflowText);
     const reusableDisablesActionlint = usesReusableVerify && /run-actionlint:\s*false\b/u.test(combinedWorkflowText);
-    const reusableEnablesFaults = usesReusableVerify && /run-faults:\s*true\b/u.test(combinedWorkflowText);
     const hasCombinedInCi = hasCombinedTypeCheck(expandedCiText);
     if (missingDirectToolchain.length > 0 && !flaggedPartialToolchain && /\beffect-tsgo\b/u.test(combinedWorkflowText)) {
       pushFinding("workspace-partial-bundled-toolchain", "error", `Workspace declares direct \`@effect/tsgo\` alongside \`effect-config\` without direct ${missingDirectToolchain.join(", ")} while a CI workflow runs bare \`effect-tsgo\`. Under Bun's isolated linker, direct \`@effect/tsgo\` shadows \`effect-config\`'s \`effect-tsgo\` bin wrapper in \`node_modules/.bin/\`. Remove direct \`@effect/tsgo\`, pin all five directly, or invoke \`effect-config tsgo\` in workflows.`, ".github/workflows");
@@ -5350,13 +5346,6 @@ ${removeCommentLines(wfText)}`;
     const hasActionlintInCi = usesReusableVerify && !reusableDisablesActionlint || /\bactionlint\b/u.test(expandedCiText);
     if (!hasActionlintInCi) {
       pushFinding("ci-missing-actionlint", "warn", "No CI workflow runs `actionlint` to validate workflow files.", ".github/workflows");
-    }
-    const allScriptsText = Object.entries(scripts).map(([key, value]) => `${key}: ${value}`).join(`
-`);
-    const hasFaultChecks = reusableEnablesFaults || /\b(verify:faults|check-design-faults|verify:mutations|plant\.py)\b/u.test(`${expandedCiText}
-${allScriptsText}`);
-    if (!hasFaultChecks) {
-      pushFinding("ci-missing-fault-checks", "warn", "Repository has no planted-error check (`verify:faults` or equivalent) proving its checks fail on broken code.", "package.json");
     }
   } else if (hasOwnGit || parentHasGit) {
     pushFinding("ci-workflow-missing", "warn", "Git repository has no `.github/workflows/*.yml` CI workflows.", ".github/workflows");

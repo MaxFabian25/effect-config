@@ -948,9 +948,6 @@ export const findSelfHosted = Effect.fn("findSelfHosted")(function* (
       if (canRun(passed["run-format"], scope)) {
         scripts.push("bun run format:check");
       }
-      if (canRun(passed["run-faults"] ?? false, scope)) {
-        scripts.push("bun run verify:faults");
-      }
     }
     const found = yield* firstFound(scripts, (script) =>
       search(script, folder),

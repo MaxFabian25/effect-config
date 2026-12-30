@@ -1,10 +1,10 @@
 /**
- * One faulty file for every rule that the Oxlint presets turn on by name. A
- * repository leaves these rules to effect-config, so each has to report its own
- * file. `verify-faults.ts` fails when a rule has no plant here.
+ * One file that breaks it for every rule that the Oxlint presets turn on by
+ * name. `preset-rules.test.ts` fails when a rule doesn't report its file, or has
+ * none here.
  */
 
-interface LintPlant {
+interface RuleExample {
   readonly code: string;
   /** The folder of the file, when the rule depends on it. */
   readonly folder?: "src" | "tests";
@@ -14,7 +14,7 @@ const effect = 'import { Effect } from "effect";\n';
 const inGen = (line: string) =>
   `${effect}export const program = Effect.gen(function* () {\n  yield* Effect.void;\n  ${line}\n});\n`;
 
-export const LINT_PLANTS: Readonly<Record<string, LintPlant>> = {
+export const RULE_EXAMPLES: Readonly<Record<string, RuleExample>> = {
   eqeqeq: { code: "export const f = (a: string, b: string) => a == b;\n" },
   "import/no-self-import": {
     code: 'import * as self from "./import-no-self-import.ts";\nexport const f = () => self;\n',

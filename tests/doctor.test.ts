@@ -29,7 +29,6 @@ const CLEAN_PACKAGE = {
     lint: "effect-tsgo oxlint --type-aware",
     format: "bun fmt",
     "format:check": "bun fmt --check",
-    "verify:faults": "bun scripts/verify-faults.ts",
     check: "bun run typecheck && bun run lint",
   },
   dependencies: {
@@ -120,8 +119,6 @@ function makeCleanRepoFiles(root: string): Record<string, string> {
       "jobs:",
       "  verify:",
       "    uses: example/effect-config/.github/workflows/effect-verify.yml@main",
-      "    with:",
-      "      run-faults: true",
       "",
     ].join("\n"),
   };
@@ -667,7 +664,6 @@ ${extra}
         expect(codes).toContain("ci-missing-format-check");
         expect(codes).toContain("ci-missing-bun-audit");
         expect(codes).toContain("ci-missing-actionlint");
-        expect(codes).toContain("ci-missing-fault-checks");
       }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files)));
     },
   );
@@ -1146,7 +1142,6 @@ ${extra}
           lint: "effect-tsgo --tsrs-lint oxlint --type-aware",
           format: "bun fmt",
           "format:check": "bun fmt --check",
-          "verify:faults": "bun scripts/verify-faults.ts",
           check: "bun run typecheck && bun run lint",
         },
         dependencies: { effect: "4.2.1" },
@@ -1162,7 +1157,7 @@ ${extra}
         "  verify:",
         "    runs-on: ubuntu-latest",
         "    steps:",
-        "      - run: bun run check && bun run format:check && bun audit && actionlint && bun run verify:faults",
+        "      - run: bun run check && bun run format:check && bun audit && actionlint",
         "",
       ].join("\n");
 
@@ -1175,7 +1170,6 @@ ${extra}
           check: "effect-tsgo oxlint --type-aware --type-check",
           format: "bun fmt",
           "format:check": "bun fmt --check",
-          "verify:faults": "bun scripts/verify-faults.ts",
         },
         dependencies: { effect: "4.2.1" },
         devDependencies: {
@@ -1195,7 +1189,6 @@ ${extra}
         scripts: {
           check: "bun test",
           "format:check": "bun fmt --check",
-          "verify:faults": "bun scripts/verify-faults.ts",
         },
         dependencies: { effect: "4.2.1" },
         devDependencies: {
@@ -1252,7 +1245,6 @@ ${extra}
           check: "effect-tsgo oxlint --type-aware --type-check",
           format: "bun fmt",
           "format:check": "bun fmt --check",
-          "verify:faults": "bun scripts/verify-faults.ts",
         },
         dependencies: { effect: "4.2.1" },
         devDependencies: {
@@ -1314,7 +1306,6 @@ ${extra}
           check: "effect-tsgo oxlint --type-aware --type-check",
           format: "bun fmt",
           "format:check": "bun fmt --check",
-          "verify:faults": "bun scripts/verify-faults.ts",
         },
         dependencies: { effect: "4.2.1" },
         devDependencies: {
@@ -1338,7 +1329,6 @@ ${extra}
             check: "effect-config tsgo oxlint --type-aware --type-check",
             format: "bun fmt",
             "format:check": "bun fmt --check",
-            "verify:faults": "bun scripts/verify-faults.ts",
           },
           dependencies: { effect: "4.2.1" },
           devDependencies: {
@@ -1364,7 +1354,7 @@ ${extra}
         "  verify:",
         "    runs-on: ubuntu-latest",
         "    steps:",
-        "      - run: bunx --bun effect-tsgo oxlint --type-aware --type-check && bun run format:check && bun audit && actionlint && bun run verify:faults",
+        "      - run: bunx --bun effect-tsgo oxlint --type-aware --type-check && bun run format:check && bun audit && actionlint",
         "",
       ].join("\n");
 
@@ -1530,7 +1520,7 @@ ${extra}
       {
         ".github/workflows/ci.yml": job(
           "ubuntu-latest",
-          "- run: bun run check && bun run verify:faults",
+          "- run: bun run check",
           "# - run: bun fmt --check\n# - run: bun audit\n# - run: actionlint",
         ),
       },
@@ -2806,17 +2796,6 @@ ${extra}
       expect(
         yield* verify("{ working-directory: crates, run-format: false }"),
       ).toEqual([]);
-      const faults = (run: boolean) =>
-        findRust({
-          "crates/package.json":
-            '{ "scripts": { "verify:faults": "cargo test" } }',
-          [RUST]: call(
-            "effect-verify",
-            `{ working-directory: crates, run-faults: ${run} }`,
-          ),
-        });
-      expect(yield* faults(true)).toHaveLength(1);
-      expect(yield* faults(false)).toEqual([]);
       const groups =
         '\'[{ "paths": ["a.rs"], "run": "cargo test" }, { "paths": ["b"] }]\'';
       const tests = yield* findRust({

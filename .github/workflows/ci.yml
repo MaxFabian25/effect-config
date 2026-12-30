@@ -73,9 +73,6 @@ jobs:
           fi
           actionlint
 
-      - name: Run planted-fault verification
-        run: bun run verify:faults
-
   main:
     needs: verify
     if: always()

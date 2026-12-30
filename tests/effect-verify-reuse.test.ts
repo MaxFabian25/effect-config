@@ -178,9 +178,6 @@ describe("the two jobs of effect-verify.yml", () => {
     expect(starts(last, "pull_request", { "pull-request-command": "" })).toBe(
       "false",
     );
-    const faults = "Run planted-fault verification";
-    expect(starts(faults, "push", { "run-faults": true })).toBe("true");
-    expect(starts(faults, "push", { "run-faults": false })).toBe("false");
   });
 
   test("nothing hides a failure", () => {

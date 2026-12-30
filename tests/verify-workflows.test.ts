@@ -280,9 +280,7 @@ describe.each(WORKFLOWS)("%s", (workflow, job) => {
       []) {
       if (/^Install|^Set up (?:uv|Node|Bun$)|bun audit|actionlint/u.test(name))
         expect(limit).toBe(15);
-      if (
-        /test suite|have to run|checks whose|planted-fault|^Set up$/u.test(name)
-      )
+      if (/test suite|have to run|checks whose|^Set up$/u.test(name))
         expect(limit).toBe(
           workflow === "run-tests.yml" || name === "Set up"
             ? "${{ inputs.test-timeout-minutes }}"

@@ -103,7 +103,6 @@
     "test": "export BUN_TEST_OPTIONS=\"$BUN_OPTIONS\"; [ -z \"$BUN_OPTIONS\" ] || export BUN_OPTIONS=; env bun --no-env-file src/run-tests.ts",
     "doctor": "bun src/bin.ts",
     "doctor:docs": "bun src/bin.ts docs",
-    "verify:faults": "bun scripts/verify-faults.ts",
     "verify": "bun run build && bun run check && bun run ratchet && bun run test"
   },
   "dependencies": {
@@ -126,12 +125,12 @@
     "@effect/vitest": "4.2.2",
     "@types/bun": "1.5.0",
     "effect": "4.2.2",
-    "vite-plus": "1.11.1"
+    "vite-plus": "1.12.0"
   },
   "overrides": {
     "@oxlint/plugins": "$@oxlint/plugins",
     "oxlint": "$oxlint",
-    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.4001",
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.5000",
     "vitest": "5.1.2"
   }
 }

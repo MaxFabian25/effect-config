@@ -1725,8 +1725,6 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
     const reusableDisablesActionlint =
       usesReusableVerify &&
       /run-actionlint:\s*false\b/u.test(combinedWorkflowText);
-    const reusableEnablesFaults =
-      usesReusableVerify && /run-faults:\s*true\b/u.test(combinedWorkflowText);
 
     const hasCombinedInCi = hasCombinedTypeCheck(expandedCiText);
     if (
@@ -1804,23 +1802,6 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
         "warn",
         "No CI workflow runs `actionlint` to validate workflow files.",
         ".github/workflows",
-      );
-    }
-
-    const allScriptsText = Object.entries(scripts)
-      .map(([key, value]) => `${key}: ${value}`)
-      .join("\n");
-    const hasFaultChecks =
-      reusableEnablesFaults ||
-      /\b(verify:faults|check-design-faults|verify:mutations|plant\.py)\b/u.test(
-        `${expandedCiText}\n${allScriptsText}`,
-      );
-    if (!hasFaultChecks) {
-      pushFinding(
-        "ci-missing-fault-checks",
-        "warn",
-        "Repository has no planted-error check (`verify:faults` or equivalent) proving its checks fail on broken code.",
-        "package.json",
       );
     }
   } else if (hasOwnGit || parentHasGit) {

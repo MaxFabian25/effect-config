@@ -39,7 +39,7 @@ const TestsConfig = Schema.Struct({
   runner: Schema.optional(Schema.Literals(["bun", "vitest"])),
   /** Prints the names that the difference from $BASE_SHA can affect. */
   select: Schema.optional(Schema.NonEmptyString),
-  /** Commands that run after the test files, such as the planted errors. `select` can name them too. */
+  /** Commands that run after the test files, such as a check of the built pages. `select` can name them too. */
   also: Schema.optional(
     Schema.Record(Schema.NonEmptyString, Schema.NonEmptyString),
   ),

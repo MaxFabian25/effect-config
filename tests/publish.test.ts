@@ -98,9 +98,7 @@ describe("npm release", () => {
     expect(steps[pack - 1]?.["continue-on-error"]).toBeUndefined();
     expect(steps[pack]?.if).toBeUndefined();
     expect(
-      steps
-        .slice(0, pack)
-        .some((step) => step.run?.includes("bun run verify:faults")),
+      steps.slice(0, pack).some((step) => step.run?.includes("bun run test")),
     ).toBe(true);
   });
 
