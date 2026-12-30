@@ -595,7 +595,7 @@ describe("the issue about a failing main", () => {
       await github.settle(github.execute("issue", run));
       expect(github.open()).toHaveLength(1);
       expect(github.open()[0]?.body.split("\n").at(-1)).toBe(
-        `${sentence} Repair \`main\` before other work. If the code is not at fault, run the failed jobs again. The next run that passes closes this issue.`,
+        `${sentence} Repair \`main\` before other work. Also add the check that would have caught this before the merge, where one could, in the same pull request. If the code is not at fault, run the failed jobs again. The next run that passes closes this issue.`,
       );
     }
   });
