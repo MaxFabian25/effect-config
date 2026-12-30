@@ -2390,7 +2390,12 @@ var readMain = Effect5.fnUntraced(function* (place, config, folder, content, wan
   const lost = yield* readText(path6.join(folder, "lost")).pipe(Effect5.option);
   const records = (yield* readRecords(folder)).map(Option2.filter((record) => record.failed !== undefined));
   if (Option2.isNone(lost) || records.some(Option2.isNone)) {
-    return { failed, sources: [], complete: false };
+    return {
+      failed,
+      sources: [],
+      complete: false,
+      isAfterFailures: () => false
+    };
   }
   const contains = (later, earlier) => Result8.isSuccess(git(place, "merge-base", "--is-ancestor", earlier, later));
   const all = records.flatMap(Option2.toArray);
@@ -2408,7 +2413,7 @@ var readMain = Effect5.fnUntraced(function* (place, config, folder, content, wan
     for (const name of names)
       if (!answered.has(name))
         failed.add(name);
-    failures.push({ names: new Set(names), later });
+    failures.push({ head, names: new Set(names), later });
   }
   const now = yield* Clock.currentTimeMillis;
   return {
@@ -2418,7 +2423,8 @@ var readMain = Effect5.fnUntraced(function* (place, config, folder, content, wan
       names: Object.entries(record.kept ?? {}).filter(([name, { at, ran = "" }]) => now - at < LONGEST && failures.every(({ later, names }) => !names.has(name) || later.has(ran))).map(([name]) => name),
       commit: () => Result8.succeed(record.head)
     })),
-    complete: true
+    complete: true,
+    isAfterFailures: (name, commit) => failures.every(({ head, names }) => !names.has(name) || contains(commit, head))
   };
 });
 var plan = Effect5.fnUntraced(function* (place, config, wanted, known, content) {
@@ -2437,20 +2443,28 @@ var plan = Effect5.fnUntraced(function* (place, config, wanted, known, content) 
   const isSame = (record) => record.tree === tree && record.inputs === inputs;
   const earlier = (yield* readRecords(folder)).flatMap(Option2.toArray).filter(comparable(config, content.success));
   const passed = new Set(earlier.filter(isSame).flatMap((record) => record.passed).filter((name) => known.has(name)));
-  const { complete, failed, sources } = isPullRequest(place) ? {
+  const pulls = earlier.filter((record) => !isSame(record)).map((record) => ({
+    record,
+    names: record.passed,
+    commit: () => rebuild(place, record)
+  }));
+  const { complete, failed, isAfterFailures, sources } = isPullRequest(place) ? {
     complete: false,
     failed: new Set,
-    sources: earlier.filter((record) => !isSame(record)).map((record) => ({
-      record,
-      names: record.passed,
-      commit: () => rebuild(place, record)
-    }))
+    isAfterFailures: () => true,
+    sources: []
   } : yield* readMain(place, config, path6.join(folder, "main"), content.success, wanted);
   const same = new Map([...passed.difference(failed)].map((name) => [
     name,
     sources.map(({ record }) => record.kept?.[name]?.ran).find((ran) => ran !== undefined)
   ]));
-  const carried = carry(place, config, wanted.filter((name) => !same.has(name)), known, content.success, sources);
+  const carried = carry(place, config, wanted.filter((name) => !same.has(name)), known, content.success, [
+    ...sources,
+    ...pulls.map((pull) => ({
+      ...pull,
+      names: pull.names.filter((name) => !failed.has(name) && isAfterFailures(name, pull.record.base ?? ""))
+    }))
+  ]);
   const open = wanted.filter((name) => !same.has(name) && !carried.has(name));
   const leftToDaily = new Set(complete ? open.filter((name) => config.daily?.includes(name) && !failed.has(name)) : []);
   return {
@@ -2549,7 +2563,7 @@ var runTests = Effect5.fn("runTests")(function* (place, options) {
   }
   const { carried, failed, leftToDaily, run, same } = yield* plan(place, config, wanted, known, content);
   yield* listNames("Passed on exactly this content", wanted.filter((name) => same.has(name)));
-  yield* listNames("Passed for an earlier push, and the change since can't affect them", carried.keys());
+  yield* listNames("Passed for an earlier push or in a merged pull request, and the change since can't affect them", carried.keys());
   yield* listNames("Failed on main, and not passed on a later commit", failed);
   yield* listNames("Left to the daily run", leftToDaily);
   yield* listNames("To run", run);
@@ -2561,6 +2575,7 @@ var runTests = Effect5.fn("runTests")(function* (place, options) {
     const pass = record.kept?.[name];
     return pass === undefined ? [] : [[name, pass]];
   }));
+  const inPulls = new Map([...carried.keys()].filter((name) => !kept.has(name)).map((name) => [name, undefined]));
   const passesNow = Effect5.fnUntraced(function* (names, reused) {
     if (Result8.isFailure(content))
       return;
@@ -2571,6 +2586,8 @@ var runTests = Effect5.fn("runTests")(function* (place, options) {
     }
   });
   yield* passesNow(same.keys(), same);
+  if (!isPullRequest(place))
+    yield* passesNow(inPulls.keys(), inPulls);
   const keep = Effect5.fnUntraced(function* () {
     const name = place.env[RECORD] ?? "";
     if (name === "" || Result8.isFailure(content))
