@@ -213,6 +213,8 @@ jobs:
             }
             /** Has the partner tested by its own run, which may have left its test to this one. */
             async function giveBack(sha) {
+              // Another run that took it too goes on with it, and gives it back itself.
+              if ((await readClaims(await readStatuses(sha))).some(({ goesOn }) => goesOn)) return;
               const [newest] = await settle(sha);
               if (newest?.conclusion !== "cancelled") return;
               await actions.reRunWorkflow({ ...repo, run_id: newest.id });
@@ -257,7 +259,7 @@ jobs:
               for (const { claims, sha } of others) {
                 const lost = claims.filter(({ goesOn }) => !goesOn);
                 for (const { target_url } of lost) await say(sha, "success", "The run that tested this one with another has ended", target_url);
-                if (lost.length > 0 && claims.length === lost.length) await giveBack(sha);
+                if (lost.length > 0) await giveBack(sha);
               }
               if (says(await readStatuses(mine.head.sha), ALONE)) return core.info("This commit failed together with another one, so it is tested alone.");
               const waiting = others
@@ -292,11 +294,14 @@ jobs:
               }
               const read = async (pull_number) => (await pulls.get({ ...repo, pull_number })).data;
               if (RESULT === "success") {
-                const [own, other] = await Promise.all([read(mine.number), read(Number(NUMBER))]);
+                const [own, other, claims] = await Promise.all([read(mine.number), read(Number(NUMBER)), readStatuses(PARTNER).then(readClaims)]);
+                // Two runs that took the partner in the same second may not have seen each other's claim then. Both see it now, and the older one counts.
+                const isMine = claims.find(({ goesOn }) => goesOn)?.target_url === url;
                 // Each was tested with the other's change, so neither may merge by this run without the other.
-                if (isApproved(own) && own.head.sha === mine.head.sha && isApproved(other) && other.head.sha === PARTNER) {
-                  // A cancelled run would hold the merge back, also beside a check that has passed.
-                  for (const run of await settle(PARTNER)) if (run.conclusion === "cancelled") await actions.deleteWorkflowRun({ ...repo, run_id: run.id });
+                if (isMine && isApproved(own) && own.head.sha === mine.head.sha && isApproved(other) && other.head.sha === PARTNER) {
+                  // A newest run that was cancelled would hold the merge back, also beside a check that has passed.
+                  const [newest] = await settle(PARTNER);
+                  if (newest?.conclusion === "cancelled") await actions.deleteWorkflowRun({ ...repo, run_id: newest.id });
                   await repos.createCommitStatus({ ...repo, sha: PARTNER, context: CHECK, state: "success", description: `Passed together with #${mine.number}`, target_url: url });
                   core.setOutput("passed", "true");
                   await say(PARTNER, "success", `Passed with #${mine.number}`);
@@ -310,7 +315,9 @@ jobs:
                   }
                   return core.warning(`#${NUMBER} passed and hasn't merged yet. Its own run goes on.`);
                 }
-                core.warning(`#${mine.number} and #${NUMBER} are no longer approved at the commits that passed, so each is tested by itself.`);
+                core.warning(isMine
+                  ? `#${mine.number} and #${NUMBER} are no longer approved at the commits that passed, so each is tested by itself.`
+                  : `Another run took #${NUMBER} first, so #${mine.number} is tested by itself.`);
               }
               const failed = RESULT === "failure";
               if (failed) await say(mine.head.sha, "success", `${ALONE}, because it failed with #${NUMBER}`);

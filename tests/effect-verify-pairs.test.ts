@@ -535,6 +535,68 @@ describe("the end of a pair", () => {
     );
   });
 
+  /** Runs 20 and 30 both took number 1, and neither saw the other's claim at that time. The run of number 1 has given way. */
+  const takenTwice = async () => {
+    const world = new World(1, 2, 3);
+    world.run(20).status = "in_progress";
+    world.run(30).status = "in_progress";
+    world.say("c1", "pending", "Tested with #2", 20);
+    world.say("c1", "pending", "Tested with #3", 30);
+    await world.step(1);
+    return world;
+  };
+  const pairOf = (result: string) => ({ partner: "c1", number: "1", result });
+
+  test("lets only the first of two runs that took the same partner merge it", async () => {
+    const world = await takenTwice();
+    expect((await world.step(3, pairOf("success"))).outputs).toEqual({});
+    expect(world.pull(1).merged).toBe(false);
+    // The first one still tests it, so its own run stays away.
+    expect(world.restarted).toEqual([]);
+    expect((await world.step(2, pairOf("success"))).outputs).toEqual({
+      passed: "true",
+    });
+    expect(world.pull(1).merged).toBe(true);
+  });
+
+  test("starts a partner that two runs took again once both have given it back", async () => {
+    const world = await takenTwice();
+    await world.step(2, pairOf("cancelled"));
+    expect(world.restarted).toEqual([]);
+    await world.step(3, pairOf("cancelled"));
+    expect(world.restarted).toEqual([10]);
+  });
+
+  test("doesn't leave the partner to another run that lost its machine", async () => {
+    const world = await takenTwice();
+    Object.assign(world.run(20), {
+      status: "completed",
+      conclusion: "failure",
+    });
+    await world.step(3, pairOf("cancelled"));
+    expect(world.restarted).toEqual([10]);
+  });
+
+  test("deletes only the newest run of the partner, and only a cancelled one", async () => {
+    const older: Run = {
+      id: 5,
+      sha: "c1",
+      status: "completed",
+      conclusion: "cancelled",
+    };
+    const waiting = new World(1, 3);
+    waiting.runs.unshift({ ...older });
+    await waiting.test(3, "success");
+    expect(waiting.deleted).toEqual([]);
+
+    const left = new World(1, 3);
+    left.runs.unshift({ ...older });
+    const { outputs } = await left.step(3);
+    await left.step(1);
+    await left.step(3, { ...outputs, result: "success" });
+    expect(left.deleted).toEqual([10]);
+  });
+
   test("waits for a partner that is just giving way", async () => {
     const world = new World(1, 3);
     const { outputs } = await world.step(3);
