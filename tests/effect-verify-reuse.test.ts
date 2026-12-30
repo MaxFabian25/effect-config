@@ -259,6 +259,8 @@ interface Run {
   readonly id: number;
   readonly branch?: string;
   readonly event?: string;
+  /** The commit that it tested, if not one of its own. */
+  readonly sha?: string;
   readonly conclusion?: string | null;
   readonly run_attempt?: number;
   /** The repository that it came from. */
@@ -298,9 +300,12 @@ describe("the search for what has passed before", () => {
     {
       affected = "",
       broken = "",
+      commits = [],
       folder = ".",
     }: {
       readonly affected?: string;
+      /** The commits of main before commit9, the newest first. The pull request of commit8 has the branch topic8. */
+      readonly commits?: ReadonlyArray<string>;
       /** The call that GitHub gives no answer to. */
       readonly broken?: string;
       readonly folder?: string;
@@ -356,13 +361,14 @@ describe("the search for what has passed before", () => {
                       from = 1,
                       id,
                       run_attempt = 1,
+                      sha = `commit${id}`,
                     }) => ({
                       id,
                       branch,
                       conclusion,
                       event,
                       run_attempt,
-                      head_sha: `commit${id}`,
+                      head_sha: sha,
                       head_repository: { id: from },
                     }),
                   )
@@ -438,7 +444,15 @@ describe("the search for what has passed before", () => {
             commit_sha: string;
           }) =>
             answer(`pulls of ${commit_sha}`, {
-              data: [{ head: { ref: "topic" } }],
+              data: [
+                {
+                  head: {
+                    ref: commits.includes(commit_sha)
+                      ? commit_sha.replace("commit", "topic")
+                      : "topic",
+                  },
+                },
+              ],
             }),
         },
       },
@@ -467,7 +481,22 @@ describe("the search for what has passed before", () => {
       info: (text: string) => said.push(text),
     };
     const exec = {
-      getExecOutput: () => Promise.resolve({ stdout: `${TREE}\n` }),
+      getExecOutput: (_: string, args: ReadonlyArray<string>) => {
+        if (args[0] !== "rev-list")
+          return Promise.resolve({ stdout: `${TREE}\n`, exitCode: 0 });
+        const all = ["commit9", ...commits];
+        const old = args.flatMap((arg) =>
+          arg.startsWith("^") ? [all.indexOf(arg.slice(1))] : [],
+        );
+        // Git ends with an error for a commit that the checkout lacks.
+        if (old.includes(-1))
+          return Promise.resolve({ stdout: "", exitCode: 128 });
+        const end = Math.min(all.length, ...old);
+        return Promise.resolve({
+          stdout: `${all.slice(0, end).join("\n")}\n`,
+          exitCode: 0,
+        });
+      },
     };
     const code = String(step("Find what has passed before").with?.["script"]);
     const loaded: unknown = await import(
@@ -542,6 +571,51 @@ describe("the search for what has passed before", () => {
     expect(env["EFFECT_TESTS_EARLIER"]).toMatch(/\/effect-tests$/u);
     expect(env["EFFECT_TESTS_RECORD"]).toBe("-:9");
     expect(env["EFFECT_TESTS_SETTINGS"]).toBe(hash("docs off"));
+  });
+
+  describe("after pushes that gave way to this one", () => {
+    const pull = (id: number, branch: string) =>
+      ofPull(id, [{ log: log(record(branch)) }], { branch });
+    const onMain = (id: number, sha: string): Run => ({
+      id,
+      sha,
+      jobs: [{ log: log(record("main")) }],
+    });
+    const runs = [
+      pull(6, "topic"),
+      pull(5, "topic8"),
+      pull(4, "topic7"),
+      pull(3, "topic6"),
+    ];
+    const commits = ["commit8", "commit7", "commit6"];
+
+    test("finds what each pull request since the last record of main passed", async () => {
+      const { files } = await search("push", [...runs, onMain(2, "commit7")], {
+        affected: "true",
+        commits,
+      });
+      expect(files).toEqual(["topic", "topic8"]);
+    });
+
+    test.each<[string, ReadonlyArray<Run>, object]>([
+      ["main has no record", runs, { affected: "true" }],
+      [
+        "Git doesn't know the commit of a record",
+        [...runs, onMain(2, "gone")],
+        { affected: "true" },
+      ],
+      [
+        "main always runs everything",
+        [...runs, onMain(2, "commit7")],
+        { affected: "" },
+      ],
+    ])("asks only about its own commit when %s", async (_, all, more) => {
+      const { asked, files } = await search("push", all, { commits, ...more });
+      expect(files).toEqual(["topic"]);
+      expect(asked.filter((one) => one.startsWith("pulls"))).toEqual([
+        "pulls of commit9",
+      ]);
+    });
   });
 
   test("finds the pushes and tries of a pull request, the newest first, each once", async () => {

@@ -254,6 +254,122 @@ describe("a push to main with the records of its earlier commits", () => {
     expect(main.merge({ "docs/a.md": "x" }).files).toEqual([]);
   });
 
+  describe("after a pull request whose own run passed, and another merge", () => {
+    /** Merges a change to b that its pull request tested on `base`, after main got `meanwhile`. */
+    const land = (
+      { box, main }: ReturnType<typeof start>,
+      meanwhile: Readonly<Record<string, string>>,
+      {
+        base = box.git("rev-parse", "main"),
+        files = { "src/b.txt": "x" },
+        handedOver = {},
+        passed = [B],
+      }: {
+        readonly base?: string;
+        readonly files?: Readonly<Record<string, string>>;
+        /** What the workflow hands over besides the pull request's record. */
+        readonly handedOver?: Readonly<Record<string, string>>;
+        readonly passed?: ReadonlyArray<string>;
+      } = {},
+    ) => {
+      box.git("switch", "-q", "-c", "topic", base);
+      box.write(files);
+      box.commit();
+      const [head, tree] = [
+        box.git("rev-parse", "HEAD"),
+        box.git("rev-parse", "HEAD^{tree}"),
+      ];
+      box.git("switch", "-q", "main");
+      box.write(meanwhile);
+      box.commit();
+      box.git("merge", "-q", "--squash", "topic");
+      box.commit();
+      const record = box
+        .read(FIRST)
+        .replace(/"tree":"\w+"/u, `"tree":"${tree}","base":"${base}"`)
+        .replace(/"head":"\w+"/u, `"head":"${head}"`)
+        .replace(/"passed":.*/su, `"passed":${JSON.stringify(passed)}}`);
+      main.change = () =>
+        box.write({
+          ".git/earlier/1.json": record,
+          ...handedOver,
+        });
+      const ran = main.push();
+      main.change = () => {};
+      return ran;
+    };
+
+    test("leaves out what the other merge can't affect, now and for later pushes", () => {
+      const started = start();
+      using _ = started.box;
+      const ran = land(started, { "src/a.txt": "x" });
+      expect(ran).toMatchObject({ exitCode: 0, files: ["a"] });
+      expect(ran.output).toContain(B);
+      expect(started.main.merge({ "docs/a.md": "x" }).files).toEqual([]);
+      expect(started.main.merge({ "src/b.txt": "y" }).files).toEqual(["b"]);
+    });
+
+    test("runs what both can affect", () => {
+      const started = start();
+      using _ = started.box;
+      expect(land(started, { shared: "x" }).files).toEqual(EVERYTHING);
+    });
+
+    test("runs what the pull request's run never passed", () => {
+      const started = start();
+      using _ = started.box;
+      expect(land(started, { "src/a.txt": "x" }, { passed: [] }).files).toEqual(
+        ["a", "b"],
+      );
+    });
+
+    test.each([
+      ["before", 1],
+      ["after", 0],
+    ])(
+      "repeats what fails on main, although a pull request from %s the failure passed it",
+      (_, back) => {
+        const started = start();
+        using _box = started.box;
+        started.main.merge({ hidden: "broken" });
+        const base = started.box.git("rev-parse", `main~${back}`);
+        expect(
+          started.main.start({ GITHUB_EVENT_NAME: "schedule" }).exitCode,
+        ).toBe(1);
+        const ran = land(
+          started,
+          { "docs/a.md": "x" },
+          { base, passed: [A, B] },
+        );
+        expect(ran).toMatchObject({ exitCode: 1, files: ["a", "a"] });
+      },
+    );
+
+    test("takes no pass from before a failure on main, also once that is repaired", () => {
+      const started = start();
+      using _ = started.box;
+      const { box, main } = started;
+      const base = box.git("rev-parse", "main");
+      main.merge({ hidden: "broken" });
+      expect(main.start({ GITHUB_EVENT_NAME: "schedule" }).exitCode).toBe(1);
+      expect(main.merge({ hidden: "" }).files).toEqual(["a", "plants"]);
+      const files = { "src/a.txt": "x" };
+      const passed = [A];
+      expect(
+        land(started, { "docs/a.md": "x" }, { base, files, passed }).files,
+      ).toEqual(["a"]);
+    });
+
+    test("runs everything when the records of main can't be read", () => {
+      const started = start();
+      using _ = started.box;
+      const handedOver = { ".git/earlier/main/1.json": '{"tree":"' };
+      expect(land(started, { "src/a.txt": "x" }, { handedOver }).files).toEqual(
+        EVERYTHING,
+      );
+    });
+  });
+
   test("repeats what failed, although it once passed on the same content", () => {
     const { box, main } = start(
       'if (process.env.DOWN) throw new Error("down");',

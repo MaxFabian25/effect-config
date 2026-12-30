@@ -5,7 +5,8 @@
  * content. A pull request also leaves out what an earlier push passed, when the
  * difference between the two can't affect it. A push to main does the same with
  * earlier commits of main when the workflow hands over their records. Any doubt
- * runs the test.
+ * runs the test. For main, a merged pull request's own run counts as such a
+ * record too.
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -376,9 +377,12 @@ const readMain = Effect.fnUntraced(function* (
   readonly sources: ReadonlyArray<Source>;
   /** Whether `failed` is complete. */
   readonly complete: boolean;
+  /** Whether a pass on this commit, or on a change to it, came after every failure of the name that these runs know. */
+  readonly isAfterFailures: (name: string, commit: string) => boolean;
 }> {
   const failed = new Set<string>();
   const failures: Array<{
+    readonly head: string;
     readonly names: ReadonlySet<string>;
     readonly later: ReadonlySet<string>;
   }> = [];
@@ -390,7 +394,12 @@ const readMain = Effect.fnUntraced(function* (
   );
   // A failure may stand in what is missing.
   if (Option.isNone(lost) || records.some(Option.isNone)) {
-    return { failed, sources: [], complete: false };
+    return {
+      failed,
+      sources: [],
+      complete: false,
+      isAfterFailures: () => false,
+    };
   }
   const contains = (later: string, earlier: string) =>
     Result.isSuccess(git(place, "merge-base", "--is-ancestor", earlier, later));
@@ -420,7 +429,7 @@ const readMain = Effect.fnUntraced(function* (
       passes.filter((pass) => later.has(pass.head)).map(({ name }) => name),
     );
     for (const name of names) if (!answered.has(name)) failed.add(name);
-    failures.push({ names: new Set(names), later });
+    failures.push({ head, names: new Set(names), later });
   }
   const now = yield* Clock.currentTimeMillis;
   return {
@@ -440,6 +449,10 @@ const readMain = Effect.fnUntraced(function* (
       commit: () => Result.succeed(record.head),
     })),
     complete: true,
+    isAfterFailures: (name, commit) =>
+      failures.every(
+        ({ head, names }) => !names.has(name) || contains(commit, head),
+      ),
   };
 });
 
@@ -447,7 +460,7 @@ interface Plan {
   readonly run: ReadonlyArray<string>;
   /** Names that ran and passed on this very content, each with the newest commit of main on which it ran. */
   readonly same: ReadonlyMap<string, string | undefined>;
-  /** Names that passed for an earlier push and that the change since can't affect. */
+  /** Names that passed for an earlier push, or in a merged pull request, and that the change since can't affect. */
   readonly carried: ReadonlyMap<string, Passed>;
   /** Names that failed on main and have not passed on a later commit. */
   readonly failed: ReadonlySet<string>;
@@ -488,17 +501,19 @@ const plan = Effect.fnUntraced(function* (
       .flatMap((record) => record.passed)
       .filter((name) => known.has(name)),
   );
-  const { complete, failed, sources } = isPullRequest(place)
+  const pulls = earlier
+    .filter((record) => !isSame(record))
+    .map((record) => ({
+      record,
+      names: record.passed,
+      commit: () => rebuild(place, record),
+    }));
+  const { complete, failed, isAfterFailures, sources } = isPullRequest(place)
     ? {
         complete: false,
         failed: new Set<string>(),
-        sources: earlier
-          .filter((record) => !isSame(record))
-          .map((record) => ({
-            record,
-            names: record.passed,
-            commit: () => rebuild(place, record),
-          })),
+        isAfterFailures: () => true,
+        sources: [],
       }
     : yield* readMain(
         place,
@@ -521,7 +536,16 @@ const plan = Effect.fnUntraced(function* (
     wanted.filter((name) => !same.has(name)),
     known,
     content.success,
-    sources,
+    [
+      ...sources,
+      ...pulls.map((pull) => ({
+        ...pull,
+        names: pull.names.filter(
+          (name) =>
+            !failed.has(name) && isAfterFailures(name, pull.record.base ?? ""),
+        ),
+      })),
+    ],
   );
   const open = wanted.filter((name) => !same.has(name) && !carried.has(name));
   const leftToDaily = new Set(
@@ -683,7 +707,7 @@ export const runTests = Effect.fn("runTests")(function* (
     wanted.filter((name) => same.has(name)),
   );
   yield* listNames(
-    "Passed for an earlier push, and the change since can't affect them",
+    "Passed for an earlier push or in a merged pull request, and the change since can't affect them",
     carried.keys(),
   );
   yield* listNames("Failed on main, and not passed on a later commit", failed);
@@ -701,6 +725,11 @@ export const runTests = Effect.fn("runTests")(function* (
       return pass === undefined ? [] : [[name, pass] as const];
     }),
   );
+  const inPulls = new Map(
+    [...carried.keys()]
+      .filter((name) => !kept.has(name))
+      .map((name) => [name, undefined]),
+  );
   /** Files in which a test was skipped count here too, because the runs on main see the same computer. */
   const passesNow = Effect.fnUntraced(function* (
     names: Iterable<string>,
@@ -714,6 +743,8 @@ export const runTests = Effect.fn("runTests")(function* (
     }
   });
   yield* passesNow(same.keys(), same);
+  // A pass from a merged pull request counts for the later pushes too, and still answers no failure on main.
+  if (!isPullRequest(place)) yield* passesNow(inPulls.keys(), inPulls);
   const keep = Effect.fnUntraced(function* () {
     const name = place.env[RECORD] ?? "";
     if (name === "" || Result.isFailure(content)) return;

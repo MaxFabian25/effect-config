@@ -252,7 +252,7 @@ jobs:
                 .map(async ({ completed_at, conclusion, id: job_id }) => {
                   const { place = folder, text } = await readLog(job_id, id).catch(() => ({}));
                   const lost = text === undefined && conclusion !== "success";
-                  return { at: Date.parse(completed_at), place, text, lost: lost ? [head_sha] : [] };
+                  return { at: Date.parse(completed_at), place, text, head: head_sha, lost: lost ? [head_sha] : [] };
                 }));
             }
 
@@ -262,16 +262,32 @@ jobs:
               const texts = left.sort((a, b) => b.at - a.at).flatMap(({ text }) => text ?? []);
               mkdirSync(into, { recursive: true });
               for (const [index, text] of texts.entries()) writeFileSync(`${into}/${index + 1}.json`, text);
-              return { texts, lost: [...new Set(left.flatMap(({ lost }) => lost))] };
+              return { texts, lost: [...new Set(left.flatMap(({ lost }) => lost))], heads: left.filter(({ text }) => text).map(({ head }) => head) };
             }
 
             try {
               const { workflow_id } = (await actions.getWorkflowRun({ ...repo, run_id: runId })).data;
               const listRuns = async (more) => (await actions.listWorkflowRuns({ ...repo, workflow_id, ...more })).data.workflow_runs;
-              // The runs of this pull request, or of the one that this commit on main comes from.
+              async function readMain() {
+                const pages = await Promise.all([1, 2].map((page) => listRuns({ branch: BRANCH, per_page: 100, page })));
+                const runs = pages.flat().filter(({ event }) => !event.startsWith("pull_request"));
+                // A stopped run can have failed too. Of the older hundred, only a rerun can hold a failure that no newer run knows.
+                return handOver(runs.filter(({ conclusion, run_attempt }, index) =>
+                  index < 20 || run_attempt > 1 || (index < 100 && conclusion !== "success")), `${earlier}/main`);
+              }
+              // Without an answer, this content can still have passed in its pull request.
+              const main = onMain ? await readMain().catch((error) => ({ error })) : {};
+              /** This commit on main, and those before it that no run on main has a record of. A push that waits gives way to a newer one. */
+              async function newCommits() {
+                if (!main.heads?.length) return [sha];
+                const { exitCode, stdout } = await exec.getExecOutput("git", ["rev-list", "--max-count=20", sha, ...main.heads.filter((head) => head !== sha).map((head) => `^${head}`)], { silent: true, ignoreReturnCode: true });
+                return exitCode === 0 ? [...new Set([sha, ...stdout.split("\n").filter(Boolean)])] : [sha];
+              }
+              // The runs of this pull request, or of those that the new commits on main come from.
               const pulls = payload.pull_request ? [payload.pull_request] :
-                (await repos.listPullRequestsAssociatedWithCommit({ ...repo, commit_sha: sha })).data;
-              const lists = await Promise.all(pulls.map(({ head }) => listRuns({ branch: head.ref, event: "pull_request", per_page: 10 })));
+                (await Promise.all((await newCommits()).map((commit_sha) => repos.listPullRequestsAssociatedWithCommit({ ...repo, commit_sha })))).flatMap(({ data }) => data);
+              const branches = [...new Set(pulls.map(({ head }) => head.ref))];
+              const lists = await Promise.all(branches.map((branch) => listRuns({ branch, event: "pull_request", per_page: 10 })));
               // A fork's run must not say what has passed here.
               const ours = lists.flat().filter(({ head_repository, id }) => head_repository?.id === payload.repository.id && id !== runId);
               const { texts } = await handOver([{ id: runId, head_sha: sha }, ...ours], earlier);
@@ -281,12 +297,7 @@ jobs:
               core.info(`${texts.length} earlier results${same ? ", one of them for this very content" : ""}.`);
               core.setOutput("same", String(same));
               if (!onMain) return;
-
-              const pages = await Promise.all([1, 2].map((page) => listRuns({ branch: BRANCH, per_page: 100, page })));
-              const runs = pages.flat().filter(({ event }) => !event.startsWith("pull_request"));
-              // A stopped run can have failed too. Of the older hundred, only a rerun can hold a failure that no newer run knows.
-              const main = await handOver(runs.filter(({ conclusion, run_attempt }, index) =>
-                index < 20 || run_attempt > 1 || (index < 100 && conclusion !== "success")), `${earlier}/main`);
+              if (main.error) throw main.error;
               // The command trusts none of them without this file, so it comes last.
               writeFileSync(`${earlier}/main/lost`, main.lost.map((head_sha) => `${head_sha}\n`).join(""));
               core.info(`${main.texts.length} earlier results of ${BRANCH}, and ${main.lost.length} commits with a failed run without one.`);
