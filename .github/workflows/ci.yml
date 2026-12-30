@@ -44,7 +44,7 @@ jobs:
         run: bun run test
 
       - name: Verify committed dist artifacts are up to date
-        run: git diff --exit-code dist/
+        run: git diff --exit-code dist/ .github/workflows/effect-verify-pairs.yml
 
       - name: Verify Node compatibility for compiled CLI and plugin
         run: |

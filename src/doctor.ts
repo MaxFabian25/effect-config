@@ -1715,7 +1715,7 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
 
     const expandedCiText = expandScriptCommands(combinedWorkflowText, scripts);
     const usesReusableVerify =
-      /uses:\s*\S+\/\.github\/workflows\/effect-verify\.yml@/u.test(
+      /uses:\s*\S+\/\.github\/workflows\/effect-verify(?:-pairs)?\.yml@/u.test(
         combinedWorkflowText,
       );
     const reusableDisablesFormat =

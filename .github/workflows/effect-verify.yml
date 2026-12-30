@@ -247,7 +247,7 @@ jobs:
               const jobs = await github.paginate(actions.listJobsForWorkflowRun, { ...repo, run_id: id, filter: "all", per_page: 100 });
               return Promise.all(jobs
                 // One that ended before its tests, or while it waited for a runner, says nothing about them.
-                .filter(({ conclusion, name, steps }) => conclusion && /(^| \/ )Effect verify( on main)?$/u.test(name) &&
+                .filter(({ conclusion, name, steps }) => conclusion && /(^| \/ )Effect verify( on main| once approved)?$/u.test(name) &&
                   steps.some((step) => step.name === "Run the tests that have to run" && step.conclusion !== "skipped"))
                 .map(async ({ completed_at, conclusion, id: job_id }) => {
                   const { place = folder, text } = await readLog(job_id, id).catch(() => ({}));
@@ -271,7 +271,7 @@ jobs:
              */
             async function fetchCommits(records) {
               // A log isn't trusted to hold only names of commits.
-              const named = [...new Set(records.flatMap(({ base, head }) => [base, head]))].filter((name) => /^[0-9a-f]{40}$/u.test(name));
+              const named = [...new Set(records.flatMap(({ base, head, pair }) => [base, ...(pair ?? [head])]))].filter((name) => /^[0-9a-f]{40}$/u.test(name));
               if (named.length === 0) return;
               const quiet = { silent: true, ignoreReturnCode: true };
               const here = await exec.getExecOutput("git", ["rev-list", "--ignore-missing", "--no-walk", ...named], quiet);
@@ -506,6 +506,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           LAST_CMD: ${{ inputs.pull-request-command }}
+          PULL_REQUESTS: ${{ github.event.pull_request.number }}
         run: bash -euo pipefail -c "$LAST_CMD"
 
       # In this job, because a job of its own would wait for a runner again.

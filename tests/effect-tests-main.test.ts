@@ -309,6 +309,63 @@ describe("a push to main with the records of its earlier commits", () => {
       expect(started.main.merge({ "src/b.txt": "y" }).files).toEqual(["b"]);
     });
 
+    /** Checks out main with two pull requests, as the workflow does. */
+    const join = (box: Sandbox) => {
+      const base = box.git("rev-parse", "HEAD");
+      const heads = ["b", "c"].map((name) => {
+        box.git("switch", "-q", "-c", `topic-${name}`, base);
+        box.write({ [`src/${name}.txt`]: "x" });
+        return box.commit();
+      });
+      // The run joins both in a commit that nobody else gets, and names them in its record.
+      box.git("switch", "-q", "--detach", heads[0] ?? "");
+      box.git("merge", "-q", "--no-edit", heads[1] ?? "");
+      box.git("switch", "-q", "-c", "tested", base);
+      const joined = box.git("rev-parse", "HEAD@{1}");
+      box.git("merge", "-q", "--no-ff", "--no-edit", joined);
+      const event = path.join(box.root, ".git", "event.json");
+      fs.writeFileSync(
+        event,
+        JSON.stringify({ pull_request: { head: { sha: heads[0] } } }),
+      );
+      const run = (pair: string) =>
+        new Runs(box).start({
+          GITHUB_ACTIONS: "true",
+          GITHUB_EVENT_NAME: "pull_request",
+          GITHUB_EVENT_PATH: event,
+          EFFECT_TESTS_PAIR: pair,
+        });
+      return { base, heads, joined, run };
+    };
+
+    test("selects what two pull requests can affect together", () => {
+      const { box } = start();
+      using _ = box;
+      const { base, heads, run } = join(box);
+      const ran = run(heads.join(" "));
+      expect(ran.files).toEqual(["b", "c"]);
+      expect(ran.record).toContain(`"pair":["${heads.join('","')}"]`);
+      fs.rmSync(path.join(box.root, ".git/earlier"), { recursive: true });
+      // The checkout holds another change than the one that the workflow names.
+      expect(run(`${heads[0]} ${base}`).files).toEqual(EVERYTHING);
+    });
+
+    test("leaves out what two pull requests passed together", () => {
+      const { box, main } = start();
+      using _ = box;
+      const { heads, joined, run } = join(box);
+      const record = run(heads.join(" ")).record.replaceAll(
+        joined,
+        "0".repeat(40),
+      );
+      box.git("switch", "-q", "main");
+      box.write({ "src/a.txt": "x" });
+      box.commit();
+      for (const head of heads) box.git("cherry-pick", head);
+      main.change = () => box.write({ ".git/earlier/1.json": record });
+      expect(main.push()).toMatchObject({ exitCode: 0, files: ["a"] });
+    });
+
     test("runs what both can affect", () => {
       const started = start();
       using _ = started.box;

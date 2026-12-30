@@ -260,6 +260,35 @@ The calling job grants four rights, because GitHub compares them with what the w
 
 `effect-verify.yml` reads Bun's version from `packageManager` in `<working-directory>/package.json` by default (failing closed if missing or mismatched; pass `bun-version` only to override), checks types, lint, format, dependencies, the repository's setup and its workflows, and then runs the tests. Set `combined-type-check: true` only after verifying that Oxlint covers every file included by `tsconfig.json`. Set `run-docs: true` to check the Markdown too. `run-doctor: false` leaves the setup check out. On a pull request it also runs [the ratchet](#move-existing-code-to-effect-with-a-count-that-only-falls-effect-config-ratchet), which `run-ratchet: false` leaves out.
 
+#### Test two approved pull requests at once
+
+When approved pull requests wait for a runner, call `effect-verify-pairs.yml` instead. It takes the same inputs and does the same, and grants two more rights:
+
+```yaml
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, auto_merge_enabled]
+jobs:
+  verify:
+    permissions:
+      actions: write
+      contents: write
+      issues: write
+      pull-requests: read
+      statuses: write
+    uses: MaxFabian25/effect-config/.github/workflows/effect-verify-pairs.yml@<sha>
+    with:
+      required-check: test
+```
+
+- **Who is paired:** a pull request counts as approved while auto-merge is on. When the run of one starts, it takes the approved one that has waited longest, if both merge into `main` without a conflict, and tests the two together. A pull request from a fork, or one whose commit has failed, is tested alone.
+- **When both pass,** the first one merges by its own run. The other one gets the check that `required-check` names, merges by it, and its waiting run ends. This happens only while both are still approved at the commits that were tested.
+- **When the pair fails,** each of the two is tested alone, and neither joins another pair with this commit. So a change that fails holds the other one up for one test.
+- **A partner whose own run starts meanwhile** ends that run, so that the runner takes something else. The run starts again if the pair doesn't pass. If the pair's runner is lost, the next approved pull request that starts puts this right. Until then, somebody can restart the cancelled run by hand.
+- **Your own commands:** `pull-request-command` finds the numbers of both pull requests in `$PULL_REQUESTS`, with a space between them. `HEAD^1` is `main`, and `HEAD^2` holds both changes. The token in `$GITHUB_TOKEN` can write to the repository and end or restart runs here, so run only commands with it that you trust.
+- **One partner, one run:** the run that takes a partner makes the reference `refs/pairs/<commit>`, which GitHub lets only one run do. It goes when the partner has merged by the pair, or when the run tests nothing with it after all. After a pair that didn't pass it stays, so that this commit isn't a partner again. It does no harm, and you can delete it once that commit's pull request is closed.
+- **The branch's rule** has to ask for a check that comes from GitHub Actions or from any source, and not for an up-to-date branch.
+
 In a repository with another language, or with several jobs, use `run-tests.yml` or jobs of your own, and report with `main-status.yml`:
 
 ```yaml
@@ -469,7 +498,7 @@ Both tries share the step's time limit. The second one starts in the same checko
 
 - **Runner:** the workflows use the runner that the repository variable `CI_RUNNER` names. Without it they use `ubuntu-latest`, which costs paid minutes in a private repository and nothing in a public one. The input `runs-on` overrides both. A fork's pull request never uses `CI_RUNNER`. A repository with another owner can use these workflows on GitHub's runners only, so it leaves `CI_RUNNER` empty. `effect-verify.yml` downloads actionlint on Linux only, so install it yourself on a runner that isn't Linux or set `run-actionlint: false`.
 - **Time limits:** time in GitHub's queue doesn't count towards a job's limit. When several runners share one computer and a runner takes a job before its turn, that wait does count. So the job gets 240 minutes (`timeout-minutes`), each step that runs tests or your setup gets 45 (`test-timeout-minutes`), which has to hold both tries, and each step that installs or downloads tools gets 15. The checkout has only the job's limit. A run that never gets its turn on the runner can't open an issue when the reporting job waits for the same runner. `tested` stays where it is, and the next push to `main` tests everything again.
-- **Permissions:** a job for a pull request can only read. On `main`, the job of `effect-verify.yml` may also write issues and move `tested`, and only its last steps get the token. In `main-status.yml`, one job may write issues and another may move `tested`, and neither runs code from your repository.
+- **Permissions:** a job for a pull request can only read, except [the one that tests two at once](#test-two-approved-pull-requests-at-once). On `main`, the job of `effect-verify.yml` may also write issues and move `tested`, and only its last steps get the token. In `main-status.yml`, one job may write issues and another may move `tested`, and neither runs code from your repository.
 
 ## Check a repository
 

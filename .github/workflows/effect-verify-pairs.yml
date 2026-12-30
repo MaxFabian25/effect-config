@@ -1,0 +1,1258 @@
+name: Effect verify pairs
+
+# Made by scripts/build.ts from effect-verify.yml and scripts/effect-verify-pairs.yml.
+#
+# It does the same as effect-verify.yml, and tests two approved pull requests at
+# once. The job `pair` runs for a pull request with auto-merge on and takes one
+# more that waits. It may write statuses and references, and end or restart runs,
+# so the caller grants `actions: write` and `statuses: write` too. Only when that
+# job hasn't passed does `effect-verify` test the pull request alone.
+
+on:
+  workflow_call:
+    inputs:
+      bun-version:
+        description: "Exact Bun version override; empty reads packageManager from working-directory/package.json"
+        type: string
+        default: ""
+      combined-type-check:
+        description: "Run single-pass effect-tsgo oxlint --type-aware --type-check instead of separate tsc and oxlint steps (only when Oxlint covers every tsconfig file)"
+        type: boolean
+        default: false
+      working-directory:
+        type: string
+        default: "."
+      runs-on:
+        description: "Empty takes the repository variable CI_RUNNER, then ubuntu-latest"
+        type: string
+        default: ""
+      main-runs-on:
+        description: "The runner on the main branch. Empty takes the same one as a pull request"
+        type: string
+        default: ""
+      branch:
+        description: "The main branch"
+        type: string
+        default: "main"
+      timeout-minutes:
+        description: "The whole job, with its wait for a shared runner"
+        type: number
+        default: 240
+      test-timeout-minutes:
+        description: "Each step that runs tests or checks. A step can change it for the later ones: TEST_STEP_MINUTES in $GITHUB_ENV"
+        type: number
+        default: 45
+      setup-command:
+        description: "Installs what the checks and tests need, after the packages"
+        type: string
+        default: ""
+      check-command:
+        description: "Replaces the type check and the lint. It runs every time, because later steps may need what it sets"
+        type: string
+        default: ""
+      pull-request-command:
+        description: "Runs last on a pull request, also after a failed test. It finds a token in $GITHUB_TOKEN, which can write to the repository while the pull request is approved"
+        type: string
+        default: ""
+      run-doctor:
+        type: boolean
+        default: true
+      run-docs:
+        type: boolean
+        default: false
+      run-format:
+        type: boolean
+        default: true
+      run-audit:
+        type: boolean
+        default: true
+      audit-level:
+        type: string
+        default: "high"
+      run-actionlint:
+        type: boolean
+        default: true
+      run-ratchet:
+        description: "Fails a pull request that adds code outside Effect"
+        type: boolean
+        default: true
+      test-command:
+        description: "The full suite, with any cache of earlier results off. A repository with .effect-tests.json runs that instead"
+        type: string
+        default: "bun test"
+      pull-request-test-command:
+        description: "The tests that a pull request can affect, compared with $BASE_SHA. Empty runs test-command"
+        type: string
+        default: ""
+      main-affected-only:
+        description: "After a push to the main branch, leave out the tests of .effect-tests.json that passed there and that no change since can affect. Give the calling workflow a daily `schedule` too, which runs everything"
+        type: boolean
+        default: false
+      report:
+        description: "On the main branch, move `tested` and keep the issue. Turn it off when the full run has other jobs, and let main-status.yml report on all of them"
+        type: boolean
+        default: true
+      failure-note:
+        description: "What a failure on the main branch means in this repository, as the first sentence of the issue's advice"
+        type: string
+        default: ""
+      issue-labels:
+        description: "Labels for the issue about a failing main branch, with commas between them"
+        type: string
+        default: ""
+      required-check:
+        description: "The check that the branch's rule asks for. A pull request that passed with another one gets it from there"
+        type: string
+        default: "test"
+    outputs:
+      tested:
+        description: "true when the `tested` branch is at this commit"
+        value: ${{ jobs.main.outputs.tested }}
+      chosen-at:
+        description: "When a run on the main branch chose its tests, if main-affected-only is on. Give it to main-status.yml"
+        value: ${{ jobs.main.outputs.chosen-at }}
+
+permissions: {}
+
+env:
+  # The files of tests, by their usual names. A pull request that changes one
+  # gets no second try, because that is where an unreliable test comes in.
+  TEST_FILES: '(^|/)(tests?|__tests__|specs?|e2e|[^/]*Tests)/|[._-](test|spec)\.[^/]*$|(^|/)(test_[^/]*|conftest)\.py$|Tests?\.(swift|java|kt|cs)$'
+
+jobs:
+  pair:
+    name: Effect verify once approved
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.auto_merge && github.event.pull_request.head.repo.full_name == github.repository }}
+    # A failure is no answer yet, because `effect-verify` follows.
+    continue-on-error: true
+    outputs:
+      passed: ${{ steps.end.outputs.passed }}
+      failed: ${{ steps.end.outputs.failed }}
+    permissions:
+      actions: write # for what earlier runs have passed, and to end or restart the partner's run
+      contents: write # for the reference that lets only one run take a partner
+      pull-requests: read # for pull-request-command
+      statuses: write # to give the partner its check
+    # A fork's code never reaches a self-hosted runner through CI_RUNNER.
+    runs-on: ${{ inputs.runs-on || (github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest') || vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+          # The merge below needs the common ancestor.
+          fetch-depth: 0
+
+      # An approved pull request takes one other approved one that still waits, and
+      # tests both at once. The partner's own run then has nothing left to do,
+      # unless the two fail together.
+      - name: Choose a pull request to test together with this one
+        id: pair
+        timeout-minutes: 15
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          BRANCH: ${{ inputs.branch }}
+        with:
+          retries: 3
+          script: &pair |
+            const { BRANCH, CHECK, NUMBER, PARTNER, RESULT } = process.env;
+            const { payload, repo, runId, serverUrl } = context;
+            const { actions, git: gitData, pulls, repos } = github.rest;
+            const mine = payload.pull_request;
+            const wait = (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+            const address = `${serverUrl}/${repo.owner}/${repo.repo}/actions/runs/`;
+            const url = `${address}${runId}`;
+
+            // Runs tell each other what they do in statuses with this name on a pull request's commit. "pending" means that the
+            // run behind the link tests this commit together with its own, until the same run writes another status.
+            const NAME = "tested together";
+            const ALONE = "Alone from now on";
+            const LEAVES = "Leaves this to";
+            const say = (sha, state, description, target_url = url) =>
+              repos.createCommitStatus({ ...repo, sha, context: NAME, state, description, target_url });
+            const readStatuses = async (ref) =>
+              (await github.paginate(repos.listCommitStatusesForRef, { ...repo, ref, per_page: 100 })).filter((status) => status.context === NAME);
+            const says = (statuses, start) => statuses.some(({ description }) => description.startsWith(start));
+
+            // A claim tells the others, and this reference decides who may write one. GitHub makes it for one run only, however many ask at once.
+            // It goes when the partner has merged, or when this run tests it alone after all. After a pair that didn't pass it stays, so
+            // that commit isn't a partner again.
+            const lock = (sha) => `pairs/${sha}`;
+            /** Whether this run is the only one that may take a commit as its partner. */
+            const take = (sha) =>
+              gitData.createRef({ ...repo, ref: `refs/${lock(sha)}`, sha }).then(() => true, (error) => {
+                if (error.status === 422) return false;
+                throw error;
+              });
+
+            /** The claims on a commit. `goesOn` is false when the run behind one has ended without giving it back. */
+            async function readClaims(statuses) {
+              // GitHub lists the newest status first, and the last one of each run counts.
+              const last = new Map(statuses.toReversed().map((status) => [status.target_url, status]));
+              return Promise.all([...last.values()].filter(({ state }) => state === "pending").map(async (claim) => {
+                const run_id = Number(claim.target_url.slice(address.length));
+                const run = await actions.getWorkflowRun({ ...repo, run_id }).catch((error) => {
+                  if (error.status === 404) return undefined;
+                  throw error;
+                });
+                return { ...claim, goesOn: run !== undefined && run.data.status !== "completed" };
+              }));
+            }
+
+            const { workflow_id } = (await actions.getWorkflowRun({ ...repo, run_id: runId })).data;
+            /** The runs of this workflow for a pull request's commit, the newest first. */
+            const readRuns = async (head_sha) =>
+              (await actions.listWorkflowRuns({ ...repo, workflow_id, event: "pull_request", head_sha, per_page: 100 })).data.workflow_runs;
+            const isApproved = ({ auto_merge, base, draft, head, state }) =>
+              state === "open" && !draft && Boolean(auto_merge) && base.ref === BRANCH && head.repo?.id === payload.repository.id;
+
+            /** The partner's runs, once one that leaves its test to this run has ended. */
+            async function settle(sha) {
+              for (let tries = 0; ; tries += 1) {
+                const runs = await readRuns(sha);
+                if (runs[0]?.status !== "in_progress" || tries === 18) return runs;
+                const said = (await readStatuses(sha)).find(({ target_url }) => target_url === `${address}${runs[0].id}`);
+                if (!said?.description.startsWith(LEAVES)) return runs;
+                await wait(5);
+              }
+            }
+            /** Starts the partner's own run again if it left its test to this one. The claim has to end before, or that run leaves once more. */
+            async function startAgain(sha) {
+              const [newest] = await settle(sha);
+              if (newest?.conclusion !== "cancelled") return;
+              await actions.reRunWorkflow({ ...repo, run_id: newest.id });
+              core.info(`Started run ${newest.id} again.`);
+            }
+
+            /** Ends this run when another one already tests its commit. That run starts it again if it doesn't pass. */
+            async function leave() {
+              const { sha } = mine.head;
+              const find = async () => (await readClaims(await readStatuses(sha))).find((claim) => claim.goesOn && claim.target_url !== url);
+              if (!(await find())) return;
+              // The other run can have taken this commit in the second in which this one started. It then gives it back at once.
+              await wait(20);
+              if (!(await find())) return;
+              await say(sha, "success", `${LEAVES} another run`);
+              // The other run ends its claim before it looks for this status, so one of the two always sees the other.
+              const claim = await find();
+              if (!claim) return void (await say(sha, "success", "Tested by its own run"));
+              core.notice(`${claim.target_url} already tests this commit, so this run ends. It starts again if that one doesn't pass.`);
+              await actions.cancelWorkflowRun({ ...repo, run_id: runId });
+              await wait(600);
+              throw new Error("GitHub didn't cancel this run.");
+            }
+
+            const git = (...args) => exec.getExecOutput("git", ["-c", "user.name=tests", "-c", "user.email=tests@localhost", ...args], { silent: true, ignoreReturnCode: true });
+            /** Whether both merge into the main branch without a conflict. */
+            async function fits(sha) {
+              const both = await git("merge-tree", "--write-tree", mine.head.sha, sha);
+              if (both.exitCode !== 0) return false;
+              const joined = await git("commit-tree", both.stdout.trim(), "-p", mine.head.sha, "-p", sha, "-m", "Both");
+              return joined.exitCode === 0 && (await git("merge-tree", "--write-tree", `origin/${BRANCH}`, joined.stdout.trim())).exitCode === 0;
+            }
+
+            async function choose() {
+              await leave();
+              const all = await github.paginate(pulls.list, { ...repo, state: "open", base: BRANCH, per_page: 100 });
+              const others = await Promise.all(all.filter((pull) => isApproved(pull) && pull.number !== mine.number).map(async ({ head: { sha }, number }) => {
+                const [runs, statuses] = await Promise.all([readRuns(sha), readStatuses(sha)]);
+                return { sha, number, runs, statuses, claims: await readClaims(statuses) };
+              }));
+              // A run that lost its machine gave nothing back.
+              for (const { claims, sha } of others) {
+                const lost = claims.filter(({ goesOn }) => !goesOn);
+                for (const { target_url } of lost) await say(sha, "success", "The run that tested this one with another has ended", target_url);
+                if (lost.length > 0) await startAgain(sha);
+              }
+              if (says(await readStatuses(mine.head.sha), ALONE)) return core.info("This commit failed together with another one, so it is tested alone.");
+              const waiting = others
+                .filter(({ runs, statuses }) => runs[0]?.status === "queued" && !says(statuses, ALONE) &&
+                  // GitHub would merge it although its own test has failed.
+                  !runs.some(({ conclusion }) => conclusion === "failure"))
+                .sort((a, b) => a.runs[0].created_at.localeCompare(b.runs[0].created_at));
+              for (const { number, runs, sha } of waiting) {
+                if (!(await fits(sha)) || !(await take(sha))) continue;
+                let isPair = false;
+                try {
+                  await say(sha, "pending", `Tested with #${mine.number}`);
+                  const { jobs } = (await actions.listJobsForWorkflowRun({ ...repo, run_id: runs[0].id, per_page: 100 })).data;
+                  isPair = jobs.every(({ status }) => status === "queued");
+                } finally {
+                  // Its own run has started meanwhile, or GitHub didn't answer. Another run may take it later.
+                  if (!isPair) {
+                    // Each of these counts by itself, so one that GitHub refuses doesn't stop the next.
+                    const warn = (error) => core.warning(`Giving #${number} back: ${error}`);
+                    await say(sha, "success", "Tested by its own run").catch(warn);
+                    await startAgain(sha).catch(warn);
+                    await gitData.deleteRef({ ...repo, ref: lock(sha) }).catch(warn);
+                  }
+                }
+                if (isPair) {
+                  core.setOutput("partner", sha);
+                  core.setOutput("number", String(number));
+                  return core.notice(`Tested together with #${number}, which merges too when both pass.`);
+                }
+              }
+              core.info("No other approved pull request waits that fits, so this one is tested alone.");
+            }
+
+            async function finish() {
+              if (!PARTNER) {
+                if (RESULT === "success") return core.setOutput("passed", "true");
+                // Nobody should take a commit that has failed. The next job says so to GitHub.
+                if (RESULT === "failure") {
+                  await say(mine.head.sha, "success", `${ALONE}, because its tests failed`);
+                  core.setOutput("failed", "true");
+                }
+                return;
+              }
+              const read = async (pull_number) => (await pulls.get({ ...repo, pull_number })).data;
+              if (RESULT === "success") {
+                const [own, other] = await Promise.all([read(mine.number), read(Number(NUMBER))]);
+                // Each was tested with the other's change, so neither may merge by this run without the other.
+                if (isApproved(own) && own.head.sha === mine.head.sha && isApproved(other) && other.head.sha === PARTNER) {
+                  await say(PARTNER, "success", `Passed with #${mine.number}`);
+                  // A cancelled run would hold the merge back, also beside a check that has passed. One that waits doesn't.
+                  await startAgain(PARTNER);
+                  await repos.createCommitStatus({ ...repo, sha: PARTNER, context: CHECK, state: "success", description: `Passed together with #${mine.number}`, target_url: url });
+                  core.setOutput("passed", "true");
+                  for (let tries = 0; tries < 12; tries += 1) {
+                    if ((await read(Number(NUMBER))).merged) {
+                      // Its own run has nothing left to test.
+                      for (const run of await readRuns(PARTNER)) if (run.status !== "completed") await actions.cancelWorkflowRun({ ...repo, run_id: run.id });
+                      await gitData.deleteRef({ ...repo, ref: lock(PARTNER) });
+                      return core.info(`#${NUMBER} has merged.`);
+                    }
+                    await wait(5);
+                  }
+                  return core.warning(`#${NUMBER} passed and hasn't merged yet. Its own run goes on.`);
+                }
+                core.warning(`#${mine.number} and #${NUMBER} are no longer approved at the commits that passed, so each is tested by itself.`);
+              }
+              const failed = RESULT === "failure";
+              if (failed) await say(mine.head.sha, "success", `${ALONE}, because it failed with #${NUMBER}`);
+              await say(PARTNER, "success", failed ? `${ALONE}, because it failed with #${mine.number}` : "Tested by its own run");
+              await startAgain(PARTNER);
+            }
+
+            await (RESULT === undefined ? choose() : finish());
+
+      # GitHub merges a pull request when its branch changes, and not when main
+      # does. A run that waited for a runner, or a rerun, would test that older
+      # main. The base of a stacked pull request is gone once its parent merged.
+      - name: Merge the pull request into the newest main
+        if: ${{ github.event_name == 'pull_request' }}
+        working-directory: .
+        env:
+          BASE: origin/${{ github.base_ref }}
+          MAIN: origin/${{ inputs.branch }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PARTNER: ${{ steps.pair.outputs.partner }}
+        run: |
+          base="$(git rev-parse --verify --quiet "$BASE^{commit}" || git rev-parse --verify "$MAIN^{commit}")"
+          if [ -n "$PARTNER" ]; then
+            git checkout --quiet --detach "$HEAD_SHA"
+            git -c user.name=tests -c user.email=tests@localhost merge --quiet --no-ff -m "Join $HEAD_SHA and $PARTNER" "$PARTNER"
+            echo "EFFECT_TESTS_PAIR=$HEAD_SHA $PARTNER" >> "$GITHUB_ENV"
+            HEAD_SHA="$(git rev-parse HEAD)"
+          fi
+          git checkout --quiet --detach "$base"
+          git -c user.name=tests -c user.email=tests@localhost merge --quiet --no-ff -m "Merge $HEAD_SHA into $base" "$HEAD_SHA"
+          echo "::notice::Tests $HEAD_SHA merged into $base"
+
+      - name: Set up Bun
+        timeout-minutes: 15
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ inputs.bun-version }}
+          bun-version-file: ${{ inputs.bun-version == '' && format('{0}/package.json', inputs.working-directory) || '' }}
+
+      - name: Verify pinned Bun version
+        if: ${{ inputs.bun-version == '' }}
+        run: |
+          bun --no-env-file --config=/dev/null -e '
+            const pkg = await Bun.file("./package.json").json();
+            const pm = typeof pkg.packageManager === "string" ? pkg.packageManager.trim() : "";
+            const match = /^bun@(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/u.exec(pm);
+            if (!match) {
+              console.error("Expected exact packageManager \"bun@X.Y.Z\" in package.json (got " + JSON.stringify(pm) + "), or pass bun-version explicitly.");
+              process.exit(1);
+            }
+            if (Bun.version !== match[1]) {
+              console.error("Bun version mismatch: package.json pins " + match[1] + " but setup-bun installed " + Bun.version + ".");
+              process.exit(1);
+            }
+          '
+
+      # A download that stalls would keep a shared runner busy, so it gets a short limit.
+      - name: Install locked dependencies
+        timeout-minutes: 15
+        run: bun install --frozen-lockfile
+
+      - name: Set up
+        if: ${{ inputs.setup-command != '' }}
+        timeout-minutes: ${{ inputs.test-timeout-minutes }}
+        env:
+          SETUP_CMD: ${{ inputs.setup-command }}
+        run: bash -euo pipefail -c "$SETUP_CMD"
+
+      # Each run writes into its log which tests passed, and on which content. This
+      # step reads the logs of earlier runs, and `effect-config tests` decides what
+      # they allow it to leave out. Without an answer from GitHub, everything runs.
+      # GitHub keeps a log for months, one for each try, and doesn't count it as
+      # storage. A private account's storage for artifacts can be full for weeks.
+      - name: Find what has passed before
+        id: passed
+        if: ${{ hashFiles(format('{0}/.effect-tests.json', inputs.working-directory)) != '' }}
+        timeout-minutes: 5
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          BRANCH: ${{ inputs.branch }}
+          FOLDER: ${{ inputs.working-directory }}
+          # A rerun keeps the CI file of its first try and still merges into the
+          # newest main, so a record also names the checks that ran before it.
+          SETTINGS: ${{ toJSON(job.workflow_sha) }} ${{ toJSON(inputs.working-directory) }} ${{ toJSON(inputs.bun-version) }} ${{ toJSON(inputs.setup-command) }} ${{ toJSON(inputs.check-command) }} ${{ inputs.combined-type-check }} ${{ inputs.run-format }} ${{ inputs.run-doctor }} ${{ inputs.run-docs }} ${{ inputs.run-actionlint }}
+        with:
+          retries: 3
+          script: |
+            const { createHash } = require("node:crypto");
+            const { mkdirSync, rmSync, writeFileSync } = require("node:fs");
+            const { gunzipSync } = require("node:zlib");
+            const { BRANCH, FOLDER, MAIN_AFFECTED_ONLY, RUNNER_TEMP, SETTINGS } = process.env;
+            const earlier = `${RUNNER_TEMP}/effect-tests`.replaceAll("\\", "/");
+            rmSync(earlier, { recursive: true, force: true });
+            mkdirSync(earlier, { recursive: true });
+            core.exportVariable("EFFECT_TESTS_EARLIER", earlier);
+            const folder = FOLDER.replaceAll(/[^\w-]+/g, "-");
+            const { stdout } = await exec.getExecOutput("git", ["rev-parse", "--verify", "HEAD^{tree}"], { silent: true });
+            const tree = stdout.trim();
+            const system = `${process.platform}-${process.arch}`;
+            const settings = createHash("sha256").update(SETTINGS).digest("hex").slice(0, 12);
+            core.exportVariable("EFFECT_TESTS_SETTINGS", settings);
+            const onMain = MAIN_AFFECTED_ONLY === "true";
+            if (onMain) core.setOutput("chosen-at", new Date().toISOString());
+            const { eventName, payload, repo, runId, sha } = context;
+            // With the run's number, because a test's output can hold the line of another run.
+            core.exportVariable("EFFECT_TESTS_RECORD", `${folder}:${runId}`);
+            // Someone who starts a run by hand wants to see every test run.
+            if (eventName !== "pull_request" && eventName !== "push") return;
+            const { actions, repos } = github.rest;
+
+            /** The last record of this run in a job's log, with the folder that it is for. It is near the end, unless something stopped the run. */
+            async function readLog(job_id, run_id) {
+              const line = new RegExp(`^\\S+ effect-tests-record (\\S+):${run_id} ([\\w+/=]+)\\r?$`, "gmu");
+              const { headers, url } = await actions.downloadJobLogsForWorkflowRun({ ...repo, job_id, headers: { range: "bytes=0-0" } });
+              const size = Number(headers["content-range"].split("/")[1]);
+              for (const from of [Math.max(0, size - 300_000), 0]) {
+                const log = await (await fetch(url, { headers: { range: `bytes=${from}-` } })).text();
+                const last = [...log.matchAll(line)].at(-1);
+                if (last) return { place: last[1], text: gunzipSync(Buffer.from(last[2], "base64")).toString("utf8") };
+              }
+              return {};
+            }
+
+            /** What the jobs of a run left, also those of its earlier tries. */
+            async function readRun({ head_sha, id }) {
+              const jobs = await github.paginate(actions.listJobsForWorkflowRun, { ...repo, run_id: id, filter: "all", per_page: 100 });
+              return Promise.all(jobs
+                // One that ended before its tests, or while it waited for a runner, says nothing about them.
+                .filter(({ conclusion, name, steps }) => conclusion && /(^| \/ )Effect verify( on main| once approved)?$/u.test(name) &&
+                  steps.some((step) => step.name === "Run the tests that have to run" && step.conclusion !== "skipped"))
+                .map(async ({ completed_at, conclusion, id: job_id }) => {
+                  const { place = folder, text } = await readLog(job_id, id).catch(() => ({}));
+                  const lost = text === undefined && conclusion !== "success";
+                  return { at: Date.parse(completed_at), place, text, head: head_sha, lost: lost ? [head_sha] : [] };
+                }));
+            }
+
+            /** Hands the records of these runs over, the newest first. Returns them, and the commits on which one is missing. */
+            async function handOver(runs, into) {
+              const left = (await Promise.all(runs.map(readRun))).flat().filter(({ place }) => place === folder);
+              const texts = left.sort((a, b) => b.at - a.at).flatMap(({ text }) => text ?? []);
+              mkdirSync(into, { recursive: true });
+              for (const [index, text] of texts.entries()) writeFileSync(`${into}/${index + 1}.json`, text);
+              return { texts, lost: [...new Set(left.flatMap(({ lost }) => lost))], heads: left.filter(({ text }) => text).map(({ head }) => head) };
+            }
+
+            /**
+             * Fetches the commits that these records name and the checkout lacks, such as those of a merged pull request
+             * whose branch is gone. `effect-config tests` makes the tested content again from them.
+             */
+            async function fetchCommits(records) {
+              // A log isn't trusted to hold only names of commits.
+              const named = [...new Set(records.flatMap(({ base, head, pair }) => [base, ...(pair ?? [head])]))].filter((name) => /^[0-9a-f]{40}$/u.test(name));
+              if (named.length === 0) return;
+              const quiet = { silent: true, ignoreReturnCode: true };
+              const here = await exec.getExecOutput("git", ["rev-list", "--ignore-missing", "--no-walk", ...named], quiet);
+              const missing = named.filter((name) => !here.stdout.includes(name));
+              if (missing.length === 0) return;
+              const login = Buffer.from(`x-access-token:${core.getInput("github-token")}`).toString("base64");
+              core.setSecret(login);
+              // In the environment, because other programs can read a command's arguments. A connection that stalls must not use up this step's time.
+              const env = {
+                ...process.env,
+                GIT_CONFIG_COUNT: "3",
+                GIT_CONFIG_KEY_0: `http.${context.serverUrl}/.extraheader`, GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${login}`,
+                GIT_CONFIG_KEY_1: "http.lowSpeedLimit", GIT_CONFIG_VALUE_1: "1000",
+                GIT_CONFIG_KEY_2: "http.lowSpeedTime", GIT_CONFIG_VALUE_2: "30",
+              };
+              const url = `${context.serverUrl}/${repo.owner}/${repo.repo}`;
+              const { exitCode, stderr } = await exec.getExecOutput("git", ["fetch", "--quiet", "--no-tags", "--no-auto-gc", url, ...missing], { ...quiet, env });
+              core.info(exitCode === 0 ? `Fetched ${missing.length} commits of earlier results.` :
+                `${missing.length} commits of earlier results can't be fetched, so more tests run: ${stderr.trim()}`);
+            }
+
+            try {
+              const { workflow_id } = (await actions.getWorkflowRun({ ...repo, run_id: runId })).data;
+              const listRuns = async (more) => (await actions.listWorkflowRuns({ ...repo, workflow_id, ...more })).data.workflow_runs;
+              async function readMain() {
+                const pages = await Promise.all([1, 2].map((page) => listRuns({ branch: BRANCH, per_page: 100, page })));
+                const runs = pages.flat().filter(({ event }) => !event.startsWith("pull_request"));
+                // A stopped run can have failed too. Of the older hundred, only a rerun can hold a failure that no newer run knows.
+                return handOver(runs.filter(({ conclusion, run_attempt }, index) =>
+                  index < 20 || run_attempt > 1 || (index < 100 && conclusion !== "success")), `${earlier}/main`);
+              }
+              // Without an answer, this content can still have passed in its pull request.
+              const main = onMain ? await readMain().catch((error) => ({ error })) : {};
+              /** This commit on main, and those before it that no run on main has a record of. A push that waits gives way to a newer one. */
+              async function newCommits() {
+                if (!main.heads?.length) return [sha];
+                const { exitCode, stdout } = await exec.getExecOutput("git", ["rev-list", "--max-count=20", sha, ...main.heads.filter((head) => head !== sha).map((head) => `^${head}`)], { silent: true, ignoreReturnCode: true });
+                return exitCode === 0 ? [...new Set([sha, ...stdout.split("\n").filter(Boolean)])] : [sha];
+              }
+              // The runs of this pull request, or of those that the new commits on main come from.
+              const pulls = payload.pull_request ? [payload.pull_request] :
+                (await Promise.all((await newCommits()).map((commit_sha) => repos.listPullRequestsAssociatedWithCommit({ ...repo, commit_sha })))).flatMap(({ data }) => data);
+              const branches = [...new Set(pulls.map(({ head }) => head.ref))];
+              const lists = await Promise.all(branches.map((branch) => listRuns({ branch, event: "pull_request", per_page: 10 })));
+              // A fork's run must not say what has passed here.
+              const ours = lists.flat().filter(({ head_repository, id }) => head_repository?.id === payload.repository.id && id !== runId);
+              const { texts } = await handOver([{ id: runId, head_sha: sha }, ...ours], earlier);
+              // A run writes its record after the steps before the tests have passed.
+              const records = texts.map((text) => JSON.parse(text));
+              const same = records.some((record) =>
+                record.tree === tree && record.system === system && record.inputs.startsWith(`${settings}\n`));
+              core.info(`${texts.length} earlier results${same ? ", one of them for this very content" : ""}.`);
+              core.setOutput("same", String(same));
+              await fetchCommits(records);
+              if (!onMain) return;
+              if (main.error) throw main.error;
+              // The command trusts none of them without this file, so it comes last.
+              writeFileSync(`${earlier}/main/lost`, main.lost.map((head_sha) => `${head_sha}\n`).join(""));
+              core.info(`${main.texts.length} earlier results of ${BRANCH}, and ${main.lost.length} commits with a failed run without one.`);
+            } catch (error) {
+              core.info(`Earlier results can't be read, so more tests run: ${error.message}`);
+            }
+
+      - name: Run the repository's own type check and lint
+        if: ${{ inputs.check-command != '' }}
+        timeout-minutes: 15
+        env:
+          CHECK_CMD: ${{ inputs.check-command }}
+        run: bash -euo pipefail -c "$CHECK_CMD"
+
+      - name: Check Effect types and lint (single pass)
+        if: ${{ inputs.combined-type-check && inputs.check-command == '' && steps.passed.outputs.same != 'true' }}
+        run: |
+          d="$PWD"
+          while [ ! -f "$d/node_modules/effect-config/dist/effect-tsgo.js" ] && [ "$d" != "/" ]; do
+            d="${d%/*}"
+            [ -n "$d" ] || d="/"
+          done
+          if [ -f "$d/node_modules/effect-config/dist/effect-tsgo.js" ]; then
+            bunx --no-install --bun effect-config tsgo oxlint --type-aware --type-check
+          else
+            bunx --bun effect-tsgo oxlint --type-aware --type-check
+          fi
+
+      - name: Check Effect types
+        if: ${{ !inputs.combined-type-check && inputs.check-command == '' && steps.passed.outputs.same != 'true' }}
+        run: |
+          d="$PWD"
+          while [ ! -f "$d/node_modules/effect-config/dist/effect-tsgo.js" ] && [ "$d" != "/" ]; do
+            d="${d%/*}"
+            [ -n "$d" ] || d="/"
+          done
+          if [ -f "$d/node_modules/effect-config/dist/effect-tsgo.js" ]; then
+            bunx --no-install --bun effect-config tsgo tsc --noEmit
+          else
+            bunx --bun effect-tsgo tsc --noEmit
+          fi
+
+      - name: Lint with Oxlint and @effect/tsgo
+        if: ${{ !inputs.combined-type-check && inputs.check-command == '' && steps.passed.outputs.same != 'true' }}
+        run: |
+          d="$PWD"
+          while [ ! -f "$d/node_modules/effect-config/dist/effect-tsgo.js" ] && [ "$d" != "/" ]; do
+            d="${d%/*}"
+            [ -n "$d" ] || d="/"
+          done
+          if [ -f "$d/node_modules/effect-config/dist/effect-tsgo.js" ]; then
+            bunx --no-install --bun effect-config tsgo oxlint --type-aware
+          else
+            bunx --bun effect-tsgo oxlint --type-aware
+          fi
+
+      # On main there is nothing to compare with.
+      - name: Check that a pull request adds no code outside Effect
+        if: ${{ inputs.run-ratchet && github.event_name == 'pull_request' }}
+        run: bunx --no-install --bun effect-config ratchet
+
+      - name: Check formatting with bun fmt
+        if: ${{ inputs.run-format && steps.passed.outputs.same != 'true' }}
+        run: |
+          if bun -e "const p=await Bun.file('./package.json').json(); process.exit(p.scripts?.['format:check'] ? 0 : 1)"; then
+            bun run format:check
+          else
+            bun fmt --check
+          fi
+
+      - name: Audit locked dependencies with bun audit
+        if: ${{ inputs.run-audit }}
+        timeout-minutes: 15
+        env:
+          AUDIT_LEVEL: ${{ inputs.audit-level }}
+        run: bun audit --audit-level="$AUDIT_LEVEL"
+
+      - name: Audit repository contract with effect-doctor
+        if: ${{ inputs.run-doctor && steps.passed.outputs.same != 'true' }}
+        run: bunx --no-install --bun effect-doctor --strict .
+
+      - name: Audit Markdown docs contract with effect-doctor docs
+        if: ${{ inputs.run-docs && steps.passed.outputs.same != 'true' }}
+        run: bunx --no-install --bun effect-doctor docs --strict "$GITHUB_WORKSPACE"
+
+      - name: Validate GitHub Actions workflows with actionlint
+        if: ${{ inputs.run-actionlint && steps.passed.outputs.same != 'true' }}
+        timeout-minutes: 15
+        working-directory: .
+        run: |
+          if ! command -v actionlint >/dev/null 2>&1; then
+            if [ "$(uname -s)" != Linux ]; then
+              echo "This step downloads actionlint for Linux only. Install actionlint on the runner or set \`run-actionlint: false\`." >&2
+              exit 1
+            fi
+            arch="$(uname -m)"
+            case "$arch" in
+              x86_64|amd64) al_arch="amd64" al_sum="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8" ;;
+              aarch64|arm64) al_arch="arm64" al_sum="325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6" ;;
+              *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
+            esac
+            # github.com can stop answering a connection for most of a minute at a time.
+            curl -fsSL --connect-timeout 10 --max-time 60 --retry 10 --retry-delay 10 --retry-all-errors \
+              "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_${al_arch}.tar.gz" -o /tmp/actionlint.tar.gz
+            echo "$al_sum  /tmp/actionlint.tar.gz" | sha256sum --check
+            tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
+            export PATH="/tmp:$PATH"
+          fi
+          actionlint
+
+      # Without both parents, HEAD^1 is not what the pull request changes, so the
+      # base stays empty and the full suite runs.
+      - name: Find what the pull request changes
+        id: base
+        if: ${{ github.event_name == 'pull_request' && inputs.pull-request-test-command != '' }}
+        run: |
+          if git rev-parse --verify --quiet 'HEAD^2' > /dev/null; then
+            echo "sha=$(git rev-parse --verify 'HEAD^1')" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::The checkout is not a pull request's merge, so the full suite runs."
+          fi
+
+      - name: Run the checks whose paths changed
+        timeout-minutes: ${{ fromJSON(env.TEST_STEP_MINUTES || inputs.test-timeout-minutes) }}
+        env:
+          # With --bun, every `node` that a check starts would be Bun.
+          TEST_CMD: if [ -f .effect-checks.json ]; then bunx --no-install effect-config checks; fi
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: &with-a-second-try-for-two |
+          # A pull request without a base, main and a run by hand run the full
+          # suite. Vite+ then uses no shared cache, because main may not trust a
+          # result that a pull request wrote.
+          if [ -z "$BASE_SHA" ]; then export VP_REMOTE_CACHE=off; fi
+          if bash -euo pipefail -c "$TEST_CMD"; then exit 0; else code=$?; fi
+
+          set -o pipefail
+          stop() {
+            echo "::notice::No second try, because $1."
+            exit "$code"
+          }
+          left="$(git status --porcelain)" || stop "Git can't read the checkout"
+          if [ -n "$left" ]; then stop "the checkout now holds other files: ${left%%$'\n'*}"; fi
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            changed="$(git rev-parse --verify --quiet 'HEAD^2' > /dev/null &&
+              git diff -z --name-only --no-renames 'HEAD^1' HEAD | env LC_ALL=C tr '\r\n\0' '??\n')" ||
+              stop "the pull request's files are unknown"
+            if own="$(env LC_ALL=C grep -m 1 -E "$TEST_FILES" <<< "$changed")"; then
+              stop "this pull request changes $own"
+            elif [ "$?" -ne 1 ]; then
+              stop "the test file check failed"
+            fi
+          fi
+
+          echo "::notice::The first try failed with exit code $code. The same command runs once more."
+          bash -euo pipefail -c "$TEST_CMD"
+          echo "::warning title=Unreliable test::The second try passed. The log of the first try names the failure."
+          echo "**Unreliable:** \`$TEST_CMD\` failed, and passed on the second try. The log of the first try names the failure." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run the tests that have to run
+        if: ${{ hashFiles(format('{0}/.effect-tests.json', inputs.working-directory)) != '' }}
+        timeout-minutes: ${{ fromJSON(env.TEST_STEP_MINUTES || inputs.test-timeout-minutes) }}
+        # With --bun, every `node` that a test starts would be Bun.
+        run: bunx --no-install effect-config tests
+
+      - name: Run test suite
+        if: ${{ hashFiles(format('{0}/.effect-tests.json', inputs.working-directory)) == '' }}
+        timeout-minutes: ${{ fromJSON(env.TEST_STEP_MINUTES || inputs.test-timeout-minutes) }}
+        env:
+          TEST_CMD: ${{ steps.base.outputs.sha != '' && inputs.pull-request-test-command || inputs.test-command }}
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: *with-a-second-try-for-two
+
+      - name: Run the last command of a pull request
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && inputs.pull-request-command != '' }}
+        timeout-minutes: 15
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          LAST_CMD: ${{ inputs.pull-request-command }}
+          PULL_REQUESTS: ${{ github.event.pull_request.number }} ${{ steps.pair.outputs.number }}
+        run: bash -euo pipefail -c "$LAST_CMD"
+
+      # In this job, because a job of its own would wait for a runner again.
+      - name: Check out the actions of this workflow
+        if: ${{ always() && env.REPORTS == 'true' }}
+        timeout-minutes: 15
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .effect-config
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Move `tested` to the commit that passed
+        id: move
+        if: ${{ env.REPORTS == 'true' }}
+        uses: ./.effect-config/.github/actions/move-tested
+        with:
+          results: '{"verify":{"result":"${{ job.status }}"}}'
+          branch: ${{ inputs.branch }}
+
+      - name: Open, update or close the issue
+        id: report
+        if: ${{ always() && env.REPORTS == 'true' }}
+        uses: ./.effect-config/.github/actions/report-main
+        with:
+          results: '{"verify":{"result":"${{ job.status }}"}}'
+          branch: ${{ inputs.branch }}
+          failure-note: ${{ inputs.failure-note }}
+          issue-labels: ${{ inputs.issue-labels }}
+          chosen-at: ${{ steps.passed.outputs.chosen-at }}
+
+      # Also when a new commit ends this run, because the partner may wait for it.
+      - name: Merge the other pull request too, or have it tested alone
+        id: end
+        if: ${{ always() }}
+        timeout-minutes: 5
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          BRANCH: ${{ inputs.branch }}
+          CHECK: ${{ inputs.required-check }}
+          NUMBER: ${{ steps.pair.outputs.number }}
+          PARTNER: ${{ steps.pair.outputs.partner }}
+          # Without a choice, nothing was tested, and the next job does it.
+          RESULT: ${{ steps.pair.outcome == 'success' && job.status || 'none' }}
+        with:
+          retries: 3
+          script: *pair
+
+  effect-verify:
+    name: Effect verify
+    needs: pair
+    if: ${{ !cancelled() && needs.pair.outputs.passed != 'true' && (startsWith(github.event_name, 'pull_request') || github.ref != format('refs/heads/{0}', inputs.branch)) }}
+    env:
+      FAILED: ${{ needs.pair.outputs.failed }}
+    permissions:
+      actions: read # for what earlier runs have passed
+      contents: read
+      pull-requests: read # for pull-request-command
+    # A fork's code never reaches a self-hosted runner through CI_RUNNER.
+    runs-on: ${{ inputs.runs-on || (github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest') || vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    defaults: &defaults
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps: &steps
+      - name: Fail when the tests of this pull request alone have failed
+        if: ${{ env.FAILED == 'true' }}
+        working-directory: .
+        run: |
+          echo "::error::The job before this one tested the pull request alone, and its log names the failure."
+          exit 1
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+          # The merge below needs the common ancestor.
+          fetch-depth: 0
+
+      # GitHub merges a pull request when its branch changes, and not when main
+      # does. A run that waited for a runner, or a rerun, would test that older
+      # main. The base of a stacked pull request is gone once its parent merged.
+      - name: Merge the pull request into the newest main
+        if: ${{ github.event_name == 'pull_request' }}
+        working-directory: .
+        env:
+          BASE: origin/${{ github.base_ref }}
+          MAIN: origin/${{ inputs.branch }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          base="$(git rev-parse --verify --quiet "$BASE^{commit}" || git rev-parse --verify "$MAIN^{commit}")"
+          git checkout --quiet --detach "$base"
+          git -c user.name=tests -c user.email=tests@localhost merge --quiet --no-ff -m "Merge $HEAD_SHA into $base" "$HEAD_SHA"
+          echo "::notice::Tests $HEAD_SHA merged into $base"
+
+      - name: Set up Bun
+        timeout-minutes: 15
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ inputs.bun-version }}
+          bun-version-file: ${{ inputs.bun-version == '' && format('{0}/package.json', inputs.working-directory) || '' }}
+
+      - name: Verify pinned Bun version
+        if: ${{ inputs.bun-version == '' }}
+        run: |
+          bun --no-env-file --config=/dev/null -e '
+            const pkg = await Bun.file("./package.json").json();
+            const pm = typeof pkg.packageManager === "string" ? pkg.packageManager.trim() : "";
+            const match = /^bun@(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/u.exec(pm);
+            if (!match) {
+              console.error("Expected exact packageManager \"bun@X.Y.Z\" in package.json (got " + JSON.stringify(pm) + "), or pass bun-version explicitly.");
+              process.exit(1);
+            }
+            if (Bun.version !== match[1]) {
+              console.error("Bun version mismatch: package.json pins " + match[1] + " but setup-bun installed " + Bun.version + ".");
+              process.exit(1);
+            }
+          '
+
+      # A download that stalls would keep a shared runner busy, so it gets a short limit.
+      - name: Install locked dependencies
+        timeout-minutes: 15
+        run: bun install --frozen-lockfile
+
+      - name: Set up
+        if: ${{ inputs.setup-command != '' }}
+        timeout-minutes: ${{ inputs.test-timeout-minutes }}
+        env:
+          SETUP_CMD: ${{ inputs.setup-command }}
+        run: bash -euo pipefail -c "$SETUP_CMD"
+
+      # Each run writes into its log which tests passed, and on which content. This
+      # step reads the logs of earlier runs, and `effect-config tests` decides what
+      # they allow it to leave out. Without an answer from GitHub, everything runs.
+      # GitHub keeps a log for months, one for each try, and doesn't count it as
+      # storage. A private account's storage for artifacts can be full for weeks.
+      - name: Find what has passed before
+        id: passed
+        if: ${{ hashFiles(format('{0}/.effect-tests.json', inputs.working-directory)) != '' }}
+        timeout-minutes: 5
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          BRANCH: ${{ inputs.branch }}
+          FOLDER: ${{ inputs.working-directory }}
+          # A rerun keeps the CI file of its first try and still merges into the
+          # newest main, so a record also names the checks that ran before it.
+          SETTINGS: ${{ toJSON(job.workflow_sha) }} ${{ toJSON(inputs.working-directory) }} ${{ toJSON(inputs.bun-version) }} ${{ toJSON(inputs.setup-command) }} ${{ toJSON(inputs.check-command) }} ${{ inputs.combined-type-check }} ${{ inputs.run-format }} ${{ inputs.run-doctor }} ${{ inputs.run-docs }} ${{ inputs.run-actionlint }}
+        with:
+          retries: 3
+          script: |
+            const { createHash } = require("node:crypto");
+            const { mkdirSync, rmSync, writeFileSync } = require("node:fs");
+            const { gunzipSync } = require("node:zlib");
+            const { BRANCH, FOLDER, MAIN_AFFECTED_ONLY, RUNNER_TEMP, SETTINGS } = process.env;
+            const earlier = `${RUNNER_TEMP}/effect-tests`.replaceAll("\\", "/");
+            rmSync(earlier, { recursive: true, force: true });
+            mkdirSync(earlier, { recursive: true });
+            core.exportVariable("EFFECT_TESTS_EARLIER", earlier);
+            const folder = FOLDER.replaceAll(/[^\w-]+/g, "-");
+            const { stdout } = await exec.getExecOutput("git", ["rev-parse", "--verify", "HEAD^{tree}"], { silent: true });
+            const tree = stdout.trim();
+            const system = `${process.platform}-${process.arch}`;
+            const settings = createHash("sha256").update(SETTINGS).digest("hex").slice(0, 12);
+            core.exportVariable("EFFECT_TESTS_SETTINGS", settings);
+            const onMain = MAIN_AFFECTED_ONLY === "true";
+            if (onMain) core.setOutput("chosen-at", new Date().toISOString());
+            const { eventName, payload, repo, runId, sha } = context;
+            // With the run's number, because a test's output can hold the line of another run.
+            core.exportVariable("EFFECT_TESTS_RECORD", `${folder}:${runId}`);
+            // Someone who starts a run by hand wants to see every test run.
+            if (eventName !== "pull_request" && eventName !== "push") return;
+            const { actions, repos } = github.rest;
+
+            /** The last record of this run in a job's log, with the folder that it is for. It is near the end, unless something stopped the run. */
+            async function readLog(job_id, run_id) {
+              const line = new RegExp(`^\\S+ effect-tests-record (\\S+):${run_id} ([\\w+/=]+)\\r?$`, "gmu");
+              const { headers, url } = await actions.downloadJobLogsForWorkflowRun({ ...repo, job_id, headers: { range: "bytes=0-0" } });
+              const size = Number(headers["content-range"].split("/")[1]);
+              for (const from of [Math.max(0, size - 300_000), 0]) {
+                const log = await (await fetch(url, { headers: { range: `bytes=${from}-` } })).text();
+                const last = [...log.matchAll(line)].at(-1);
+                if (last) return { place: last[1], text: gunzipSync(Buffer.from(last[2], "base64")).toString("utf8") };
+              }
+              return {};
+            }
+
+            /** What the jobs of a run left, also those of its earlier tries. */
+            async function readRun({ head_sha, id }) {
+              const jobs = await github.paginate(actions.listJobsForWorkflowRun, { ...repo, run_id: id, filter: "all", per_page: 100 });
+              return Promise.all(jobs
+                // One that ended before its tests, or while it waited for a runner, says nothing about them.
+                .filter(({ conclusion, name, steps }) => conclusion && /(^| \/ )Effect verify( on main| once approved)?$/u.test(name) &&
+                  steps.some((step) => step.name === "Run the tests that have to run" && step.conclusion !== "skipped"))
+                .map(async ({ completed_at, conclusion, id: job_id }) => {
+                  const { place = folder, text } = await readLog(job_id, id).catch(() => ({}));
+                  const lost = text === undefined && conclusion !== "success";
+                  return { at: Date.parse(completed_at), place, text, head: head_sha, lost: lost ? [head_sha] : [] };
+                }));
+            }
+
+            /** Hands the records of these runs over, the newest first. Returns them, and the commits on which one is missing. */
+            async function handOver(runs, into) {
+              const left = (await Promise.all(runs.map(readRun))).flat().filter(({ place }) => place === folder);
+              const texts = left.sort((a, b) => b.at - a.at).flatMap(({ text }) => text ?? []);
+              mkdirSync(into, { recursive: true });
+              for (const [index, text] of texts.entries()) writeFileSync(`${into}/${index + 1}.json`, text);
+              return { texts, lost: [...new Set(left.flatMap(({ lost }) => lost))], heads: left.filter(({ text }) => text).map(({ head }) => head) };
+            }
+
+            /**
+             * Fetches the commits that these records name and the checkout lacks, such as those of a merged pull request
+             * whose branch is gone. `effect-config tests` makes the tested content again from them.
+             */
+            async function fetchCommits(records) {
+              // A log isn't trusted to hold only names of commits.
+              const named = [...new Set(records.flatMap(({ base, head, pair }) => [base, ...(pair ?? [head])]))].filter((name) => /^[0-9a-f]{40}$/u.test(name));
+              if (named.length === 0) return;
+              const quiet = { silent: true, ignoreReturnCode: true };
+              const here = await exec.getExecOutput("git", ["rev-list", "--ignore-missing", "--no-walk", ...named], quiet);
+              const missing = named.filter((name) => !here.stdout.includes(name));
+              if (missing.length === 0) return;
+              const login = Buffer.from(`x-access-token:${core.getInput("github-token")}`).toString("base64");
+              core.setSecret(login);
+              // In the environment, because other programs can read a command's arguments. A connection that stalls must not use up this step's time.
+              const env = {
+                ...process.env,
+                GIT_CONFIG_COUNT: "3",
+                GIT_CONFIG_KEY_0: `http.${context.serverUrl}/.extraheader`, GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${login}`,
+                GIT_CONFIG_KEY_1: "http.lowSpeedLimit", GIT_CONFIG_VALUE_1: "1000",
+                GIT_CONFIG_KEY_2: "http.lowSpeedTime", GIT_CONFIG_VALUE_2: "30",
+              };
+              const url = `${context.serverUrl}/${repo.owner}/${repo.repo}`;
+              const { exitCode, stderr } = await exec.getExecOutput("git", ["fetch", "--quiet", "--no-tags", "--no-auto-gc", url, ...missing], { ...quiet, env });
+              core.info(exitCode === 0 ? `Fetched ${missing.length} commits of earlier results.` :
+                `${missing.length} commits of earlier results can't be fetched, so more tests run: ${stderr.trim()}`);
+            }
+
+            try {
+              const { workflow_id } = (await actions.getWorkflowRun({ ...repo, run_id: runId })).data;
+              const listRuns = async (more) => (await actions.listWorkflowRuns({ ...repo, workflow_id, ...more })).data.workflow_runs;
+              async function readMain() {
+                const pages = await Promise.all([1, 2].map((page) => listRuns({ branch: BRANCH, per_page: 100, page })));
+                const runs = pages.flat().filter(({ event }) => !event.startsWith("pull_request"));
+                // A stopped run can have failed too. Of the older hundred, only a rerun can hold a failure that no newer run knows.
+                return handOver(runs.filter(({ conclusion, run_attempt }, index) =>
+                  index < 20 || run_attempt > 1 || (index < 100 && conclusion !== "success")), `${earlier}/main`);
+              }
+              // Without an answer, this content can still have passed in its pull request.
+              const main = onMain ? await readMain().catch((error) => ({ error })) : {};
+              /** This commit on main, and those before it that no run on main has a record of. A push that waits gives way to a newer one. */
+              async function newCommits() {
+                if (!main.heads?.length) return [sha];
+                const { exitCode, stdout } = await exec.getExecOutput("git", ["rev-list", "--max-count=20", sha, ...main.heads.filter((head) => head !== sha).map((head) => `^${head}`)], { silent: true, ignoreReturnCode: true });
+                return exitCode === 0 ? [...new Set([sha, ...stdout.split("\n").filter(Boolean)])] : [sha];
+              }
+              // The runs of this pull request, or of those that the new commits on main come from.
+              const pulls = payload.pull_request ? [payload.pull_request] :
+                (await Promise.all((await newCommits()).map((commit_sha) => repos.listPullRequestsAssociatedWithCommit({ ...repo, commit_sha })))).flatMap(({ data }) => data);
+              const branches = [...new Set(pulls.map(({ head }) => head.ref))];
+              const lists = await Promise.all(branches.map((branch) => listRuns({ branch, event: "pull_request", per_page: 10 })));
+              // A fork's run must not say what has passed here.
+              const ours = lists.flat().filter(({ head_repository, id }) => head_repository?.id === payload.repository.id && id !== runId);
+              const { texts } = await handOver([{ id: runId, head_sha: sha }, ...ours], earlier);
+              // A run writes its record after the steps before the tests have passed.
+              const records = texts.map((text) => JSON.parse(text));
+              const same = records.some((record) =>
+                record.tree === tree && record.system === system && record.inputs.startsWith(`${settings}\n`));
+              core.info(`${texts.length} earlier results${same ? ", one of them for this very content" : ""}.`);
+              core.setOutput("same", String(same));
+              await fetchCommits(records);
+              if (!onMain) return;
+              if (main.error) throw main.error;
+              // The command trusts none of them without this file, so it comes last.
+              writeFileSync(`${earlier}/main/lost`, main.lost.map((head_sha) => `${head_sha}\n`).join(""));
+              core.info(`${main.texts.length} earlier results of ${BRANCH}, and ${main.lost.length} commits with a failed run without one.`);
+            } catch (error) {
+              core.info(`Earlier results can't be read, so more tests run: ${error.message}`);
+            }
+
+      - name: Run the repository's own type check and lint
+        if: ${{ inputs.check-command != '' }}
+        timeout-minutes: 15
+        env:
+          CHECK_CMD: ${{ inputs.check-command }}
+        run: bash -euo pipefail -c "$CHECK_CMD"
+
+      - name: Check Effect types and lint (single pass)
+        if: ${{ inputs.combined-type-check && inputs.check-command == '' && steps.passed.outputs.same != 'true' }}
+        run: |
+          d="$PWD"
+          while [ ! -f "$d/node_modules/effect-config/dist/effect-tsgo.js" ] && [ "$d" != "/" ]; do
+            d="${d%/*}"
+            [ -n "$d" ] || d="/"
+          done
+          if [ -f "$d/node_modules/effect-config/dist/effect-tsgo.js" ]; then
+            bunx --no-install --bun effect-config tsgo oxlint --type-aware --type-check
+          else
+            bunx --bun effect-tsgo oxlint --type-aware --type-check
+          fi
+
+      - name: Check Effect types
+        if: ${{ !inputs.combined-type-check && inputs.check-command == '' && steps.passed.outputs.same != 'true' }}
+        run: |
+          d="$PWD"
+          while [ ! -f "$d/node_modules/effect-config/dist/effect-tsgo.js" ] && [ "$d" != "/" ]; do
+            d="${d%/*}"
+            [ -n "$d" ] || d="/"
+          done
+          if [ -f "$d/node_modules/effect-config/dist/effect-tsgo.js" ]; then
+            bunx --no-install --bun effect-config tsgo tsc --noEmit
+          else
+            bunx --bun effect-tsgo tsc --noEmit
+          fi
+
+      - name: Lint with Oxlint and @effect/tsgo
+        if: ${{ !inputs.combined-type-check && inputs.check-command == '' && steps.passed.outputs.same != 'true' }}
+        run: |
+          d="$PWD"
+          while [ ! -f "$d/node_modules/effect-config/dist/effect-tsgo.js" ] && [ "$d" != "/" ]; do
+            d="${d%/*}"
+            [ -n "$d" ] || d="/"
+          done
+          if [ -f "$d/node_modules/effect-config/dist/effect-tsgo.js" ]; then
+            bunx --no-install --bun effect-config tsgo oxlint --type-aware
+          else
+            bunx --bun effect-tsgo oxlint --type-aware
+          fi
+
+      # On main there is nothing to compare with.
+      - name: Check that a pull request adds no code outside Effect
+        if: ${{ inputs.run-ratchet && github.event_name == 'pull_request' }}
+        run: bunx --no-install --bun effect-config ratchet
+
+      - name: Check formatting with bun fmt
+        if: ${{ inputs.run-format && steps.passed.outputs.same != 'true' }}
+        run: |
+          if bun -e "const p=await Bun.file('./package.json').json(); process.exit(p.scripts?.['format:check'] ? 0 : 1)"; then
+            bun run format:check
+          else
+            bun fmt --check
+          fi
+
+      - name: Audit locked dependencies with bun audit
+        if: ${{ inputs.run-audit }}
+        timeout-minutes: 15
+        env:
+          AUDIT_LEVEL: ${{ inputs.audit-level }}
+        run: bun audit --audit-level="$AUDIT_LEVEL"
+
+      - name: Audit repository contract with effect-doctor
+        if: ${{ inputs.run-doctor && steps.passed.outputs.same != 'true' }}
+        run: bunx --no-install --bun effect-doctor --strict .
+
+      - name: Audit Markdown docs contract with effect-doctor docs
+        if: ${{ inputs.run-docs && steps.passed.outputs.same != 'true' }}
+        run: bunx --no-install --bun effect-doctor docs --strict "$GITHUB_WORKSPACE"
+
+      - name: Validate GitHub Actions workflows with actionlint
+        if: ${{ inputs.run-actionlint && steps.passed.outputs.same != 'true' }}
+        timeout-minutes: 15
+        working-directory: .
+        run: |
+          if ! command -v actionlint >/dev/null 2>&1; then
+            if [ "$(uname -s)" != Linux ]; then
+              echo "This step downloads actionlint for Linux only. Install actionlint on the runner or set \`run-actionlint: false\`." >&2
+              exit 1
+            fi
+            arch="$(uname -m)"
+            case "$arch" in
+              x86_64|amd64) al_arch="amd64" al_sum="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8" ;;
+              aarch64|arm64) al_arch="arm64" al_sum="325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6" ;;
+              *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
+            esac
+            # github.com can stop answering a connection for most of a minute at a time.
+            curl -fsSL --connect-timeout 10 --max-time 60 --retry 10 --retry-delay 10 --retry-all-errors \
+              "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_${al_arch}.tar.gz" -o /tmp/actionlint.tar.gz
+            echo "$al_sum  /tmp/actionlint.tar.gz" | sha256sum --check
+            tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
+            export PATH="/tmp:$PATH"
+          fi
+          actionlint
+
+      # Without both parents, HEAD^1 is not what the pull request changes, so the
+      # base stays empty and the full suite runs.
+      - name: Find what the pull request changes
+        id: base
+        if: ${{ github.event_name == 'pull_request' && inputs.pull-request-test-command != '' }}
+        run: |
+          if git rev-parse --verify --quiet 'HEAD^2' > /dev/null; then
+            echo "sha=$(git rev-parse --verify 'HEAD^1')" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::The checkout is not a pull request's merge, so the full suite runs."
+          fi
+
+      - name: Run the checks whose paths changed
+        timeout-minutes: ${{ fromJSON(env.TEST_STEP_MINUTES || inputs.test-timeout-minutes) }}
+        env:
+          # With --bun, every `node` that a check starts would be Bun.
+          TEST_CMD: if [ -f .effect-checks.json ]; then bunx --no-install effect-config checks; fi
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: &with-a-second-try |
+          # A pull request without a base, main and a run by hand run the full
+          # suite. Vite+ then uses no shared cache, because main may not trust a
+          # result that a pull request wrote.
+          if [ -z "$BASE_SHA" ]; then export VP_REMOTE_CACHE=off; fi
+          if bash -euo pipefail -c "$TEST_CMD"; then exit 0; else code=$?; fi
+
+          set -o pipefail
+          stop() {
+            echo "::notice::No second try, because $1."
+            exit "$code"
+          }
+          left="$(git status --porcelain)" || stop "Git can't read the checkout"
+          if [ -n "$left" ]; then stop "the checkout now holds other files: ${left%%$'\n'*}"; fi
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            changed="$(git rev-parse --verify --quiet 'HEAD^2' > /dev/null &&
+              git diff -z --name-only --no-renames 'HEAD^1' HEAD | env LC_ALL=C tr '\r\n\0' '??\n')" ||
+              stop "the pull request's files are unknown"
+            if own="$(env LC_ALL=C grep -m 1 -E "$TEST_FILES" <<< "$changed")"; then
+              stop "this pull request changes $own"
+            elif [ "$?" -ne 1 ]; then
+              stop "the test file check failed"
+            fi
+          fi
+
+          echo "::notice::The first try failed with exit code $code. The same command runs once more."
+          bash -euo pipefail -c "$TEST_CMD"
+          echo "::warning title=Unreliable test::The second try passed. The log of the first try names the failure."
+          echo "**Unreliable:** \`$TEST_CMD\` failed, and passed on the second try. The log of the first try names the failure." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run the tests that have to run
+        if: ${{ hashFiles(format('{0}/.effect-tests.json', inputs.working-directory)) != '' }}
+        timeout-minutes: ${{ fromJSON(env.TEST_STEP_MINUTES || inputs.test-timeout-minutes) }}
+        # With --bun, every `node` that a test starts would be Bun.
+        run: bunx --no-install effect-config tests
+
+      - name: Run test suite
+        if: ${{ hashFiles(format('{0}/.effect-tests.json', inputs.working-directory)) == '' }}
+        timeout-minutes: ${{ fromJSON(env.TEST_STEP_MINUTES || inputs.test-timeout-minutes) }}
+        env:
+          TEST_CMD: ${{ steps.base.outputs.sha != '' && inputs.pull-request-test-command || inputs.test-command }}
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: *with-a-second-try
+
+      - name: Run the last command of a pull request
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && inputs.pull-request-command != '' }}
+        timeout-minutes: 15
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          LAST_CMD: ${{ inputs.pull-request-command }}
+          PULL_REQUESTS: ${{ github.event.pull_request.number }}
+        run: bash -euo pipefail -c "$LAST_CMD"
+
+      # In this job, because a job of its own would wait for a runner again.
+      - name: Check out the actions of this workflow
+        if: ${{ always() && env.REPORTS == 'true' }}
+        timeout-minutes: 15
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .effect-config
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Move `tested` to the commit that passed
+        id: move
+        if: ${{ env.REPORTS == 'true' }}
+        uses: ./.effect-config/.github/actions/move-tested
+        with:
+          results: '{"verify":{"result":"${{ job.status }}"}}'
+          branch: ${{ inputs.branch }}
+
+      - name: Open, update or close the issue
+        id: report
+        if: ${{ always() && env.REPORTS == 'true' }}
+        uses: ./.effect-config/.github/actions/report-main
+        with:
+          results: '{"verify":{"result":"${{ job.status }}"}}'
+          branch: ${{ inputs.branch }}
+          failure-note: ${{ inputs.failure-note }}
+          issue-labels: ${{ inputs.issue-labels }}
+          chosen-at: ${{ steps.passed.outputs.chosen-at }}
+
+  main:
+    name: Effect verify on main
+    if: ${{ !startsWith(github.event_name, 'pull_request') && github.ref == format('refs/heads/{0}', inputs.branch) }}
+    permissions:
+      actions: read
+      contents: write # to move `tested`
+      issues: write # to keep one issue open while the branch fails
+      pull-requests: read # for the one that a commit comes from
+    runs-on: ${{ inputs.main-runs-on || inputs.runs-on || vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    env:
+      MAIN_AFFECTED_ONLY: ${{ inputs.main-affected-only }}
+      REPORTS: ${{ inputs.report }}
+    defaults: *defaults
+    outputs:
+      tested: ${{ steps.move.outputs.tested }}
+      chosen-at: ${{ steps.passed.outputs.chosen-at }}
+      reported: ${{ steps.report.outcome == 'success' }}
+    steps: *steps
+
+  # A job that never gets its runner, or loses it, can't report on itself. Who cancels a run knows it, and a report would
+  # wait for a runner again and hold back the next run on the main branch.
+  issue:
+    name: Report a run that didn't
+    needs: main
+    if: ${{ !cancelled() && inputs.report && needs.main.result != 'skipped' && needs.main.outputs.reported != 'true' }}
+    permissions:
+      actions: read
+      issues: write
+    runs-on: ${{ inputs.main-runs-on || inputs.runs-on || vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      - name: Check out the actions of this workflow
+        timeout-minutes: 15
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .effect-config
+          sparse-checkout: .github/actions
+          persist-credentials: false
+      - name: Open, update or close the issue
+        uses: ./.effect-config/.github/actions/report-main
+        with:
+          results: ${{ toJSON(needs) }}
+          branch: ${{ inputs.branch }}
+          failure-note: ${{ inputs.failure-note }}
+          issue-labels: ${{ inputs.issue-labels }}

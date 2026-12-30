@@ -1,0 +1,216 @@
+# The steps that .github/workflows/effect-verify-pairs.yml has besides those of
+# effect-verify.yml. scripts/build.ts puts them in: `first` after the checkout,
+# and `last` at the end of the job for an approved pull request.
+
+first:
+  # An approved pull request takes one other approved one that still waits, and
+  # tests both at once. The partner's own run then has nothing left to do,
+  # unless the two fail together.
+  - name: Choose a pull request to test together with this one
+    id: pair
+    timeout-minutes: 15
+    uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+    env:
+      BRANCH: ${{ inputs.branch }}
+    with:
+      retries: 3
+      script: &pair |
+        const { BRANCH, CHECK, NUMBER, PARTNER, RESULT } = process.env;
+        const { payload, repo, runId, serverUrl } = context;
+        const { actions, git: gitData, pulls, repos } = github.rest;
+        const mine = payload.pull_request;
+        const wait = (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+        const address = `${serverUrl}/${repo.owner}/${repo.repo}/actions/runs/`;
+        const url = `${address}${runId}`;
+
+        // Runs tell each other what they do in statuses with this name on a pull request's commit. "pending" means that the
+        // run behind the link tests this commit together with its own, until the same run writes another status.
+        const NAME = "tested together";
+        const ALONE = "Alone from now on";
+        const LEAVES = "Leaves this to";
+        const say = (sha, state, description, target_url = url) =>
+          repos.createCommitStatus({ ...repo, sha, context: NAME, state, description, target_url });
+        const readStatuses = async (ref) =>
+          (await github.paginate(repos.listCommitStatusesForRef, { ...repo, ref, per_page: 100 })).filter((status) => status.context === NAME);
+        const says = (statuses, start) => statuses.some(({ description }) => description.startsWith(start));
+
+        // A claim tells the others, and this reference decides who may write one. GitHub makes it for one run only, however many ask at once.
+        // It goes when the partner has merged, or when this run tests it alone after all. After a pair that didn't pass it stays, so
+        // that commit isn't a partner again.
+        const lock = (sha) => `pairs/${sha}`;
+        /** Whether this run is the only one that may take a commit as its partner. */
+        const take = (sha) =>
+          gitData.createRef({ ...repo, ref: `refs/${lock(sha)}`, sha }).then(() => true, (error) => {
+            if (error.status === 422) return false;
+            throw error;
+          });
+
+        /** The claims on a commit. `goesOn` is false when the run behind one has ended without giving it back. */
+        async function readClaims(statuses) {
+          // GitHub lists the newest status first, and the last one of each run counts.
+          const last = new Map(statuses.toReversed().map((status) => [status.target_url, status]));
+          return Promise.all([...last.values()].filter(({ state }) => state === "pending").map(async (claim) => {
+            const run_id = Number(claim.target_url.slice(address.length));
+            const run = await actions.getWorkflowRun({ ...repo, run_id }).catch((error) => {
+              if (error.status === 404) return undefined;
+              throw error;
+            });
+            return { ...claim, goesOn: run !== undefined && run.data.status !== "completed" };
+          }));
+        }
+
+        const { workflow_id } = (await actions.getWorkflowRun({ ...repo, run_id: runId })).data;
+        /** The runs of this workflow for a pull request's commit, the newest first. */
+        const readRuns = async (head_sha) =>
+          (await actions.listWorkflowRuns({ ...repo, workflow_id, event: "pull_request", head_sha, per_page: 100 })).data.workflow_runs;
+        const isApproved = ({ auto_merge, base, draft, head, state }) =>
+          state === "open" && !draft && Boolean(auto_merge) && base.ref === BRANCH && head.repo?.id === payload.repository.id;
+
+        /** The partner's runs, once one that leaves its test to this run has ended. */
+        async function settle(sha) {
+          for (let tries = 0; ; tries += 1) {
+            const runs = await readRuns(sha);
+            if (runs[0]?.status !== "in_progress" || tries === 18) return runs;
+            const said = (await readStatuses(sha)).find(({ target_url }) => target_url === `${address}${runs[0].id}`);
+            if (!said?.description.startsWith(LEAVES)) return runs;
+            await wait(5);
+          }
+        }
+        /** Starts the partner's own run again if it left its test to this one. The claim has to end before, or that run leaves once more. */
+        async function startAgain(sha) {
+          const [newest] = await settle(sha);
+          if (newest?.conclusion !== "cancelled") return;
+          await actions.reRunWorkflow({ ...repo, run_id: newest.id });
+          core.info(`Started run ${newest.id} again.`);
+        }
+
+        /** Ends this run when another one already tests its commit. That run starts it again if it doesn't pass. */
+        async function leave() {
+          const { sha } = mine.head;
+          const find = async () => (await readClaims(await readStatuses(sha))).find((claim) => claim.goesOn && claim.target_url !== url);
+          if (!(await find())) return;
+          // The other run can have taken this commit in the second in which this one started. It then gives it back at once.
+          await wait(20);
+          if (!(await find())) return;
+          await say(sha, "success", `${LEAVES} another run`);
+          // The other run ends its claim before it looks for this status, so one of the two always sees the other.
+          const claim = await find();
+          if (!claim) return void (await say(sha, "success", "Tested by its own run"));
+          core.notice(`${claim.target_url} already tests this commit, so this run ends. It starts again if that one doesn't pass.`);
+          await actions.cancelWorkflowRun({ ...repo, run_id: runId });
+          await wait(600);
+          throw new Error("GitHub didn't cancel this run.");
+        }
+
+        const git = (...args) => exec.getExecOutput("git", ["-c", "user.name=tests", "-c", "user.email=tests@localhost", ...args], { silent: true, ignoreReturnCode: true });
+        /** Whether both merge into the main branch without a conflict. */
+        async function fits(sha) {
+          const both = await git("merge-tree", "--write-tree", mine.head.sha, sha);
+          if (both.exitCode !== 0) return false;
+          const joined = await git("commit-tree", both.stdout.trim(), "-p", mine.head.sha, "-p", sha, "-m", "Both");
+          return joined.exitCode === 0 && (await git("merge-tree", "--write-tree", `origin/${BRANCH}`, joined.stdout.trim())).exitCode === 0;
+        }
+
+        async function choose() {
+          await leave();
+          const all = await github.paginate(pulls.list, { ...repo, state: "open", base: BRANCH, per_page: 100 });
+          const others = await Promise.all(all.filter((pull) => isApproved(pull) && pull.number !== mine.number).map(async ({ head: { sha }, number }) => {
+            const [runs, statuses] = await Promise.all([readRuns(sha), readStatuses(sha)]);
+            return { sha, number, runs, statuses, claims: await readClaims(statuses) };
+          }));
+          // A run that lost its machine gave nothing back.
+          for (const { claims, sha } of others) {
+            const lost = claims.filter(({ goesOn }) => !goesOn);
+            for (const { target_url } of lost) await say(sha, "success", "The run that tested this one with another has ended", target_url);
+            if (lost.length > 0) await startAgain(sha);
+          }
+          if (says(await readStatuses(mine.head.sha), ALONE)) return core.info("This commit failed together with another one, so it is tested alone.");
+          const waiting = others
+            .filter(({ runs, statuses }) => runs[0]?.status === "queued" && !says(statuses, ALONE) &&
+              // GitHub would merge it although its own test has failed.
+              !runs.some(({ conclusion }) => conclusion === "failure"))
+            .sort((a, b) => a.runs[0].created_at.localeCompare(b.runs[0].created_at));
+          for (const { number, runs, sha } of waiting) {
+            if (!(await fits(sha)) || !(await take(sha))) continue;
+            let isPair = false;
+            try {
+              await say(sha, "pending", `Tested with #${mine.number}`);
+              const { jobs } = (await actions.listJobsForWorkflowRun({ ...repo, run_id: runs[0].id, per_page: 100 })).data;
+              isPair = jobs.every(({ status }) => status === "queued");
+            } finally {
+              // Its own run has started meanwhile, or GitHub didn't answer. Another run may take it later.
+              if (!isPair) {
+                // Each of these counts by itself, so one that GitHub refuses doesn't stop the next.
+                const warn = (error) => core.warning(`Giving #${number} back: ${error}`);
+                await say(sha, "success", "Tested by its own run").catch(warn);
+                await startAgain(sha).catch(warn);
+                await gitData.deleteRef({ ...repo, ref: lock(sha) }).catch(warn);
+              }
+            }
+            if (isPair) {
+              core.setOutput("partner", sha);
+              core.setOutput("number", String(number));
+              return core.notice(`Tested together with #${number}, which merges too when both pass.`);
+            }
+          }
+          core.info("No other approved pull request waits that fits, so this one is tested alone.");
+        }
+
+        async function finish() {
+          if (!PARTNER) {
+            if (RESULT === "success") return core.setOutput("passed", "true");
+            // Nobody should take a commit that has failed. The next job says so to GitHub.
+            if (RESULT === "failure") {
+              await say(mine.head.sha, "success", `${ALONE}, because its tests failed`);
+              core.setOutput("failed", "true");
+            }
+            return;
+          }
+          const read = async (pull_number) => (await pulls.get({ ...repo, pull_number })).data;
+          if (RESULT === "success") {
+            const [own, other] = await Promise.all([read(mine.number), read(Number(NUMBER))]);
+            // Each was tested with the other's change, so neither may merge by this run without the other.
+            if (isApproved(own) && own.head.sha === mine.head.sha && isApproved(other) && other.head.sha === PARTNER) {
+              await say(PARTNER, "success", `Passed with #${mine.number}`);
+              // A cancelled run would hold the merge back, also beside a check that has passed. One that waits doesn't.
+              await startAgain(PARTNER);
+              await repos.createCommitStatus({ ...repo, sha: PARTNER, context: CHECK, state: "success", description: `Passed together with #${mine.number}`, target_url: url });
+              core.setOutput("passed", "true");
+              for (let tries = 0; tries < 12; tries += 1) {
+                if ((await read(Number(NUMBER))).merged) {
+                  // Its own run has nothing left to test.
+                  for (const run of await readRuns(PARTNER)) if (run.status !== "completed") await actions.cancelWorkflowRun({ ...repo, run_id: run.id });
+                  await gitData.deleteRef({ ...repo, ref: lock(PARTNER) });
+                  return core.info(`#${NUMBER} has merged.`);
+                }
+                await wait(5);
+              }
+              return core.warning(`#${NUMBER} passed and hasn't merged yet. Its own run goes on.`);
+            }
+            core.warning(`#${mine.number} and #${NUMBER} are no longer approved at the commits that passed, so each is tested by itself.`);
+          }
+          const failed = RESULT === "failure";
+          if (failed) await say(mine.head.sha, "success", `${ALONE}, because it failed with #${NUMBER}`);
+          await say(PARTNER, "success", failed ? `${ALONE}, because it failed with #${mine.number}` : "Tested by its own run");
+          await startAgain(PARTNER);
+        }
+
+        await (RESULT === undefined ? choose() : finish());
+
+last:
+  # Also when a new commit ends this run, because the partner may wait for it.
+  - name: Merge the other pull request too, or have it tested alone
+    id: end
+    if: ${{ always() }}
+    timeout-minutes: 5
+    uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+    env:
+      BRANCH: ${{ inputs.branch }}
+      CHECK: ${{ inputs.required-check }}
+      NUMBER: ${{ steps.pair.outputs.number }}
+      PARTNER: ${{ steps.pair.outputs.partner }}
+      # Without a choice, nothing was tested, and the next job does it.
+      RESULT: ${{ steps.pair.outcome == 'success' && job.status || 'none' }}
+    with:
+      retries: 3
+      script: *pair

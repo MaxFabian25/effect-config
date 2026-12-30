@@ -286,6 +286,7 @@ describe("the search for what has passed before", () => {
       readonly tree?: string;
       readonly base?: string;
       readonly head?: string;
+      readonly pair?: ReadonlyArray<string>;
     } = {},
   ) =>
     JSON.stringify({
@@ -613,6 +614,24 @@ describe("the search for what has passed before", () => {
     expect(env["EFFECT_TESTS_SETTINGS"]).toBe(hash("docs off"));
   });
 
+  test("finds what each job of effect-verify-pairs.yml that runs the tests passed", async () => {
+    const names = Object.values(
+      readWorkflow("effect-verify-pairs.yml").jobs,
+    ).flatMap(({ name, steps }) =>
+      steps?.some((one) => one.name === "Run the tests that have to run")
+        ? [`verify / ${name ?? ""}`]
+        : [],
+    );
+    expect(new Set(names).size).toBe(3);
+    const { files } = await search("push", [
+      ofPull(
+        3,
+        names.map((name) => ({ name, log: log(record(name)) })),
+      ),
+    ]);
+    expect(files.toSorted()).toEqual(names.toSorted());
+  });
+
   describe("after pushes that gave way to this one", () => {
     const pull = (id: number, branch: string) =>
       ofPull(id, [{ log: log(record(branch)) }], { branch });
@@ -723,6 +742,18 @@ describe("the search for what has passed before", () => {
       });
       // Nothing is missing now.
       expect((await search("push", runs, more)).fetches).toEqual([]);
+    });
+
+    test("fetches both commits of a pair, and not the one that joined them", async () => {
+      using at = merged();
+      const pair = { ...at, head: "c".repeat(40), pair: [at.head, at.base] };
+      const ran = await search(
+        "push",
+        [ofPull(3, [{ log: log(record("pull", pair)) }])],
+        { affected: "true", checkout: at.checkout, server: at.url },
+      );
+      expect(ran.said).toContain("Fetched 1 commits");
+      expect(has(at.checkout, at.head)).toBe(true);
     });
 
     test("goes on without a commit that GitHub no longer has", async () => {

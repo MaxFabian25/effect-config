@@ -1995,6 +1995,7 @@ var decodePullRequest = Schema5.decodeUnknownResult(Schema5.Struct({
 function isPullRequest(place) {
   return place.env["GITHUB_EVENT_NAME"] === "pull_request";
 }
+var PAIR = "EFFECT_TESTS_PAIR";
 function pullRequestBase(place) {
   return Result5.gen(function* () {
     const event = yield* Result5.try({
@@ -2003,7 +2004,10 @@ function pullRequestBase(place) {
     });
     const { pull_request } = yield* Result5.mapError(Result5.flatMap(parseJsonc(event), decodePullRequest), () => "the event names no pull request");
     const parents = yield* Result5.mapError(git(place, "rev-parse", "--verify", "HEAD^2^{commit}"), () => "the checkout is not the pull request's merge with both parents (fetch-depth: 2)");
-    if (parents.trim() !== pull_request.head.sha) {
+    const { sha } = pull_request.head;
+    const pair = place.env[PAIR] ?? "";
+    const isOwn = pair === "" ? parents.trim() === sha : pair.startsWith(`${sha} `) && (yield* git(place, "log", "-1", "--format=%P", "HEAD^2")).trim() === pair;
+    if (!isOwn) {
       return yield* Result5.fail("the checked-out merge is not one of this pull request's head");
     }
     return (yield* git(place, "rev-parse", "--verify", "HEAD^1^{commit}")).trim();
@@ -2250,6 +2254,7 @@ var Passed = Schema7.Struct({
   tree: Schema7.String,
   base: Schema7.optional(Schema7.String),
   head: Schema7.String,
+  pair: Schema7.optional(Schema7.Array(Schema7.String)),
   system: Schema7.String,
   inputs: Schema7.String,
   passed: Schema7.Array(Schema7.String),
@@ -2330,7 +2335,9 @@ function nameContent(place, config) {
     if (config.inputs !== undefined && inputs === "") {
       return yield* Result8.fail(`"inputs" printed nothing`);
     }
+    const pair = place.env[PAIR] ?? "";
     return {
+      ...pair !== "" && { pair: pair.split(" ") },
       tree: yield* commit("HEAD^{tree}"),
       base: isPullRequest(place) ? yield* commit("HEAD^1^{commit}") : undefined,
       head: yield* commit(isPullRequest(place) ? "HEAD^2^{commit}" : "HEAD^{commit}"),
@@ -2347,16 +2354,18 @@ var readRecords = Effect5.fnUntraced(function* (folder) {
   }).pipe(Effect5.orElseSucceed(() => []));
   return yield* Effect5.forEach(names.filter((name) => name.endsWith(".json")).sort((a, b) => a.localeCompare(b, "en", { numeric: true })), (name) => readText(path6.join(folder, name)).pipe(Effect5.flatMap((text) => Effect5.fromResult(Result8.flatMap(parseJsonc(text), decodePassed))), Effect5.option), { concurrency: 1 });
 });
-function rebuild(place, { base, head, tree }) {
+function rebuild(place, { base, head, pair, tree }) {
+  const merge = (one, other) => Result8.map(git(place, "merge-tree", "--write-tree", one, other), (merged) => merged.trim());
+  const commit = (content, ...parents) => Result8.map(git(place, "-c", "user.name=tests", "-c", "user.email=tests@localhost", "commit-tree", content, ...parents.flatMap((parent) => ["-p", parent]), "-m", "Content of an earlier run"), (sha) => sha.trim());
   return Result8.gen(function* () {
     if (base === undefined)
       return yield* Result8.fail("it has no base");
-    const merged = yield* git(place, "merge-tree", "--write-tree", base, head);
-    if (merged.trim() !== tree) {
+    const [first, second] = pair ?? [];
+    const tested = first === undefined || second === undefined ? head : yield* commit(yield* merge(first, second), first, second);
+    if ((yield* merge(base, tested)) !== tree) {
       return yield* Result8.fail("its content can't be made again");
     }
-    const identity = ["user.name=tests", "user.email=tests@localhost"];
-    return (yield* git(place, ...identity.flatMap((pair) => ["-c", pair]), "commit-tree", tree, "-m", "Content of an earlier run")).trim();
+    return yield* commit(tree);
   });
 }
 function carry(place, config, wanted, known, { inputs }, sources) {
@@ -3684,7 +3693,7 @@ var CLOUD_LABEL_RE = /^(?:(?:blacksmith|buildjet|codspeed|depot|namespace-profil
 var WINDOWS_LABEL_RE = /(?<![a-z])win(?:dows)?(?![a-z])/iu;
 var UNIX_LABEL_RE = /linux|ubuntu|macos|darwin/iu;
 var RUNNER_VARIABLE_RE = /^CI_(?:\w+_)?RUNNER$|SELF_HOSTED/u;
-var SHARED_WORKFLOW_RE = /^MaxFabian25\/effect-config\/\.github\/workflows\/(effect-verify|run-tests)\.yml@/iu;
+var SHARED_WORKFLOW_RE = /^MaxFabian25\/effect-config\/\.github\/workflows\/(effect-verify|run-tests)(?:-pairs)?\.yml@/iu;
 var LOCAL_WORKFLOW_RE = /^\.\/\.github\/workflows\/([^/@]+)$/u;
 var COMMAND_ACTION_RE = /^(?:nick-(?:fields|invision)\/retry|wandalen\/wretry\.action|gabrielbb\/xvfb-action|coactions\/setup-xvfb)@/iu;
 var WRAPPERS = new Map([
@@ -5338,7 +5347,7 @@ ${removeCommentLines(wfText)}`;
       }
     }
     const expandedCiText = expandScriptCommands(combinedWorkflowText, scripts);
-    const usesReusableVerify = /uses:\s*\S+\/\.github\/workflows\/effect-verify\.yml@/u.test(combinedWorkflowText);
+    const usesReusableVerify = /uses:\s*\S+\/\.github\/workflows\/effect-verify(?:-pairs)?\.yml@/u.test(combinedWorkflowText);
     const reusableDisablesFormat = usesReusableVerify && /run-format:\s*false\b/u.test(combinedWorkflowText);
     const reusableDisablesAudit = usesReusableVerify && /run-audit:\s*false\b/u.test(combinedWorkflowText);
     const reusableDisablesActionlint = usesReusableVerify && /run-actionlint:\s*false\b/u.test(combinedWorkflowText);
