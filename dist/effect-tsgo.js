@@ -146,6 +146,11 @@ function extractEffectTsgoBin(pkgJson) {
   }
   throw new Error("@effect/tsgo/package.json does not declare an effect-tsgo bin entry.");
 }
+function withFewThreads(args) {
+  const typed = args.includes("--type-aware") || args.includes("--type-check");
+  const chosen = args.some((arg) => /^--threads(?:=|$)/u.test(arg));
+  return typed && !chosen ? ["--threads=2", ...args] : args;
+}
 function parseProxyInvocation(argv) {
   const arg0 = argv[0];
   let tsrsLint;
@@ -492,6 +497,7 @@ function resolveDirectProxy(options) {
   if (targetBin === undefined)
     return;
   const nextEnv = { ...options.env };
+  nextEnv["OXLINT_TSGOLINT_CHECKER_SCHEDULING"] ||= "affinity";
   if (linter !== undefined) {
     delete nextEnv["EFFECT_TSGO_TSGOLINT_MODE"];
     nextEnv["EFFECT_TSGO_TSGOLINT_PATH"] = linter.executable;
@@ -507,7 +513,10 @@ function resolveDirectProxy(options) {
   nextEnv["BUN_OPTIONS"] = prependRuntimeOption(nextEnv["BUN_OPTIONS"], `"--preload=${normalizedBridge}"`, normalizedBridge);
   return {
     command: process.execPath,
-    args: [targetBin, ...invocation.args],
+    args: [
+      targetBin,
+      ...invocation.tool === "oxlint" ? withFewThreads(invocation.args) : invocation.args
+    ],
     cwd: options.cwd,
     env: nextEnv
   };

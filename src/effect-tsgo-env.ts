@@ -186,6 +186,17 @@ interface OxlintTarget {
   readonly tsgolintExecutable: string;
 }
 
+/**
+ * Gives Oxlint's own process two threads for a type-aware lint. Each thread
+ * keeps memory of its own, and most of the time goes to tsgolint, which is
+ * another process with its own threads.
+ */
+function withFewThreads(args: ReadonlyArray<string>): ReadonlyArray<string> {
+  const typed = args.includes("--type-aware") || args.includes("--type-check");
+  const chosen = args.some((arg) => /^--threads(?:=|$)/u.test(arg));
+  return typed && !chosen ? ["--threads=2", ...args] : args;
+}
+
 function parseProxyInvocation(
   argv: ReadonlyArray<string>,
 ): ProxyInvocation | undefined {
@@ -717,6 +728,11 @@ function resolveDirectProxy(options: {
   if (targetBin === undefined) return undefined;
 
   const nextEnv: NodeJS.ProcessEnv = { ...options.env };
+  // tsgolint has four checkers, and each one works out types for itself. By
+  // default any of them lints a file, so with `--type-check` most types are
+  // worked out twice. With "affinity", the checker that has a file's types also
+  // lints the file.
+  nextEnv["OXLINT_TSGOLINT_CHECKER_SCHEDULING"] ||= "affinity";
   if (linter !== undefined) {
     delete nextEnv["EFFECT_TSGO_TSGOLINT_MODE"];
     nextEnv["EFFECT_TSGO_TSGOLINT_PATH"] = linter.executable;
@@ -741,7 +757,12 @@ function resolveDirectProxy(options: {
 
   return {
     command: process.execPath,
-    args: [targetBin, ...invocation.args],
+    args: [
+      targetBin,
+      ...(invocation.tool === "oxlint"
+        ? withFewThreads(invocation.args)
+        : invocation.args),
+    ],
     cwd: options.cwd,
     env: nextEnv,
   };
