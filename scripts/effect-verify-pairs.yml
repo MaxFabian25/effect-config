@@ -66,14 +66,16 @@ first:
             await wait(5);
           }
         }
-        /** Has the partner tested by its own run, which may have left its test to this one. */
-        async function giveBack(sha) {
-          // Another run that took it too goes on with it, and gives it back itself.
-          if ((await readClaims(await readStatuses(sha))).some(({ goesOn }) => goesOn)) return;
+        /** Starts the partner's own run again if it left its test to this one. */
+        async function startAgain(sha) {
           const [newest] = await settle(sha);
           if (newest?.conclusion !== "cancelled") return;
           await actions.reRunWorkflow({ ...repo, run_id: newest.id });
           core.info(`Started run ${newest.id} again.`);
+        }
+        /** Has the partner tested by its own run, unless another run that took it too still goes on and gives it back itself. */
+        async function giveBack(sha) {
+          if (!(await readClaims(await readStatuses(sha))).some(({ goesOn }) => goesOn)) await startAgain(sha);
         }
 
         /** Ends this run when another one already tests its commit. That run starts it again if it doesn't pass. */
@@ -154,9 +156,8 @@ first:
             const isMine = claims.find(({ goesOn }) => goesOn)?.target_url === url;
             // Each was tested with the other's change, so neither may merge by this run without the other.
             if (isMine && isApproved(own) && own.head.sha === mine.head.sha && isApproved(other) && other.head.sha === PARTNER) {
-              // A newest run that was cancelled would hold the merge back, also beside a check that has passed.
-              const [newest] = await settle(PARTNER);
-              if (newest?.conclusion === "cancelled") await actions.deleteWorkflowRun({ ...repo, run_id: newest.id });
+              // A cancelled run would hold the merge back, also beside a check that has passed. One that waits doesn't.
+              await startAgain(PARTNER);
               await repos.createCommitStatus({ ...repo, sha: PARTNER, context: CHECK, state: "success", description: `Passed together with #${mine.number}`, target_url: url });
               core.setOutput("passed", "true");
               await say(PARTNER, "success", `Passed with #${mine.number}`);

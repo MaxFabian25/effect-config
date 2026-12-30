@@ -59,7 +59,6 @@ class World {
   runs: Array<Run> = [];
   readonly statuses: Array<Status> = [];
   readonly restarted: Array<number> = [];
-  readonly deleted: Array<number> = [];
   /** Pairs of commits that don't merge. */
   readonly conflicts = new Set<string>();
   /** What happens at each wait. */
@@ -201,11 +200,6 @@ class World {
             const run = this.run(run_id);
             run.status = "queued";
             run.conclusion = null;
-            return answer({});
-          },
-          deleteWorkflowRun: ({ run_id }: { run_id: number }) => {
-            this.deleted.push(run_id);
-            this.runs = this.runs.filter(({ id }) => id !== run_id);
             return answer({});
           },
         },
@@ -466,6 +460,7 @@ describe("the end of a pair", () => {
     });
     expect(world.last("c1", 30, "test")?.state).toBe("success");
     expect(world.pull(1).merged).toBe(true);
+    expect(world.restarted).toEqual([]);
     expect(world.run(10).conclusion).toBe("cancelled");
   });
 
@@ -474,8 +469,10 @@ describe("the end of a pair", () => {
     const { outputs } = await world.step(3);
     await world.step(1);
     await world.step(3, { ...outputs, result: "success" });
-    expect(world.deleted).toEqual([10]);
     expect(world.pull(1).merged).toBe(true);
+    // It had to wait again for the merge, and has nothing left to test after it.
+    expect(world.restarted).toEqual([10]);
+    expect(world.run(10).conclusion).toBe("cancelled");
   });
 
   test("leaves the partner's run alone while GitHub hasn't merged it", async () => {
@@ -575,26 +572,6 @@ describe("the end of a pair", () => {
     });
     await world.step(3, pairOf("cancelled"));
     expect(world.restarted).toEqual([10]);
-  });
-
-  test("deletes only the newest run of the partner, and only a cancelled one", async () => {
-    const older: Run = {
-      id: 5,
-      sha: "c1",
-      status: "completed",
-      conclusion: "cancelled",
-    };
-    const waiting = new World(1, 3);
-    waiting.runs.unshift({ ...older });
-    await waiting.test(3, "success");
-    expect(waiting.deleted).toEqual([]);
-
-    const left = new World(1, 3);
-    left.runs.unshift({ ...older });
-    const { outputs } = await left.step(3);
-    await left.step(1);
-    await left.step(3, { ...outputs, result: "success" });
-    expect(left.deleted).toEqual([10]);
   });
 
   test("waits for a partner that is just giving way", async () => {
