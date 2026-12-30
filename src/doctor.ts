@@ -1783,12 +1783,12 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
     const hasAuditInCi =
       !isBunProject ||
       (usesReusableVerify && !reusableDisablesAudit) ||
-      /\bbun\s+audit\b/u.test(expandedCiText);
+      /\b(?:bun|effect-config)\s+audit\b/u.test(expandedCiText);
     if (!hasAuditInCi) {
       pushFinding(
         "ci-missing-bun-audit",
         "warn",
-        "No CI workflow runs `bun audit` to check locked dependencies for vulnerabilities.",
+        "No CI workflow runs `effect-config audit` or `bun audit` to check locked dependencies for vulnerabilities.",
         ".github/workflows",
       );
     }

@@ -1157,7 +1157,7 @@ ${extra}
         "  verify:",
         "    runs-on: ubuntu-latest",
         "    steps:",
-        "      - run: bun run check && bun run format:check && bun audit && actionlint",
+        "      - run: bun run check && bun run format:check && bunx --no-install --bun effect-config audit && actionlint",
         "",
       ].join("\n");
 

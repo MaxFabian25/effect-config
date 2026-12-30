@@ -64,6 +64,7 @@ on:
         type: boolean
         default: true
       run-audit:
+        description: "Fails a change that brings in a package with a published security notice"
         type: boolean
         default: true
       audit-level:
@@ -612,12 +613,13 @@ jobs:
             bun fmt --check
           fi
 
+      # The list of notices changes at any hour, so only one that this change brings in fails the run.
       - name: Audit locked dependencies with bun audit
         if: ${{ inputs.run-audit }}
         timeout-minutes: 15
         env:
           AUDIT_LEVEL: ${{ inputs.audit-level }}
-        run: bun audit --audit-level="$AUDIT_LEVEL"
+        run: bunx --no-install --bun effect-config audit --audit-level="$AUDIT_LEVEL"
 
       - name: Audit repository contract with effect-doctor
         if: ${{ inputs.run-doctor && steps.passed.outputs.same != 'true' }}
@@ -1066,12 +1068,13 @@ jobs:
             bun fmt --check
           fi
 
+      # The list of notices changes at any hour, so only one that this change brings in fails the run.
       - name: Audit locked dependencies with bun audit
         if: ${{ inputs.run-audit }}
         timeout-minutes: 15
         env:
           AUDIT_LEVEL: ${{ inputs.audit-level }}
-        run: bun audit --audit-level="$AUDIT_LEVEL"
+        run: bunx --no-install --bun effect-config audit --audit-level="$AUDIT_LEVEL"
 
       - name: Audit repository contract with effect-doctor
         if: ${{ inputs.run-doctor && steps.passed.outputs.same != 'true' }}

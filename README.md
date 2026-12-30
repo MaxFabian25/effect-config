@@ -42,6 +42,8 @@ Version 0.6.0 asks for these changes when you come from 0.5.0 and call `effect-v
 - Require the check `verify / Effect verify` for a pull request, as before. On `main` the check is called `verify / Effect verify on main`.
 - Copy the new `concurrency` lines, so that a push to `main` replaces an older one that still waits.
 
+The next version asks for one change when you come from 0.6.0 and call `effect-verify.yml`. Move its commit and the package in the same step, because the workflow now runs [`effect-config audit`](#stop-a-change-that-brings-in-a-security-notice-effect-config-audit), and 0.6.0 doesn't have that command. A new notice about a package that you already have no longer fails a run, so look for those on a schedule.
+
 For repositories that also install `vite-plus` (hosted web apps), keep `overrides` for `oxlint` and `@oxlint/plugins` matching `effect-config` when `vite-plus` pins a newer `oxlint` than `@effect/tsgo` supports.
 
 ## TypeScript presets and TS 7 editor setup
@@ -526,7 +528,7 @@ The package also installs the same command as `effect-doctor`, its earlier name.
 9. `.gitignore` coverage of `.env` / `.env.*` (and `.alchemy/`) when Alchemy or `.env.example` is present.
 10. `AGENTS.md` pointer to `node_modules/effect/AGENTS.md`.
 11. Absence of untyped `.js` / `.mjs` test files under `tests/` or `test/`.
-12. CI workflow coverage of `effect-tsgo tsc`, `effect-tsgo oxlint`, formatting (`bun fmt` / `format:check`), `bun audit`, and `actionlint`. No job may use [Rust or Playwright on a self-hosted runner](#rust-or-playwright-on-a-self-hosted-runner) (`ci-self-hosted-rust-build`, `ci-self-hosted-playwright`).
+12. CI workflow coverage of `effect-tsgo tsc`, `effect-tsgo oxlint`, formatting (`bun fmt` / `format:check`), `effect-config audit` or `bun audit`, and `actionlint`. No job may use [Rust or Playwright on a self-hosted runner](#rust-or-playwright-on-a-self-hosted-runner) (`ci-self-hosted-rust-build`, `ci-self-hosted-playwright`).
 13. Vite boundary enforcement: blocks `vite` / `@tailwindcss/vite` in non-web packages (`vite-in-non-web-package`) and blocks Vite-only imports (`vite`, `virtual:*`, `@tailwindcss/vite`, `effect/ui/html/HtmlServerVite`, `effect/ui/html/MarkdownVite`, `@effect/ui-devtools/node`, `@effect/ui-devtools/node/DevToolsVite`, `@effect/ui-devtools/DevToolsVite`, and legacy `@effect/ui/html/*` specifiers) inside source files outside `entry.server.*` / `vite-entry.*` / `vite.config.*` (`vite-import-outside-entry`).
 14. Optional `--github` audit of default-branch rulesets, pull-request requirements, and required TypeScript/Effect status checks. The repository comes from `repository` in `package.json`, or else from the Git remote `origin`.
 
@@ -606,6 +608,31 @@ Scan one or more repositories with a comment- and string-aware tokenizer for Eff
 bunx --no-install --bun effect-config boundaries --strict .
 bunx --no-install --bun effect-config boundaries --json ../app-a ../app-b
 ```
+
+## Stop a change that brings in a security notice (`effect-config audit`)
+
+`bun audit` fails for every published notice about a locked package. The list changes at any hour, so the same commit passes at ten and fails at a quarter past, and then every open pull request fails until somebody moves the package.
+
+`effect-config audit` asks `bun audit` for the same list and fails only for a notice that the change brings in:
+
+```bash
+bunx --no-install --bun effect-config audit                      # before a push and in CI
+bunx --no-install --bun effect-config audit --audit-level=moderate
+```
+
+It reads the notices about `bun.lock` as it is and as it was before the change. A notice that both have is printed and fails nothing.
+
+| Where it runs                               | What it compares with                                                                    |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| A pull request in GitHub Actions            | The base in its merge commit (`fetch-depth: 2`)                                          |
+| A push                                      | The commit before the push. In a checkout that lacks it, the parent of the newest commit |
+| Your computer, a daily run or a run by hand | The point where the branch left `origin/HEAD` or `origin/main`                           |
+
+- **When the list can't be read,** it asks two more times. Then a change that moves `bun.lock` fails, and any other one passes, because it can't bring in a notice.
+- **Without a commit to compare with,** a pull request fails and says why. Any other run prints the notices and passes.
+- **A notice about a package that you already have** no longer stops anything, so look for new ones apart from your changes. Run `bun audit --audit-level=high` on a schedule, or turn on an alert that reads `bun.lock`. On 31 December 2026, Dependabot's alerts named only the packages in `package.json` of a Bun project.
+
+`effect-verify.yml` runs this command. Its inputs `audit-level` and `run-audit` change the level and turn it off.
 
 ## Move existing code to Effect with a count that only falls (`effect-config ratchet`)
 

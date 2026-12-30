@@ -5365,9 +5365,9 @@ ${removeCommentLines(wfText)}`;
     if (!hasFormatInCi) {
       pushFinding("ci-missing-format-check", "warn", "No CI workflow checks formatting (expected `bun fmt --check` / `bun run format:check`).", ".github/workflows");
     }
-    const hasAuditInCi = !isBunProject || usesReusableVerify && !reusableDisablesAudit || /\bbun\s+audit\b/u.test(expandedCiText);
+    const hasAuditInCi = !isBunProject || usesReusableVerify && !reusableDisablesAudit || /\b(?:bun|effect-config)\s+audit\b/u.test(expandedCiText);
     if (!hasAuditInCi) {
-      pushFinding("ci-missing-bun-audit", "warn", "No CI workflow runs `bun audit` to check locked dependencies for vulnerabilities.", ".github/workflows");
+      pushFinding("ci-missing-bun-audit", "warn", "No CI workflow runs `effect-config audit` or `bun audit` to check locked dependencies for vulnerabilities.", ".github/workflows");
     }
     const hasActionlintInCi = usesReusableVerify && !reusableDisablesActionlint || /\bactionlint\b/u.test(expandedCiText);
     if (!hasActionlintInCi) {

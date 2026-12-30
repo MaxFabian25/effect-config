@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
 import { parseArgs } from "node:util";
 import { Console, Effect, Layer, Result } from "effect";
+import type { AuditError } from "./audit.ts";
+import { LEVELS, runAudit } from "./audit.ts";
 import {
   formatBoundaryAuditReport,
   inspectBoundaryRepositories,
@@ -117,6 +119,7 @@ const USAGE = [
   "  effect-config boundaries [--json] [--strict] [dir...]",
   "  effect-config module-boundaries [options] [dir]",
   "  effect-config ratchet [--all]",
+  "  effect-config audit [--audit-level=<level>]",
   "  effect-config checks [--base <revision>] [--all] [--list]",
   "  effect-config tests [--base <revision>] [--all] [--list]",
   "  effect-config tsgo <args...>",
@@ -128,6 +131,7 @@ const USAGE = [
   "  boundaries               Audit Effect boundary hygiene (raw JSON.parse, raw throws in Effect, manual Effect.run* in tests, Data.TaggedError, strict-boundaries preset)",
   "  module-boundaries        Check workspace entry-point encapsulation, package.json DAG seams, and circular dependencies with optional baseline ratchets",
   "  ratchet                  Fail when a change adds code that can fail without being an Effect (--all counts it in every file)",
+  "  audit                    Fail when a change brings in a package with a published security notice (--audit-level is low, moderate, high or critical, default high)",
   "  checks                   Run the commands in .effect-checks.json whose paths a change touches",
   "  tests                    Run the test files in .effect-tests.json that a change can affect and that have not passed yet",
   "  tsgo                     Run the bundled @effect/tsgo CLI with effect-config's bundled toolchain on NODE_PATH",
@@ -241,6 +245,29 @@ function ratchetCommand(
     : usageError(String(parsed.failure));
 }
 
+/** `effect-config audit`, or undefined for another command. */
+function auditCommand(
+  argv: ReadonlyArray<string>,
+): Effect.Effect<number, AuditError> | undefined {
+  const [name, ...args] = argv;
+  if (args.includes("--help") || args.includes("-h")) return undefined;
+  if (name !== "audit") return undefined;
+  return Effect.suspend(() => {
+    const parsed = Result.try(() =>
+      parseArgs({
+        args,
+        options: { "audit-level": { type: "string", default: "high" } },
+      }),
+    );
+    if (Result.isFailure(parsed)) return usageError(String(parsed.failure));
+    const given = parsed.success.values["audit-level"];
+    const level = LEVELS.find((one) => one === given);
+    return level === undefined
+      ? usageError(`--audit-level can't be ${given}`)
+      : runAudit({ cwd: process.cwd(), env: process.env }, { level });
+  });
+}
+
 const argv = process.argv.slice(2);
 if (argv[0] === "tsgo") {
   const currentEnv = process.env;
@@ -258,8 +285,9 @@ if (argv[0] === "tsgo") {
     ),
   );
 } else {
-  const command: Effect.Effect<number, CiError | RatchetError> | undefined =
-    checksCommand(argv) ?? ratchetCommand(argv);
+  const command:
+    Effect.Effect<number, AuditError | CiError | RatchetError> | undefined =
+    checksCommand(argv) ?? ratchetCommand(argv) ?? auditCommand(argv);
   const checks = command?.pipe(
     Effect.catch((error) =>
       Effect.as(Console.error(`Error: ${error.message}`), 2),
