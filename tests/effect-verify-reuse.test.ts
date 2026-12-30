@@ -275,10 +275,22 @@ describe("the search for what has passed before", () => {
     createHash("sha256").update(settings).digest("hex").slice(0, 12);
   const record = (
     label: string,
-    { on = system, settings = "docs off", tree = "b".repeat(40) } = {},
+    {
+      on = system,
+      settings = "docs off",
+      tree = "b".repeat(40),
+      ...commits
+    }: {
+      readonly on?: string;
+      readonly settings?: string;
+      readonly tree?: string;
+      readonly base?: string;
+      readonly head?: string;
+    } = {},
   ) =>
     JSON.stringify({
       label,
+      ...commits,
       tree,
       system: on,
       inputs: `${hash(settings)}\n`,
@@ -300,10 +312,15 @@ describe("the search for what has passed before", () => {
     {
       affected = "",
       broken = "",
+      checkout,
       commits = [],
       folder = ".",
+      server = "https://github.com",
     }: {
       readonly affected?: string;
+      /** Where the script looks for the commits of the records and fetches them, with the real Git. */
+      readonly checkout?: Sandbox;
+      readonly server?: string;
       /** The commits of main before commit9, the newest first. The pull request of commit8 has the branch topic8. */
       readonly commits?: ReadonlyArray<string>;
       /** The call that GitHub gives no answer to. */
@@ -316,6 +333,11 @@ describe("the search for what has passed before", () => {
     const env: Record<string, string> = {};
     const said: Array<string> = [];
     const asked: Array<string> = [];
+    const secrets: Array<string> = [];
+    const fetches: Array<{
+      readonly args: ReadonlyArray<string>;
+      readonly env: Readonly<Record<string, string>> | undefined;
+    }> = [];
     const answer = <A>(name: string, value: A): Promise<A> => {
       asked.push(name);
       return name === broken
@@ -465,6 +487,7 @@ describe("the search for what has passed before", () => {
     };
     const context = {
       repo: { owner: "owner", repo: "app" },
+      serverUrl: server,
       runId: 9,
       sha: "commit9",
       eventName: event,
@@ -479,9 +502,24 @@ describe("the search for what has passed before", () => {
       setOutput: (name: string, value: string) => (outputs[name] = value),
       exportVariable: (name: string, value: string) => (env[name] = value),
       info: (text: string) => said.push(text),
+      getInput: (name: string) => (name === "github-token" ? "token" : ""),
+      setSecret: (text: string) => secrets.push(text),
     };
     const exec = {
-      getExecOutput: (_: string, args: ReadonlyArray<string>) => {
+      getExecOutput: (
+        program: string,
+        args: ReadonlyArray<string>,
+        options: { readonly env?: Readonly<Record<string, string>> },
+      ) => {
+        if (args[0] === "fetch" || args.includes("--ignore-missing")) {
+          if (args[0] === "fetch") fetches.push({ args, env: options.env });
+          const ran = checkout?.run([program, ...args], options.env);
+          return Promise.resolve({
+            stdout: ran?.output ?? "",
+            stderr: ran?.output ?? "",
+            exitCode: ran?.exitCode ?? 0,
+          });
+        }
         if (args[0] !== "rev-list")
           return Promise.resolve({ stdout: `${TREE}\n`, exitCode: 0 });
         const all = ["commit9", ...commits];
@@ -548,6 +586,8 @@ describe("the search for what has passed before", () => {
         : undefined,
       said: said.join("\n"),
       asked,
+      fetches,
+      secrets,
     };
   };
   const ofPull = (id: number, jobs: ReadonlyArray<Job>, more = {}): Run => ({
@@ -615,6 +655,105 @@ describe("the search for what has passed before", () => {
       expect(asked.filter((one) => one.startsWith("pulls"))).toEqual([
         "pulls of commit9",
       ]);
+    });
+  });
+
+  describe("for a squashed pull request whose branch is gone", () => {
+    /** GitHub's side, and a fresh checkout of main without the pull request's own commit. */
+    const merged = () => {
+      const server = new Sandbox({});
+      const github = path.join(server.root, "owner/app");
+      fs.mkdirSync(github, { recursive: true });
+      const git = (...args: ReadonlyArray<string>) =>
+        server.git("-C", github, ...args);
+      const commit = (file: string) => {
+        server.write({ [`owner/app/${file}`]: file });
+        git("add", "-A");
+        git("commit", "-q", "-m", file);
+        return git("rev-parse", "HEAD");
+      };
+      git("init", "-q", "-b", "main");
+      // As on GitHub, which keeps the commits of a deleted branch.
+      git("config", "uploadpack.allowAnySHA1InWant", "true");
+      const base = commit("a");
+      git("switch", "-q", "-c", "topic");
+      const head = commit("b");
+      const tree = git("rev-parse", "HEAD^{tree}");
+      git("switch", "-q", "main");
+      git("merge", "-q", "--squash", "topic");
+      git("commit", "-q", "-m", "squashed");
+      commit("c");
+      git("branch", "-q", "-D", "topic");
+      const checkout = new Sandbox({});
+      checkout.git("clone", "-q", `file://${github}`, ".");
+      return {
+        base,
+        checkout,
+        head,
+        tree,
+        url: `file://${server.root}`,
+        [Symbol.dispose]: () => {
+          server[Symbol.dispose]();
+          checkout[Symbol.dispose]();
+        },
+      };
+    };
+    const has = (box: Sandbox, commit: string) =>
+      box.run(["git", "cat-file", "-e", commit]).exitCode === 0;
+
+    test("fetches its commit, from which Git makes the tested content again", async () => {
+      using at = merged();
+      const { base, checkout, head, tree } = at;
+      expect(has(checkout, head)).toBe(false);
+      const runs = [ofPull(3, [{ log: log(record("pull", at)) }])];
+      const more = { affected: "true", checkout, server: at.url };
+      const first = await search("push", runs, more);
+      expect(first.said).toContain("Fetched 1 commits");
+      expect(checkout.git("merge-tree", "--write-tree", base, head)).toBe(tree);
+      // The login stands in no argument, and GitHub hides it in the log.
+      const [fetched] = first.fetches;
+      const [login = ""] = first.secrets;
+      expect(Buffer.from(login, "base64").toString()).toBe(
+        "x-access-token:token",
+      );
+      expect(fetched?.args.join(" ")).not.toContain(login);
+      expect(fetched?.env).toMatchObject({
+        GIT_CONFIG_KEY_0: `http.${at.url}/.extraheader`,
+        GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${login}`,
+      });
+      // Nothing is missing now.
+      expect((await search("push", runs, more)).fetches).toEqual([]);
+    });
+
+    test("goes on without a commit that GitHub no longer has", async () => {
+      using at = merged();
+      const gone = { ...at, head: "c".repeat(40) };
+      const ran = await search(
+        "push",
+        [
+          ofPull(3, [{ log: log(record("pull", gone)) }]),
+          { id: 2, jobs: [{ log: log(record("main")) }] },
+        ],
+        { affected: "true", checkout: at.checkout, server: at.url },
+      );
+      expect(ran.said).toContain("can't be fetched, so more tests run");
+      expect(ran.files).toEqual(["pull"]);
+      expect(ran.onMain).toEqual(["main", ""]);
+    });
+
+    test("hands Git nothing from a record that isn't the name of a commit", async () => {
+      using at = merged();
+      const ran = await search(
+        "push",
+        [
+          ofPull(3, [
+            { log: log(record("pull", { ...at, head: "--upload-pack=x" })) },
+          ]),
+        ],
+        { checkout: at.checkout, server: at.url },
+      );
+      expect(ran.files).toEqual(["pull"]);
+      expect(ran.fetches).toEqual([]);
     });
   });
 

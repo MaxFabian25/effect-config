@@ -265,6 +265,34 @@ jobs:
               return { texts, lost: [...new Set(left.flatMap(({ lost }) => lost))], heads: left.filter(({ text }) => text).map(({ head }) => head) };
             }
 
+            /**
+             * Fetches the commits that these records name and the checkout lacks, such as those of a merged pull request
+             * whose branch is gone. `effect-config tests` makes the tested content again from them.
+             */
+            async function fetchCommits(records) {
+              // A log isn't trusted to hold only names of commits.
+              const named = [...new Set(records.flatMap(({ base, head }) => [base, head]))].filter((name) => /^[0-9a-f]{40}$/u.test(name));
+              if (named.length === 0) return;
+              const quiet = { silent: true, ignoreReturnCode: true };
+              const here = await exec.getExecOutput("git", ["rev-list", "--ignore-missing", "--no-walk", ...named], quiet);
+              const missing = named.filter((name) => !here.stdout.includes(name));
+              if (missing.length === 0) return;
+              const login = Buffer.from(`x-access-token:${core.getInput("github-token")}`).toString("base64");
+              core.setSecret(login);
+              // In the environment, because other programs can read a command's arguments. A connection that stalls must not use up this step's time.
+              const env = {
+                ...process.env,
+                GIT_CONFIG_COUNT: "3",
+                GIT_CONFIG_KEY_0: `http.${context.serverUrl}/.extraheader`, GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${login}`,
+                GIT_CONFIG_KEY_1: "http.lowSpeedLimit", GIT_CONFIG_VALUE_1: "1000",
+                GIT_CONFIG_KEY_2: "http.lowSpeedTime", GIT_CONFIG_VALUE_2: "30",
+              };
+              const url = `${context.serverUrl}/${repo.owner}/${repo.repo}`;
+              const { exitCode, stderr } = await exec.getExecOutput("git", ["fetch", "--quiet", "--no-tags", "--no-auto-gc", url, ...missing], { ...quiet, env });
+              core.info(exitCode === 0 ? `Fetched ${missing.length} commits of earlier results.` :
+                `${missing.length} commits of earlier results can't be fetched, so more tests run: ${stderr.trim()}`);
+            }
+
             try {
               const { workflow_id } = (await actions.getWorkflowRun({ ...repo, run_id: runId })).data;
               const listRuns = async (more) => (await actions.listWorkflowRuns({ ...repo, workflow_id, ...more })).data.workflow_runs;
@@ -292,10 +320,12 @@ jobs:
               const ours = lists.flat().filter(({ head_repository, id }) => head_repository?.id === payload.repository.id && id !== runId);
               const { texts } = await handOver([{ id: runId, head_sha: sha }, ...ours], earlier);
               // A run writes its record after the steps before the tests have passed.
-              const same = texts.map((text) => JSON.parse(text)).some((record) =>
+              const records = texts.map((text) => JSON.parse(text));
+              const same = records.some((record) =>
                 record.tree === tree && record.system === system && record.inputs.startsWith(`${settings}\n`));
               core.info(`${texts.length} earlier results${same ? ", one of them for this very content" : ""}.`);
               core.setOutput("same", String(same));
+              await fetchCommits(records);
               if (!onMain) return;
               if (main.error) throw main.error;
               // The command trusts none of them without this file, so it comes last.
