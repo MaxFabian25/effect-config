@@ -6,9 +6,9 @@ const HEADER = `name: Effect verify pairs
 #
 # It does the same as effect-verify.yml, and tests two approved pull requests at
 # once. The job \`pair\` runs for a pull request with auto-merge on and takes one
-# more that waits. It may write statuses and end or restart runs, so the caller
-# grants \`actions: write\` and \`statuses: write\` too. Only when that job hasn't
-# passed does \`effect-verify\` test the pull request alone.
+# more that waits. It may write statuses and references, and end or restart runs,
+# so the caller grants \`actions: write\` and \`statuses: write\` too. Only when that
+# job hasn't passed does \`effect-verify\` test the pull request alone.
 `;
 
 const REQUIRED_CHECK = `      required-check:
@@ -82,6 +82,10 @@ export const makePairs = (
       [
         "      actions: read # for what earlier runs have passed\n",
         "      actions: write # for what earlier runs have passed, and to end or restart the partner's run\n",
+      ],
+      [
+        "      contents: read\n",
+        "      contents: write # for the reference that lets only one run take a partner\n",
       ],
       [
         "      pull-requests: read # for pull-request-command\n",

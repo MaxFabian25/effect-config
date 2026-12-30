@@ -285,7 +285,8 @@ jobs:
 - **When both pass,** the first one merges by its own run. The other one gets the check that `required-check` names, merges by it, and its waiting run ends. This happens only while both are still approved at the commits that were tested.
 - **When the pair fails,** each of the two is tested alone, and neither joins another pair with this commit. So a change that fails holds the other one up for one test.
 - **A partner whose own run starts meanwhile** ends that run, so that the runner takes something else. The run starts again if the pair doesn't pass. If the pair's runner is lost, the next approved pull request that starts puts this right. Until then, somebody can restart the cancelled run by hand.
-- **Your own commands:** `pull-request-command` finds the numbers of both pull requests in `$PULL_REQUESTS`, with a space between them. `HEAD^1` is `main`, and `HEAD^2` holds both changes. The token in `$GITHUB_TOKEN` can write statuses and end or restart runs here.
+- **Your own commands:** `pull-request-command` finds the numbers of both pull requests in `$PULL_REQUESTS`, with a space between them. `HEAD^1` is `main`, and `HEAD^2` holds both changes. The token in `$GITHUB_TOKEN` can write to the repository and end or restart runs here, so run only commands with it that you trust.
+- **One partner, one run:** the run that takes a partner makes the reference `refs/pairs/<commit>`, which GitHub lets only one run do. It goes when the partner has merged by the pair. One that stays behind after a failure does no harm, and you can delete it once that commit's pull request is closed.
 - **The branch's rule** has to ask for a check that comes from GitHub Actions or from any source, and not for an up-to-date branch.
 
 In a repository with another language, or with several jobs, use `run-tests.yml` or jobs of your own, and report with `main-status.yml`:

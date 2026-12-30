@@ -59,12 +59,15 @@ class World {
   runs: Array<Run> = [];
   readonly statuses: Array<Status> = [];
   readonly restarted: Array<number> = [];
+  readonly refs = new Set<string>();
   /** Pairs of commits that don't merge. */
   readonly conflicts = new Set<string>();
   /** What happens at each wait. */
   tick: () => void = () => {};
-  /** What happens right before a status is written. */
-  writes: (status: Pick<Status, "sha" | "state">) => void = () => {};
+  /** Whether a run sees only the statuses that it wrote itself, because GitHub hasn't spread the others yet. */
+  stale = false;
+  /** What happens as soon as a run was started again. */
+  startedAgain: () => Promise<unknown> = () => Promise.resolve();
   /** What happens right after a status is written. */
   written: (status: Status) => void = () => {};
   /** Whether GitHub merges as soon as the check is there. */
@@ -200,8 +203,24 @@ class World {
             const run = this.run(run_id);
             run.status = "queued";
             run.conclusion = null;
+            return this.startedAgain().then(() => answer({}));
+          },
+        },
+        git: {
+          createRef: ({ ref }: { ref: string }) => {
+            if (this.refs.has(ref))
+              return Promise.reject(
+                Object.assign(new Error("Reference already exists"), {
+                  status: 422,
+                }),
+              );
+            this.refs.add(ref);
             return answer({});
           },
+          deleteRef: ({ ref }: { ref: string }) =>
+            this.refs.delete(`refs/${ref}`)
+              ? answer({})
+              : Promise.reject(new Error("Reference does not exist")),
         },
         pulls: {
           list: () =>
@@ -216,7 +235,6 @@ class World {
         repos: {
           createCommitStatus: (status: Omit<Status, "id">) => {
             const { context, description, sha, state, target_url } = status;
-            this.writes(status);
             const written = this.say(
               sha,
               state,
@@ -240,7 +258,15 @@ class World {
             return answer({});
           },
           listCommitStatusesForRef: ({ ref }: { ref: string }) =>
-            answer(this.statuses.filter(({ sha }) => sha === ref).toReversed()),
+            answer(
+              this.statuses
+                .filter(
+                  ({ sha, target_url }) =>
+                    sha === ref &&
+                    (!this.stale || target_url === `${ADDRESS}${runId}`),
+                )
+                .toReversed(),
+            ),
         },
       },
     };
@@ -355,13 +381,7 @@ describe("the choice of a partner", () => {
     [
       "belongs to another run",
       (world) => {
-        world.runs.push({
-          id: 90,
-          sha: "c9",
-          status: "in_progress",
-          conclusion: null,
-        });
-        world.say("c1", "pending", "", 90);
+        world.refs.add("refs/pairs/c1");
       },
     ],
     [
@@ -400,18 +420,22 @@ describe("the choice of a partner", () => {
     expect(world.last("c1", 30)?.state).toBe("success");
   });
 
-  test("gives one back that another run took first", async () => {
+  test("gives a partner to one of two runs that choose at once, also when neither sees the other's claim", async () => {
+    const world = new World(1, 2, 3);
+    world.stale = true;
+    const chosen = await Promise.all([world.step(2), world.step(3)]);
+    expect(
+      chosen.filter(({ outputs }) => outputs["partner"] === "c1"),
+    ).toHaveLength(1);
+    expect(chosen.filter(({ outputs }) => outputs["partner"])).toHaveLength(1);
+  });
+
+  test("takes no commit twice, also after its pair was given up", async () => {
     const world = new World(1, 2, 3);
     world.run(20).status = "in_progress";
-    // Both saw it free, and the other one wrote its claim a moment earlier.
-    world.writes = ({ sha, state }) => {
-      if (state === "pending" && world.last(sha, 20) === undefined) {
-        world.say(sha, state, "", 20);
-      }
-    };
-    expect((await world.step(3)).outputs).toEqual({});
+    await world.test(3, "cancelled");
     expect(world.last("c1", 30)?.state).toBe("success");
-    expect(world.last("c1", 20)?.state).toBe("pending");
+    expect((await world.step(2)).outputs).toEqual({});
   });
 });
 
@@ -462,6 +486,7 @@ describe("the end of a pair", () => {
     expect(world.pull(1).merged).toBe(true);
     expect(world.restarted).toEqual([]);
     expect(world.run(10).conclusion).toBe("cancelled");
+    expect(world.refs.size).toBe(0);
   });
 
   test("merges the partner too when its own run has given way", async () => {
@@ -532,47 +557,20 @@ describe("the end of a pair", () => {
     );
   });
 
-  /** Runs 20 and 30 both took number 1, and neither saw the other's claim at that time. The run of number 1 has given way. */
-  const takenTwice = async () => {
-    const world = new World(1, 2, 3);
-    world.run(20).status = "in_progress";
-    world.run(30).status = "in_progress";
-    world.say("c1", "pending", "Tested with #2", 20);
-    world.say("c1", "pending", "Tested with #3", 30);
-    await world.step(1);
-    return world;
-  };
-  const pairOf = (result: string) => ({ partner: "c1", number: "1", result });
-
-  test("lets only the first of two runs that took the same partner merge it", async () => {
-    const world = await takenTwice();
-    expect((await world.step(3, pairOf("success"))).outputs).toEqual({});
-    expect(world.pull(1).merged).toBe(false);
-    // The first one still tests it, so its own run stays away.
-    expect(world.restarted).toEqual([]);
-    expect((await world.step(2, pairOf("success"))).outputs).toEqual({
-      passed: "true",
-    });
-    expect(world.pull(1).merged).toBe(true);
-  });
-
-  test("starts a partner that two runs took again once both have given it back", async () => {
-    const world = await takenTwice();
-    await world.step(2, pairOf("cancelled"));
-    expect(world.restarted).toEqual([]);
-    await world.step(3, pairOf("cancelled"));
-    expect(world.restarted).toEqual([10]);
-  });
-
-  test("doesn't leave the partner to another run that lost its machine", async () => {
-    const world = await takenTwice();
-    Object.assign(world.run(20), {
-      status: "completed",
-      conclusion: "failure",
-    });
-    await world.step(3, pairOf("cancelled"));
-    expect(world.restarted).toEqual([10]);
-  });
+  test.each([["success"], ["cancelled"]])(
+    "ends its claim before the partner's run can start again, after %s",
+    async (result) => {
+      const world = new World(1, 3);
+      world.merges = result === "success";
+      const { outputs } = await world.step(3);
+      await world.step(1);
+      const again: Array<unknown> = [];
+      world.startedAgain = async () => again.push(await world.step(1));
+      await world.step(3, { ...outputs, result });
+      expect(again).toEqual([{ outputs: {}, failure: undefined }]);
+      expect(world.pull(1).merged).toBe(result === "success");
+    },
+  );
 
   test("waits for a partner that is just giving way", async () => {
     const world = new World(1, 3);
