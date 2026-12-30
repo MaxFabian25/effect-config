@@ -225,6 +225,21 @@ describe("a pull request", () => {
     expect((await audit(box, env, "high", "app")).code).toBe(1);
   });
 
+  test("in a folder below passes beside a notice that this folder had before", async () => {
+    using box = start({ a: "1.0.0" });
+    const below = (packages: Readonly<Record<string, string>>) =>
+      Object.fromEntries(
+        Object.entries(project(packages)).map(([name, text]) => [
+          `app/${name}`,
+          text,
+        ]),
+      );
+    box.write(below({ old: "1.0.0" }));
+    box.commit();
+    const env = box.pullRequest(below({ old: "1.0.0", a: "1.0.0" }));
+    expect((await audit(box, env, "high", "app")).code).toBe(0);
+  });
+
   test("tested together with another one fails for the notice of either", async () => {
     using box = start({ old: "1.0.0" });
     const env = box.pullRequest(project({ old: "1.0.0", bad: "1.0.0" }));
