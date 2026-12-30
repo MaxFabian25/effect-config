@@ -35,7 +35,8 @@ first:
         const says = (statuses, start) => statuses.some(({ description }) => description.startsWith(start));
 
         // A claim tells the others, and this reference decides who may write one. GitHub makes it for one run only, however many ask at once.
-        // It stays until the partner has merged, so no commit is a partner twice.
+        // It goes when the partner has merged, or when this run tests it alone after all. After a pair that didn't pass it stays, so
+        // that commit isn't a partner again.
         const lock = (sha) => `pairs/${sha}`;
         /** Whether this run is the only one that may take a commit as its partner. */
         const take = (sha) =>
@@ -131,14 +132,24 @@ first:
             .sort((a, b) => a.runs[0].created_at.localeCompare(b.runs[0].created_at));
           for (const { number, runs, sha } of waiting) {
             if (!(await fits(sha)) || !(await take(sha))) continue;
-            await say(sha, "pending", `Tested with #${mine.number}`);
-            const { jobs } = (await actions.listJobsForWorkflowRun({ ...repo, run_id: runs[0].id, per_page: 100 })).data;
-            if (jobs.every(({ status }) => status === "queued")) {
+            let isPair = false;
+            try {
+              await say(sha, "pending", `Tested with #${mine.number}`);
+              const { jobs } = (await actions.listJobsForWorkflowRun({ ...repo, run_id: runs[0].id, per_page: 100 })).data;
+              isPair = jobs.every(({ status }) => status === "queued");
+            } finally {
+              // Its own run has started meanwhile, or GitHub didn't answer. Another run may take it later.
+              if (!isPair) {
+                await say(sha, "success", "Tested by its own run");
+                await startAgain(sha);
+                await gitData.deleteRef({ ...repo, ref: lock(sha) });
+              }
+            }
+            if (isPair) {
               core.setOutput("partner", sha);
               core.setOutput("number", String(number));
               return core.notice(`Tested together with #${number}, which merges too when both pass.`);
             }
-            await say(sha, "success", "Tested by its own run");
           }
           core.info("No other approved pull request waits that fits, so this one is tested alone.");
         }

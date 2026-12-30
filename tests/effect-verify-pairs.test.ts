@@ -70,6 +70,8 @@ class World {
   startedAgain: () => Promise<unknown> = () => Promise.resolve();
   /** What happens right after a status is written. */
   written: (status: Status) => void = () => {};
+  /** What happens when a run asks for the jobs of another one. */
+  jobsRead: () => void = () => {};
   /** Whether GitHub merges as soon as the check is there. */
   merges = true;
 
@@ -187,8 +189,10 @@ class World {
                 .sort((a, b) => b.id - a.id)
                 .map(listed),
             }),
-          listJobsForWorkflowRun: ({ run_id }: { run_id: number }) =>
-            answer({ jobs: [{ status: this.run(run_id).status }] }),
+          listJobsForWorkflowRun: async ({ run_id }: { run_id: number }) => {
+            this.jobsRead();
+            return answer({ jobs: [{ status: this.run(run_id).status }] });
+          },
           cancelWorkflowRun: ({ run_id }: { run_id: number }) => {
             const run = this.run(run_id);
             run.status = "completed";
@@ -412,12 +416,36 @@ describe("the choice of a partner", () => {
   });
 
   test("gives one back that starts in the same second", async () => {
-    const world = new World(1, 3);
+    const world = new World(1, 2, 3);
+    world.run(20).status = "in_progress";
     world.written = ({ state }) => {
       if (state === "pending") world.run(10).status = "in_progress";
     };
     expect((await world.step(3)).outputs).toEqual({});
     expect(world.last("c1", 30)?.state).toBe("success");
+    // Its machine was lost, so it waits once more, and another run can take it.
+    world.written = () => {};
+    world.run(10).status = "queued";
+    expect((await world.step(2)).outputs["partner"]).toBe("c1");
+  });
+
+  test("gives one back when GitHub doesn't answer, also when its own run has already given way", async () => {
+    const world = new World(1, 2, 3);
+    world.run(20).status = "in_progress";
+    world.jobsRead = () => {
+      Object.assign(world.run(10), {
+        status: "completed",
+        conclusion: "cancelled",
+      });
+      throw new Error("Bad Gateway");
+    };
+    const { failure, outputs } = await world.step(3);
+    expect(failure).toContain("Bad Gateway");
+    expect(outputs).toEqual({});
+    expect(world.last("c1", 30)?.state).toBe("success");
+    expect(world.restarted).toEqual([10]);
+    world.jobsRead = () => {};
+    expect((await world.step(2)).outputs["partner"]).toBe("c1");
   });
 
   test("gives a partner to one of two runs that choose at once, also when neither sees the other's claim", async () => {
