@@ -443,7 +443,7 @@ describe("effect-tsgo bundled launcher", () => {
     expect(oxlint.command).toBe(process.execPath);
     expect(oxlint.args[0]).toContain(`${path.sep}oxlint${path.sep}`);
     expect(oxlint.args[0]).not.toContain("effect-tsgo.cjs");
-    expect(oxlint.args.slice(1)).toEqual(["--type-aware"]);
+    expect(oxlint.args.slice(1)).toEqual(["--threads=2", "--type-aware"]);
     expect(oxlint.env["EFFECT_TSGO_OXLINT_BINDING"]).toBeDefined();
     expect(oxlint.env["EFFECT_TSGO_TSGOLINT_PATH"]).toBeDefined();
     expect(oxlint.env["NODE_OPTIONS"]).toContain("oxlint-bridge.cjs");
@@ -489,6 +489,40 @@ describe("effect-tsgo bundled launcher", () => {
       expect(fallback.command).toBe(process.execPath);
       expect(fallback.args[0]).toContain("effect-tsgo.cjs");
       expect(fallback.args.slice(1)).toEqual(fallbackArgs);
+    }
+  });
+
+  test("a type-aware lint gets fewer threads and keeps each file with its checker, unless the caller chose", () => {
+    const { OXLINT_TSGOLINT_CHECKER_SCHEDULING: _, ...env } = process.env;
+    const start = (args: ReadonlyArray<string>, more: NodeJS.ProcessEnv = {}) =>
+      bundledEffectTsgo({
+        entryUrl: pathToFileURL(DIST_BIN).href,
+        args,
+        env: { ...env, ...more },
+        cwd: ROOT,
+      });
+    const scheduling = "OXLINT_TSGOLINT_CHECKER_SCHEDULING";
+
+    const checked = start(["oxlint", "--type-check", "src"]);
+    expect(checked.args.slice(1)).toEqual([
+      "--threads=2",
+      "--type-check",
+      "src",
+    ]);
+    expect(checked.env[scheduling]).toBe("affinity");
+    const vp = start(["vp", "lint", "--type-aware"]);
+    expect(vp.env[scheduling]).toBe("affinity");
+    expect(vp.args.slice(1)).toEqual(["lint", "--type-aware"]);
+
+    for (const chosen of [["--threads=8"], ["--threads", "8"]]) {
+      const args = [...chosen, "--type-aware"];
+      expect(start(["oxlint", ...args]).args.slice(1)).toEqual(args);
+    }
+    expect(start(["oxlint", "src"]).args.slice(1)).toEqual(["src"]);
+    // An empty value leaves tsgolint at its own default.
+    for (const chosen of ["stealing", ""]) {
+      const lint = start(["oxlint", "--type-aware"], { [scheduling]: chosen });
+      expect(lint.env[scheduling]).toBe(chosen);
     }
   });
 
