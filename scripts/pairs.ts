@@ -139,6 +139,11 @@ export const makePairs = (
     );
     let text = yield* replace(source, alone, pair + after);
     text = HEADER + text.slice(text.indexOf("\non:\n"));
+    text = yield* replace(
+      text,
+      "It finds a token that can only read in $GITHUB_TOKEN",
+      "It finds a token in $GITHUB_TOKEN, which can write to the repository while the pull request is approved",
+    );
     return yield* replace(
       text,
       "    outputs:\n      tested:\n        description",
