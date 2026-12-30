@@ -7342,7 +7342,7 @@ function resolveDirectProxy(options) {
   if (targetBin === undefined)
     return;
   const nextEnv = { ...options.env };
-  nextEnv["OXLINT_TSGOLINT_CHECKER_SCHEDULING"] ||= "affinity";
+  nextEnv["OXLINT_TSGOLINT_CHECKER_SCHEDULING"] ??= "affinity";
   if (linter !== undefined) {
     delete nextEnv["EFFECT_TSGO_TSGOLINT_MODE"];
     nextEnv["EFFECT_TSGO_TSGOLINT_PATH"] = linter.executable;
@@ -9047,7 +9047,7 @@ function resolveDirectProxy2(options) {
   if (targetBin === undefined)
     return;
   const nextEnv = { ...options.env };
-  nextEnv["OXLINT_TSGOLINT_CHECKER_SCHEDULING"] ||= "affinity";
+  nextEnv["OXLINT_TSGOLINT_CHECKER_SCHEDULING"] ??= "affinity";
   if (linter !== undefined) {
     delete nextEnv["EFFECT_TSGO_TSGOLINT_MODE"];
     nextEnv["EFFECT_TSGO_TSGOLINT_PATH"] = linter.executable;

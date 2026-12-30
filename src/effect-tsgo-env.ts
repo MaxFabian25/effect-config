@@ -732,7 +732,7 @@ function resolveDirectProxy(options: {
   // default any of them lints a file, so with `--type-check` most types are
   // worked out twice. With "affinity", the checker that has a file's types also
   // lints the file.
-  nextEnv["OXLINT_TSGOLINT_CHECKER_SCHEDULING"] ||= "affinity";
+  nextEnv["OXLINT_TSGOLINT_CHECKER_SCHEDULING"] ??= "affinity";
   if (linter !== undefined) {
     delete nextEnv["EFFECT_TSGO_TSGOLINT_MODE"];
     nextEnv["EFFECT_TSGO_TSGOLINT_PATH"] = linter.executable;

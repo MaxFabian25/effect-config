@@ -510,18 +510,20 @@ describe("effect-tsgo bundled launcher", () => {
       "src",
     ]);
     expect(checked.env[scheduling]).toBe("affinity");
-    expect(start(["vp", "check"]).env[scheduling]).toBe("affinity");
+    const vp = start(["vp", "lint", "--type-aware"]);
+    expect(vp.env[scheduling]).toBe("affinity");
+    expect(vp.args.slice(1)).toEqual(["lint", "--type-aware"]);
 
     for (const chosen of [["--threads=8"], ["--threads", "8"]]) {
       const args = [...chosen, "--type-aware"];
       expect(start(["oxlint", ...args]).args.slice(1)).toEqual(args);
     }
     expect(start(["oxlint", "src"]).args.slice(1)).toEqual(["src"]);
-    expect(
-      start(["oxlint", "--type-aware"], { [scheduling]: "stealing" }).env[
-        scheduling
-      ],
-    ).toBe("stealing");
+    // An empty value leaves tsgolint at its own default.
+    for (const chosen of ["stealing", ""]) {
+      const lint = start(["oxlint", "--type-aware"], { [scheduling]: chosen });
+      expect(lint.env[scheduling]).toBe(chosen);
+    }
   });
 
   test("downloads nothing in a folder without packages", () => {
