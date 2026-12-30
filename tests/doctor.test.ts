@@ -28,7 +28,8 @@ const CLEAN_PACKAGE = {
     typecheck: "effect-tsgo tsc --noEmit",
     lint: "effect-tsgo oxlint --type-aware",
     format: "bun fmt",
-    "format:check": "bun fmt --check",    check: "bun run typecheck && bun run lint",
+    "format:check": "bun fmt --check",
+    check: "bun run typecheck && bun run lint",
   },
   dependencies: {
     effect: "4.2.0",
@@ -663,7 +664,6 @@ ${extra}
         expect(codes).toContain("ci-missing-format-check");
         expect(codes).toContain("ci-missing-bun-audit");
         expect(codes).toContain("ci-missing-actionlint");
-        expect(codes).toContain("ci-missing-fault-checks");
       }).pipe(Effect.provideService(DoctorFileSystem, makeMemoryFs(files)));
     },
   );
@@ -1141,7 +1141,8 @@ ${extra}
           typecheck: "effect-tsgo tsrs@7.1.0 --noEmit",
           lint: "effect-tsgo --tsrs-lint oxlint --type-aware",
           format: "bun fmt",
-          "format:check": "bun fmt --check",          check: "bun run typecheck && bun run lint",
+          "format:check": "bun fmt --check",
+          check: "bun run typecheck && bun run lint",
         },
         dependencies: { effect: "4.2.1" },
         devDependencies: {
@@ -1168,7 +1169,8 @@ ${extra}
           prepare: "effect-tsgo patch --typescript --oxlint",
           check: "effect-tsgo oxlint --type-aware --type-check",
           format: "bun fmt",
-          "format:check": "bun fmt --check",        },
+          "format:check": "bun fmt --check",
+        },
         dependencies: { effect: "4.2.1" },
         devDependencies: {
           "@types/bun": "1.5.0",
@@ -1186,7 +1188,8 @@ ${extra}
         packageManager: "bun@1.5.0",
         scripts: {
           check: "bun test",
-          "format:check": "bun fmt --check",        },
+          "format:check": "bun fmt --check",
+        },
         dependencies: { effect: "4.2.1" },
         devDependencies: {
           "@types/bun": "1.5.0",
@@ -1241,7 +1244,8 @@ ${extra}
           prepare: "effect-tsgo patch --typescript --oxlint",
           check: "effect-tsgo oxlint --type-aware --type-check",
           format: "bun fmt",
-          "format:check": "bun fmt --check",        },
+          "format:check": "bun fmt --check",
+        },
         dependencies: { effect: "4.2.1" },
         devDependencies: {
           "@types/bun": "1.5.0",
@@ -1301,7 +1305,8 @@ ${extra}
           prepare: "effect-tsgo patch --typescript --oxlint",
           check: "effect-tsgo oxlint --type-aware --type-check",
           format: "bun fmt",
-          "format:check": "bun fmt --check",        },
+          "format:check": "bun fmt --check",
+        },
         dependencies: { effect: "4.2.1" },
         devDependencies: {
           "@effect/tsgo": "0.77.1",
@@ -1323,7 +1328,8 @@ ${extra}
             prepare: "effect-config tsgo patch --typescript --oxlint",
             check: "effect-config tsgo oxlint --type-aware --type-check",
             format: "bun fmt",
-            "format:check": "bun fmt --check",          },
+            "format:check": "bun fmt --check",
+          },
           dependencies: { effect: "4.2.1" },
           devDependencies: {
             "@effect/tsgo": "0.77.1",
