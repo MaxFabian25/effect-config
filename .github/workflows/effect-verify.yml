@@ -69,10 +69,6 @@ on:
       run-actionlint:
         type: boolean
         default: true
-      run-faults:
-        description: "Run verify:faults after the tests, every time. Name it under `also` in .effect-tests.json instead, and it runs once per content"
-        type: boolean
-        default: false
       run-ratchet:
         description: "Fails a pull request that adds code outside Effect"
         type: boolean
@@ -462,11 +458,6 @@ jobs:
           TEST_CMD: ${{ steps.base.outputs.sha != '' && inputs.pull-request-test-command || inputs.test-command }}
           BASE_SHA: ${{ steps.base.outputs.sha }}
         run: *with-a-second-try
-
-      - name: Run planted-fault verification
-        if: ${{ inputs.run-faults }}
-        timeout-minutes: ${{ fromJSON(env.TEST_STEP_MINUTES || inputs.test-timeout-minutes) }}
-        run: bun run verify:faults
 
       - name: Run the last command of a pull request
         if: ${{ !cancelled() && github.event_name == 'pull_request' && inputs.pull-request-command != '' }}

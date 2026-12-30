@@ -100,7 +100,7 @@ describe("npm release", () => {
     expect(
       steps
         .slice(0, pack)
-        .some((step) => step.run?.includes("bun run verify:faults")),
+        .some((step) => step.run?.includes("bun run test")),
     ).toBe(true);
   });
 

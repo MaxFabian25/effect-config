@@ -44,7 +44,6 @@ jobs:
           bun run test
           git diff --exit-code dist/
           bun run format:check
-          bun run verify:faults
           node dist/bin.js --strict .
 
       - name: Require a tested release

@@ -258,7 +258,7 @@ First attempts on the same branch or pull request share a `concurrency` group. A
 
 The calling job grants four rights, because GitHub compares them with what the workflow can ask for in any run. The job for a pull request can only read. The job for `main` can write, and only its last steps, which report, get the token. They run after your code on the same machine, so code that wants to can still reach it. When your tests run code that you don't trust, pass `report: false` and report with `main-status.yml`, which has jobs of its own and waits for a runner again.
 
-`effect-verify.yml` reads Bun's version from `packageManager` in `<working-directory>/package.json` by default (failing closed if missing or mismatched; pass `bun-version` only to override), checks types, lint, format, dependencies, the repository's setup and its workflows, and then runs the tests. Set `combined-type-check: true` only after verifying that Oxlint covers every file included by `tsconfig.json`. Set `run-docs: true` to check the Markdown too, and `run-faults: true` to run `verify:faults` every time. The setup check fails in a repository without a `verify:faults` script, which plants errors and proves that the tests notice them. `run-doctor: false` leaves that check out. On a pull request it also runs [the ratchet](#move-existing-code-to-effect-with-a-count-that-only-falls-effect-config-ratchet), which `run-ratchet: false` leaves out.
+`effect-verify.yml` reads Bun's version from `packageManager` in `<working-directory>/package.json` by default (failing closed if missing or mismatched; pass `bun-version` only to override), checks types, lint, format, dependencies, the repository's setup and its workflows, and then runs the tests. Set `combined-type-check: true` only after verifying that Oxlint covers every file included by `tsconfig.json`. Set `run-docs: true` to check the Markdown too. `run-doctor: false` leaves the setup check out. On a pull request it also runs [the ratchet](#move-existing-code-to-effect-with-a-count-that-only-falls-effect-config-ratchet), which `run-ratchet: false` leaves out.
 
 In a repository with another language, or with several jobs, use `run-tests.yml` or jobs of your own, and report with `main-status.yml`:
 
@@ -326,13 +326,13 @@ By default a pull request runs the full `test-command`. List the test files in `
   "files": ["src/**/*.test.ts", "tests/**/*.test.ts"],
   "run": "bun test --parallel=3 --timeout 30000",
   "select": "bun scripts/affected.ts",
-  "also": { "verify:faults": "bun run verify:faults" }
+  "also": { "page check": "bun run check:page" }
 }
 ```
 
 - **`run`** gets the options for a report and the chosen files added at its end. It may fail only because of a test, so put a coverage limit or another check under `also`. Set `"runner": "vitest"` when it starts Vitest. With `bun test`, keep `--parallel`, because Bun writes no report when a test ends its process without it.
 - **`select`** prints a JSON list of the test files that the difference between `$BASE_SHA` and the checkout can affect, or `{ "everything": "the reason" }`. Without it, every test runs.
-- **`also`** holds commands that run after the test files. `select` can name them too. Name `verify:faults` here and leave out `run-faults`, so that it runs once per content.
+- **`also`** holds commands that run after the test files. `select` can name them too. Each runs once per content.
 - **`inputs`** is a command that prints what the tests read from outside the checkout, such as the commit of another repository. A pass counts later only when it prints the same.
 - **`selectInputs`**, set to `true`, lets `select` also judge a change of `inputs`, so that not every test runs again after it. `select` then finds what `inputs` printed for the earlier pass in `$BASE_INPUTS`, and names the tests that the difference can affect as well. The variable is empty when `inputs` still prints the same.
 
@@ -377,8 +377,8 @@ To keep a slow command out of every push, name it under `daily` too:
 
 ```json
 {
-  "also": { "verify:faults": "bun run verify:faults" },
-  "daily": ["verify:faults"]
+  "also": { "page check": "bun run check:page" },
+  "daily": ["page check"]
 }
 ```
 
@@ -497,7 +497,7 @@ The package also installs the same command as `effect-doctor`, its earlier name.
 9. `.gitignore` coverage of `.env` / `.env.*` (and `.alchemy/`) when Alchemy or `.env.example` is present.
 10. `AGENTS.md` pointer to `node_modules/effect/AGENTS.md`.
 11. Absence of untyped `.js` / `.mjs` test files under `tests/` or `test/`.
-12. CI workflow coverage of `effect-tsgo tsc`, `effect-tsgo oxlint`, formatting (`bun fmt` / `format:check`), `bun audit`, `actionlint`, and planted-fault checks (`verify:faults`). No job may use [Rust or Playwright on a self-hosted runner](#rust-or-playwright-on-a-self-hosted-runner) (`ci-self-hosted-rust-build`, `ci-self-hosted-playwright`).
+12. CI workflow coverage of `effect-tsgo tsc`, `effect-tsgo oxlint`, formatting (`bun fmt` / `format:check`), `bun audit`, and `actionlint`. No job may use [Rust or Playwright on a self-hosted runner](#rust-or-playwright-on-a-self-hosted-runner) (`ci-self-hosted-rust-build`, `ci-self-hosted-playwright`).
 13. Vite boundary enforcement: blocks `vite` / `@tailwindcss/vite` in non-web packages (`vite-in-non-web-package`) and blocks Vite-only imports (`vite`, `virtual:*`, `@tailwindcss/vite`, `effect/ui/html/HtmlServerVite`, `effect/ui/html/MarkdownVite`, `@effect/ui-devtools/node`, `@effect/ui-devtools/node/DevToolsVite`, `@effect/ui-devtools/DevToolsVite`, and legacy `@effect/ui/html/*` specifiers) inside source files outside `entry.server.*` / `vite-entry.*` / `vite.config.*` (`vite-import-outside-entry`).
 14. Optional `--github` audit of default-branch rulesets, pull-request requirements, and required TypeScript/Effect status checks. The repository comes from `repository` in `package.json`, or else from the Git remote `origin`.
 
