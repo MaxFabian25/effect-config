@@ -285,9 +285,11 @@ jobs:
                 } finally {
                   // Its own run has started meanwhile, or GitHub didn't answer. Another run may take it later.
                   if (!isPair) {
-                    await say(sha, "success", "Tested by its own run");
-                    await startAgain(sha);
-                    await gitData.deleteRef({ ...repo, ref: lock(sha) });
+                    // Each of these counts by itself, so one that GitHub refuses doesn't stop the next.
+                    const warn = (error) => core.warning(`Giving #${number} back: ${error}`);
+                    await say(sha, "success", "Tested by its own run").catch(warn);
+                    await startAgain(sha).catch(warn);
+                    await gitData.deleteRef({ ...repo, ref: lock(sha) }).catch(warn);
                   }
                 }
                 if (isPair) {

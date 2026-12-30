@@ -237,7 +237,7 @@ class World {
             answer(this.#pull(pull_number)),
         },
         repos: {
-          createCommitStatus: (status: Omit<Status, "id">) => {
+          createCommitStatus: async (status: Omit<Status, "id">) => {
             const { context, description, sha, state, target_url } = status;
             const written = this.say(
               sha,
@@ -447,6 +447,42 @@ describe("the choice of a partner", () => {
     world.jobsRead = () => {};
     expect((await world.step(2)).outputs["partner"]).toBe("c1");
   });
+
+  test.each<[string, (world: World) => void]>([
+    [
+      "the status",
+      (world) => {
+        world.written = ({ description }) => {
+          if (description === "Tested by its own run")
+            throw new Error("Bad Gateway");
+        };
+      },
+    ],
+    [
+      "the new start",
+      (world) => {
+        world.startedAgain = () => Promise.reject(new Error("Bad Gateway"));
+      },
+    ],
+  ])(
+    "lets another run take one although GitHub refuses %s",
+    async (_, refuse) => {
+      const world = new World(1, 2, 3);
+      world.run(20).status = "in_progress";
+      world.jobsRead = () => {
+        Object.assign(world.run(10), {
+          status: "completed",
+          conclusion: "cancelled",
+        });
+      };
+      refuse(world);
+      expect(await world.step(3)).toEqual({ outputs: {}, failure: undefined });
+      world.jobsRead = () => {};
+      world.written = () => {};
+      world.run(10).status = "queued";
+      expect((await world.step(2)).outputs["partner"]).toBe("c1");
+    },
+  );
 
   test("gives a partner to one of two runs that choose at once, also when neither sees the other's claim", async () => {
     const world = new World(1, 2, 3);
