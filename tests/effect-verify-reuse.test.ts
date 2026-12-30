@@ -614,6 +614,24 @@ describe("the search for what has passed before", () => {
     expect(env["EFFECT_TESTS_SETTINGS"]).toBe(hash("docs off"));
   });
 
+  test("finds what each job of effect-verify-pairs.yml that runs the tests passed", async () => {
+    const names = Object.values(
+      readWorkflow("effect-verify-pairs.yml").jobs,
+    ).flatMap(({ name, steps }) =>
+      steps?.some((one) => one.name === "Run the tests that have to run")
+        ? [`verify / ${name ?? ""}`]
+        : [],
+    );
+    expect(new Set(names).size).toBe(3);
+    const { files } = await search("push", [
+      ofPull(
+        3,
+        names.map((name) => ({ name, log: log(record(name)) })),
+      ),
+    ]);
+    expect(files.toSorted()).toEqual(names.toSorted());
+  });
+
   describe("after pushes that gave way to this one", () => {
     const pull = (id: number, branch: string) =>
       ofPull(id, [{ log: log(record(branch)) }], { branch });

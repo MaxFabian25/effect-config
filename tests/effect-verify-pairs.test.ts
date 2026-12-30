@@ -664,6 +664,17 @@ describe("the jobs of effect-verify-pairs.yml", () => {
       failed: "${{ steps.end.outputs.failed }}",
     });
   });
+
+  test("tell the caller's last command which pull requests they test", () => {
+    const numbers = [pair, alone].map(
+      (job) =>
+        job?.steps?.find(
+          ({ name }) => name === "Run the last command of a pull request",
+        )?.env?.["PULL_REQUESTS"],
+    );
+    const own = "${{ github.event.pull_request.number }}";
+    expect(numbers).toEqual([`${own} \${{ steps.pair.outputs.number }}`, own]);
+  });
 });
 
 describe("the merge of both pull requests", () => {

@@ -65,7 +65,10 @@ export const makePairs = (
     const condition = yield* between(alone, "    if: ", "    permissions:\n");
     let pair = alone;
     for (const [from, to] of [
-      ["  effect-verify:\n", "  pair:\n"],
+      [
+        "  effect-verify:\n    name: Effect verify\n",
+        "  pair:\n    name: Effect verify once approved\n",
+      ],
       [
         condition,
         `    if: \${{ github.event_name == 'pull_request' && github.event.pull_request.auto_merge && github.event.pull_request.head.repo.full_name == github.repository }}
@@ -93,8 +96,8 @@ export const makePairs = (
       ],
       [MERGE + "          " + HEAD, MERGE_BOTH + "          " + HEAD],
       [
-        "          LAST_CMD: ${{ inputs.pull-request-command }}\n",
-        "          LAST_CMD: ${{ inputs.pull-request-command }}\n          PULL_REQUESTS: ${{ github.event.pull_request.number }} ${{ steps.pair.outputs.number }}\n",
+        "          PULL_REQUESTS: ${{ github.event.pull_request.number }}\n",
+        "          PULL_REQUESTS: ${{ github.event.pull_request.number }} ${{ steps.pair.outputs.number }}\n",
       ],
     ] as const) {
       pair = yield* replace(pair, from, to);
