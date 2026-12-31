@@ -251,6 +251,8 @@ interface Job {
   readonly tests?: string | null;
   /** It never had a runner. */
   readonly waited?: boolean;
+  /** What it asked of its runner. */
+  readonly labels?: ReadonlyArray<string>;
   /** Nothing, when GitHub no longer has it or not yet. */
   readonly log?: string;
 }
@@ -417,6 +419,7 @@ describe("the search for what has passed before", () => {
                     (
                       {
                         conclusion = "success",
+                        labels = ["own"],
                         name = "verify / Effect verify on main",
                         tests = "success",
                         waited = false,
@@ -425,6 +428,7 @@ describe("the search for what has passed before", () => {
                     ) => ({
                       id: wanted.run_id * 1000 + index,
                       name,
+                      labels,
                       conclusion,
                       completed_at: new Date(
                         Date.UTC(2026, 0, 1, wanted.run_id, index),
@@ -612,6 +616,30 @@ describe("the search for what has passed before", () => {
     expect(env["EFFECT_TESTS_EARLIER"]).toMatch(/\/effect-tests$/u);
     expect(env["EFFECT_TESTS_RECORD"]).toBe("-:9");
     expect(env["EFFECT_TESTS_SETTINGS"]).toBe(hash("docs off"));
+  });
+
+  test("reads no log of GitHub's machines with another system, where a failure says nothing about this one", async () => {
+    const [own, other] =
+      process.platform === "darwin"
+        ? ["macos-latest", "ubuntu-latest"]
+        : ["ubuntu-latest", "macos-latest"];
+    const { asked, onMain } = await search(
+      "push",
+      [
+        {
+          id: 2,
+          conclusion: "failure",
+          jobs: [
+            { labels: [own], log: log(record("own")) },
+            { labels: [other], log: log(record("other", { on: "other" })) },
+            { labels: ["windows-latest"], conclusion: "failure", log: "" },
+          ],
+        },
+      ],
+      { affected: "true" },
+    );
+    expect(onMain).toEqual(["own", ""]);
+    expect(asked.filter((one) => one.startsWith("log "))).toEqual(["log 2000"]);
   });
 
   test("finds what each job of effect-verify-pairs.yml that runs the tests passed", async () => {

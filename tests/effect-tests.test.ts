@@ -406,6 +406,27 @@ test("a file with a skipped test passes, and runs again on the same content", ()
   expect(runs.push()).toMatchObject({ exitCode: 0, files: ["a"] });
 });
 
+test("a file with a skipped test runs once where every run has the same tools", () => {
+  using box = repository(
+    { a: '}); test.skip("needs a tool", () => {' },
+    { sameMachines: true },
+  );
+  const runs = new Runs(box);
+  expect(runs.push()).toMatchObject({
+    exitCode: 0,
+    passed: ["plants", A, B, C],
+  });
+  expect(runs.push()).toMatchObject({ exitCode: 0, files: [] });
+  box.write({
+    "tests/a.test.ts": testFile(
+      "a",
+      '}); test.skip("x", () => {}); test("y", () => { throw new Error("no");',
+    ),
+  });
+  box.commit();
+  expect(runs.push()).toMatchObject({ exitCode: 1, passed: [B, C] });
+});
+
 test("a file that registers no test passes, and runs again on the same content", () => {
   using box = repository();
   box.write({
