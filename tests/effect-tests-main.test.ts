@@ -517,6 +517,28 @@ describe("a push to main with the records of its earlier commits", () => {
     expect(main.merge({ "docs/a.md": "x" }).files).toEqual(["a", "a"]);
   });
 
+  test("forgets a failure once the test has passed later, whatever the version of the workflow was", () => {
+    const { box, main } = start();
+    using _ = box;
+    const version = (EFFECT_TESTS_SETTINGS: string) => ({
+      EFFECT_TESTS_SETTINGS,
+      GITHUB_EVENT_NAME: "push",
+    });
+    box.write({ hidden: "broken" });
+    box.commit();
+    expect(main.start(version("2")).exitCode).toBe(1);
+    box.write({ hidden: "" });
+    box.commit();
+    expect(main.start(version("3"))).toMatchObject({
+      exitCode: 0,
+      files: EVERYTHING,
+    });
+    expect(main.mergePassed({ "src/a.txt": "x" }).files).toEqual([]);
+    // Later the workflow no longer hands over the run that passed.
+    fs.rmSync(path.join(box.root, ".git/earlier/main/997.json"));
+    expect(main.merge({ "docs/a.md": "x" }).files).toEqual([]);
+  });
+
   test("repeats a failed command after the tests", () => {
     const { box, main } = start();
     using _ = box;

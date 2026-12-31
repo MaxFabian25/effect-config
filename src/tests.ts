@@ -505,6 +505,8 @@ const readMain = Effect.fnUntraced(function* (
   readonly complete: boolean;
   /** Whether a pass on this commit, or on a change to it, came after every failure of the name that these runs know. */
   readonly isAfterFailures: (name: string, commit: string) => boolean;
+  /** The commit of main on which each name last ran and passed. */
+  readonly ran: ReadonlyMap<string, string>;
 }> {
   const failed = new Set<string>();
   const failures: Array<{
@@ -525,16 +527,21 @@ const readMain = Effect.fnUntraced(function* (
       sources: [],
       complete: false,
       isAfterFailures: () => false,
+      ran: new Map(),
     };
   }
   const contains = (later: string, earlier: string) =>
     Result.isSuccess(git(place, "merge-base", "--is-ancestor", earlier, later));
   const all = records.flatMap(Option.toArray);
-  const usable = all
+  const here = all
     .map(across)
-    .filter(comparable(config, content))
-    .filter((record) => contains(content.head, record.head));
-  const passes = usable.flatMap(({ kept = {} }) =>
+    .filter(
+      ({ head, system }) =>
+        system === content.system && contains(content.head, head),
+    );
+  const usable = here.filter(comparable(config, content));
+  // Also from other settings and inputs. A failure counts from any of them, so a later pass answers it from any too.
+  const passes = here.flatMap(({ kept = {} }) =>
     Object.entries(kept).flatMap(([name, { ran }]) =>
       ran === undefined ? [] : [{ name, head: ran }],
     ),
@@ -580,6 +587,10 @@ const readMain = Effect.fnUntraced(function* (
       failures.every(
         ({ head, names }) => !names.has(name) || contains(commit, head),
       ),
+    // The newest record comes first, and the last entry of a name stays.
+    ran: new Map(
+      passes.map(({ head, name }) => [name, head] as const).reverse(),
+    ),
   };
 });
 
@@ -637,11 +648,14 @@ const plan = Effect.fnUntraced(function* (
       names: record.passed,
       commit: () => rebuild(place, record),
     }));
-  const { complete, failed, isAfterFailures, sources } = isPullRequest(place)
+  const { complete, failed, isAfterFailures, ran, sources } = isPullRequest(
+    place,
+  )
     ? {
         complete: false,
         failed: new Set<string>(),
         isAfterFailures: () => true,
+        ran: new Map<string, string>(),
         sources: [],
       }
     : yield* readMain(
@@ -653,12 +667,7 @@ const plan = Effect.fnUntraced(function* (
         across,
       );
   const same = new Map(
-    [...passed.difference(failed)].map((name) => [
-      name,
-      sources
-        .map(({ record }) => record.kept?.[name]?.ran)
-        .find((ran) => ran !== undefined),
-    ]),
+    [...passed.difference(failed)].map((name) => [name, ran.get(name)]),
   );
   const carried = carry(
     place,
