@@ -1006,7 +1006,7 @@ var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect4.gen(function*
 });
 var resolveTsconfigPaths = Effect4.fn("resolveTsconfigPaths")(function* (tsconfigPath) {
   const configDir = path5.dirname(path5.resolve(tsconfigPath));
-  const { compilerOptions, pathsDir } = yield* resolveTsconfig(tsconfigPath);
+  const { compilerOptions, pathsDir, unresolvedExtends } = yield* resolveTsconfig(tsconfigPath);
   const absolute = (folder, from) => path5.resolve(from, folder.replace(CONFIG_DIR, () => configDir));
   const folder = (key) => {
     const value = compilerOptions[key];
@@ -1022,7 +1022,8 @@ var resolveTsconfigPaths = Effect4.fn("resolveTsconfigPaths")(function* (tsconfi
   const result = {
     aliases,
     outDirs: [folder("outDir"), folder("declarationDir")].filter(Predicate2.isNotUndefined),
-    rootDirs: rootDir === undefined ? [configDir, path5.join(configDir, "src")] : [rootDir]
+    rootDirs: rootDir === undefined ? [configDir, path5.join(configDir, "src")] : [rootDir],
+    unresolvedExtends
   };
   return result;
 });
@@ -7965,6 +7966,7 @@ var INDEX_CANDIDATES = [
   "index.cjs"
 ];
 var MAX_CYCLES_PER_SCC = 250;
+var OTHER_ZONE = "other";
 function inDir(rel, dir) {
   if (dir === "" || dir === ".")
     return true;
@@ -7977,13 +7979,14 @@ function isFileSync(absPath) {
     return false;
   }
 }
-function firstFile(root, files) {
-  for (const file of files) {
-    const found = resolveFileCandidate(root, path16.join(root, file));
-    if (found !== undefined)
-      return found;
+var isReadableFolder = (absPath) => Effect15.tryPromise({
+  try: () => fsp2.readdir(absPath),
+  catch: () => {
+    return;
   }
-  return;
+}).pipe(Effect15.as(true), Effect15.orElseSucceed(() => false));
+function quoted(names) {
+  return [...names].map((name) => `"${name}"`).join(", ");
 }
 function isNestedCheckout(absDir) {
   return fs8.existsSync(path16.join(absDir, ".git"));
@@ -8063,18 +8066,6 @@ function resolveFile(root, rawAbs) {
   }
   return;
 }
-function extractExportTarget(val) {
-  if (Predicate11.isString(val))
-    return val;
-  if (isRecord(val)) {
-    for (const key of ["bun", "types", "import", "default"]) {
-      const found = extractExportTarget(val[key]);
-      if (found !== undefined)
-        return found;
-    }
-  }
-  return;
-}
 var isLinked = Effect15.fnUntraced(function* (root, dirRel) {
   const fsSvc = yield* DoctorFileSystem;
   let parent = root;
@@ -8087,7 +8078,7 @@ var isLinked = Effect15.fnUntraced(function* (root, dirRel) {
   }
   return false;
 });
-var discoverWorkspaces = Effect15.fnUntraced(function* (root, pnpmPatterns) {
+var discoverWorkspaces = Effect15.fnUntraced(function* (root, pnpmPatterns, scopeOf) {
   const rootPkgRes = readJsoncSync(path16.join(root, "package.json"));
   const patterns = [
     ...Result17.isSuccess(rootPkgRes) ? readWorkspacePatterns(rootPkgRes.success) : [],
@@ -8110,6 +8101,8 @@ var discoverWorkspaces = Effect15.fnUntraced(function* (root, pnpmPatterns) {
   const wsNames = new Set(rawPackages.map(({ name }) => name));
   const workspaces = [];
   for (const { dirRel, name, pkg } of rawPackages) {
+    const { tsconfigs } = yield* scopeOf(path16.join(root, dirRel));
+    const [tsconfig] = tsconfigs;
     const entryFilesRel = new Set;
     const exportSubpaths = new Map;
     const wildcardExports = new Map;
@@ -8121,9 +8114,10 @@ var discoverWorkspaces = Effect15.fnUntraced(function* (root, pnpmPatterns) {
         wildcardExports.set(fullSpec, targets);
         return;
       }
-      const resolved = firstFile(root, targets) ?? first;
-      entryFilesRel.add(resolved);
-      exportSubpaths.set(fullSpec, resolved);
+      const files = filesOfTargets(root, targets, tsconfig);
+      for (const file of files)
+        entryFilesRel.add(file);
+      exportSubpaths.set(fullSpec, preferSource(files) ?? first);
     };
     const entry = resolveFolder(root, path16.join(root, dirRel));
     if (entry !== undefined)
@@ -8133,7 +8127,7 @@ var discoverWorkspaces = Effect15.fnUntraced(function* (root, pnpmPatterns) {
       const entries = Object.entries(exportEntries(rawExports));
       for (const [sub, target] of entries) {
         if (sub.startsWith("."))
-          addExportMapping(sub, entryTargets(target));
+          addExportMapping(sub, allTargets(target));
       }
     } else {
       if (Predicate11.isString(pkg["main"])) {
@@ -8159,7 +8153,8 @@ var discoverWorkspaces = Effect15.fnUntraced(function* (root, pnpmPatterns) {
       entryFilesRel,
       exportSubpaths,
       wildcardExports,
-      allowedWorkspaceDeps
+      allowedWorkspaceDeps,
+      tsconfig
     });
   }
   workspaces.sort((a, b) => b.dirRel.length - a.dirRel.length || a.dirRel.localeCompare(b.dirRel));
@@ -8176,10 +8171,6 @@ function resolveAlias(root, specifier, tsconfigs) {
   }
   return;
 }
-function entryTargets(entry) {
-  const target = extractExportTarget(entry);
-  return target === undefined ? allTargets(entry) : [target];
-}
 function resolveOwnName(root, specifier, { manifest, tsconfigs }) {
   if (manifest === undefined)
     return {};
@@ -8193,14 +8184,17 @@ function resolveOwnName(root, specifier, { manifest, tsconfigs }) {
   } else if (Predicate11.isString(name) && `${specifier}/`.startsWith(`${name}/`)) {
     targets = targetsOf(exportEntries(fields["exports"]), `.${specifier.slice(name.length)}`);
   }
-  const file = preferSource(targets.filter((target) => target.startsWith("./")).map((target) => path16.join(dir, target)).filter((abs) => inDir(normPosix(abs), normPosix(dir))).flatMap((abs) => [
-    sourceOfOutput(root, abs, tsconfigs[0]),
-    resolveFileCandidate(root, abs)
-  ]));
+  const file = preferSource(filesOfTargets(root, targets.filter((target) => target.startsWith("./")).map((target) => path16.join(dir, target)).filter((abs) => inDir(normPosix(abs), normPosix(dir))), tsconfigs[0]));
   if (file !== undefined)
     return { file };
   const bare = targets.find((target) => !/^[.#/]/u.test(target));
   return specifier.startsWith("#") && bare !== undefined ? { bare } : {};
+}
+function filesOfTargets(root, targets, tsconfig) {
+  return targets.map((target) => path16.resolve(root, target)).flatMap((abs) => [
+    sourceOfOutput(root, abs, tsconfig),
+    resolveFileCandidate(root, abs)
+  ]).filter(Predicate11.isNotUndefined);
 }
 function sourceOfOutput(root, abs, tsconfig) {
   const script = abs.replace(/\.d\.([cm]?)ts$/u, ".$1js");
@@ -8441,11 +8435,35 @@ var checkModuleBoundaries = Effect15.fn("checkModuleBoundaries")(function* (root
   const root = fs8.realpathSync.native(givenRoot);
   const config = options.config ?? {};
   const runtimeOnly = options.runtimeOnly ?? config.runtimeOnly ?? false;
+  const warnings = [];
+  const scopes = new Map;
+  const scopeOf = (dir) => Effect15.gen(function* () {
+    const known = scopes.get(dir);
+    if (known !== undefined)
+      return known;
+    const isTop = dir === root || path16.dirname(dir) === dir;
+    const outer = isTop ? { tsconfigs: [], manifest: undefined } : yield* scopeOf(path16.dirname(dir));
+    const tsconfigPath = path16.join(dir, "tsconfig.json");
+    const own = isFileSync(tsconfigPath) ? yield* resolveTsconfigPaths(tsconfigPath).pipe(Effect15.catch((error) => {
+      warnings.push(`${normPosix(path16.relative(root, tsconfigPath))} can't be read (${error.message}). Any import through "paths" or "outDir" from there went unchecked.`);
+      return Effect15.undefined;
+    })) : undefined;
+    if (own !== undefined && own.unresolvedExtends.length > 0) {
+      warnings.push(`${normPosix(path16.relative(root, tsconfigPath))} extends ${quoted(new Set(own.unresolvedExtends))}, which can't be read. Any import through "paths" or "outDir" from there went unchecked.`);
+    }
+    const manifest = readJsoncSync(path16.join(dir, "package.json"));
+    const scope = {
+      tsconfigs: own === undefined ? outer.tsconfigs : [own, ...scopes.get(root)?.tsconfigs ?? []],
+      manifest: Result17.isSuccess(manifest) && isRecord(manifest.success) ? { dir, fields: manifest.success } : outer.manifest
+    };
+    scopes.set(dir, scope);
+    return scope;
+  });
   const pnpm = yield* readPnpmWorkspace(root).pipe(Effect15.mapError((error) => new ModuleBoundaryError({
     message: `Failed to read ${error.path}: ${error.message}`
   })));
   const pnpmPatterns = getStringArray(pnpm["packages"]);
-  const workspaces = yield* discoverWorkspaces(root, pnpmPatterns);
+  const workspaces = yield* discoverWorkspaces(root, pnpmPatterns, scopeOf);
   const ownRoots = pnpmPatterns.length > 0 ? ["src", "lib"] : [];
   const exportSpecToRel = new Map;
   for (const ws of workspaces) {
@@ -8457,6 +8475,17 @@ var checkModuleBoundaries = Effect15.fn("checkModuleBoundaries")(function* (root
     ...ownRoots,
     ...workspaces.map((w) => w.dirRel).filter((dirRel) => !isInNestedCheckout(root, dirRel))
   ] : ["src", "packages", "apps", "lib"]);
+  const unreadable = [];
+  for (const scanRoot of config.scanRoots ?? []) {
+    if (!(yield* isReadableFolder(path16.join(root, scanRoot)))) {
+      unreadable.push(scanRoot);
+    }
+  }
+  if (unreadable.length > 0) {
+    return yield* new ModuleBoundaryError({
+      message: `"scanRoots" names what is missing or no readable folder in ${root}: ${quoted(unreadable)}`
+    });
+  }
   const excludeDirs = new Set([
     ...DEFAULT_EXCLUDED_DIRS,
     ...config.excludeDirs ?? []
@@ -8465,7 +8494,19 @@ var checkModuleBoundaries = Effect15.fn("checkModuleBoundaries")(function* (root
   const enforceDag = config.enforcePackageJsonDag ?? true;
   const enforceEncap = config.enforceEntrypointEncapsulation ?? true;
   const enforceAcyclic = config.enforceAcyclic ?? true;
-  const forbiddenMap = new Map((config.forbidden ?? []).map((r) => [`${r.from}->${r.to}`, r.rule]));
+  const forbidden = config.forbidden ?? [];
+  const zoneNames = new Set([
+    ...Object.keys(config.zones ?? {}),
+    ...workspaces.map(({ name }) => name),
+    OTHER_ZONE
+  ]);
+  const unknownNames = new Set(forbidden.flatMap(({ from, to }) => [from, to]).filter((name) => !zoneNames.has(name)));
+  if (unknownNames.size > 0) {
+    return yield* new ModuleBoundaryError({
+      message: `"forbidden" names ${quoted(unknownNames)}, but only these zones and packages exist: ${quoted(zoneNames)}`
+    });
+  }
+  const forbiddenMap = new Map(forbidden.map((r) => [`${r.from}->${r.to}`, r.rule]));
   const fileSet = new Set;
   for (const scanRoot of scanRoots) {
     const absRoot = path16.join(root, scanRoot);
@@ -8474,26 +8515,10 @@ var checkModuleBoundaries = Effect15.fn("checkModuleBoundaries")(function* (root
     }
   }
   const files = [...fileSet].sort();
+  if (files.length === 0) {
+    warnings.push(`no source file found in ${scanRoots.join(", ") || "scanRoots"}, so nothing was checked.`);
+  }
   const workspaceOfFile = (rel) => workspaces.find((w) => inDir(rel, w.dirRel));
-  const scopes = new Map;
-  const scopeOf = (dir) => Effect15.gen(function* () {
-    const known = scopes.get(dir);
-    if (known !== undefined)
-      return known;
-    const isTop = dir === root || path16.dirname(dir) === dir;
-    const outer = isTop ? { tsconfigs: [], manifest: undefined } : yield* scopeOf(path16.dirname(dir));
-    const tsconfigPath = path16.join(dir, "tsconfig.json");
-    const own = isFileSync(tsconfigPath) ? yield* resolveTsconfigPaths(tsconfigPath).pipe(Effect15.orElseSucceed(() => {
-      return;
-    })) : undefined;
-    const manifest = readJsoncSync(path16.join(dir, "package.json"));
-    const scope = {
-      tsconfigs: own === undefined ? outer.tsconfigs : [own, ...scopes.get(root)?.tsconfigs ?? []],
-      manifest: Result17.isSuccess(manifest) && isRecord(manifest.success) ? { dir, fields: manifest.success } : outer.manifest
-    };
-    scopes.set(dir, scope);
-    return scope;
-  });
   const enter = (fileRel) => {
     const ws = workspaceOfFile(fileRel);
     const isDeclared = ws === undefined || ws.entryFilesRel.has(fileRel);
@@ -8510,8 +8535,10 @@ var checkModuleBoundaries = Effect15.fn("checkModuleBoundaries")(function* (root
     const inside = resolveFileCandidate(root, path16.join(root, inner));
     const exported = targetsOf(Object.fromEntries(ws.wildcardExports), specifier);
     if (exported[0] !== undefined) {
-      const file = firstFile(root, exported);
-      if (file !== undefined || inside === undefined) {
+      const file = preferSource(filesOfTargets(root, exported, ws.tsconfig));
+      const isBuilt = filesOfTargets(root, exported, undefined).length > 0;
+      const isElsewhere = file !== undefined && file !== inside;
+      if (isBuilt || isElsewhere || inside === undefined) {
         return { fileRel: file ?? exported[0], ws, isDeclared: true };
       }
     }
@@ -8540,7 +8567,7 @@ var checkModuleBoundaries = Effect15.fn("checkModuleBoundaries")(function* (root
     const ws = workspaceOfFile(rel);
     if (ws !== undefined)
       return ws.name;
-    return "other";
+    return OTHER_ZONE;
   };
   const violations = [];
   const seenViolationKeys = new Set;
@@ -8645,6 +8672,7 @@ var checkModuleBoundaries = Effect15.fn("checkModuleBoundaries")(function* (root
     cycles,
     cutGroups,
     ratchet,
+    warnings,
     exitCode: failed ? 1 : 0
   };
   return report;
@@ -8840,6 +8868,9 @@ ${MODULE_BOUNDARIES_USAGE}`);
     runtimeOnly: parsed.runtimeOnly ? true : undefined,
     baselinePath: effectiveBaseline
   });
+  for (const warning of report.warnings) {
+    yield* Console5.error(`WARN ${warning}`);
+  }
   if (parsed.writeBaselinePath !== undefined) {
     const target = path16.resolve(parsed.writeBaselinePath);
     const snapshot = yield* writeBaseline(target, report);
@@ -10236,6 +10267,18 @@ ${name}: ${command}`);
 });
 
 // src/bin.ts
+var FLAGS = {
+  doctor: [
+    "--json",
+    "--strict",
+    "--github",
+    "--docs",
+    "--max-agents-bytes",
+    "--allow-public-guides"
+  ],
+  docs: ["--json", "--strict", "--max-agents-bytes", "--allow-public-guides"],
+  boundaries: ["--json", "--strict"]
+};
 function parseCliArgs(argv) {
   let command = "doctor";
   let json = false;
@@ -10259,6 +10302,10 @@ function parseCliArgs(argv) {
     const arg = argv[i];
     if (arg === undefined)
       break;
+    if (FLAGS.doctor.includes(arg) && !FLAGS[command].includes(arg)) {
+      error = `\`effect-config ${command}\` doesn't use ${arg}, only ${FLAGS[command].join(", ")}.`;
+      break;
+    }
     if (arg === "--json") {
       json = true;
     } else if (arg === "--strict") {
@@ -10295,6 +10342,10 @@ function parseCliArgs(argv) {
     }
     i += 1;
   }
+  const docsFlag = allowPublicGuides ? "--allow-public-guides" : maxAgentsBytes === undefined ? undefined : "--max-agents-bytes";
+  if (command === "doctor" && !docs && docsFlag !== undefined) {
+    error ??= `Without --docs, \`effect-config\` doesn't use ${docsFlag}.`;
+  }
   return {
     command,
     json,
@@ -10310,8 +10361,8 @@ function parseCliArgs(argv) {
 }
 var USAGE = [
   "Usage:",
-  "  effect-config [options] [dir...]",
-  "  effect-config docs [options] [dir...]",
+  "  effect-config [--json] [--strict] [--github] [--docs [--max-agents-bytes <N>] [--allow-public-guides]] [dir...]",
+  "  effect-config docs [--json] [--strict] [--max-agents-bytes <N>] [--allow-public-guides] [dir...]",
   "  effect-config boundaries [--json] [--strict] [dir...]",
   "  effect-config module-boundaries [options] [dir]",
   "  effect-config ratchet [--all]",
@@ -10332,7 +10383,7 @@ var USAGE = [
   "  tests                    Run the test files in .effect-tests.json that a change can affect and that have not passed yet",
   "  tsgo                     Run the bundled @effect/tsgo CLI with effect-config's bundled toolchain on NODE_PATH",
   "",
-  "Options:",
+  "Options (each command refuses those that it doesn't use):",
   "  --docs                   Also run Markdown doc checks alongside TypeScript/Effect checks",
   "  --json                   Output machine-readable JSON",
   "  --strict                 Exit with code 1 when warnings or findings are present",
