@@ -394,6 +394,10 @@ describe("effect-config boundaries audit", () => {
     ],
     ["a type", `type A = { b(): string }\n if (c) { ${thrown} }`],
     ["a short method", `const a = { b() { c(); } }; ${thrown}`],
+    ["a call of a method", `a.b()\n { ${thrown} }`],
+    ["a value in brackets", `a = (b)\n { ${thrown} }`],
+    ["a class made by a call", `class A extends b(c) { static { ${thrown} } }`],
+    ["a method without a body", `class A { b(): C; static { ${thrown} } }`],
   ])("finds a throw in an Effect in or after %s", ([_name, code]) =>
     Effect.gen(function* () {
       const source = inGen(code);
@@ -425,6 +429,12 @@ describe("effect-config boundaries audit", () => {
     ["is kept", `Effect.succeed({ a: () => { ${thrown} } });`],
     ["is kept in a layer", `Layer.succeed(A)({ a() { ${thrown} } });`],
     ["another call gets", `Effect.forEach(a.map(() => { ${thrown} }), b);`],
+    ["a plain call gets", `Effect.map(a(() => { ${thrown} }), b);`],
+    ["a call after brackets gets", `Effect.map(a[b](() => { ${thrown} }), c);`],
+    ["a call of a result gets", `Effect.map(a()(() => { ${thrown} }), b);`],
+    ["a call after a module gets", `[Effect, map(() => { ${thrown} })];`],
+    ["a member with that name gets", `a.Effect.map(() => { ${thrown} });`],
+    ["a template gets", `Effect.map(a\`${"${"}() => { ${thrown} }}\`, b);`],
     [
       "a layer in it keeps",
       `Effect.provide(Layer.succeed(A, { a() { ${thrown} } }));`,
@@ -447,6 +457,7 @@ describe("effect-config boundaries audit", () => {
     ["after a list", "Effect.sync(() => [a, JSON.parse(b)]);", 1],
     ["after types", "Effect.sync(() => new Map<A, B>(JSON.parse(b)));", 1],
     ["in an object", "Effect.match({ a: () => JSON.parse(b) });", 1],
+    ["in Effect.try", "Effect.try(() => JSON.parse(a));", 1],
     ["as an argument", "Effect.forEach(JSON.parse(a), b);", 0],
     ["after a function", "Effect.map(() => b, JSON.parse(a));", 0],
   ])("knows JSON.parse %s outside src/", ([_name, code, count]) =>
