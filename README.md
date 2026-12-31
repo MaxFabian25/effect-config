@@ -54,6 +54,8 @@ The next version also changes `effect-boundaries`:
 - It stops with exit code 2 when `scanRoots` in `boundaries.config.json` names a folder that is missing or can't be read, or when `forbidden` names neither a zone nor a package. Correct the name or take it out.
 - A name of another package now leads to its source in more cases, so it can find cycles that it missed before. A cycle can also disappear without a repair, because only one file counts for each name: with `node` and `default` in an entry of `exports`, that is now the file under `node`. An entry of `exports` can also lead to another file than before, mostly to the source instead of a file in `dist`. If you keep a baseline, look at what it newly reports, and then write the file again with `--write-baseline`.
 
+The next version also finds more with `oxlint/strict-boundaries.json` and `effect-config boundaries`: a `throw` or a `JSON.parse` in a callback of every function of Effect, and a test that runs an Effect at the end of a pipe. Lint can therefore fail on code that passed before. In 32 repositories that use the preset, it newly reports 5 places. `effect-config boundaries` no longer reports a `throw` in a short method such as `{ read() { … } }`.
+
 For repositories that also install `vite-plus` (hosted web apps), keep `overrides` for `oxlint` and `@oxlint/plugins` matching `effect-config` when `vite-plus` pins a newer `oxlint` than `@effect/tsgo` supports.
 
 ## TypeScript presets and TS 7 editor setup
@@ -107,10 +109,20 @@ For stricter Effect boundary hygiene (opt-in, leaving `oxlint/base.json` backwar
 
 `oxlint/strict-boundaries.json` extends `oxlint/base.json` and enables:
 
-- `anti-slop/no-raw-json-parse`: disallows raw `JSON.parse(...)` inside `src/**` or inside any Effect callback (allowing `JSON.stringify`); decode with `Schema.decodeUnknownEffect(Schema.fromJsonString(...))` or `Schema.decodeUnknownSync(Schema.fromJsonString(...))`.
-- `anti-slop/no-throw-in-effect`: disallows `throw` directly inside Effect bodies (`Effect.gen`, `Effect.fn`, `Effect.fnUntraced`, `Effect.sync`, `Effect.suspend`, `Effect.map`, `Effect.flatMap`, `Effect.andThen`, `Effect.tap`), while allowing `throw` inside `Effect.try` / `Effect.tryPromise` `try` callbacks and nested non-Effect functions; yield a `Schema.TaggedError` or `Effect.fail(...)` instead.
-- `anti-slop/no-run-promise-in-effect-test`: disallows `Effect.runPromise` and `Effect.runSync` inside `test(...)` / `it(...)` callbacks in Vitest test files (`vitest`, `vite-plus/test`, `@effect/vitest`), allowing `bun:test` files, lifecycle hooks, and standalone scripts; use `it.effect` or `it.live` from `@effect/vitest`.
+- `anti-slop/no-raw-json-parse`: disallows raw `JSON.parse(...)` inside `src/**` or in a function that a call into Effect runs (allowing `JSON.stringify`); decode with `Schema.decodeUnknownEffect(Schema.fromJsonString(...))` or `Schema.decodeUnknownSync(Schema.fromJsonString(...))`.
+- `anti-slop/no-throw-in-effect`: disallows `throw` in a function that a call into Effect runs, because the error becomes an untyped defect there. Every function of `Effect`, `Stream`, `Layer`, `Channel`, `Sink`, `Schedule` and the `Ref` modules counts, such as `Effect.gen`, `Effect.forEach`, `Effect.catchTag` and `Stream.map`, and so does the `catch` of `Effect.try`. A `throw` is allowed in the `try` of `Effect.try` and `Effect.tryPromise`, in a plain function inside an Effect, and in a function that is only passed on, as in `Effect.succeed({ read: () => … })`. Yield a `Schema.TaggedError` or `Effect.fail(...)` instead.
+- `anti-slop/no-run-promise-in-effect-test`: disallows `Effect.runPromise` and `Effect.runSync`, called or at the end of a pipe, inside `test(...)` / `it(...)` callbacks in Vitest test files (`vitest`, `vite-plus/test`, `@effect/vitest`), allowing `bun:test` files, lifecycle hooks, and standalone scripts; use `it.effect` or `it.live` from `@effect/vitest`.
 - `effecttsgo/prefer-schema-tagged-error`: enforces `Schema.TaggedError` over `Data.TaggedError`.
+
+To refuse `JSON.parse` in more folders than `src`, name them all. A name counts at the top of the repository and deeper, such as `packages/app/scripts`, and `.` stands for the whole repository:
+
+```json
+{
+  "rules": {
+    "anti-slop/no-raw-json-parse": ["error", { "folders": ["src", "scripts"] }]
+  }
+}
+```
 
 The four core boundary-enforcement `anti-slop` rules in `oxlint/base.json` prevent recurring agent mistakes mechanically:
 
@@ -696,6 +708,8 @@ Scan one or more repositories with a comment- and string-aware tokenizer for Eff
 bunx --no-install --bun effect-config boundaries --strict .
 bunx --no-install --bun effect-config boundaries --json ../app-a ../app-b
 ```
+
+The first three judge code as the rules of `oxlint/strict-boundaries.json` do. The audit differs in three ways: it reports only a `throw` of a built-in error such as `new Error(...)`, it looks for `JSON.parse` in `src/` and in Effects whatever folders the rule's option names, and it also reports lines on which a comment turns the rule off.
 
 ## Stop a change that brings in a security notice (`effect-config audit`)
 

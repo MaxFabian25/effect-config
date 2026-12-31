@@ -1077,31 +1077,25 @@ function isInsideSrc(relPosix) {
   return relPosix.startsWith("src/") || relPosix.includes("/src/");
 }
 var nameOf = (tok) => tok?.kind === "ident" ? tok.value : undefined;
-function openingOf(tokens, closeIdx) {
-  let depth = 0;
-  for (let k = closeIdx;k >= 0; k -= 1) {
-    if (isPunct(tokens[k], ")"))
-      depth += 1;
-    else if (opensBracket(tokens[k])) {
-      depth -= 1;
-      if (depth === 0)
-        return k;
+function pairBrackets(tokens) {
+  const partners = new Map;
+  const round = [];
+  const square = [];
+  for (const [at, tok] of tokens.entries()) {
+    if (tok.kind !== "punct")
+      continue;
+    const open = isPunct(tok, "[") || isPunct(tok, "]") ? square : round;
+    if (opensBracket(tok) || isPunct(tok, "["))
+      open.push(at);
+    else if (isPunct(tok, ")") || isPunct(tok, "]")) {
+      const from = open.pop();
+      if (from === undefined)
+        continue;
+      partners.set(from, at);
+      partners.set(at, from);
     }
   }
-  return -1;
-}
-function openingOfSquare(tokens, closeIdx) {
-  let depth = 0;
-  for (let k = closeIdx;k >= 0; k -= 1) {
-    if (isPunct(tokens[k], "]"))
-      depth += 1;
-    else if (isPunct(tokens[k], "[")) {
-      depth -= 1;
-      if (depth === 0)
-        return k;
-    }
-  }
-  return -1;
+  return partners;
 }
 function parenAfterTypes(tokens, openIdx) {
   let angles = 0;
@@ -1142,7 +1136,7 @@ var WORDS_BEFORE_VALUE = new Set([
   "void",
   "yield"
 ]);
-function classifyCallBeforeParen(tokens, parenIdx, typesOf) {
+function classifyCallBeforeParen(tokens, parenIdx, partners, typesOf) {
   if (!isPunct(tokens[parenIdx], "("))
     return "keeps";
   const nameIdx = (typesOf.get(parenIdx) ?? parenIdx) - 1;
@@ -1157,10 +1151,10 @@ function classifyCallBeforeParen(tokens, parenIdx, typesOf) {
       return "effect-try-call";
   }
   if (isPunct(last, ")")) {
-    const openIdx = openingOf(tokens, nameIdx);
-    const role = openIdx < 0 ? "other" : classifyCallBeforeParen(tokens, openIdx, typesOf);
-    if (role === "effect-body-call")
-      return role;
+    const openIdx = partners.get(nameIdx);
+    if (openIdx !== undefined && classifyCallBeforeParen(tokens, openIdx, partners, typesOf) === "effect-body-call") {
+      return "effect-body-call";
+    }
   }
   if (name === "pipe")
     return "pipe-call";
@@ -1168,8 +1162,8 @@ function classifyCallBeforeParen(tokens, parenIdx, typesOf) {
   while (cursor >= 0) {
     const t = tokens[cursor];
     if (isPunct(t, ")")) {
-      const matched = openingOf(tokens, cursor);
-      if (matched < 0)
+      const matched = partners.get(cursor);
+      if (matched === undefined)
         break;
       cursor = (typesOf.get(matched) ?? matched) - 1;
       continue;
@@ -1233,7 +1227,7 @@ function skipBalanced(tokens, openIdx, [open, close]) {
   }
   return j;
 }
-function findFunctionBodyBraceIndex(tokens, startIdx) {
+function findFunctionBodyBraceIndex(tokens, startIdx, partners) {
   let j = startIdx + 1;
   if (isPunct(tokens[j], "*"))
     j += 1;
@@ -1244,19 +1238,10 @@ function findFunctionBodyBraceIndex(tokens, startIdx) {
     j = skipBalanced(tokens, j, ["<", ">"]);
   if (!isPunct(tokens[j], "("))
     return;
-  let parenDepth = 0;
-  while (j < tokens.length) {
-    if (opensBracket(tokens[j]))
-      parenDepth += 1;
-    else if (isPunct(tokens[j], ")")) {
-      parenDepth -= 1;
-      if (parenDepth === 0) {
-        j += 1;
-        break;
-      }
-    }
-    j += 1;
-  }
+  const closeIdx = partners.get(j);
+  if (closeIdx === undefined)
+    return;
+  j = closeIdx + 1;
   if (isPunct(tokens[j], "{"))
     return j;
   if (!isPunct(tokens[j], ":"))
@@ -1305,17 +1290,16 @@ var METHOD_MODIFIERS = new Set([
   "set",
   "static"
 ]);
-function findMethodBodyBraceIndex(tokens, nameIdx) {
+function findMethodBodyBraceIndex(tokens, nameIdx, partners) {
   const next = tokens[nameIdx + 1];
   if (!isPunct(next, "(") && !isPunct(next, "<"))
     return;
-  const paramsIdx = isPunct(next, "(") ? nameIdx + 1 : parenAfterTypes(tokens, nameIdx + 1);
   const last = tokens[nameIdx];
   const isCalculated = isPunct(last, "]");
   if (last === undefined || last.kind === "punct" && !isCalculated) {
     return;
   }
-  let before = (isCalculated ? openingOfSquare(tokens, nameIdx) : nameIdx) - 1;
+  let before = (isCalculated ? partners.get(nameIdx) ?? 0 : nameIdx) - 1;
   if (isPunct(tokens[before], "#"))
     before -= 1;
   else if (NO_METHOD_NAMES.has(nameOf(last) ?? ""))
@@ -1323,15 +1307,19 @@ function findMethodBodyBraceIndex(tokens, nameIdx) {
   if (isPunct(tokens[before], ".") || isIdent(tokens[before], "extends")) {
     return;
   }
-  const bodyIdx = findFunctionBodyBraceIndex(tokens, nameIdx);
-  if (bodyIdx === undefined || isPunct(tokens[bodyIdx - 1], ")") && openingOf(tokens, bodyIdx - 1) === paramsIdx) {
-    return bodyIdx;
-  }
+  const paramsIdx = isPunct(next, "(") ? nameIdx + 1 : parenAfterTypes(tokens, nameIdx + 1);
+  const closeIdx = partners.get(paramsIdx ?? -1);
+  if (closeIdx === undefined)
+    return;
+  if (isPunct(tokens[closeIdx + 1], "{"))
+    return closeIdx + 1;
+  if (!isPunct(tokens[closeIdx + 1], ":"))
+    return;
   while (isPunct(tokens[before], "*") || METHOD_MODIFIERS.has(nameOf(tokens[before]) ?? "")) {
     before -= 1;
   }
   const isFirst = ["{", "}", ",", ";"].some((mark) => isPunct(tokens[before], mark));
-  return isFirst ? bodyIdx : undefined;
+  return isFirst ? findFunctionBodyBraceIndex(tokens, nameIdx, partners) : undefined;
 }
 function scanFileBoundaries(relPosix, source) {
   const tokens = readTokens(source, relPosix);
@@ -1340,6 +1328,7 @@ function scanFileBoundaries(relPosix, source) {
   const inVitestTest = TEST_FILE_RE.test(relPosix) && hasVitestImport(tokens);
   const stack = [];
   const fnBodyRoles = new Map;
+  const partners = pairBrackets(tokens);
   const typesOf = new Map;
   let signatureSkipUntil = -1;
   let pendingTryKey;
@@ -1381,7 +1370,7 @@ function scanFileBoundaries(relPosix, source) {
       if (keyName !== undefined && isPunct(tokens[i + 1], ":")) {
         pendingTryKey = keyName;
       } else if (keyName !== undefined && (isPunct(tokens[i + 1], "(") || isPunct(tokens[i + 1], "<"))) {
-        const bodyIdx = findFunctionBodyBraceIndex(tokens, i);
+        const bodyIdx = findFunctionBodyBraceIndex(tokens, i, partners);
         if (bodyIdx !== undefined) {
           fnBodyRoles.set(bodyIdx, keyName === "try" ? "effect-try-fn" : "effect-body-fn");
           signatureSkipUntil = Math.max(signatureSkipUntil, bodyIdx - 1);
@@ -1392,7 +1381,7 @@ function scanFileBoundaries(relPosix, source) {
     }
     if (isIdent(tok, "function") && i > signatureSkipUntil) {
       const role = enclosingCallRole();
-      const bodyIdx = findFunctionBodyBraceIndex(tokens, i);
+      const bodyIdx = findFunctionBodyBraceIndex(tokens, i, partners);
       if (bodyIdx !== undefined) {
         fnBodyRoles.set(bodyIdx, role);
         signatureSkipUntil = Math.max(signatureSkipUntil, bodyIdx - 1);
@@ -1415,7 +1404,7 @@ function scanFileBoundaries(relPosix, source) {
         stack.splice(s);
     }
     if (stack.at(-1)?.open === "{" && i > signatureSkipUntil) {
-      const bodyIdx = findMethodBodyBraceIndex(tokens, i);
+      const bodyIdx = findMethodBodyBraceIndex(tokens, i, partners);
       if (bodyIdx !== undefined) {
         fnBodyRoles.set(bodyIdx, enclosingCallRole());
         signatureSkipUntil = bodyIdx - 1;
@@ -1436,7 +1425,7 @@ function scanFileBoundaries(relPosix, source) {
       continue;
     }
     if (opensBracket(tok)) {
-      const callRole = classifyCallBeforeParen(tokens, i, typesOf);
+      const callRole = classifyCallBeforeParen(tokens, i, partners, typesOf);
       stack.push({ open: "(", role: callRole });
       continue;
     }
