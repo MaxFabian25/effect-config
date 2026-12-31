@@ -1,0 +1,58 @@
+name: Find today's full run
+description: "Tell a scheduled run whether somebody has started a full run of effect-verify.yml by hand since the planned time, so that it has nothing left to test. It needs the right `actions: read`."
+outputs:
+  found:
+    description: "true when there is one that runs, passed or failed. Without an answer from GitHub it is false, so that everything runs"
+    value: ${{ steps.find.outputs.found }}
+runs:
+  using: composite
+  steps:
+    - id: find
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      with:
+        retries: 3
+        script: |
+          const { eventName, payload, ref, repo, runId } = context;
+          const { actions } = github.rest;
+          core.setOutput("found", "false");
+          if (eventName !== "schedule") return;
+          // The two may start at the same moment, and GitHub's list can lag. So a run started by hand a little later counts too.
+          const WAIT = 120_000;
+
+          /** Whether a run tests everything. One that failed counts, because it opened its issue. */
+          async function testsAll({ id, status }) {
+            const jobs = await github.paginate(actions.listJobsForWorkflowRun, { ...repo, run_id: id, per_page: 100 });
+            const job = jobs.find(({ name }) => name.split(" / ").at(-1) === "Effect verify on main");
+            // A run that waits for its turn has no jobs yet.
+            return job ? [null, "success", "failure"].includes(job.conclusion) : status !== "completed";
+          }
+
+          try {
+            const run = (await actions.getWorkflowRun({ ...repo, run_id: runId })).data;
+            if (run.run_attempt > 1) return core.info("Somebody started this run again, so everything runs.");
+            const [minute, hour] = (payload.schedule ?? "").trim().split(/\s+/u);
+            if (!/^\d+$/u.test(minute) || !/^\d+$/u.test(hour)) {
+              return core.info(`"${payload.schedule}" names no single time of the day, so everything runs.`);
+            }
+            const created = Date.parse(run.created_at);
+            const planned = new Date(created);
+            planned.setUTCHours(Number(hour), Number(minute), 0, 0);
+            if (planned.getTime() > created) planned.setUTCDate(planned.getUTCDate() - 1);
+            const since = planned.toISOString().replace(".000Z", "Z");
+            for (;;) {
+              const last = Date.now() >= created + WAIT;
+              const { workflow_runs } = (await actions.listWorkflowRuns({
+                ...repo, workflow_id: run.workflow_id, event: "workflow_dispatch",
+                branch: ref.replace("refs/heads/", ""), created: `>=${since}`, per_page: 100,
+              })).data;
+              for (const other of workflow_runs) {
+                if (!(await testsAll(other))) continue;
+                core.setOutput("found", "true");
+                return core.notice(`${other.html_url} tests everything since ${since}, so this run ends without a test.`);
+              }
+              if (last) return core.info(`Nobody has started a full run by hand since ${since}, so everything runs.`);
+              await new Promise((resolve) => setTimeout(resolve, 20_000));
+            }
+          } catch (error) {
+            core.info(`Earlier runs can't be read, so everything runs: ${error.message}`);
+          }

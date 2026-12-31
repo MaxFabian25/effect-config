@@ -448,6 +448,8 @@ The price is that `tested` can move to a commit with a fault that `select` misse
 
 - **A push** runs the tests that `select` names for the changes since the last run on `main`, except those that already passed for a merged pull request and that nothing merged since its run can affect. So after two merges, `main` runs the tests that both can affect. A push also runs those that last passed there more than 30 hours ago, so a daily run that stops can't go unnoticed.
 - **The daily run** and a run by hand run everything. When one of them fails, the issue opens even if a newer push has passed. When `main-status.yml` reports instead (`report: false`), pass the time on to it for this: `chosen-at: ${{ needs.verify.outputs.chosen-at }}`, where `verify` is your job that calls `effect-verify.yml`.
+- **One full run a day:** GitHub can start a scheduled run many hours late. When you have started a full run by hand by then, the scheduled one ends without a test. It looks for one that somebody started on the main branch since the time in `cron`, and that still runs, passed or failed. One that was cancelled doesn't count. So another scheduler can start the run on time with `gh workflow run`, and GitHub's own stays as the fallback. Everything runs when GitHub gives no answer, when `cron` names no single minute and hour, and when you start the scheduled run again. Write the time in UTC, without `timezone`.
+- **Other jobs in the same workflow** still run then, because they don't know what `effect-verify.yml` found. To leave them out too, [ask before all of them](#leave-out-other-jobs-of-a-repeated-daily-run).
 - **A failed test** runs on each push until it has run and passed on a later commit. The same holds for a test that a stopped run didn't get to. After a run that failed or was stopped in its tests and left no results, such as one that lost its runner, the next push runs everything.
 - **Everything runs** when `select` fails or asks for it, when `inputs` prints something new without `selectInputs`, and after a change to the version or the settings of the workflow.
 
@@ -493,6 +495,33 @@ On each attempt, the workflow runs `pull-request-test-command` first and then ea
 Leave shared inputs out of the list. An unlisted file, an addition, a removal, a rename, a file mode change, or an uncertain comparison runs the full `test-command`. Include the quick checks in that command too.
 
 On `main` and on a run by hand, the workflow runs `test-command` with `VP_REMOTE_CACHE=off`. Use a full command such as `bun --bun vp test run`. If it runs a Vite+ task instead, use `vp run --no-cache test` to turn off local results.
+
+##### Leave out other jobs of a repeated daily run
+
+Give the workflow a first job that asks once, and let every other job wait for it:
+
+```yaml
+jobs:
+  today:
+    if: github.event_name == 'schedule'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      found: ${{ steps.look.outputs.found }}
+    steps:
+      - id: look
+        uses: MaxFabian25/effect-config/.github/actions/find-full-run@<sha>
+  verify:
+    needs: today
+    if: ${{ !cancelled() && needs.today.outputs.found != 'true' }}
+    # The rest stays the same.
+```
+
+Give your other jobs the same `needs` and `if`, and add `needs.today.outputs.found != 'true'` to the `if` of the job that calls `main-status.yml`. Keep `today` out of that job's `needs`, because a push skips it. The action goes by the job of `effect-verify.yml` or `effect-verify-pairs.yml`, so a workflow without one of them can't use it.
+
+Without this, `main-status.yml` still leaves `tested` and the issue alone after such a run. A deployment has to ask for `needs.verify.outputs.tested == 'true'`, because `needs.verify.result` is `success` although nothing was tested.
 
 ### Run Rust, Swift, Python or browser checks only when their files change
 

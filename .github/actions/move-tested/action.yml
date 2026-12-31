@@ -25,6 +25,9 @@ runs:
           const { repo, sha } = context;
           core.setOutput("tested", "false");
           if (context.ref !== `refs/heads/${BRANCH}`) return;
+          if (jobs.some((job) => job.outputs?.["already-tested"] === "true")) {
+            return core.info("This run left the tests to the full run by hand, so `tested` stays where it is.");
+          }
           if (jobs.length === 0 || jobs.some((job) => job.result !== "success")) {
             return core.info("The full run did not pass, so `tested` stays where it is.");
           }
