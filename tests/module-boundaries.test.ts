@@ -1301,6 +1301,36 @@ describe("effect-boundaries / module-boundaries", () => {
       ),
   );
 
+  it.effect(
+    "allows a name that a pattern of exports leads to the same file as its folders do",
+    () =>
+      withFixture(
+        {
+          "package.json": JSON.stringify({ workspaces: ["packages/*"] }),
+          "packages/core/package.json": JSON.stringify({
+            name: "core",
+            exports: { "./src/*": "./src/*.ts" },
+          }),
+          "packages/core/src/a.ts": "",
+          "packages/core/inner.ts": "",
+          "packages/app/package.json": JSON.stringify({
+            name: "app",
+            dependencies: { core: "workspace:*" },
+          }),
+          "packages/app/src/i.ts":
+            'import "core/src/a";\nimport "core/inner";\n',
+        },
+        (dir) =>
+          Effect.gen(function* () {
+            expect(
+              keysOf(yield* checkModuleBoundaries(dir)).violations,
+            ).toEqual([
+              "[no-deep-internal-import] packages/app/src/i.ts -> packages/core/inner.ts (core/inner)",
+            ]);
+          }),
+      ),
+  );
+
   it.effect("fails when scanRoots names a missing folder or a file", () =>
     withFixture({ "src/a.ts": "" }, (dir) =>
       Effect.gen(function* () {
@@ -1310,7 +1340,7 @@ describe("effect-boundaries / module-boundaries", () => {
           }),
         );
         expect(error.message).toBe(
-          `"scanRoots" names what is missing or no readable folder in ${dir}: "scr", "src/a.ts"`,
+          `"scanRoots" names what is missing or no readable folder in ${yield* Effect.promise(() => fs.realpath(dir))}: "scr", "src/a.ts"`,
         );
       }),
     ),
