@@ -102,7 +102,9 @@ describe("the two jobs of effect-verify.yml", () => {
       const results = String(use?.with?.["results"]);
       expect(
         JSON.parse(results.replace("${{ job.status }}", "failure")),
-      ).toEqual({ verify: { result: "failure" } });
+      ).toEqual({
+        verify: { result: "failure" },
+      });
     }
   });
 
@@ -389,6 +391,8 @@ interface Run {
   readonly run_attempt?: number;
   /** The repository that it came from. */
   readonly from?: number;
+  /** The workflow that it is a run of, if not the one that asks. */
+  readonly workflow?: number;
   readonly jobs: ReadonlyArray<Job>;
 }
 
@@ -440,9 +444,15 @@ describe("the search for what has passed before", () => {
       checkout,
       commits = [],
       folder = ".",
+      pairs = "",
       server = "https://github.com",
+      statuses = {},
     }: {
       readonly affected?: string;
+      /** "true" in effect-verify-pairs.yml. */
+      readonly pairs?: string;
+      /** What stands on the last commit of a pull request, by the name of its branch. */
+      readonly statuses?: Readonly<Record<string, ReadonlyArray<object>>>;
       /** Where the script looks for the commits of the records and fetches them, with the real Git. */
       readonly checkout?: Sandbox;
       readonly server?: string;
@@ -491,7 +501,17 @@ describe("the search for what has passed before", () => {
       },
       rest: {
         actions: {
-          getWorkflowRun: () => answer("run", { data: { workflow_id: 7 } }),
+          getWorkflowRun: ({ run_id }: { run_id: number }) => {
+            const run = runs.find(({ id }) => id === run_id);
+            return answer(run_id === context.runId ? "run" : `run ${run_id}`, {
+              data: {
+                id: run_id,
+                workflow_id: run?.workflow ?? 7,
+                head_sha: `commit${run_id}`,
+                head_repository: { id: run?.from ?? 1 },
+              },
+            });
+          },
           listWorkflowRuns: (wanted: {
             branch: string;
             event?: string;
@@ -591,17 +611,17 @@ describe("the search for what has passed before", () => {
             commit_sha,
           }: {
             commit_sha: string;
-          }) =>
-            answer(`pulls of ${commit_sha}`, {
-              data: [
-                {
-                  head: {
-                    ref: commits.includes(commit_sha)
-                      ? commit_sha.replace("commit", "topic")
-                      : "topic",
-                  },
-                },
-              ],
+          }) => {
+            const ref = commits.includes(commit_sha)
+              ? commit_sha.replace("commit", "topic")
+              : "topic";
+            return answer(`pulls of ${commit_sha}`, {
+              data: [{ head: { ref, sha: `head of ${ref}` } }],
+            });
+          },
+          listCommitStatusesForRef: ({ ref }: { ref: string }) =>
+            answer(`statuses of ${ref}`, {
+              data: statuses[ref.replace("head of ", "")] ?? [],
             }),
         },
       },
@@ -683,6 +703,7 @@ describe("the search for what has passed before", () => {
           BRANCH: "main",
           FOLDER: folder,
           MAIN_AFFECTED_ONLY: affected,
+          PAIRS: pairs,
           RUNNER_TEMP: box.root,
           SETTINGS: "docs off",
         },
@@ -827,6 +848,122 @@ describe("the search for what has passed before", () => {
     });
   });
 
+  describe("for a pull request that passed in the run of another one", () => {
+    const NAME = "tested together";
+    const passed = (run: number, more = {}) => ({
+      context: NAME,
+      state: "success",
+      description: "Passed with #12",
+      target_url: `https://github.com/owner/app/actions/runs/${run}`,
+      ...more,
+    });
+    // GitHub lists a run by the branch that it belongs to, so it is no run of "topic".
+    const pairRun = (id: number, more = {}) =>
+      ofPull(id, [{ log: log(record(`pair ${id}`)) }], {
+        branch: "other",
+        ...more,
+      });
+    const own = ofPull(3, [{ log: log(record("own")) }]);
+
+    test("finds the results in that run", async () => {
+      const { files } = await search("push", [own, pairRun(5)], {
+        pairs: "true",
+        statuses: { topic: [passed(5)] },
+      });
+      expect(files).toEqual(["pair 5", "own"]);
+    });
+
+    test("reads the run once when main has got both pull requests", async () => {
+      const { files } = await search(
+        "push",
+        [
+          pairRun(5, { branch: "topic8" }),
+          { id: 2, sha: "commit7", jobs: [{ log: log(record("main")) }] },
+        ],
+        {
+          affected: "true",
+          commits: ["commit8", "commit7"],
+          pairs: "true",
+          statuses: { topic: [passed(5)] },
+        },
+      );
+      expect(files).toEqual(["pair 5"]);
+    });
+
+    test.each<[string, object, object]>([
+      ["still tests it", { state: "pending" }, {}],
+      [
+        "failed with it",
+        { description: "Alone from now on, because it failed with #12" },
+        {},
+      ],
+      ["wrote another check", { context: "test" }, {}],
+      [
+        "is in another repository",
+        // As long as the right address, so that cutting it off leaves the same number.
+        { target_url: "https://github.com/owner/abc/actions/runs/5" },
+        {},
+      ],
+      ["is of another workflow", {}, { workflow: 8 }],
+      ["comes from a fork", {}, { from: 2 }],
+    ])("takes nothing from a run that %s", async (_, status, run) => {
+      const { files } = await search("push", [own, pairRun(5, run)], {
+        pairs: "true",
+        statuses: { topic: [passed(5, status)] },
+      });
+      expect(files).toEqual(["own"]);
+    });
+
+    test("asks for no statuses in a workflow without pairs, which has no right to", async () => {
+      const { asked, files } = await search("push", [own, pairRun(5)], {
+        statuses: { topic: [passed(5)] },
+      });
+      expect(asked.join()).not.toContain("statuses");
+      expect(files).toEqual(["own"]);
+    });
+
+    test.each(["statuses of head of topic", "run 5"])(
+      "keeps its own results when GitHub gives no answer for: %s",
+      async (broken) => {
+        const { files, outputs, said } = await search(
+          "push",
+          [own, pairRun(5)],
+          {
+            broken,
+            pairs: "true",
+            statuses: { topic: [passed(5)] },
+          },
+        );
+        expect(files).toEqual(["own"]);
+        expect(outputs).toEqual({ same: "false" });
+        expect(said).toContain("results of pairs can't be read");
+      },
+    );
+
+    test("goes by the words that effect-verify-pairs.yml writes, and may read them there only", () => {
+      const pairs = readWorkflow("effect-verify-pairs.yml").jobs;
+      const script = String(
+        pairs["pair"]?.steps?.find(({ name }) =>
+          name?.startsWith("Choose a pull request"),
+        )?.with?.["script"],
+      );
+      expect(script).toContain(`const NAME = "${NAME}"`);
+      const last = String(
+        pairs["pair"]?.steps?.find(({ name }) =>
+          name?.startsWith("Merge the other pull request"),
+        )?.with?.["script"],
+      );
+      expect(last).toContain(
+        'await say(PARTNER, "success", `Passed with #${mine.number}`)',
+      );
+      expect(pairs["main"]?.env?.["PAIRS"]).toBe("true");
+      expect(pairs["main"]?.permissions).toMatchObject({ statuses: "read" });
+      // A caller that doesn't grant this right couldn't start the workflow.
+      expect(main?.permissions).not.toHaveProperty("statuses");
+      expect(main?.env).not.toHaveProperty("PAIRS");
+    });
+  });
+
   describe("for a squashed pull request whose branch is gone", () => {
     /** GitHub's side, and a fresh checkout of main without the pull request's own commit. */
     const merged = () => {
@@ -900,7 +1037,11 @@ describe("the search for what has passed before", () => {
       const ran = await search(
         "push",
         [ofPull(3, [{ log: log(record("pull", pair)) }])],
-        { affected: "true", checkout: at.checkout, server: at.url },
+        {
+          affected: "true",
+          checkout: at.checkout,
+          server: at.url,
+        },
       );
       expect(ran.said).toContain("Fetched 1 commits");
       expect(has(at.checkout, at.head)).toBe(true);
@@ -1219,7 +1360,10 @@ describe("the search for what has passed before", () => {
         const { onMain, outputs, said } = await search(
           "push",
           [passed(3), passed(2)],
-          { affected: "true", broken },
+          {
+            affected: "true",
+            broken,
+          },
         );
         expect(onMain ?? []).not.toContain("");
         expect(outputs).toMatchObject({ same: "false" });
