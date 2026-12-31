@@ -377,6 +377,30 @@ describe("the names of the checks", () => {
     ).toBe("");
   });
 
+  test("GitHub leaves empty values out of a name and cuts a long one", () => {
+    const include = (...rows: ReadonlyArray<string>) =>
+      `${RUNS}\nstrategy: { matrix: { include: [${rows.join(", ")}] } }`;
+    const workflows = {
+      "ci.yml": workflow({
+        check: include("{ os: linux, flags: '' }", "{ os: mac, flags: x }"),
+        lint: include("{ flags: '' }"),
+        verify: include(
+          `{ os: ${"a".repeat(91)} }`,
+          `{ os: ${"b".repeat(92)} }`,
+        ),
+      }),
+    };
+    const names = [
+      "check (linux)",
+      "check (mac, x)",
+      "lint",
+      `verify (${"a".repeat(91)})`,
+      `verify (${"b".repeat(89)}...`,
+    ];
+    expect(auditChecks(names, workflows)).toBe("");
+    expect(auditChecks(["Other"], workflows)).toContain(missing(...names));
+  });
+
   test("a part that only a run knows can be anything", () => {
     const matrix = "strategy: { matrix: { os: ['${{ vars.OS }}'] } }";
     const onMatrix = { "ci.yml": workflow({ lint: `${matrix}\n${RUNS}` }) };

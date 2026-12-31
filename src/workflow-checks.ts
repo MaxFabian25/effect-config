@@ -46,16 +46,22 @@ function matrixSuffix(strategy: Fields, matrix: Values | undefined): string {
   // Beside other keys, `include` can add values that GitHub leaves out of the name.
   const { include, exclude: _, ...axes } = asFields(strategy["matrix"]);
   if (include !== undefined && Object.keys(axes).length > 0) return " (?)";
-  const values = [...matrix.values()].map(([value, ...others]) =>
-    value !== undefined &&
-    isKnown(value) &&
-    others.length === 0 &&
-    !Predicate.isObjectOrArray(value.value)
-      ? toText(value.value)
-      : "?",
-  );
-  return ` (${values.join(", ")})`;
+  const values = [...matrix.values()]
+    .map(([value, ...others]) =>
+      value !== undefined &&
+      isKnown(value) &&
+      others.length === 0 &&
+      !Predicate.isObjectOrArray(value.value)
+        ? toText(value.value)
+        : "?",
+    )
+    .filter((value) => value !== "");
+  return values.length === 0 ? "" : ` (${values.join(", ")})`;
 }
+
+/** GitHub cuts a name that it puts together itself to 100 characters. */
+const cutName = (name: string): string =>
+  name.length > 100 ? `${name.slice(0, 97)}...` : name;
 
 const SKIPPED: ReadonlyArray<Value> = [known({ result: "skipped" })];
 /** Without one of these, a job waits for each job before it to pass, however far back. */
@@ -119,7 +125,7 @@ export function pullRequestChecks(
         const setting = toText(job["name"]);
         const names = setting.includes("${{")
           ? fillTexts(setting, scope)
-          : [`${setting || id}${matrixSuffix(strategy, matrix)}`];
+          : [cutName(`${setting || id}${matrixSuffix(strategy, matrix)}`)];
         const { uses } = job;
         if (!Predicate.isString(uses)) return names;
         const inner = readCalled(uses, job["with"], scope, github, trail);

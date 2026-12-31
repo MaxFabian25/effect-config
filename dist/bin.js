@@ -6031,9 +6031,10 @@ function matrixSuffix(strategy, matrix) {
   const { include, exclude: _, ...axes } = asFields(strategy["matrix"]);
   if (include !== undefined && Object.keys(axes).length > 0)
     return " (?)";
-  const values = [...matrix.values()].map(([value, ...others]) => value !== undefined && isKnown(value) && others.length === 0 && !Predicate9.isObjectOrArray(value.value) ? toText(value.value) : "?");
-  return ` (${values.join(", ")})`;
+  const values = [...matrix.values()].map(([value, ...others]) => value !== undefined && isKnown(value) && others.length === 0 && !Predicate9.isObjectOrArray(value.value) ? toText(value.value) : "?").filter((value) => value !== "");
+  return values.length === 0 ? "" : ` (${values.join(", ")})`;
 }
+var cutName = (name) => name.length > 100 ? `${name.slice(0, 97)}...` : name;
 var SKIPPED = [known({ result: "skipped" })];
 var RUNS_ANYWAY_RE = /\b(?:always|cancelled|failure)\s*\(/iu;
 function findSkipped(jobs, context, github) {
@@ -6074,7 +6075,7 @@ function pullRequestChecks(workflowTexts) {
       return matrixRows(strategy, outer).flatMap((matrix) => {
         const scope = { ...outer, matrix };
         const setting = toText(job["name"]);
-        const names = setting.includes("${{") ? fillTexts(setting, scope) : [`${setting || id}${matrixSuffix(strategy, matrix)}`];
+        const names = setting.includes("${{") ? fillTexts(setting, scope) : [cutName(`${setting || id}${matrixSuffix(strategy, matrix)}`)];
         const { uses } = job;
         if (!Predicate9.isString(uses))
           return names;
