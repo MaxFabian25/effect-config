@@ -100,7 +100,7 @@ export function readWorkflow(name: string) {
 // oxlint-disable-next-line anti-slop/require-excess-property-error -- the tests look at a few keys of an action
 const decodeAction = Schema.decodeUnknownSync(
   Schema.Struct({
-    inputs: Schema.Record(Schema.String, Schema.Unknown),
+    inputs: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
     runs: Schema.Struct({ steps: Schema.Array(Step) }),
   }),
   { onExcessProperty: "ignore" },
@@ -109,7 +109,7 @@ const decodeAction = Schema.decodeUnknownSync(
 /** The inputs and the one step of an action of this repository. */
 export function readAction(name: string) {
   const file = path.resolve(WORKFLOWS, "../actions", name, "action.yml");
-  const { inputs, runs } = decodeAction(
+  const { inputs = {}, runs } = decodeAction(
     Bun.YAML.parse(fs.readFileSync(file, "utf8")),
   );
   const [step, ...others] = runs.steps;

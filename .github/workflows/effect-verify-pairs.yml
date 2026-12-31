@@ -128,6 +128,9 @@ on:
       chosen-at:
         description: "When a run on the main branch chose its tests, if main-affected-only is on. Give it to main-status.yml"
         value: ${{ jobs.main.outputs.chosen-at }}
+      already-tested:
+        description: "true when a scheduled run left everything out, because a full run by hand has started since the planned time. This workflow then ends as a success without a test. main-status.yml reads it from `toJSON(needs)`"
+        value: ${{ jobs.today.outputs.found }}
 
 permissions: {}
 
@@ -137,6 +140,33 @@ env:
   TEST_FILES: '(^|/)(tests?|__tests__|specs?|e2e|[^/]*Tests)/|[._-](test|spec)\.[^/]*$|(^|/)(test_[^/]*|conftest)\.py$|Tests?\.(swift|java|kt|cs)$'
 
 jobs:
+  # GitHub can start a scheduled run hours late, when somebody has started that day's full run by hand already.
+  # Without an answer from this job, everything runs.
+  today:
+    name: Look for a full run today
+    if: ${{ github.event_name == 'schedule' && github.ref == format('refs/heads/{0}', inputs.branch) }}
+    continue-on-error: true
+    permissions:
+      actions: read
+    runs-on: ${{ inputs.main-runs-on || inputs.runs-on || vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    outputs:
+      found: ${{ steps.look.outputs.found }}
+    steps:
+      - name: Check out the actions of this workflow
+        timeout-minutes: 15
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .effect-config
+          sparse-checkout: .github/actions
+          persist-credentials: false
+      - name: Look for a full run by hand since the planned time
+        id: look
+        timeout-minutes: 15
+        uses: ./.effect-config/.github/actions/find-full-run
+
   pair:
     name: Effect verify once approved
     if: ${{ github.event_name == 'pull_request' && github.event.pull_request.auto_merge && github.event.pull_request.head.repo.full_name == github.repository }}
@@ -1378,7 +1408,9 @@ jobs:
 
   main:
     name: Effect verify on main
-    if: ${{ !startsWith(github.event_name, 'pull_request') && github.ref == format('refs/heads/{0}', inputs.branch) }}
+    needs: today
+    # `today` is skipped after a push.
+    if: ${{ !cancelled() && needs.today.outputs.found != 'true' && !startsWith(github.event_name, 'pull_request') && github.ref == format('refs/heads/{0}', inputs.branch) }}
     permissions:
       actions: read
       contents: write # to move `tested`

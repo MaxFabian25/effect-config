@@ -19,11 +19,22 @@ const main = jobs["main"];
 const step = (name: string) => readStep(WORKFLOW, "effect-verify", name);
 
 describe("the two jobs of effect-verify.yml", () => {
-  const runs = (job: typeof main, event_name: string, ref: string) =>
-    evaluate(job?.if ?? "", {
-      github: { event_name, ref },
-      inputs: { branch: "main" },
-    });
+  const runs = (
+    job: typeof main,
+    event_name: string,
+    ref: string,
+    found = "",
+    cancelled = false,
+  ) =>
+    evaluate(
+      job?.if ?? "",
+      {
+        github: { event_name, ref },
+        inputs: { branch: "main" },
+        needs: { today: { outputs: { found } } },
+      },
+      cancelled,
+    );
 
   test("take turns, so that exactly one runs", () => {
     for (const [event, ref, onMain] of [
@@ -41,6 +52,39 @@ describe("the two jobs of effect-verify.yml", () => {
       expect(runs(main, event, ref), `${event} ${ref}`).toBe(String(onMain));
       expect(runs(pullRequest, event, ref)).toBe(String(!onMain));
     }
+  });
+
+  test("leave a scheduled run without a test only when it found a full run by hand", () => {
+    const { today } = jobs;
+    const ref = "refs/heads/main";
+    for (const event of ["push", "workflow_dispatch", "pull_request"]) {
+      expect(runs(today, event, ref), event).toBe("false");
+    }
+    expect(runs(today, "schedule", ref)).toBe("true");
+    expect(runs(today, "schedule", "refs/heads/topic")).toBe("false");
+
+    expect(main?.needs).toBe("today");
+    expect(runs(main, "schedule", ref, "true")).toBe("false");
+    expect(runs(main, "schedule", ref, "false")).toBe("true");
+    expect(runs(main, "schedule", ref, "", true)).toBe("false");
+    // Without a status function, GitHub skips `main` whenever `today` is skipped or fails.
+    expect(main?.if).toMatch(/^\$\{\{ !cancelled\(\) && /u);
+    expect(pullRequest?.needs).toBeUndefined();
+
+    expect(today?.["continue-on-error"]).toBe(true);
+    expect(today?.permissions).toEqual({ actions: "read" });
+    expect(today?.["runs-on"]).toBe(main?.["runs-on"]);
+    const [checkout, look, ...others] = today?.steps ?? [];
+    expect(others).toEqual([]);
+    expect(checkout).toEqual({ ...main?.steps?.at(-3), if: undefined });
+    expect(look?.uses).toBe("./.effect-config/.github/actions/find-full-run");
+    expect(today?.outputs).toEqual({
+      found: `\${{ steps.${look?.id}.outputs.found }}`,
+    });
+    expect(
+      readWorkflow(WORKFLOW).on.workflow_call?.outputs?.["already-tested"]
+        ?.value,
+    ).toBe("${{ jobs.today.outputs.found }}");
   });
 
   test("run the same steps, and only the one for main can write or report", () => {
