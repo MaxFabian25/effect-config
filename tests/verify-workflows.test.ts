@@ -581,6 +581,57 @@ describe("this repository's ci.yml", () => {
   });
 });
 
+describe.each([
+  ["effect-verify.yml", "effect-verify"],
+  ["effect-verify.yml", "main"],
+  ["effect-verify-pairs.yml", "pair"],
+] as const)("the folders that %s keeps between runs in %s", (workflow, job) => {
+  const step = (name: string) => readStep(workflow, job, name);
+  const save = "Save the build results of the main branch";
+  const saves = (event_name: string, ref: string, hit: string) =>
+    evaluate(step(save).if ?? "", {
+      inputs: { "build-cache": "store", branch: "main" },
+      github: { event_name, ref },
+      steps: { "build-cache": { outputs: { "cache-hit": hit } } },
+    });
+
+  test("are none unless the caller names them", () => {
+    const inputs = { "tool-cache": "", "build-cache": "", branch: "main" };
+    const context = {
+      inputs,
+      github: { event_name: "push", ref: "refs/heads/main" },
+      steps: { "build-cache": { outputs: {} } },
+    };
+    for (const name of [
+      "Keep downloaded tools between runs",
+      "Fetch the build results of the main branch",
+      save,
+    ])
+      expect(evaluate(step(name).if ?? "", context)).toBe("false");
+  });
+
+  test("take build results from a run on main only", () => {
+    expect(saves("push", "refs/heads/main", "false")).toBe("true");
+    expect(saves("workflow_dispatch", "refs/heads/main", "")).toBe("true");
+    expect(saves("push", "refs/heads/main", "true")).toBe("false");
+    expect(saves("push", "refs/heads/other", "false")).toBe("false");
+    expect(saves("pull_request", "refs/pull/1/merge", "false")).toBe("false");
+    // Its ref is main, but it can hold a stranger's code.
+    expect(saves("pull_request_target", "refs/heads/main", "false")).toBe(
+      "false",
+    );
+  });
+
+  test("save build results only after the tests", () => {
+    const names = readWorkflow(workflow).jobs[job]?.steps?.map(
+      ({ name }) => name,
+    );
+    expect(names?.indexOf(save)).toBeGreaterThan(
+      names?.indexOf("Run test suite") ?? Infinity,
+    );
+  });
+});
+
 describe("effect-verify.yml Bun version resolution and combined-type-check", () => {
   const workflow = readWorkflow("effect-verify.yml");
   const inputs = workflow.on.workflow_call?.inputs ?? {};

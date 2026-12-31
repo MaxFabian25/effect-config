@@ -46,6 +46,22 @@ on:
         description: "Installs what the checks and tests need, after the packages"
         type: string
         default: ""
+      tool-cache:
+        description: "A folder in $RUNNER_TOOL_CACHE, or a pattern for several, that keeps downloads between runs. A run on the main branch or a pull request saves it whenever tool-cache-files changed. For machines that start empty, such as GitHub's own"
+        type: string
+        default: ""
+      tool-cache-files:
+        description: "The files that name what tool-cache holds, such as the script with the versions. One pattern a line, from the root of the repository"
+        type: string
+        default: ""
+      build-cache:
+        description: "A folder in $RUNNER_TEMP that keeps a compiler's results between runs. Every run starts from the newest one of the main branch, and only a run there that passed saves it"
+        type: string
+        default: ""
+      build-cache-files:
+        description: "The files that the results in build-cache come from. One pattern a line, from the root of the repository. A change in tool-cache-files starts an empty folder"
+        type: string
+        default: ""
       check-command:
         description: "Replaces the type check and the lint. It runs every time, because later steps may need what it sets"
         type: string
@@ -421,6 +437,24 @@ jobs:
         timeout-minutes: 15
         run: bun install --frozen-lockfile
 
+      - name: Keep downloaded tools between runs
+        if: ${{ inputs.tool-cache != '' }}
+        timeout-minutes: 15
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.tool_cache }}/${{ inputs.tool-cache }}
+          key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(inputs.tool-cache-files) }}
+
+      - name: Fetch the build results of the main branch
+        id: build-cache
+        if: ${{ inputs.build-cache != '' }}
+        timeout-minutes: 15
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/${{ inputs.build-cache }}
+          key: build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(inputs.tool-cache-files) }}-${{ hashFiles(inputs.build-cache-files) }}
+          restore-keys: build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(inputs.tool-cache-files) }}-
+
       - name: Set up
         if: ${{ inputs.setup-command != '' }}
         timeout-minutes: ${{ inputs.test-timeout-minutes }}
@@ -764,6 +798,15 @@ jobs:
           BASE_SHA: ${{ steps.base.outputs.sha }}
         run: *with-a-second-try-for-two
 
+      # Main trusts no result that a pull request wrote, so only a run on main saves.
+      - name: Save the build results of the main branch
+        if: ${{ inputs.build-cache != '' && !startsWith(github.event_name, 'pull_request') && github.ref == format('refs/heads/{0}', inputs.branch) && steps.build-cache.outputs.cache-hit != 'true' }}
+        timeout-minutes: 15
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/${{ inputs.build-cache }}
+          key: ${{ steps.build-cache.outputs.cache-primary-key }}
+
       - name: Run the last command of a pull request
         if: ${{ !cancelled() && github.event_name == 'pull_request' && inputs.pull-request-command != '' }}
         timeout-minutes: 15
@@ -922,6 +965,24 @@ jobs:
       - name: Install locked dependencies
         timeout-minutes: 15
         run: bun install --frozen-lockfile
+
+      - name: Keep downloaded tools between runs
+        if: ${{ inputs.tool-cache != '' }}
+        timeout-minutes: 15
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.tool_cache }}/${{ inputs.tool-cache }}
+          key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(inputs.tool-cache-files) }}
+
+      - name: Fetch the build results of the main branch
+        id: build-cache
+        if: ${{ inputs.build-cache != '' }}
+        timeout-minutes: 15
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/${{ inputs.build-cache }}
+          key: build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(inputs.tool-cache-files) }}-${{ hashFiles(inputs.build-cache-files) }}
+          restore-keys: build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(inputs.tool-cache-files) }}-
 
       - name: Set up
         if: ${{ inputs.setup-command != '' }}
@@ -1265,6 +1326,15 @@ jobs:
           TEST_CMD: ${{ steps.base.outputs.sha != '' && inputs.pull-request-test-command || inputs.test-command }}
           BASE_SHA: ${{ steps.base.outputs.sha }}
         run: *with-a-second-try
+
+      # Main trusts no result that a pull request wrote, so only a run on main saves.
+      - name: Save the build results of the main branch
+        if: ${{ inputs.build-cache != '' && !startsWith(github.event_name, 'pull_request') && github.ref == format('refs/heads/{0}', inputs.branch) && steps.build-cache.outputs.cache-hit != 'true' }}
+        timeout-minutes: 15
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/${{ inputs.build-cache }}
+          key: ${{ steps.build-cache.outputs.cache-primary-key }}
 
       - name: Run the last command of a pull request
         if: ${{ !cancelled() && env.FAILED != 'true' && github.event_name == 'pull_request' && inputs.pull-request-command != '' }}
