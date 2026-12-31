@@ -404,6 +404,27 @@ jobs:
 
 Report with `main-status.yml` and `needs: test`, so that `tested` moves only when every system has passed.
 
+#### Keep downloads and build results between runs
+
+GitHub's own machines start empty. Two folders can last from one run to the next, such as those of a compiler that is a large download:
+
+```yaml
+with:
+  runs-on: ${{ matrix.os }}
+  tool-cache: my-compiler
+  tool-cache-files: scripts/compiler.ts
+  build-cache: my-build
+  build-cache-files: |
+    src/**
+    bun.lock
+  setup-command: echo "BUILD_DIR=$RUNNER_TEMP/my-build" >> "$GITHUB_ENV"
+```
+
+- **`tool-cache`** is a folder in `$RUNNER_TOOL_CACHE` for downloads. Your script puts them there when they are missing. A new download is saved when a file in `tool-cache-files` changes.
+- **`build-cache`** is a folder in `$RUNNER_TEMP` for what a build tool can reuse. A run starts from the newest results of `main`, also when the sources have changed, so the tool itself has to notice what is out of date. Only a run on `main` that passed saves the folder. A change in `tool-cache-files` starts an empty one.
+
+A self-hosted runner that keeps its disk doesn't need them.
+
 #### Run less on `main`, and everything once a day
 
 After a merge, `main` runs every test that has not passed on the same content. When your changes wait for the machine that runs them, let a push to `main` leave out the tests that no change can reach. Turn on the daily run in the same step:
