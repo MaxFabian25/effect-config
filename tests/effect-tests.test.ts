@@ -494,6 +494,17 @@ test("a command after the tests runs when selected, and fails the run without co
   expect(broken.output).toContain("plants failed.");
 });
 
+test("a report from Windows names its files as Git does", () => {
+  const xml = `<testsuites><testsuite name="a" file="packages\\a\\a.test.ts"><testcase name="x" file="packages\\a\\a.test.ts"/></testsuite><testsuite name="D:\\work\\b.test.ts"><testcase name="y"><failure/></testcase></testsuite></testsuites>`;
+  expect(readJunit(xml, "D:\\work", path.win32)).toEqual(
+    Result.succeed({
+      passed: new Set(["packages/a/a.test.ts"]),
+      failed: new Set(["b.test.ts"]),
+      incomplete: new Set(),
+    }),
+  );
+});
+
 describe("the report of Vitest", () => {
   const suite = (name: string, failures: number, body: string) =>
     `<testsuite name="${name}" tests="2" failures="${failures}" errors="0">${body}</testsuite>`;

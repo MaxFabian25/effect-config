@@ -34,11 +34,13 @@ const failures = (attributes: string): number =>
 /**
  * Bun names the file on each suite and test. Vitest gives each file one suite
  * with the path as its name. A report without its end says nothing, because
- * the runner stopped while it wrote.
+ * the runner stopped while it wrote. The results name each file as Git does,
+ * with `/` on Windows too.
  */
 export function readJunit(
   text: string,
   cwd: string,
+  { isAbsolute, relative, sep }: path.PlatformPath = path,
 ): Result.Result<FileResults, string> {
   const xml = text.replaceAll(/<!\[CDATA\[.*?\]\]>/gsu, "");
   if (!/<\/testsuites>\s*$|<testsuites\b[^>]*\/>\s*$/u.test(xml)) {
@@ -76,7 +78,10 @@ export function readJunit(
       named === undefined
         ? undefined
         : path.posix.normalize(
-            path.isAbsolute(named) ? path.relative(cwd, named) : named,
+            (isAbsolute(named) ? relative(cwd, named) : named).replaceAll(
+              sep,
+              "/",
+            ),
           );
     if (file !== undefined) {
       seen.add(file);
