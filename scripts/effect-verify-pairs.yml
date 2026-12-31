@@ -136,7 +136,8 @@ first:
             try {
               await say(sha, "pending", `Tested with #${mine.number}`);
               const { jobs } = (await actions.listJobsForWorkflowRun({ ...repo, run_id: runs[0].id, per_page: 100 })).data;
-              isPair = jobs.every(({ status }) => status === "queued");
+              // A run that waits already has the jobs that it leaves out, and GitHub calls those completed.
+              isPair = jobs.every(({ conclusion, status }) => status === "queued" || conclusion === "skipped");
             } finally {
               // Its own run has started meanwhile, or GitHub didn't answer. Another run may take it later.
               if (!isPair) {

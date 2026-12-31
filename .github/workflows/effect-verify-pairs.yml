@@ -284,7 +284,8 @@ jobs:
                 try {
                   await say(sha, "pending", `Tested with #${mine.number}`);
                   const { jobs } = (await actions.listJobsForWorkflowRun({ ...repo, run_id: runs[0].id, per_page: 100 })).data;
-                  isPair = jobs.every(({ status }) => status === "queued");
+                  // A run that waits already has the jobs that it leaves out, and GitHub calls those completed.
+                  isPair = jobs.every(({ conclusion, status }) => status === "queued" || conclusion === "skipped");
                 } finally {
                   // Its own run has started meanwhile, or GitHub didn't answer. Another run may take it later.
                   if (!isPair) {
@@ -1186,7 +1187,7 @@ jobs:
         run: *with-a-second-try
 
       - name: Run the last command of a pull request
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && inputs.pull-request-command != '' }}
+        if: ${{ !cancelled() && env.FAILED != 'true' && github.event_name == 'pull_request' && inputs.pull-request-command != '' }}
         timeout-minutes: 15
         env:
           GITHUB_TOKEN: ${{ github.token }}

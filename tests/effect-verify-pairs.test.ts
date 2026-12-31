@@ -191,7 +191,14 @@ class World {
             }),
           listJobsForWorkflowRun: async ({ run_id }: { run_id: number }) => {
             this.jobsRead();
-            return answer({ jobs: [{ status: this.run(run_id).status }] });
+            const { conclusion, status } = this.run(run_id);
+            // GitHub lists the job for the main branch as soon as the run waits.
+            return answer({
+              jobs: [
+                { status, conclusion },
+                { status: "completed", conclusion: "skipped" },
+              ],
+            });
           },
           cancelWorkflowRun: ({ run_id }: { run_id: number }) => {
             const run = this.run(run_id);
@@ -745,6 +752,21 @@ describe("the jobs of effect-verify-pairs.yml", () => {
     expect(evaluate(fail?.if ?? "", { env: { FAILED: "true" } })).toBe("true");
     expect(evaluate(fail?.if ?? "", { env: { FAILED: "" } })).toBe("false");
     expect(fail?.run).toContain("exit 1");
+    // Nothing is set up then, so the last command would only add a failure of its own.
+    const last = alone?.steps?.find(
+      ({ name }) => name === "Run the last command of a pull request",
+    );
+    for (const [FAILED, wanted] of [
+      ["true", "false"],
+      ["", "true"],
+    ] as const)
+      expect(
+        evaluate(last?.if ?? "", {
+          env: { FAILED },
+          github: github("pull_request", {}),
+          inputs: { "pull-request-command": "check" },
+        }),
+      ).toBe(wanted);
   });
 
   test("run the same steps, and give the end of a pair every result", () => {

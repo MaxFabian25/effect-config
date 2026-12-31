@@ -137,6 +137,11 @@ export const makePairs = (
 
 `,
     );
+    after = yield* replace(
+      after,
+      "        if: ${{ !cancelled() && github.event_name == 'pull_request' && inputs.pull-request-command != '' }}\n",
+      "        if: ${{ !cancelled() && env.FAILED != 'true' && github.event_name == 'pull_request' && inputs.pull-request-command != '' }}\n",
+    );
     let text = yield* replace(source, alone, pair + after);
     text = HEADER + text.slice(text.indexOf("\non:\n"));
     text = yield* replace(
