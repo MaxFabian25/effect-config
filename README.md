@@ -503,6 +503,8 @@ Give the workflow a first job that asks once, and let every other job wait for i
 ```yaml
 jobs:
   today:
+    # Keep this name. The report of a run by hand looks for it in a newer scheduled run.
+    name: Look for a full run today
     if: github.event_name == 'schedule'
     continue-on-error: true
     runs-on: ubuntu-latest
@@ -521,7 +523,7 @@ jobs:
 
 Give your other jobs the same `needs` and `if`, and add `needs.verify.result != 'skipped'` to the `if` of the job that calls `main-status.yml`, or it counts the jobs that were left out as a failure. Keep `today` out of that job's `needs`, because a push skips it, which would count as a failure too. The action goes by the job of `effect-verify.yml` or `effect-verify-pairs.yml`, so a workflow without one of them can't use it.
 
-Without this, `main-status.yml` still leaves `tested` and the issue alone after such a run. A deployment has to ask for `needs.verify.outputs.tested == 'true'`, because `needs.verify.result` is `success` although nothing was tested.
+Without this, `main-status.yml` still leaves `tested` and the issue alone after such a run, also when one of your other jobs failed in it. A deployment has to ask for `needs.verify.outputs.tested == 'true'`, because `needs.verify.result` is `success` although nothing was tested.
 
 ### Run Rust, Swift, Python or browser checks only when their files change
 

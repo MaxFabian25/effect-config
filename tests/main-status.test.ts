@@ -1,4 +1,6 @@
 import { describe, expect, test } from "vite-plus/test";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { Predicate } from "effect";
 import { evaluate, readAction, readStep, readWorkflow } from "./workflow.ts";
 
@@ -32,6 +34,10 @@ interface Job {
   readonly conclusion: string | null;
   /** 0 or null until a machine takes the job. */
   readonly runner_id: number | null;
+  readonly steps?: ReadonlyArray<{
+    readonly name: string;
+    readonly conclusion: string;
+  }>;
 }
 
 /** What GitHub says about a run. While it works, it has no conclusion. */
@@ -698,6 +704,19 @@ describe("the issue about a failing main", () => {
     expect(github.tested).toBe(2);
   });
 
+  test("each job that looks for a full run has the name that the report goes by", () => {
+    const readme = fs.readFileSync(
+      path.resolve(import.meta.dirname, "../README.md"),
+      "utf8",
+    );
+    const example = /\n {2}today:\n(?: {4}#.*\n)* {4}name: (.+)\n/u.exec(
+      readme,
+    )?.[1];
+    const { name } = readWorkflow("effect-verify.yml").jobs["today"] ?? {};
+    expect(LOOK).toBe(`verify / ${name}`);
+    expect(example).toBe(name);
+  });
+
   const LOOK = "verify / Look for a full run today";
   const ON_MAIN = "verify / Effect verify on main";
   test.each([
@@ -731,6 +750,38 @@ describe("the issue about a failing main", () => {
       expect(github.open()).toHaveLength(reports ? 1 : 0);
     },
   );
+
+  test("a scheduled run whose report did nothing leaves the full run by hand in charge beside a job that may lack a runner", async () => {
+    const github = new GitHub();
+    github.unavailableJob = "ios";
+    const byHand = github.addRun("workflow_dispatch");
+    byHand.verdict = "failure";
+    const reported = {
+      name: `main / ${reporting?.name}`,
+      conclusion: "success",
+      runner_id: 7,
+      steps: [{ name: incident.name ?? "", conclusion: "success" }],
+    };
+    const scheduled = github.addRun("schedule");
+    const found = { name: LOOK, conclusion: "success", runner_id: 5 };
+    scheduled.jobs = [
+      found,
+      { name: ON_MAIN, conclusion: "skipped", runner_id: 0 },
+      reported,
+    ];
+    await github.settle(github.execute("issue", byHand));
+    expect(github.open()).toHaveLength(1);
+
+    const next = github.addRun("workflow_dispatch");
+    github.addRun("schedule").jobs = [
+      found,
+      { name: ON_MAIN, conclusion: "success", runner_id: 6 },
+      reported,
+    ];
+    await github.settle(github.execute("issue", next));
+    // The newer run tested everything, so it decides about the issue.
+    expect(github.open()).toHaveLength(1);
+  });
 
   test("a diagnostic dispatch cannot hide a failure or its recovery", async () => {
     const github = new GitHub();
