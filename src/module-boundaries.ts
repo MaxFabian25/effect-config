@@ -910,7 +910,6 @@ function compareCycles(
     return unrecordedGroups.some((files) => files.has(from) && files.has(to));
   };
 
-  const currentCycles = new Set(cycles.map((c) => c.key));
   const cutFiles = new Set(cutGroups.flatMap((group) => group.files));
   return {
     newCycles: cycles.filter(
@@ -920,10 +919,8 @@ function compareCycles(
         !importsAlong(c.key).every((key) => recorded.has(key) || mayBeOld(key)),
     ),
     staleCycles: [...listed]
-      .filter(
-        (cycle) =>
-          !currentCycles.has(cycle) &&
-          importsAlong(cycle).some((key) => !currentImports.has(key)),
+      .filter((cycle) =>
+        importsAlong(cycle).some((key) => !currentImports.has(key)),
       )
       .sort(),
     newImports: cutGroups

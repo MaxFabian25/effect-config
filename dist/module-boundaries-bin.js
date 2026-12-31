@@ -1468,11 +1468,10 @@ function compareCycles(baseline, cycles, cutGroups, currentImports) {
     const [from = "", to = ""] = key.split(" -> ");
     return unrecordedGroups.some((files) => files.has(from) && files.has(to));
   };
-  const currentCycles = new Set(cycles.map((c) => c.key));
   const cutFiles = new Set(cutGroups.flatMap((group) => group.files));
   return {
     newCycles: cycles.filter((c) => !cutFiles.has(c.nodes[0] ?? "") && !listed.has(c.key) && !importsAlong(c.key).every((key) => recorded.has(key) || mayBeOld(key))),
-    staleCycles: [...listed].filter((cycle) => !currentCycles.has(cycle) && importsAlong(cycle).some((key) => !currentImports.has(key))).sort(),
+    staleCycles: [...listed].filter((cycle) => importsAlong(cycle).some((key) => !currentImports.has(key))).sort(),
     newImports: cutGroups.flatMap((group) => group.imports).filter((key) => !known.has(key) && !mayBeOld(key)),
     staleImports: [...recorded].filter((key) => !currentImports.has(key)).sort(),
     uncheckedImports: [...currentImports].filter((key) => !known.has(key) && mayBeOld(key))

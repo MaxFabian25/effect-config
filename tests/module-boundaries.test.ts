@@ -183,6 +183,35 @@ describe("a baseline for a group with more cycles than the list holds", () => {
     ),
   );
 
+  it.effect("reports an import that goes from outside the listed cycles", () =>
+    ratchetMesh(
+      mesh(7),
+      // The 250 listed cycles all start with `f1 -> f2`.
+      mesh(7, ["f1 -> f7"]),
+      ({ status, output }) =>
+        Effect.sync(() => {
+          expect(status, output).toBe(0);
+          expect(output).toContain(
+            "0 resolved cycle(s), 1 resolved import(s)) via --update-baseline",
+          );
+        }),
+    ),
+  );
+
+  it.effect("reports a resolved cycle of a group with a full list", () =>
+    ratchetMesh(
+      { "src/x.ts": 'import "./y.ts";\n', "src/y.ts": 'import "./x.ts";\n' },
+      { "src/x.ts": "" },
+      ({ status, output }) =>
+        Effect.sync(() => {
+          expect(status, output).toBe(0);
+          expect(output).toContain(
+            "(0 resolved violation(s), 1 resolved cycle(s)) via --update-baseline",
+          );
+        }),
+    ),
+  );
+
   it.effect("fails when another file joins the group", () =>
     ratchetMesh(
       mesh(7),
