@@ -362,11 +362,13 @@ By default a pull request runs the full `test-command`. List the test files in `
 ```
 
 - **`run`** gets the options for a report and the chosen files added at its end. It may fail only because of a test, so put a coverage limit or another check under `also`. Set `"runner": "vitest"` when it starts Vitest. With `bun test`, keep `--parallel`, because Bun writes no report when a test ends its process without it.
-- **`select`** prints a JSON list of the test files that the difference between `$BASE_SHA` and the checkout can affect, or `{ "everything": "the reason" }`. Without it, every test runs.
+- **`select`** prints a JSON list of the test files that the difference between `$BASE_SHA` and the checkout can affect, or `{ "everything": "the reason" }`. Without it, every test runs. They all run too when the list leaves out a test file that the change edits. When the list is empty, the run says which files changed that no test reads.
 - **`also`** holds commands that run after the test files. `select` can name them too. Each runs once per content.
 - **`inputs`** is a command that prints what the tests read from outside the checkout, such as the commit of another repository. A pass counts later only when it prints the same.
 - **`selectInputs`**, set to `true`, lets `select` also judge a change of `inputs`, so that not every test runs again after it. `select` then finds what `inputs` printed for the earlier pass in `$BASE_INPUTS`, and names the tests that the difference can affect as well. The variable is empty when `inputs` still prints the same.
 - **`anyProcessor`** is a command that prints a JSON list of the names whose pass on one processor also counts on another with the same operating system, such as ARM and x64 on Linux. Leave out each test that compiles, starts a compiled program or names a platform, because its result can differ. A failure counts on every processor. Without this command, or when it fails, a pass counts only on its own processor.
+- **`skipped`** says why tests may be skipped, in rows such as `{ "files": ["tests/mac.test.ts"], "on": ["linux", "win32"], "why": "These tests start Mac programs." }`. Without `on`, a row holds on every system. A row whose files are gone stops the run.
+- **`unexplainedSkips`**, set to `"fail"`, fails the run when a file skips a test, or holds none, and no row of `skipped` explains it on this system. So a tool that disappears from a machine can't turn its tests off without a word. Set it to `"warn"`, or leave it out, to get a warning only.
 - **`sameMachines`**, set to `true`, says that all runs on one system have the same tools, as on GitHub's own machines. A file with a skipped test then counts as passed in a pull request too, because `main` would skip that test again.
 
 `bunx --no-install effect-config tests` runs the same choice on your computer, and `--list` only names it.
