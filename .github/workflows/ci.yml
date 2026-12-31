@@ -55,7 +55,7 @@ jobs:
       - name: Check formatting with bun fmt
         run: bun run format:check
 
-      - name: Audit locked dependencies with bun audit
+      - name: Audit locked dependencies
         run: bun src/bin.ts audit
 
       - name: Run effect-doctor on self

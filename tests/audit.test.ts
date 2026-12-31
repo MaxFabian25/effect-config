@@ -7,13 +7,14 @@ import {
   vi,
 } from "vite-plus/test";
 import * as fs from "node:fs";
+import { spawn } from "node:child_process";
 import * as http from "node:http";
 import * as path from "node:path";
 import { gunzipSync } from "node:zlib";
 import { Effect, Result, Schema } from "effect";
 import type { Level } from "../src/audit.ts";
 import { runAudit } from "../src/audit.ts";
-import { Sandbox } from "./sandbox.ts";
+import { BIN, Sandbox } from "./sandbox.ts";
 
 // These start processes, which a busy computer slows down.
 vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
@@ -131,6 +132,27 @@ const audit = async (
   };
 };
 
+/** Runs the command itself. The registry is in this process, so nothing here may block it. */
+const command = (
+  box: Sandbox,
+  env: Readonly<Record<string, string>>,
+  ...args: ReadonlyArray<string>
+) =>
+  Effect.runPromise(
+    Effect.callback<{ code: number | null; output: string }>((resume) => {
+      const child = spawn(process.execPath, [BIN, "audit", ...args], {
+        cwd: box.root,
+        env: { ...box.env, ...env },
+      });
+      let output = "";
+      child.stdout.on("data", (text) => (output += String(text)));
+      child.stderr.on("data", (text) => (output += String(text)));
+      child.on("close", (code) => {
+        resume(Effect.succeed({ code, output }));
+      });
+    }),
+  );
+
 /** A push event whose commit before the push is this one. */
 const push = (box: Sandbox, before: string) => {
   const event = path.join(box.root, ".git", "push.json");
@@ -225,6 +247,21 @@ describe("a pull request", () => {
     expect((await audit(box, env, "high", "app")).code).toBe(1);
   });
 
+  test("in a folder below passes beside a notice that this folder had before", async () => {
+    using box = start({ a: "1.0.0" });
+    const below = (packages: Readonly<Record<string, string>>) =>
+      Object.fromEntries(
+        Object.entries(project(packages)).map(([name, text]) => [
+          `app/${name}`,
+          text,
+        ]),
+      );
+    box.write(below({ old: "1.0.0" }));
+    box.commit();
+    const env = box.pullRequest(below({ old: "1.0.0", a: "1.0.0" }));
+    expect((await audit(box, env, "high", "app")).code).toBe(0);
+  });
+
   test("tested together with another one fails for the notice of either", async () => {
     using box = start({ old: "1.0.0" });
     const env = box.pullRequest(project({ old: "1.0.0", bad: "1.0.0" }));
@@ -314,6 +351,23 @@ describe("a run that isn't a pull request's", () => {
     box.write(project({ old: "1.0.0", bad: "1.0.0" }));
     expect((await audit(box)).code).toBe(1);
   });
+});
+
+test("the command takes the level from its option, and high without one", async () => {
+  using box = start({ a: "1.0.0" });
+  const env = box.pullRequest(project({ a: "1.0.0", mild: "1.0.0" }));
+  const [usual, high, moderate, wrong] = await Promise.all([
+    command(box, env),
+    command(box, env, "--audit-level=high"),
+    command(box, env, "--audit-level=moderate"),
+    command(box, env, "--audit-level=none"),
+  ]);
+  expect(usual.code).toBe(0);
+  expect(high.code).toBe(0);
+  expect(moderate.code).toBe(1);
+  expect(moderate.output).toContain("https://example.com/MILD");
+  expect(wrong.code).toBe(2);
+  expect(wrong.output).toContain("--audit-level can't be none");
 });
 
 test("a folder without package.json is an error, because Bun would call it clean", async () => {
