@@ -221,7 +221,7 @@ If tests must ignore local `.env` files, pass `{ envMode: "isolated" }` as the s
 
 ## One CI pattern for every repository
 
-1. A pull request runs the quick checks and the tests that its change can affect, merged into the newest `main`.
+1. A pull request runs the quick checks and the tests that its change can affect, merged into the newest `main`. A waiting run keeps the workflow file that it started with. When `main` has changed that file since, the run takes the newest `main` from before that change.
 2. On `main` every test runs, on exactly the content that `main` holds. A test that a pull request passed on that same content counts and doesn't run twice. Manual runs run every test again. A repository can [run less there, and everything once a day](#run-less-on-main-and-everything-once-a-day).
 3. While the newest full run on `main` fails, one open issue says so. It closes when `main` passes.
 4. Nothing installs, releases or deploys a commit of `main` before its full run has passed.

@@ -188,16 +188,55 @@ describe("the two jobs of effect-verify.yml", () => {
 });
 
 describe("the merge into the newest main", () => {
-  const merge = (box: Sandbox, base: string, head: string) =>
+  const merge = (box: Sandbox, base: string, head: string, start = "gone") =>
     box.run(
       [
         "bash",
         "-e",
+        "-o",
+        "pipefail",
         "-c",
         step("Merge the pull request into the newest main").run ?? "",
       ],
-      { BASE: `origin/${base}`, MAIN: "origin/main", HEAD_SHA: head },
+      {
+        BASE: `origin/${base}`,
+        MAIN: "origin/main",
+        HEAD_SHA: head,
+        START_SHA: start,
+        CALLER: "owner/repo/.github/workflows/ci.yml@refs/pull/7/merge",
+        GITHUB_SERVER_URL: "https://github.com",
+        TOKEN: "made-up",
+      },
     );
+  /**
+   * A pull request whose run started from the first main. After that, each entry of `later` is one commit on main.
+   * `topic` is what the pull request itself changes.
+   */
+  const waited = (
+    topic: Readonly<Record<string, string>>,
+    later: ReadonlyArray<Readonly<Record<string, string>>>,
+  ) => {
+    const box = new Sandbox({
+      ".github/workflows/ci.yml": "one\n",
+      "script.ts": "one\n",
+    });
+    box.commit();
+    box.git("switch", "-q", "-c", "topic");
+    box.write(topic);
+    const head = box.commit();
+    // GitHub's own merge commit, with the main from the start as its first parent.
+    box.git("switch", "-q", "--detach", "main");
+    box.git("merge", "-q", "--no-ff", "-m", "Merge", head);
+    const start = box.git("rev-parse", "HEAD");
+    box.git("switch", "-q", "main");
+    const commits = later.map((files) => {
+      box.write(files);
+      return box.commit();
+    });
+    box.git("update-ref", "refs/remotes/origin/main", "main");
+    box.git("checkout", "-q", "--detach", head);
+    return { box, head, start, commits };
+  };
   /** A clone that has the branch checked out while main has moved on. */
   const clone = (mine: string, theirs: Readonly<Record<string, string>>) => {
     const box = new Sandbox({ a: "one\n" });
@@ -235,6 +274,72 @@ describe("the merge into the newest main", () => {
     const ran = merge(box, "main", head);
     expect(ran.exitCode).not.toBe(0);
     expect(ran.output).toContain("CONFLICT");
+  });
+
+  test("takes the main from before the first change of the caller's workflow since the run started", () => {
+    const { box, head, start, commits } = waited({ mine: "new" }, [
+      { other: "new" },
+      { ".github/workflows/ci.yml": "two\n", "script.ts": "two\n" },
+      { ".github/workflows/ci.yml": "three\n" },
+    ]);
+    using _ = box;
+    const ran = merge(box, "main", head, start);
+    expect(ran.exitCode, ran.output).toBe(0);
+    expect(box.git("rev-parse", "HEAD^1", "HEAD^2")).toBe(
+      `${commits[0]}\n${head}`,
+    );
+    expect(box.read("script.ts") + box.read("other")).toBe("one\nnew");
+    expect(ran.output).toContain(`from before ${commits[1]}`);
+  });
+
+  test("takes the newest main when only other files have changed, another workflow included", () => {
+    const { box, head, start, commits } = waited({ mine: "new" }, [
+      { ".github/workflows/other.yml": "new\n" },
+      { "script.ts": "two\n" },
+    ]);
+    using _ = box;
+    const ran = merge(box, "main", head, start);
+    expect(ran.exitCode, ran.output).toBe(0);
+    expect(box.git("rev-parse", "HEAD^1")).toBe(commits[1]);
+    expect(ran.output).not.toContain("from before");
+  });
+
+  test("takes the newest main when only the pull request changes the workflow", () => {
+    const { box, head, start, commits } = waited(
+      { ".github/workflows/ci.yml": "mine\n" },
+      [{ other: "new" }],
+    );
+    using _ = box;
+    expect(merge(box, "main", head, start).exitCode).toBe(0);
+    expect(box.git("rev-parse", "HEAD^1")).toBe(commits[0]);
+  });
+
+  test("takes the newest main when the workflow changed before the run started, on a branch older than that", () => {
+    const { box, head } = waited({ mine: "new" }, []);
+    using _ = box;
+    box.git("switch", "-q", "main");
+    box.write({ ".github/workflows/ci.yml": "two\n" });
+    box.commit();
+    box.git("switch", "-q", "--detach", "main");
+    box.git("merge", "-q", "--no-ff", "-m", "Merge", head);
+    const start = box.git("rev-parse", "HEAD");
+    box.git("switch", "-q", "main");
+    box.write({ other: "new" });
+    const newest = box.commit();
+    box.git("update-ref", "refs/remotes/origin/main", newest);
+    expect(merge(box, "main", head, start).exitCode).toBe(0);
+    expect(box.git("rev-parse", "HEAD^1")).toBe(newest);
+  });
+
+  test("takes the newest main when GitHub no longer has the commit of the start", () => {
+    const { box, head, commits } = waited({ mine: "new" }, [
+      { ".github/workflows/ci.yml": "two\n" },
+    ]);
+    using _ = box;
+    const ran = merge(box, "main", head);
+    expect(ran.exitCode, ran.output).toBe(0);
+    expect(box.git("rev-parse", "HEAD^1")).toBe(commits[0]);
+    expect(ran.output).toContain("can't tell");
   });
 });
 
