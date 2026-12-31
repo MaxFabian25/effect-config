@@ -539,6 +539,27 @@ describe("a push to main with the records of its earlier commits", () => {
     expect(main.merge({ "docs/a.md": "x" }).files).toEqual([]);
   });
 
+  test("repeats what failed here, although it has passed later on another system", () => {
+    const { box, main } = start();
+    using _ = box;
+    box.write({ hidden: "broken" });
+    box.commit();
+    expect(main.start({ GITHUB_EVENT_NAME: "schedule" }).exitCode).toBe(1);
+    box.write({ hidden: "" });
+    box.commit();
+    expect(main.start({ GITHUB_EVENT_NAME: "schedule" }).exitCode).toBe(0);
+    const later = ".git/earlier/main/997.json";
+    box.write({
+      [later]: box
+        .read(later)
+        .replace(/"system":"[^"]+"/u, '"system":"elsewhere-x64"'),
+    });
+    expect(main.mergePassed({ "docs/a.md": "x" }).files).toEqual([
+      "a",
+      "plants",
+    ]);
+  });
+
   test("repeats a failed command after the tests", () => {
     const { box, main } = start();
     using _ = box;
