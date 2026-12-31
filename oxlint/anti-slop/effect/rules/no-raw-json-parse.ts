@@ -28,17 +28,20 @@ function configuredFolders(option: unknown): ReadonlyArray<string> {
   }
   const { folders } = option;
   return Array.isArray(folders)
-    ? folders.filter((folder) => typeof folder === "string")
+    ? [
+        ...DEFAULT_FOLDERS,
+        ...folders.filter((folder) => typeof folder === "string"),
+      ]
     : DEFAULT_FOLDERS;
 }
 
-/** Disallow raw JSON.parse inside the configured folders (`src` by default) or inside any Effect callback. */
+/** Disallow raw JSON.parse inside `src`, inside the folders that the option adds, or inside any Effect callback. */
 export const noRawJsonParseRule = defineRule({
   meta: {
     type: "problem",
     docs: {
       description:
-        "Disallow raw JSON.parse(...) inside src/**, or the folders that the option names, and inside Effect callbacks so JSON boundaries decode through Schema.fromJsonString.",
+        "Disallow raw JSON.parse(...) inside src/**, the folders that the option adds, and inside Effect callbacks so JSON boundaries decode through Schema.fromJsonString.",
     },
     messages: {
       rawJsonParse:
@@ -50,7 +53,7 @@ export const noRawJsonParseRule = defineRule({
         properties: {
           folders: {
             type: "array",
-            items: { type: "string", minLength: 1 },
+            items: { type: "string", minLength: 1, pattern: "^[^*]*$" },
             minItems: 1,
             uniqueItems: true,
           },

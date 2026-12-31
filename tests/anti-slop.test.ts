@@ -339,9 +339,10 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
       runOxlintFixture(files, undefined, {
         "anti-slop/no-raw-json-parse": ["error", { folders }],
       });
-    const [named, everywhere] = await Promise.all([
-      lint(["src", "./scripts/"]),
+    const [named, everywhere, pattern] = await Promise.all([
+      lint(["./scripts/"]),
       lint(["."]),
+      lint(["scripts/**"]),
     ]);
     const found = (output: string) =>
       [...output.matchAll(/^(\S+\.ts):\d+/gmu)]
@@ -354,6 +355,10 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
     ]);
     expect(named.output).toContain("in `./scripts/` because");
     expect(found(everywhere.output)).toHaveLength(4);
+    expect(pattern.exitCode).not.toBe(0);
+    expect(pattern.output).toContain(
+      "Options validation failed for rule 'anti-slop/no-raw-json-parse'",
+    );
   });
 
   test("no-throw-in-effect flags a throw in every callback that a call into Effect runs", async () => {

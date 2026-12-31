@@ -114,12 +114,12 @@ For stricter Effect boundary hygiene (opt-in, leaving `oxlint/base.json` backwar
 - `anti-slop/no-run-promise-in-effect-test`: disallows `Effect.runPromise` and `Effect.runSync`, called or at the end of a pipe, inside `test(...)` / `it(...)` callbacks in Vitest test files (`vitest`, `vite-plus/test`, `@effect/vitest`), allowing `bun:test` files, lifecycle hooks, and standalone scripts; use `it.effect` or `it.live` from `@effect/vitest`.
 - `effecttsgo/prefer-schema-tagged-error`: enforces `Schema.TaggedError` over `Data.TaggedError`.
 
-To refuse `JSON.parse` in more folders than `src`, name them all. A name counts at the top of the repository and deeper, such as `packages/app/scripts`, and `.` stands for the whole repository:
+To refuse `JSON.parse` in more folders, name the ones to add. `src` always counts. A name counts at the top of the repository and deeper, such as `packages/app/scripts`, and `.` stands for the whole repository. Patterns such as `scripts/**` are refused:
 
 ```json
 {
   "rules": {
-    "anti-slop/no-raw-json-parse": ["error", { "folders": ["src", "scripts"] }]
+    "anti-slop/no-raw-json-parse": ["error", { "folders": ["scripts"] }]
   }
 }
 ```
@@ -709,7 +709,7 @@ bunx --no-install --bun effect-config boundaries --strict .
 bunx --no-install --bun effect-config boundaries --json ../app-a ../app-b
 ```
 
-The first three judge code as the rules of `oxlint/strict-boundaries.json` do. The audit differs in three ways: it reports only a `throw` of a built-in error such as `new Error(...)`, it looks for `JSON.parse` in `src/` and in Effects whatever folders the rule's option names, and it also reports lines on which a comment turns the rule off.
+The first three judge code as the rules of `oxlint/strict-boundaries.json` do. The audit differs mainly in three ways: it reports only a `throw` of a built-in error such as `new Error(...)`, it looks for `JSON.parse` in `src/` and in Effects whatever folders the rule's option names, and it also reports lines on which a comment turns the rule off.
 
 ## Stop a change that brings in a security notice (`effect-config audit`)
 

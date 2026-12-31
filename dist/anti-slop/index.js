@@ -663,13 +663,16 @@ function configuredFolders(option) {
     return DEFAULT_FOLDERS;
   }
   const { folders } = option;
-  return Array.isArray(folders) ? folders.filter((folder) => typeof folder === "string") : DEFAULT_FOLDERS;
+  return Array.isArray(folders) ? [
+    ...DEFAULT_FOLDERS,
+    ...folders.filter((folder) => typeof folder === "string")
+  ] : DEFAULT_FOLDERS;
 }
 var noRawJsonParseRule = defineRule({
   meta: {
     type: "problem",
     docs: {
-      description: "Disallow raw JSON.parse(...) inside src/**, or the folders that the option names, and inside Effect callbacks so JSON boundaries decode through Schema.fromJsonString."
+      description: "Disallow raw JSON.parse(...) inside src/**, the folders that the option adds, and inside Effect callbacks so JSON boundaries decode through Schema.fromJsonString."
     },
     messages: {
       rawJsonParse: "Avoid raw `JSON.parse(...)` {{place}} because it bypasses Schema validation and throws an untyped SyntaxError. Use `Schema.decodeUnknownEffect(Schema.fromJsonString(...))` or `Schema.decodeUnknownSync(Schema.fromJsonString(...))` instead."
@@ -680,7 +683,7 @@ var noRawJsonParseRule = defineRule({
         properties: {
           folders: {
             type: "array",
-            items: { type: "string", minLength: 1 },
+            items: { type: "string", minLength: 1, pattern: "^[^*]*$" },
             minItems: 1,
             uniqueItems: true
           }
