@@ -1334,14 +1334,20 @@ describe("effect-boundaries / module-boundaries", () => {
   it.effect("fails when scanRoots names a missing folder or a file", () =>
     withFixture({ "src/a.ts": "" }, (dir) =>
       Effect.gen(function* () {
-        const error = yield* Effect.flip(
-          checkModuleBoundaries(dir, {
-            config: { scanRoots: ["src", "scr", "src/a.ts"] },
-          }),
-        );
-        expect(error.message).toBe(
-          `"scanRoots" names what is missing or no readable folder in ${yield* Effect.promise(() => fs.realpath(dir))}: "scr", "src/a.ts"`,
-        );
+        const root = yield* Effect.promise(() => fs.realpath(dir));
+        const check = (...scanRoots: ReadonlyArray<string>) =>
+          checkModuleBoundaries(dir, { config: { scanRoots } });
+        for (const wrong of ["scr", "src/a.ts"]) {
+          const error = yield* Effect.flip(check("src", wrong));
+          expect(error.message).toBe(
+            `"scanRoots" names what is missing or no readable folder in ${root}: "${wrong}"`,
+          );
+        }
+        expect(yield* check("src")).toMatchObject({
+          filesScanned: 1,
+          warnings: [],
+          exitCode: 0,
+        });
       }),
     ),
   );
@@ -1394,6 +1400,8 @@ describe("effect-boundaries / module-boundaries", () => {
           "src/b.ts": "",
           "src/broken/tsconfig.json": "{ nope",
           "src/broken/a.ts": "",
+          "src/alone/tsconfig.json": JSON.stringify({ extends: "./gone.json" }),
+          "src/alone/a.ts": "",
           "src/fine/tsconfig.json": "{}",
           "src/fine/a.ts": "",
         },
@@ -1403,6 +1411,7 @@ describe("effect-boundaries / module-boundaries", () => {
             expect(report.exitCode).toBe(0);
             expect(report.warnings).toEqual([
               'tsconfig.json extends "./gone.json", "preset/strict", which can\'t be read. Any import through "paths" or "outDir" from there went unchecked.',
+              'src/alone/tsconfig.json extends "./gone.json", which can\'t be read. Any import through "paths" or "outDir" from there went unchecked.',
               expect.stringMatching(
                 /^src\/broken\/tsconfig\.json can't be read \(.+\)\. Any import through "paths" or "outDir" from there went unchecked\.$/u,
               ),
