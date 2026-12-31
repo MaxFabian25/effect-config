@@ -3869,6 +3869,12 @@ var TestsConfig = Schema11.Struct({
   inputs: Schema11.optional(Schema11.NonEmptyString),
   selectInputs: Schema11.optional(Schema11.Boolean),
   sameMachines: Schema11.optional(Schema11.Boolean),
+  skipped: Schema11.optional(Schema11.Array(Schema11.Struct({
+    files: Globs,
+    on: Schema11.optional(Schema11.NonEmptyArray(Schema11.Literals(["darwin", "linux", "win32"]))),
+    why: Schema11.NonEmptyString
+  }))),
+  unexplainedSkips: Schema11.optional(Schema11.Literals(["fail", "warn"])),
   anyProcessor: Schema11.optional(Schema11.NonEmptyString)
 });
 var decodeConfig3 = Schema11.decodeUnknownResult(TestsConfig, {
@@ -3956,7 +3962,16 @@ function select(place, command, base, known, baseInputs = "") {
   if ("everything" in names)
     return names;
   const unknown = names.find((name) => !known.has(name));
-  return unknown === undefined ? names : { everything: `the selection names ${unknown}, which is no test here` };
+  if (unknown !== undefined) {
+    return {
+      everything: `the selection names ${unknown}, which is no test here`
+    };
+  }
+  const changed = changedFiles(place, base);
+  if (Result13.isFailure(changed))
+    return { everything: changed.failure };
+  const missed = changed.success.find((file) => known.has(file) && !names.includes(file));
+  return missed === undefined ? names : { everything: `the selection leaves out ${missed}, which changed` };
 }
 var comparable = ({ selectInputs = false }, { inputs, system }) => (record) => record.system === system && (record.inputs === inputs || selectInputs && !record.inputs.endsWith(`
 `) && record.inputs.split(`
@@ -4147,6 +4162,7 @@ var plan = Effect10.fnUntraced(function* (place, config, wanted, known, content)
     leftToDaily
   };
 });
+var maySkip = ({ skipped = [] }, file) => skipped.some(({ files, on }) => matches(files)(file) && (on === undefined || on.some((system) => system === process.platform)));
 var runFiles = Effect10.fnUntraced(function* (place, config, files) {
   const folder = yield* Effect10.acquireRelease(Effect10.try({
     try: () => fs6.mkdtempSync(path11.join(os2.tmpdir(), "effect-tests-")),
@@ -4158,26 +4174,33 @@ var runFiles = Effect10.fnUntraced(function* (place, config, files) {
     ...files.map((file) => `./${file}`)
   ]);
   const results = yield* readText(report).pipe(Effect10.mapError(() => "the tests left no report"), Effect10.flatMap((text) => Effect10.fromResult(readJunit(text, place.cwd))), Effect10.result);
-  const unexplained = {
+  const unclear = {
+    unexplained: [],
     passed: new Set,
     failed: files,
     exitCode: exitCode === 0 ? 1 : exitCode
   };
   if (Result13.isFailure(results)) {
     yield* Console4.error(`::error::After the tests: ${results.failure}.`);
-    return unexplained;
+    return unclear;
   }
   const { incomplete, passed } = results.success;
   const failed = files.filter((file) => !passed.has(file));
   if (exitCode === 0 && failed.length > 0) {
     yield* Console4.error(`::error::The test command ended with 0, but its report shows no pass for ${failed.join(", ")}.`);
-    return unexplained;
+    return unclear;
   }
   if (exitCode !== 0 && (failed.length === 0 || config.runner === "vitest")) {
-    return unexplained;
+    return unclear;
+  }
+  const unexplained = files.filter((file) => incomplete.has(file) && !maySkip(config, file));
+  const isRefused = config.unexplainedSkips === "fail";
+  if (unexplained.length > 0) {
+    yield* Console4.log(`::${isRefused ? "error" : "warning"} title=Tests that did not run::These files skipped a test or hold none here: ${unexplained.join(", ")}. The tests need something that this machine lacks, or nobody meant to skip them. When that is right on ${process.platform}, give the reason under "skipped" in ${TESTS_FILE}.`);
   }
   return {
-    passed: config.sameMachines ? passed : passed.difference(incomplete),
+    unexplained: isRefused ? unexplained : [],
+    passed: (config.sameMachines ? passed : passed.difference(incomplete)).difference(new Set(isRefused ? unexplained : [])),
     failed,
     exitCode
   };
@@ -4224,6 +4247,10 @@ var runTests = Effect10.fn("runTests")(function* (place, options) {
   if (files.length === 0) {
     return yield* failWith(`${TESTS_FILE}: "files" matches no file`);
   }
+  const dead = (config.skipped ?? []).flatMap((row) => row.files).find((glob) => !files.some(matches([glob])));
+  if (dead !== undefined) {
+    return yield* failWith(`${TESTS_FILE}: "skipped" lists ${dead}, which matches no test file`);
+  }
   const also = Object.entries(config.also ?? {});
   const known = new Set([...files, ...also.map(([name]) => name)]);
   const base = findBase(place, options);
@@ -4244,6 +4271,13 @@ var runTests = Effect10.fn("runTests")(function* (place, options) {
   yield* listNames("Left to the daily run", leftToDaily);
   yield* listNames("To run", run);
   yield* Console4.log(`${run.length} of ${known.size} to run, ${wanted.length - run.length - leftToDaily.size} passed before, ${leftToDaily.size} left to the daily run, ${known.size - wanted.length} not affected.`);
+  if (wanted.length === 0) {
+    const changed = Result13.flatMap(base, (commit) => changedFiles(place, commit));
+    const names = Result13.getOrElse(changed, () => []);
+    const said = `No test reads what changed: ${names.slice(0, 20).join(", ") || "no file"}${names.length > 20 ? ` and ${names.length - 20} more` : ""}.`;
+    yield* Console4.log(`::notice title=Nothing to test::${said}`);
+    yield* appendSummary(place, `**Nothing to test:** ${said}`);
+  }
   if (options.list)
     return 0;
   const passed = new Set(same.keys());
@@ -4283,13 +4317,16 @@ effect-tests-record ${name} ${packed}
   });
   yield* keep();
   const now = run.filter((name) => files.includes(name));
+  const unexplained = new Set;
   if (now.length > 0) {
     const before = git(place, "status", "--porcelain");
     const first = yield* runFiles(place, config, now);
     for (const file of first.passed)
       if (known.has(file))
         passed.add(file);
-    yield* passesNow(now.filter((file) => !first.failed.includes(file)));
+    for (const file of first.unexplained)
+      unexplained.add(file);
+    yield* passesNow(now.filter((file) => !first.failed.includes(file) && !unexplained.has(file)));
     yield* keep();
     if (first.exitCode !== 0) {
       const again = first.failed;
@@ -4303,7 +4340,9 @@ effect-tests-record ${name} ${packed}
       for (const file of second.passed)
         if (known.has(file))
           passed.add(file);
-      yield* passesNow(again.filter((file) => !second.failed.includes(file)));
+      for (const file of second.unexplained)
+        unexplained.add(file);
+      yield* passesNow(again.filter((file) => !second.failed.includes(file) && !unexplained.has(file)));
       yield* keep();
       if (second.exitCode !== 0)
         return second.exitCode;
@@ -4326,7 +4365,7 @@ ${name}: ${command}`);
     yield* passesNow([name]);
     yield* keep();
   }
-  return 0;
+  return unexplained.size > 0 ? 1 : 0;
 });
 
 // src/github-expressions.ts
@@ -9585,6 +9624,12 @@ var TestsConfig2 = Schema16.Struct({
   inputs: Schema16.optional(Schema16.NonEmptyString),
   selectInputs: Schema16.optional(Schema16.Boolean),
   sameMachines: Schema16.optional(Schema16.Boolean),
+  skipped: Schema16.optional(Schema16.Array(Schema16.Struct({
+    files: Globs,
+    on: Schema16.optional(Schema16.NonEmptyArray(Schema16.Literals(["darwin", "linux", "win32"]))),
+    why: Schema16.NonEmptyString
+  }))),
+  unexplainedSkips: Schema16.optional(Schema16.Literals(["fail", "warn"])),
   anyProcessor: Schema16.optional(Schema16.NonEmptyString)
 });
 var decodeConfig4 = Schema16.decodeUnknownResult(TestsConfig2, {
@@ -9659,7 +9704,16 @@ function select2(place, command, base, known, baseInputs = "") {
   if ("everything" in names)
     return names;
   const unknown = names.find((name) => !known.has(name));
-  return unknown === undefined ? names : { everything: `the selection names ${unknown}, which is no test here` };
+  if (unknown !== undefined) {
+    return {
+      everything: `the selection names ${unknown}, which is no test here`
+    };
+  }
+  const changed = changedFiles(place, base);
+  if (Result19.isFailure(changed))
+    return { everything: changed.failure };
+  const missed = changed.success.find((file) => known.has(file) && !names.includes(file));
+  return missed === undefined ? names : { everything: `the selection leaves out ${missed}, which changed` };
 }
 var comparable2 = ({ selectInputs = false }, { inputs, system }) => (record) => record.system === system && (record.inputs === inputs || selectInputs && !record.inputs.endsWith(`
 `) && record.inputs.split(`
@@ -9850,6 +9904,7 @@ var plan2 = Effect16.fnUntraced(function* (place, config, wanted, known, content
     leftToDaily
   };
 });
+var maySkip2 = ({ skipped = [] }, file) => skipped.some(({ files, on }) => matches(files)(file) && (on === undefined || on.some((system) => system === process.platform)));
 var runFiles2 = Effect16.fnUntraced(function* (place, config, files) {
   const folder = yield* Effect16.acquireRelease(Effect16.try({
     try: () => fs11.mkdtempSync(path18.join(os4.tmpdir(), "effect-tests-")),
@@ -9861,26 +9916,33 @@ var runFiles2 = Effect16.fnUntraced(function* (place, config, files) {
     ...files.map((file) => `./${file}`)
   ]);
   const results = yield* readText2(report).pipe(Effect16.mapError(() => "the tests left no report"), Effect16.flatMap((text) => Effect16.fromResult(readJunit(text, place.cwd))), Effect16.result);
-  const unexplained = {
+  const unclear = {
+    unexplained: [],
     passed: new Set,
     failed: files,
     exitCode: exitCode === 0 ? 1 : exitCode
   };
   if (Result19.isFailure(results)) {
     yield* Console7.error(`::error::After the tests: ${results.failure}.`);
-    return unexplained;
+    return unclear;
   }
   const { incomplete, passed } = results.success;
   const failed = files.filter((file) => !passed.has(file));
   if (exitCode === 0 && failed.length > 0) {
     yield* Console7.error(`::error::The test command ended with 0, but its report shows no pass for ${failed.join(", ")}.`);
-    return unexplained;
+    return unclear;
   }
   if (exitCode !== 0 && (failed.length === 0 || config.runner === "vitest")) {
-    return unexplained;
+    return unclear;
+  }
+  const unexplained = files.filter((file) => incomplete.has(file) && !maySkip2(config, file));
+  const isRefused = config.unexplainedSkips === "fail";
+  if (unexplained.length > 0) {
+    yield* Console7.log(`::${isRefused ? "error" : "warning"} title=Tests that did not run::These files skipped a test or hold none here: ${unexplained.join(", ")}. The tests need something that this machine lacks, or nobody meant to skip them. When that is right on ${process.platform}, give the reason under "skipped" in ${TESTS_FILE2}.`);
   }
   return {
-    passed: config.sameMachines ? passed : passed.difference(incomplete),
+    unexplained: isRefused ? unexplained : [],
+    passed: (config.sameMachines ? passed : passed.difference(incomplete)).difference(new Set(isRefused ? unexplained : [])),
     failed,
     exitCode
   };
@@ -9927,6 +9989,10 @@ var runTests2 = Effect16.fn("runTests")(function* (place, options) {
   if (files.length === 0) {
     return yield* failWith2(`${TESTS_FILE2}: "files" matches no file`);
   }
+  const dead = (config.skipped ?? []).flatMap((row) => row.files).find((glob) => !files.some(matches([glob])));
+  if (dead !== undefined) {
+    return yield* failWith2(`${TESTS_FILE2}: "skipped" lists ${dead}, which matches no test file`);
+  }
   const also = Object.entries(config.also ?? {});
   const known = new Set([...files, ...also.map(([name]) => name)]);
   const base = findBase(place, options);
@@ -9947,6 +10013,13 @@ var runTests2 = Effect16.fn("runTests")(function* (place, options) {
   yield* listNames2("Left to the daily run", leftToDaily);
   yield* listNames2("To run", run);
   yield* Console7.log(`${run.length} of ${known.size} to run, ${wanted.length - run.length - leftToDaily.size} passed before, ${leftToDaily.size} left to the daily run, ${known.size - wanted.length} not affected.`);
+  if (wanted.length === 0) {
+    const changed = Result19.flatMap(base, (commit) => changedFiles(place, commit));
+    const names = Result19.getOrElse(changed, () => []);
+    const said = `No test reads what changed: ${names.slice(0, 20).join(", ") || "no file"}${names.length > 20 ? ` and ${names.length - 20} more` : ""}.`;
+    yield* Console7.log(`::notice title=Nothing to test::${said}`);
+    yield* appendSummary2(place, `**Nothing to test:** ${said}`);
+  }
   if (options.list)
     return 0;
   const passed = new Set(same.keys());
@@ -9986,13 +10059,16 @@ effect-tests-record ${name} ${packed}
   });
   yield* keep();
   const now = run.filter((name) => files.includes(name));
+  const unexplained = new Set;
   if (now.length > 0) {
     const before = git(place, "status", "--porcelain");
     const first = yield* runFiles2(place, config, now);
     for (const file of first.passed)
       if (known.has(file))
         passed.add(file);
-    yield* passesNow(now.filter((file) => !first.failed.includes(file)));
+    for (const file of first.unexplained)
+      unexplained.add(file);
+    yield* passesNow(now.filter((file) => !first.failed.includes(file) && !unexplained.has(file)));
     yield* keep();
     if (first.exitCode !== 0) {
       const again = first.failed;
@@ -10006,7 +10082,9 @@ effect-tests-record ${name} ${packed}
       for (const file of second.passed)
         if (known.has(file))
           passed.add(file);
-      yield* passesNow(again.filter((file) => !second.failed.includes(file)));
+      for (const file of second.unexplained)
+        unexplained.add(file);
+      yield* passesNow(again.filter((file) => !second.failed.includes(file) && !unexplained.has(file)));
       yield* keep();
       if (second.exitCode !== 0)
         return second.exitCode;
@@ -10029,7 +10107,7 @@ ${name}: ${command}`);
     yield* passesNow([name]);
     yield* keep();
   }
-  return 0;
+  return unexplained.size > 0 ? 1 : 0;
 });
 
 // src/bin.ts
