@@ -246,16 +246,16 @@ describe("a scheduled run looks for a full run by hand", () => {
   );
 
   test.each([
-    ["started again", { attempt: 2 }, 1],
-    ["every hour", { cron: "22 * * * *" }, 1],
-    ["at two hours", { cron: "22 4,16 * * *" }, 1],
-    ["without a schedule", { cron: "" }, 1],
-    ["by hand", { event: "workflow_dispatch" }, 0],
-  ])("tests everything in a run %s", async (_, options, asked) => {
+    ["started again", { attempt: 2 }, 1, "started this run again"],
+    ["every hour", { cron: "22 * * * *" }, 1, "no single time"],
+    ["at two hours", { cron: "22 4,16 * * *" }, 1, "no single time"],
+    ["at two minutes", { cron: "2,22 4 * * *" }, 1, "no single time"],
+    ["without a schedule", { cron: "" }, 1, "no single time"],
+    ["by hand", { event: "workflow_dispatch" }, 0, ""],
+  ])("tests everything in a run %s", async (_, options, asked, why) => {
     const others = [{ at: "2026-12-31T04:26:00Z", job: "success" }];
-    expect(await look(others, options)).toMatchObject({
-      found: "false",
-      asked,
-    });
+    const { said, ...rest } = await look(others, options);
+    expect(rest).toMatchObject({ found: "false", asked });
+    expect(said).toContain(why);
   });
 });
