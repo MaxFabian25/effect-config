@@ -595,7 +595,7 @@ The package also installs the same command as `effect-doctor`, its earlier name.
 
 ### Checks
 
-In a workspace, the pin and Vite checks also read each package that `workspaces` in `package.json` or `packages` in `pnpm-workspace.yaml` names. They know nested patterns, such as `apps/*/web` and `packages/**`, and exclusions, such as `!packages/old`. With `**`, they leave out `dist`, `target` and `coverage`. A package whose `package.json` can't be parsed is reported as `package-json-invalid`, and a broken `pnpm-workspace.yaml` as `pnpm-workspace-invalid`.
+In a workspace, the pin and Vite checks also read each package that `workspaces` in `package.json` or `packages` in `pnpm-workspace.yaml` names. They know nested patterns, such as `apps/*/web` and `packages/**`, and exclusions, such as `!packages/old`. With `**` or braces, they leave out `dist`, `target` and `coverage`. A package whose `package.json` can't be parsed is reported as `package-json-invalid`, and a broken `pnpm-workspace.yaml` as `pnpm-workspace-invalid`.
 
 1. Exact pins and version parity across `effect` and co-released `@effect/*` packages.
 2. Exact pins (`@effect/tsgo`, `oxlint`, `oxlint-tsgolint`, `@oxlint/plugins`), `oxlint` / `@oxlint/plugins` parity, and `@effect/tsgo` / `oxlint-tsgolint` lockstep compatibility. For a dependency on `catalog:` or `catalog:<name>`, all checks use the version from the catalogs in the root `package.json` and in `pnpm-workspace.yaml`.

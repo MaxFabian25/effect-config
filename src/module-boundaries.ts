@@ -369,6 +369,22 @@ function extractExportTarget(val: unknown): string | undefined {
   return undefined;
 }
 
+/** Whether a folder below `root`, or one above it there, is a link. */
+const isLinked = Effect.fnUntraced(function* (root: string, dirRel: string) {
+  const fsSvc = yield* DoctorFileSystem;
+  let parent = root;
+  for (const part of dirRel.split("/")) {
+    const entries = yield* fsSvc
+      .readDirEntries(parent)
+      .pipe(Effect.orElseSucceed(() => []));
+    if (entries.some((entry) => entry.name === part && entry.isSymbolicLink)) {
+      return true;
+    }
+    parent = path.join(parent, part);
+  }
+  return false;
+});
+
 const discoverWorkspaces = Effect.fnUntraced(function* (
   root: string,
   pnpmPatterns: ReadonlyArray<string>,
@@ -382,11 +398,12 @@ const discoverWorkspaces = Effect.fnUntraced(function* (
   ];
   if (patterns.length === 0) return [];
 
-  const folders = yield* findWorkspaceFolders(root, patterns, {
-    followLinks: false,
-  });
-  const dirs = folders.filter(
-    (dirRel) => !isBuildOutput(dirRel) && !dirRel.startsWith("../"),
+  const folders = yield* findWorkspaceFolders(root, patterns);
+  const dirs = yield* Effect.filter(
+    folders.filter(
+      (dirRel) => !isBuildOutput(dirRel) && !dirRel.startsWith("../"),
+    ),
+    (dirRel) => Effect.map(isLinked(root, dirRel), (linked) => !linked),
   );
 
   const rawPackages: Array<{

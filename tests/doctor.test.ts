@@ -1582,7 +1582,10 @@ ${extra}
           "../shared",
           ".",
           "!packages/old",
+          "!packages/gone/**",
         ),
+        "packages/package.json": LOOSE,
+        "packages/gone/package.json": LOOSE,
         "packages/a/package.json": LOOSE,
         "packages/a/dist/package.json": LOOSE,
         "packages/a/node_modules/b/package.json": LOOSE,
@@ -1599,6 +1602,7 @@ ${extra}
         "effect-pin-range ../shared/package.json",
         "effect-pin-range apps/shop/web/package.json",
         "effect-pin-range crates/native/package.json",
+        "effect-pin-range packages/package.json",
         "effect-pin-range packages/a/package.json",
         "effect-pin-range packages/deep/er/package.json",
       ],
@@ -1630,6 +1634,26 @@ ${extra}
         "effect-pin-range packages/a/package.json",
         "lint-pin-range packages/b/package.json",
       ],
+    ],
+    [
+      "the catalog `default` of pnpm under its short name",
+      {
+        "pnpm-workspace.yaml":
+          "packages: ['packages/*']\ncatalogs:\n  default:\n    effect: 4.2.0\n",
+        "packages/a/package.json":
+          '{ "dependencies": { "effect": "catalog:" } }',
+      },
+      [],
+    ],
+    [
+      "the main catalog of pnpm under the name `default`",
+      {
+        "pnpm-workspace.yaml":
+          "packages: ['packages/*']\ncatalog:\n  effect: 4.2.0\n",
+        "packages/a/package.json":
+          '{ "dependencies": { "effect": "catalog:default" } }',
+      },
+      [],
     ],
     [
       "a pnpm-workspace.yaml that can't be parsed",
@@ -1728,8 +1752,15 @@ ${extra}
     ["- run: npm exec -- bun check", true],
     ["- run: |\n    set -e\n    bun \\\n      check", true],
     ["- run: (bun check)", true],
+    ["- run: >-\n    bun run\n    check", true],
+    ["- run: npm run check --prefix ./", true],
+    ["- run: bun run --no-script check", true],
     // Bun's own test runner, not the script `test`.
     ["- run: bun test", false],
+    ["- run: bun prune", false],
+    // Bun's own checker, not the script `check`.
+    ["- run: bun check --no-script", false],
+    ["- run: bun --no-script check", false],
     ["- run: bun build", false],
     // Unknown to npm without `run`.
     ["- run: npm check", false],
@@ -1747,6 +1778,7 @@ ${extra}
         "package.json": withScripts({
           test: "bun run check",
           build: "bun run check",
+          prune: "bun run check",
         }),
         ".github/workflows/ci.yml": job("ubuntu-latest", step, REST),
       });
@@ -1754,6 +1786,36 @@ ${extra}
         isFollowed ? [] : CI_CHECKS,
       );
     }),
+  );
+
+  it.effect.each<readonly [folder: string, isFollowed: boolean]>([
+    ["web", true],
+    ["./web/", true],
+    ["api", false],
+  ])(
+    "follows --prefix %s from the workflows of the folder above web: %s",
+    ([folder, isFollowed]) =>
+      Effect.gen(function* () {
+        const files = Object.fromEntries(
+          Object.entries(makeCleanRepoFiles("/top/web")).filter(
+            ([file]) => !/\/\.git(?:hub)?\//u.test(file),
+          ),
+        );
+        files["/top/.git/HEAD"] = "ref: refs/heads/main\n";
+        files["/top/.github/workflows/ci.yml"] = job(
+          "ubuntu-latest",
+          `- run: npm run check --prefix ${folder}`,
+          REST,
+        );
+        const { findings } = yield* inspectRepository("/top/web").pipe(
+          Effect.provideService(DoctorFileSystem, makeMemoryFs(files)),
+        );
+        expect(
+          findings.flatMap(({ code }) =>
+            CI_CHECKS.includes(code) ? [code] : [],
+          ),
+        ).toEqual(isFollowed ? [] : CI_CHECKS);
+      }),
   );
 
   test.each([

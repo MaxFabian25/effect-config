@@ -659,6 +659,8 @@ const SCRIPT_CALL_RE =
 function expandScriptCommands(
   text: string,
   scripts: Readonly<Record<string, string>>,
+  /** The folder of these scripts, seen from the one that holds the workflows. */
+  home: string,
 ): string {
   const seen = new Set<string>();
   const parts: Array<string> = [text];
@@ -667,11 +669,16 @@ function expandScriptCommands(
     text.replace(/^[ \t]*(?:-[ \t]+)?name:.*$/gmu, ""),
   ];
   for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
-    const unfolded = next.replace(/\\\r?\n/gu, " ");
+    const unfolded = next
+      .replace(/\\\r?\n/gu, " ")
+      // A folded `run: >-` can end its line before the script's name.
+      .replace(/\b((?:bun|npm|pnpm|yarn)\s+run(?:-script)?)\s+/gu, "$1 ");
     for (const [, command = ""] of unfolded.matchAll(SCRIPT_CALL_RE)) {
       const call = readScriptCall(command.trim().split(/\s+/u));
       // With `--cwd` and its like, the script belongs to another package.
-      if (call === undefined || (call.folder ?? ".") !== ".") continue;
+      if (call === undefined) continue;
+      const folder = path.posix.join(call.folder ?? ".", "/");
+      if (folder !== "./" && folder !== path.posix.join(home, "/")) continue;
       for (const name of call.names) {
         const body = scripts[name];
         if (body === undefined || seen.has(name)) continue;
@@ -828,13 +835,17 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
     ...readCatalogs([pnpm]),
     ...rootPkgResult.success.catalogs,
   ]);
+  // pnpm and Bun take these two names for the same catalog.
+  const byDefault = catalogs.get("catalog:") ?? catalogs.get("catalog:default");
+  if (byDefault !== undefined) {
+    catalogs.set("catalog:", byDefault).set("catalog:default", byDefault);
+  }
   const rootPkg = resolveCatalogs(rootPkgResult.success, catalogs);
   const workspacePkgs: Array<PackageJsonInfo> = [];
-  for (const folder of yield* findWorkspaceFolders(
-    repoDir,
-    [...rootPkg.workspaces, ...getStringArray(pnpm["packages"])],
-    { followLinks: true },
-  )) {
+  for (const folder of yield* findWorkspaceFolders(repoDir, [
+    ...rootPkg.workspaces,
+    ...getStringArray(pnpm["packages"]),
+  ])) {
     const file = path.join(folder, "package.json");
     const result = yield* Effect.result(
       readPackageJson(path.join(repoDir, file)),
@@ -1722,7 +1733,14 @@ export const inspectRepository = Effect.fn("inspectRepository")(function* (
       }
     }
 
-    const expandedCiText = expandScriptCommands(combinedWorkflowText, scripts);
+    const expandedCiText = expandScriptCommands(
+      combinedWorkflowText,
+      scripts,
+      path.relative(
+        path.resolve(workflowsRoot, "../.."),
+        path.resolve(repoDir),
+      ),
+    );
     const usesReusableVerify =
       /uses:\s*\S+\/\.github\/workflows\/effect-verify(?:-pairs)?\.yml@/u.test(
         combinedWorkflowText,

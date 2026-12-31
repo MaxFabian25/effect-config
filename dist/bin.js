@@ -5337,6 +5337,7 @@ var PNPM_OR_YARN_BUILT_IN = new Set([
   "constraints",
   "dedupe",
   "deploy",
+  "dlx",
   "doctor",
   "env",
   "fetch",
@@ -5369,9 +5370,7 @@ var BUILT_IN = new Set([
   "add",
   "audit",
   "create",
-  "dlx",
   "exec",
-  "fmt",
   "info",
   "init",
   "link",
@@ -5386,6 +5385,27 @@ var BUILT_IN = new Set([
   "upgrade",
   "why",
   "x"
+]);
+var BUN_BUILT_IN = new Set([
+  "a",
+  "build",
+  "c",
+  "completions",
+  "config",
+  "dedupe",
+  "deploy",
+  "discord",
+  "help",
+  "list",
+  "login",
+  "logout",
+  "patch-commit",
+  "prune",
+  "rm",
+  "test",
+  "uninstall",
+  "up",
+  "whoami"
 ]);
 var INSTALL_SCRIPTS = [
   "preinstall",
@@ -5530,7 +5550,7 @@ function readScriptCall(words) {
     }
     if (runner === "npm")
       name = NPM_SHORTHANDS.get(name ?? "");
-    else if (BUILT_IN.has(name ?? "") || (runner === "bun" ? /^(?:test|build)$/u.test(name ?? "") : PNPM_OR_YARN_BUILT_IN.has(name ?? ""))) {
+    else if (BUILT_IN.has(name ?? "") || (runner === "bun" ? BUN_BUILT_IN : PNPM_OR_YARN_BUILT_IN).has(name ?? "") || runner === "bun" && /^(?:check|fmt)$/u.test(name ?? "") && args.includes("--no-script")) {
       return;
     }
   }
@@ -5983,12 +6003,12 @@ var readPnpmWorkspace = Effect12.fn("readPnpmWorkspace")(function* (root) {
   const settings = yield* Effect12.fromResult(Yaml2.parse(yield* fsSvc.readText(file))).pipe(Effect12.mapError(({ message }) => new DoctorFsError({ path: file, message: `Invalid YAML: ${message}` })));
   return isRecord(settings) ? settings : {};
 });
-var findWorkspaceFolders = Effect12.fn("findWorkspaceFolders")(function* (root, patterns, options) {
+var findWorkspaceFolders = Effect12.fn("findWorkspaceFolders")(function* (root, patterns) {
   const fsSvc = yield* DoctorFileSystem;
   const given = patterns.map((pattern) => pattern.trim());
   const wanted = given.filter((pattern) => !pattern.startsWith("!")).map(normPosix);
   const unwanted = given.filter((pattern) => pattern.startsWith("!")).map((pattern) => normPosix(pattern.slice(1)));
-  const fits = (folder, pattern) => folder === pattern || path13.posix.matchesGlob(folder, pattern);
+  const fits = (folder, pattern) => folder === pattern || path13.posix.matchesGlob(folder, pattern) || pattern.endsWith("/**") && path13.posix.matchesGlob(folder, pattern.slice(0, -3));
   const found = new Set;
   const walk = (folder, pattern, depth) => Effect12.gen(function* () {
     if (folder !== "" && folder !== "." && fits(folder, pattern) && !unwanted.some((other) => fits(folder, other)) && (yield* fsSvc.exists(path13.join(root, folder, "package.json")))) {
@@ -6006,7 +6026,7 @@ var findWorkspaceFolders = Effect12.fn("findWorkspaceFolders")(function* (root, 
       const inner = folder === "" ? name : `${folder}/${name}`;
       if (isDirectory) {
         yield* walk(inner, pattern, depth - 1);
-      } else if (isSymbolicLink && options.followLinks) {
+      } else if (isSymbolicLink) {
         yield* walk(inner, pattern, isDeep ? 0 : depth - 1);
       }
     }
@@ -6419,17 +6439,20 @@ var findUntypedJsTests = (repoDir) => findFiles(["tests", "test"].map((name) => 
   matches: (name) => UNTYPED_JS_TEST_RE.test(name)
 }).pipe(Effect13.map((files) => files.map((file) => path14.relative(repoDir, file))));
 var SCRIPT_CALL_RE = /(?<![\w.@-])(?=((?:bun|npm|pnpm|yarn)[ \t]+[^\n;&|<>()\]},"'`#]+))/gu;
-function expandScriptCommands(text, scripts) {
+function expandScriptCommands(text, scripts, home) {
   const seen = new Set;
   const parts = [text];
   const queue = [
     text.replace(/^[ \t]*(?:-[ \t]+)?name:.*$/gmu, "")
   ];
   for (let next = queue.shift();next !== undefined; next = queue.shift()) {
-    const unfolded = next.replace(/\\\r?\n/gu, " ");
+    const unfolded = next.replace(/\\\r?\n/gu, " ").replace(/\b((?:bun|npm|pnpm|yarn)\s+run(?:-script)?)\s+/gu, "$1 ");
     for (const [, command = ""] of unfolded.matchAll(SCRIPT_CALL_RE)) {
       const call = readScriptCall(command.trim().split(/\s+/u));
-      if (call === undefined || (call.folder ?? ".") !== ".")
+      if (call === undefined)
+        continue;
+      const folder = path14.posix.join(call.folder ?? ".", "/");
+      if (folder !== "./" && folder !== path14.posix.join(home, "/"))
         continue;
       for (const name of call.names) {
         const body = scripts[name];
@@ -6540,9 +6563,16 @@ var inspectRepository = Effect13.fn("inspectRepository")(function* (rawDir, opti
     ...readCatalogs([pnpm]),
     ...rootPkgResult.success.catalogs
   ]);
+  const byDefault = catalogs.get("catalog:") ?? catalogs.get("catalog:default");
+  if (byDefault !== undefined) {
+    catalogs.set("catalog:", byDefault).set("catalog:default", byDefault);
+  }
   const rootPkg = resolveCatalogs(rootPkgResult.success, catalogs);
   const workspacePkgs = [];
-  for (const folder of yield* findWorkspaceFolders(repoDir, [...rootPkg.workspaces, ...getStringArray(pnpm["packages"])], { followLinks: true })) {
+  for (const folder of yield* findWorkspaceFolders(repoDir, [
+    ...rootPkg.workspaces,
+    ...getStringArray(pnpm["packages"])
+  ])) {
     const file = path14.join(folder, "package.json");
     const result = yield* Effect13.result(readPackageJson(path14.join(repoDir, file)));
     if (Result15.isSuccess(result)) {
@@ -6946,7 +6976,7 @@ ${removeCommentLines(wfText)}`;
         pushFinding(code, "error", `Job \`${job}\` can run on a self-hosted runner (\`${runner}\`) and uses ${use}${trail}. ${advice}`, `.github/workflows/${file}`);
       }
     }
-    const expandedCiText = expandScriptCommands(combinedWorkflowText, scripts);
+    const expandedCiText = expandScriptCommands(combinedWorkflowText, scripts, path14.relative(path14.resolve(workflowsRoot, "../.."), path14.resolve(repoDir)));
     const usesReusableVerify = /uses:\s*\S+\/\.github\/workflows\/effect-verify(?:-pairs)?\.yml@/u.test(combinedWorkflowText);
     const reusableDisablesFormat = usesReusableVerify && /run-format:\s*false\b/u.test(combinedWorkflowText);
     const reusableDisablesAudit = usesReusableVerify && /run-audit:\s*false\b/u.test(combinedWorkflowText);
@@ -8045,6 +8075,18 @@ function extractExportTarget(val) {
   }
   return;
 }
+var isLinked = Effect15.fnUntraced(function* (root, dirRel) {
+  const fsSvc = yield* DoctorFileSystem;
+  let parent = root;
+  for (const part of dirRel.split("/")) {
+    const entries = yield* fsSvc.readDirEntries(parent).pipe(Effect15.orElseSucceed(() => []));
+    if (entries.some((entry) => entry.name === part && entry.isSymbolicLink)) {
+      return true;
+    }
+    parent = path16.join(parent, part);
+  }
+  return false;
+});
 var discoverWorkspaces = Effect15.fnUntraced(function* (root, pnpmPatterns) {
   const rootPkgRes = readJsoncSync(path16.join(root, "package.json"));
   const patterns = [
@@ -8053,10 +8095,8 @@ var discoverWorkspaces = Effect15.fnUntraced(function* (root, pnpmPatterns) {
   ];
   if (patterns.length === 0)
     return [];
-  const folders = yield* findWorkspaceFolders(root, patterns, {
-    followLinks: false
-  });
-  const dirs = folders.filter((dirRel) => !isBuildOutput(dirRel) && !dirRel.startsWith("../"));
+  const folders = yield* findWorkspaceFolders(root, patterns);
+  const dirs = yield* Effect15.filter(folders.filter((dirRel) => !isBuildOutput(dirRel) && !dirRel.startsWith("../")), (dirRel) => Effect15.map(isLinked(root, dirRel), (linked) => !linked));
   const rawPackages = [];
   for (const dirRel of dirs) {
     const parsed = readJsoncSync(path16.join(root, dirRel, "package.json"));

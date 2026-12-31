@@ -163,6 +163,7 @@ const PNPM_OR_YARN_BUILT_IN = new Set<string>([
   "constraints",
   "dedupe",
   "deploy",
+  "dlx",
   "doctor",
   "env",
   "fetch",
@@ -196,9 +197,7 @@ const BUILT_IN = new Set<string>([
   "add",
   "audit",
   "create",
-  "dlx",
   "exec",
-  "fmt",
   "info",
   "init",
   "link",
@@ -213,6 +212,28 @@ const BUILT_IN = new Set<string>([
   "upgrade",
   "why",
   "x",
+]);
+/** Commands of Bun alone that do, as Bun 1.5.0 runs them. */
+const BUN_BUILT_IN = new Set<string>([
+  "a",
+  "build",
+  "c",
+  "completions",
+  "config",
+  "dedupe",
+  "deploy",
+  "discord",
+  "help",
+  "list",
+  "login",
+  "logout",
+  "patch-commit",
+  "prune",
+  "rm",
+  "test",
+  "uninstall",
+  "up",
+  "whoami",
 ]);
 const INSTALL_SCRIPTS = [
   "preinstall",
@@ -402,9 +423,13 @@ export function readScriptCall(
     if (runner === "npm") name = NPM_SHORTHANDS.get(name ?? "");
     else if (
       BUILT_IN.has(name ?? "") ||
-      (runner === "bun"
-        ? /^(?:test|build)$/u.test(name ?? "")
-        : PNPM_OR_YARN_BUILT_IN.has(name ?? ""))
+      (runner === "bun" ? BUN_BUILT_IN : PNPM_OR_YARN_BUILT_IN).has(
+        name ?? "",
+      ) ||
+      // Bun's own checker and formatter, which a script of the same name otherwise hides.
+      (runner === "bun" &&
+        /^(?:check|fmt)$/u.test(name ?? "") &&
+        args.includes("--no-script"))
     ) {
       return undefined;
     }

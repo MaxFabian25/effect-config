@@ -46,14 +46,10 @@ export const readPnpmWorkspace = Effect.fn("readPnpmWorkspace")(function* (
 
 /**
  * The folders with a `package.json` that the patterns name, from `root`. A pattern
- * after `!` takes folders out. Without `followLinks`, a linked folder is no package.
+ * after `!` takes folders out.
  */
 export const findWorkspaceFolders = Effect.fn("findWorkspaceFolders")(
-  function* (
-    root: string,
-    patterns: ReadonlyArray<string>,
-    options: { readonly followLinks: boolean },
-  ) {
+  function* (root: string, patterns: ReadonlyArray<string>) {
     const fsSvc = yield* DoctorFileSystem;
     const given = patterns.map((pattern) => pattern.trim());
     const wanted = given
@@ -63,7 +59,11 @@ export const findWorkspaceFolders = Effect.fn("findWorkspaceFolders")(
       .filter((pattern) => pattern.startsWith("!"))
       .map((pattern) => normPosix(pattern.slice(1)));
     const fits = (folder: string, pattern: string) =>
-      folder === pattern || path.posix.matchesGlob(folder, pattern);
+      folder === pattern ||
+      path.posix.matchesGlob(folder, pattern) ||
+      // For Bun and npm, `packages/**` names `packages` too.
+      (pattern.endsWith("/**") &&
+        path.posix.matchesGlob(folder, pattern.slice(0, -3)));
     const found = new Set<string>();
 
     /** Goes `depth` folders down from `folder`. */
@@ -101,7 +101,7 @@ export const findWorkspaceFolders = Effect.fn("findWorkspaceFolders")(
           const inner = folder === "" ? name : `${folder}/${name}`;
           if (isDirectory) {
             yield* walk(inner, pattern, depth - 1);
-          } else if (isSymbolicLink && options.followLinks) {
+          } else if (isSymbolicLink) {
             // Below a link, a search without an end could go round in circles.
             yield* walk(inner, pattern, isDeep ? 0 : depth - 1);
           }

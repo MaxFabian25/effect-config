@@ -908,12 +908,12 @@ var readPnpmWorkspace = Effect3.fn("readPnpmWorkspace")(function* (root) {
   const settings = yield* Effect3.fromResult(Yaml.parse(yield* fsSvc.readText(file))).pipe(Effect3.mapError(({ message }) => new DoctorFsError({ path: file, message: `Invalid YAML: ${message}` })));
   return isRecord(settings) ? settings : {};
 });
-var findWorkspaceFolders = Effect3.fn("findWorkspaceFolders")(function* (root, patterns, options) {
+var findWorkspaceFolders = Effect3.fn("findWorkspaceFolders")(function* (root, patterns) {
   const fsSvc = yield* DoctorFileSystem;
   const given = patterns.map((pattern) => pattern.trim());
   const wanted = given.filter((pattern) => !pattern.startsWith("!")).map(normPosix);
   const unwanted = given.filter((pattern) => pattern.startsWith("!")).map((pattern) => normPosix(pattern.slice(1)));
-  const fits = (folder, pattern) => folder === pattern || path3.posix.matchesGlob(folder, pattern);
+  const fits = (folder, pattern) => folder === pattern || path3.posix.matchesGlob(folder, pattern) || pattern.endsWith("/**") && path3.posix.matchesGlob(folder, pattern.slice(0, -3));
   const found = new Set;
   const walk = (folder, pattern, depth) => Effect3.gen(function* () {
     if (folder !== "" && folder !== "." && fits(folder, pattern) && !unwanted.some((other) => fits(folder, other)) && (yield* fsSvc.exists(path3.join(root, folder, "package.json")))) {
@@ -931,7 +931,7 @@ var findWorkspaceFolders = Effect3.fn("findWorkspaceFolders")(function* (root, p
       const inner = folder === "" ? name : `${folder}/${name}`;
       if (isDirectory) {
         yield* walk(inner, pattern, depth - 1);
-      } else if (isSymbolicLink && options.followLinks) {
+      } else if (isSymbolicLink) {
         yield* walk(inner, pattern, isDeep ? 0 : depth - 1);
       }
     }
@@ -1131,6 +1131,18 @@ function extractExportTarget(val) {
   }
   return;
 }
+var isLinked = Effect4.fnUntraced(function* (root, dirRel) {
+  const fsSvc = yield* DoctorFileSystem;
+  let parent = root;
+  for (const part of dirRel.split("/")) {
+    const entries = yield* fsSvc.readDirEntries(parent).pipe(Effect4.orElseSucceed(() => []));
+    if (entries.some((entry) => entry.name === part && entry.isSymbolicLink)) {
+      return true;
+    }
+    parent = path4.join(parent, part);
+  }
+  return false;
+});
 var discoverWorkspaces = Effect4.fnUntraced(function* (root, pnpmPatterns) {
   const rootPkgRes = readJsoncSync(path4.join(root, "package.json"));
   const patterns = [
@@ -1139,10 +1151,8 @@ var discoverWorkspaces = Effect4.fnUntraced(function* (root, pnpmPatterns) {
   ];
   if (patterns.length === 0)
     return [];
-  const folders = yield* findWorkspaceFolders(root, patterns, {
-    followLinks: false
-  });
-  const dirs = folders.filter((dirRel) => !isBuildOutput(dirRel) && !dirRel.startsWith("../"));
+  const folders = yield* findWorkspaceFolders(root, patterns);
+  const dirs = yield* Effect4.filter(folders.filter((dirRel) => !isBuildOutput(dirRel) && !dirRel.startsWith("../")), (dirRel) => Effect4.map(isLinked(root, dirRel), (linked) => !linked));
   const rawPackages = [];
   for (const dirRel of dirs) {
     const parsed = readJsoncSync(path4.join(root, dirRel, "package.json"));
