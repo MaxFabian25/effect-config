@@ -188,7 +188,13 @@ describe("the two jobs of effect-verify.yml", () => {
 });
 
 describe("the merge into the newest main", () => {
-  const merge = (box: Sandbox, base: string, head: string, start = "gone") =>
+  const merge = (
+    box: Sandbox,
+    base: string,
+    head: string,
+    start = "gone",
+    workflow = "ci.yml",
+  ) =>
     box.run(
       [
         "bash",
@@ -203,7 +209,7 @@ describe("the merge into the newest main", () => {
         MAIN: "origin/main",
         HEAD_SHA: head,
         START_SHA: start,
-        CALLER: "owner/repo/.github/workflows/ci.yml@refs/pull/7/merge",
+        CALLER: `owner/repo/.github/workflows/${workflow}@refs/pull/7/merge`,
         GITHUB_SERVER_URL: "https://github.com",
         TOKEN: "made-up",
       },
@@ -302,6 +308,17 @@ describe("the merge into the newest main", () => {
     expect(ran.exitCode, ran.output).toBe(0);
     expect(box.git("rev-parse", "HEAD^1")).toBe(commits[1]);
     expect(ran.output).not.toContain("from before");
+  });
+
+  test("takes a workflow's name literally, also when it has the signs of a pattern", () => {
+    const { box, head, start, commits } = waited({ mine: "new" }, [
+      { ".github/workflows/ci1.yml": "new\n" },
+      { ".github/workflows/ci[1].yml": "new\n" },
+    ]);
+    using _ = box;
+    const ran = merge(box, "main", head, start, "ci[1].yml");
+    expect(ran.exitCode, ran.output).toBe(0);
+    expect(box.git("rev-parse", "HEAD^1")).toBe(commits[0]);
   });
 
   test("takes the newest main when only the pull request changes the workflow", () => {

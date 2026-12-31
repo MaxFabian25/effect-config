@@ -165,7 +165,7 @@ jobs:
           }
           if git cat-file -e "$START_SHA^{commit}" 2>/dev/null || fetch_start; then
             file="${CALLER%%@*}"
-            changed="$(git rev-list --reverse --first-parent "$START_SHA^1..$base" -- "${file#*/*/}" | sed -n 1p)"
+            changed="$(git rev-list --reverse --first-parent "$START_SHA^1..$base" -- ":(literal)${file#*/*/}" | sed -n 1p)"
             if [ -n "$changed" ]; then
               base="$(git rev-parse --verify "$changed^1")"
               echo "::notice::This run still has the workflow from before $changed, so it tests with the main before that commit. Merge main into the branch to test with the newest one."
