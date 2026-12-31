@@ -108,6 +108,8 @@ export function pullRequestChecks(
     return Object.entries(jobs).flatMap(([id, value]) => {
       if (needs.has(id.toLowerCase())) return [];
       const job = asFields(value);
+      // The workflow passes without this job, so nobody needs to require it.
+      if (job["continue-on-error"] === true) return [];
       const strategy = asFields(job["strategy"]);
       return matrixRows(strategy, outer).flatMap((matrix) => {
         const scope: Scope = { ...outer, matrix };

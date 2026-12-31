@@ -4578,6 +4578,8 @@ function pullRequestChecks(workflowTexts) {
       if (needs.has(id.toLowerCase()))
         return [];
       const job = asFields(value);
+      if (job["continue-on-error"] === true)
+        return [];
       const strategy = asFields(job["strategy"]);
       return matrixRows(strategy, outer).flatMap((matrix) => {
         const scope = { ...outer, matrix };

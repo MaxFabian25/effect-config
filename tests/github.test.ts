@@ -269,6 +269,7 @@ describe("the names of the checks", () => {
   // The doctor can't read these files elsewhere, so it knows the names by heart.
   test.each([
     ["effect-verify.yml", "verify / Effect verify"],
+    ["effect-verify-pairs.yml", "verify / Effect verify"],
     ["run-tests.yml", "verify / Test"],
   ])("%s has the same names here as for its callers", (file, name) => {
     const text = fs.readFileSync(
@@ -402,6 +403,7 @@ describe("the names of the checks", () => {
         "check-main": `if: github.ref == 'refs/heads/main'\n${RUNS}`,
         "check-push": `if: \${{ github.event_name == 'push' }}\n${RUNS}`,
         "check-never": `if: false\n${RUNS}`,
+        "check-maybe": `continue-on-error: true\n${RUNS}`,
         "check-fork": `if: github.event.pull_request.head.repo.fork\n${RUNS}`,
       }),
       "needs.yml": workflow({
