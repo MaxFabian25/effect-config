@@ -450,7 +450,7 @@ jobs:
             const { createHash } = require("node:crypto");
             const { mkdirSync, rmSync, writeFileSync } = require("node:fs");
             const { gunzipSync } = require("node:zlib");
-            const { BRANCH, FOLDER, MAIN_AFFECTED_ONLY, RUNNER_TEMP, SETTINGS } = process.env;
+            const { BRANCH, FOLDER, MAIN_AFFECTED_ONLY, PAIRS, RUNNER_TEMP, SETTINGS } = process.env;
             const earlier = `${RUNNER_TEMP}/effect-tests`.replaceAll("\\", "/");
             rmSync(earlier, { recursive: true, force: true });
             mkdirSync(earlier, { recursive: true });
@@ -562,8 +562,25 @@ jobs:
                 (await Promise.all((await newCommits()).map((commit_sha) => repos.listPullRequestsAssociatedWithCommit({ ...repo, commit_sha })))).flatMap(({ data }) => data);
               const branches = [...new Set(pulls.map(({ head }) => head.ref))];
               const lists = await Promise.all(branches.map((branch) => listRuns({ branch, event: "pull_request", per_page: 10 })));
-              // A fork's run must not say what has passed here.
-              const ours = lists.flat().filter(({ head_repository, id }) => head_repository?.id === payload.repository.id && id !== runId);
+              /** The runs of other pull requests that these passed together with. Each left its results in its own log only. */
+              async function pairRuns() {
+                if (PAIRS !== "true") return [];
+                const statuses = await Promise.all(pulls.map(({ head }) => repos.listCommitStatusesForRef({ ...repo, ref: head.sha, per_page: 100 })));
+                const address = `${context.serverUrl}/${repo.owner}/${repo.repo}/actions/runs/`;
+                const ids = statuses.flatMap(({ data }) => data)
+                  .filter(({ context: name, description, state, target_url }) => name === "tested together" && state === "success" &&
+                    /^Passed with #\d+$/u.test(description ?? "") && target_url?.startsWith(address))
+                  .map(({ target_url }) => Number(target_url.slice(address.length)));
+                const runs = await Promise.all([...new Set(ids)].map((run_id) => actions.getWorkflowRun({ ...repo, run_id })));
+                return runs.map(({ data }) => data).filter((run) => run.workflow_id === workflow_id);
+              }
+              const others = await pairRuns().catch((error) => {
+                core.info(`The results of pairs can't be read, so more tests run: ${error.message}`);
+                return [];
+              });
+              // A fork's run must not say what has passed here. Both pull requests of a pair can be among these.
+              const ours = [...new Map([...lists.flat(), ...others].map((run) => [run.id, run])).values()]
+                .filter(({ head_repository, id }) => head_repository?.id === payload.repository.id && id !== runId);
               const { texts } = await handOver([{ id: runId, head_sha: sha }, ...ours], earlier);
               // A run writes its record after the steps before the tests have passed.
               const records = texts.map((text) => JSON.parse(text));
@@ -935,7 +952,7 @@ jobs:
             const { createHash } = require("node:crypto");
             const { mkdirSync, rmSync, writeFileSync } = require("node:fs");
             const { gunzipSync } = require("node:zlib");
-            const { BRANCH, FOLDER, MAIN_AFFECTED_ONLY, RUNNER_TEMP, SETTINGS } = process.env;
+            const { BRANCH, FOLDER, MAIN_AFFECTED_ONLY, PAIRS, RUNNER_TEMP, SETTINGS } = process.env;
             const earlier = `${RUNNER_TEMP}/effect-tests`.replaceAll("\\", "/");
             rmSync(earlier, { recursive: true, force: true });
             mkdirSync(earlier, { recursive: true });
@@ -1047,8 +1064,25 @@ jobs:
                 (await Promise.all((await newCommits()).map((commit_sha) => repos.listPullRequestsAssociatedWithCommit({ ...repo, commit_sha })))).flatMap(({ data }) => data);
               const branches = [...new Set(pulls.map(({ head }) => head.ref))];
               const lists = await Promise.all(branches.map((branch) => listRuns({ branch, event: "pull_request", per_page: 10 })));
-              // A fork's run must not say what has passed here.
-              const ours = lists.flat().filter(({ head_repository, id }) => head_repository?.id === payload.repository.id && id !== runId);
+              /** The runs of other pull requests that these passed together with. Each left its results in its own log only. */
+              async function pairRuns() {
+                if (PAIRS !== "true") return [];
+                const statuses = await Promise.all(pulls.map(({ head }) => repos.listCommitStatusesForRef({ ...repo, ref: head.sha, per_page: 100 })));
+                const address = `${context.serverUrl}/${repo.owner}/${repo.repo}/actions/runs/`;
+                const ids = statuses.flatMap(({ data }) => data)
+                  .filter(({ context: name, description, state, target_url }) => name === "tested together" && state === "success" &&
+                    /^Passed with #\d+$/u.test(description ?? "") && target_url?.startsWith(address))
+                  .map(({ target_url }) => Number(target_url.slice(address.length)));
+                const runs = await Promise.all([...new Set(ids)].map((run_id) => actions.getWorkflowRun({ ...repo, run_id })));
+                return runs.map(({ data }) => data).filter((run) => run.workflow_id === workflow_id);
+              }
+              const others = await pairRuns().catch((error) => {
+                core.info(`The results of pairs can't be read, so more tests run: ${error.message}`);
+                return [];
+              });
+              // A fork's run must not say what has passed here. Both pull requests of a pair can be among these.
+              const ours = [...new Map([...lists.flat(), ...others].map((run) => [run.id, run])).values()]
+                .filter(({ head_repository, id }) => head_repository?.id === payload.repository.id && id !== runId);
               const { texts } = await handOver([{ id: runId, head_sha: sha }, ...ours], earlier);
               // A run writes its record after the steps before the tests have passed.
               const records = texts.map((text) => JSON.parse(text));
@@ -1280,10 +1314,12 @@ jobs:
       contents: write # to move `tested`
       issues: write # to keep one issue open while the branch fails
       pull-requests: read # for the one that a commit comes from
+      statuses: read # for the run that a pull request passed in together with another one
     runs-on: ${{ inputs.main-runs-on || inputs.runs-on || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     env:
       MAIN_AFFECTED_ONLY: ${{ inputs.main-affected-only }}
+      PAIRS: "true"
       REPORTS: ${{ inputs.report }}
     defaults: *defaults
     outputs:

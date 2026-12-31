@@ -144,6 +144,16 @@ export const makePairs = (
     );
     let text = yield* replace(source, alone, pair + after);
     text = HEADER + text.slice(text.indexOf("\non:\n"));
+    const pullOfCommit =
+      "      pull-requests: read # for the one that a commit comes from\n";
+    text = yield* replace(
+      text,
+      pullOfCommit,
+      `${pullOfCommit}      statuses: read # for the run that a pull request passed in together with another one\n`,
+    );
+    const affected =
+      "      MAIN_AFFECTED_ONLY: ${{ inputs.main-affected-only }}\n";
+    text = yield* replace(text, affected, `${affected}      PAIRS: "true"\n`);
     text = yield* replace(
       text,
       "It finds a token that can only read in $GITHUB_TOKEN",

@@ -284,7 +284,7 @@ jobs:
 ```
 
 - **Who is paired:** a pull request counts as approved while auto-merge is on. When the run of one starts, it takes the approved one that has waited longest, if both merge into `main` without a conflict, and tests the two together. A pull request from a fork, or one whose commit has failed, is tested alone.
-- **When both pass,** the first one merges by its own run. The other one gets the check that `required-check` names, merges by it, and its waiting run ends. This happens only while both are still approved at the commits that were tested.
+- **When both pass,** the first one merges by its own run. The other one gets the check that `required-check` names, merges by it, and its waiting run ends. This happens only while both are still approved at the commits that were tested. The run on `main` for either one finds the results of both.
 - **When the pair fails,** each of the two is tested alone, and neither joins another pair with this commit. So a change that fails holds the other one up for one test.
 - **A partner whose own run starts meanwhile** ends that run, so that the runner takes something else. The run starts again if the pair doesn't pass. If the pair's runner is lost, the next approved pull request that starts puts this right. Until then, somebody can restart the cancelled run by hand.
 - **Your own commands:** `pull-request-command` finds the numbers of both pull requests in `$PULL_REQUESTS`, with a space between them. `HEAD^1` is `main`, and `HEAD^2` holds both changes. The token in `$GITHUB_TOKEN` can write to the repository and end or restart runs here, so run only commands with it that you trust.
