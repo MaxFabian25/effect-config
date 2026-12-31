@@ -61,6 +61,21 @@ const TestsConfig = Schema.Struct({
    * file counts as passed.
    */
   sameMachines: Schema.optional(Schema.Boolean),
+  /** Why tests in these files may be skipped, or why such a file may hold none. */
+  skipped: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        files: Globs,
+        /** The systems on which that holds. Without it, on all. */
+        on: Schema.optional(
+          Schema.NonEmptyArray(Schema.Literals(["darwin", "linux", "win32"])),
+        ),
+        why: Schema.NonEmptyString,
+      }),
+    ),
+  ),
+  /** What a skipped test does that `skipped` doesn't explain. It only warns when this key is missing. */
+  unexplainedSkips: Schema.optional(Schema.Literals(["fail", "warn"])),
   /**
    * Prints a JSON list of the names whose pass on one processor, such as ARM,
    * also counts on another with the same operating system. When it fails, none does.
@@ -181,7 +196,8 @@ export const listCommands = ({
 
 /**
  * What the difference from `base` can affect, and from `baseInputs` unless it is
- * empty. A selection that fails or names something unknown selects everything.
+ * empty. A selection selects everything when it fails, names something unknown
+ * or leaves out a test file that differs, because it can't be right then.
  */
 function select(
   place: Place,
@@ -212,9 +228,19 @@ function select(
   const names = selection.success;
   if ("everything" in names) return names;
   const unknown = names.find((name) => !known.has(name));
-  return unknown === undefined
+  if (unknown !== undefined) {
+    return {
+      everything: `the selection names ${unknown}, which is no test here`,
+    };
+  }
+  const changed = changedFiles(place, base);
+  if (Result.isFailure(changed)) return { everything: changed.failure };
+  const missed = changed.success.find(
+    (file) => known.has(file) && !names.includes(file),
+  );
+  return missed === undefined
     ? names
-    : { everything: `the selection names ${unknown}, which is no test here` };
+    : { everything: `the selection leaves out ${missed}, which changed` };
 }
 
 interface Content {
@@ -649,11 +675,20 @@ const plan = Effect.fnUntraced(function* (
 });
 
 interface Ran {
+  /** Files with a skipped test or without any, although `skipped` gives no reason for this system. */
+  readonly unexplained: ReadonlyArray<string>;
   /** Files in which every test ran and passed. With `sameMachines`, also those with a skipped test or without any. */
   readonly passed: ReadonlySet<string>;
   readonly failed: ReadonlyArray<string>;
   readonly exitCode: number;
 }
+
+const maySkip = ({ skipped = [] }: TestsConfig, file: string): boolean =>
+  skipped.some(
+    ({ files, on }) =>
+      matches(files)(file) &&
+      (on === undefined || on.some((system) => system === process.platform)),
+  );
 
 /**
  * Runs these files once. When the report doesn't explain how the command
@@ -682,14 +717,15 @@ const runFiles = Effect.fnUntraced(function* (
     Effect.flatMap((text) => Effect.fromResult(readJunit(text, place.cwd))),
     Effect.result,
   );
-  const unexplained: Ran = {
+  const unclear: Ran = {
+    unexplained: [],
     passed: new Set(),
     failed: files,
     exitCode: exitCode === 0 ? 1 : exitCode,
   };
   if (Result.isFailure(results)) {
     yield* Console.error(`::error::After the tests: ${results.failure}.`);
-    return unexplained;
+    return unclear;
   }
   const { incomplete, passed } = results.success;
   const failed = files.filter((file) => !passed.has(file));
@@ -697,14 +733,27 @@ const runFiles = Effect.fnUntraced(function* (
     yield* Console.error(
       `::error::The test command ended with 0, but its report shows no pass for ${failed.join(", ")}.`,
     );
-    return unexplained;
+    return unclear;
   }
   // Vitest's report leaves out an error that no test caught.
   if (exitCode !== 0 && (failed.length === 0 || config.runner === "vitest")) {
-    return unexplained;
+    return unclear;
+  }
+  const unexplained = files.filter(
+    (file) => incomplete.has(file) && !maySkip(config, file),
+  );
+  const isRefused = config.unexplainedSkips === "fail";
+  if (unexplained.length > 0) {
+    yield* Console.log(
+      `::${isRefused ? "error" : "warning"} title=Tests that did not run::These files skipped a test or hold none here: ${unexplained.join(", ")}. The tests need something that this machine lacks, or nobody meant to skip them. When that is right on ${process.platform}, give the reason under "skipped" in ${TESTS_FILE}.`,
+    );
   }
   return {
-    passed: config.sameMachines ? passed : passed.difference(incomplete),
+    unexplained: isRefused ? unexplained : [],
+    passed: (config.sameMachines
+      ? passed
+      : passed.difference(incomplete)
+    ).difference(new Set(isRefused ? unexplained : [])),
     failed,
     exitCode,
   };
@@ -769,6 +818,15 @@ export const runTests = Effect.fn("runTests")(function* (
   if (files.length === 0) {
     return yield* failWith(`${TESTS_FILE}: "files" matches no file`);
   }
+  // A reason for files that are gone would excuse the next file of that name.
+  const dead = (config.skipped ?? [])
+    .flatMap((row) => row.files)
+    .find((glob) => !files.some(matches([glob])));
+  if (dead !== undefined) {
+    return yield* failWith(
+      `${TESTS_FILE}: "skipped" lists ${dead}, which matches no test file`,
+    );
+  }
   const also = Object.entries(config.also ?? {});
   const known = new Set([...files, ...also.map(([name]) => name)]);
 
@@ -806,6 +864,15 @@ export const runTests = Effect.fn("runTests")(function* (
   yield* Console.log(
     `${run.length} of ${known.size} to run, ${wanted.length - run.length - leftToDaily.size} passed before, ${leftToDaily.size} left to the daily run, ${known.size - wanted.length} not affected.`,
   );
+  if (wanted.length === 0) {
+    const changed = Result.flatMap(base, (commit) =>
+      changedFiles(place, commit),
+    );
+    const names = Result.getOrElse(changed, () => []);
+    const said = `No test reads what changed: ${names.slice(0, 20).join(", ") || "no file"}${names.length > 20 ? ` and ${names.length - 20} more` : ""}.`;
+    yield* Console.log(`::notice title=Nothing to test::${said}`);
+    yield* appendSummary(place, `**Nothing to test:** ${said}`);
+  }
   if (options.list) return 0;
 
   const passed = new Set(same.keys());
@@ -855,11 +922,17 @@ export const runTests = Effect.fn("runTests")(function* (
   // When something stops this run, the next push to main still learns what it had to run.
   yield* keep();
   const now = run.filter((name) => files.includes(name));
+  const unexplained = new Set<string>();
   if (now.length > 0) {
     const before = git(place, "status", "--porcelain");
     const first = yield* runFiles(place, config, now);
     for (const file of first.passed) if (known.has(file)) passed.add(file);
-    yield* passesNow(now.filter((file) => !first.failed.includes(file)));
+    for (const file of first.unexplained) unexplained.add(file);
+    yield* passesNow(
+      now.filter(
+        (file) => !first.failed.includes(file) && !unexplained.has(file),
+      ),
+    );
     yield* keep();
     if (first.exitCode !== 0) {
       const again = first.failed;
@@ -873,7 +946,12 @@ export const runTests = Effect.fn("runTests")(function* (
       );
       const second = yield* runFiles(place, config, again);
       for (const file of second.passed) if (known.has(file)) passed.add(file);
-      yield* passesNow(again.filter((file) => !second.failed.includes(file)));
+      for (const file of second.unexplained) unexplained.add(file);
+      yield* passesNow(
+        again.filter(
+          (file) => !second.failed.includes(file) && !unexplained.has(file),
+        ),
+      );
       yield* keep();
       if (second.exitCode !== 0) return second.exitCode;
       const said = `failed, and passed on the second try: ${again.join(", ")}`;
@@ -895,5 +973,5 @@ export const runTests = Effect.fn("runTests")(function* (
     yield* passesNow([name]);
     yield* keep();
   }
-  return 0;
+  return unexplained.size > 0 ? 1 : 0;
 });

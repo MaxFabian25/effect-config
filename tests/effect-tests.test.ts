@@ -49,6 +49,17 @@ describe("what runs", () => {
     const ran = new Runs(box).start(box.pullRequest({ "docs/a.md": "x" }));
     expect(ran).toMatchObject({ exitCode: 0, files: [], passed: [] });
     expect(ran.output).toContain("0 of 4 to run");
+    expect(ran.output).toContain("No test reads what changed: docs/a.md.");
+    expect(box.read(".git/summary")).toContain("Nothing to test");
+  });
+
+  test("is everything when the selection leaves out a test that the change edits", () => {
+    using box = repository({}, { select: "echo '[]'" });
+    const ran = new Runs(box).start(
+      box.pullRequest({ [B]: testFile("b", "// edited") }),
+    );
+    expect(ran.files).toEqual(["a", "b", "c", "plants"]);
+    expect(ran.output).toContain(`leaves out ${B}`);
   });
 
   test('is everything, each time, when "inputs" prints nothing', () => {
@@ -478,6 +489,98 @@ if (process.env.TOOL) test("a", () => {});
     passed: ["plants", B, C],
   });
   expect(runs.push()).toMatchObject({ exitCode: 0, files: ["a"] });
+});
+
+describe("a skipped test where skips need a reason", () => {
+  const other = process.platform === "win32" ? "linux" : "win32";
+  const SKIPS = '}); test.skip("needs a tool", () => {';
+  const start = (
+    skipped?: ReadonlyArray<object>,
+    body = SKIPS,
+    more: object = {},
+  ) => {
+    const box = repository(
+      { a: body },
+      { unexplainedSkips: "fail", ...(skipped && { skipped }), ...more },
+    );
+    return { box, runs: new Runs(box) };
+  };
+  const row = { files: [A], why: "a needs a tool" };
+
+  test("fails the run without one, keeps the other passes, and runs again", () => {
+    const { box, runs } = start();
+    using _ = box;
+    const ran = runs.push();
+    expect(ran).toMatchObject({
+      exitCode: 1,
+      // The others still say what they find, and the file gets no second try.
+      files: ["a", "b", "c", "plants"],
+      passed: ["plants", B, C],
+    });
+    expect(ran.output).toContain("::error title=Tests that did not run::");
+    expect(ran.output).toContain(`hold none here: ${A}.`);
+    expect(ran.record).toContain(`"failed":["${A}"]`);
+    expect(runs.push()).toMatchObject({ exitCode: 1, files: ["a"] });
+  });
+
+  test("fails it also where every run has the same tools", () => {
+    const { box, runs } = start(undefined, SKIPS, { sameMachines: true });
+    using _ = box;
+    expect(runs.push()).toMatchObject({
+      exitCode: 1,
+      passed: ["plants", B, C],
+    });
+  });
+
+  test("fails it when the file holds no test at all", () => {
+    const { box, runs } = start();
+    using _ = box;
+    box.write({ [A]: "export {};\n" });
+    box.commit();
+    expect(runs.push()).toMatchObject({ exitCode: 1 });
+  });
+
+  test("fails it when only the second try skips", () => {
+    const { box, runs } = start(
+      undefined,
+      `}); const { existsSync } = await import("node:fs");
+test.skipIf(existsSync(".git/again"))("once", () => {
+  appendFileSync(".git/again", ""); throw new Error("no");`,
+    );
+    using _ = box;
+    expect(runs.push()).toMatchObject({
+      exitCode: 1,
+      files: ["a", "a", "b", "c", "plants"],
+      passed: ["plants", B, C],
+    });
+  });
+
+  test.each([
+    ["on every system", {}, 0],
+    ["on this one", { on: [process.platform] }, 0],
+    ["on another", { on: [other] }, 1],
+    ["for another file too", { files: ["tests/{a,b}.test.ts"] }, 0],
+    ["for another file only", { files: [B] }, 1],
+  ])("with a reason %s", (_, more, exitCode) => {
+    const { box, runs } = start([{ ...row, ...more }]);
+    using _box = box;
+    expect(runs.push()).toMatchObject({ exitCode });
+  });
+
+  test("only warns without the setting", () => {
+    using box = repository({ a: SKIPS });
+    const ran = new Runs(box).push();
+    expect(ran.exitCode).toBe(0);
+    expect(ran.output).toContain("::warning title=Tests that did not run::");
+  });
+
+  test("stops at a reason for a file that is gone", () => {
+    const { box, runs } = start([row, { ...row, files: ["tests/z.test.ts"] }]);
+    using _ = box;
+    const ran = runs.push();
+    expect(ran).toMatchObject({ exitCode: 2, files: [] });
+    expect(ran.output).toContain("tests/z.test.ts, which matches no test file");
+  });
 });
 
 describe("a test command that hides something", () => {
