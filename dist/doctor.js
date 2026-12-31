@@ -2456,13 +2456,15 @@ var readMain = Effect5.fnUntraced(function* (place, config, folder, content, wan
       failed,
       sources: [],
       complete: false,
-      isAfterFailures: () => false
+      isAfterFailures: () => false,
+      ran: new Map
     };
   }
   const contains = (later, earlier) => Result8.isSuccess(git(place, "merge-base", "--is-ancestor", earlier, later));
   const all = records.flatMap(Option2.toArray);
-  const usable = all.map(across).filter(comparable(config, content)).filter((record) => contains(content.head, record.head));
-  const passes = usable.flatMap(({ kept = {} }) => Object.entries(kept).flatMap(([name, { ran }]) => ran === undefined ? [] : [{ name, head: ran }]));
+  const here = all.map(across).filter(({ head, system }) => system === content.system && contains(content.head, head));
+  const usable = here.filter(comparable(config, content));
+  const passes = here.flatMap(({ kept = {} }) => Object.entries(kept).flatMap(([name, { ran }]) => ran === undefined ? [] : [{ name, head: ran }]));
   for (const { head, names } of [
     ...all.map((record) => ({ head: record.head, names: record.failed ?? [] })),
     ...lost.value.split(`
@@ -2486,7 +2488,8 @@ var readMain = Effect5.fnUntraced(function* (place, config, folder, content, wan
       commit: () => Result8.succeed(record.head)
     })),
     complete: true,
-    isAfterFailures: (name, commit) => failures.every(({ head, names }) => !names.has(name) || contains(commit, head))
+    isAfterFailures: (name, commit) => failures.every(({ head, names }) => !names.has(name) || contains(commit, head)),
+    ran: new Map(passes.map(({ head, name }) => [name, head]).reverse())
   };
 });
 var plan = Effect5.fnUntraced(function* (place, config, wanted, known, content) {
@@ -2511,16 +2514,14 @@ var plan = Effect5.fnUntraced(function* (place, config, wanted, known, content) 
     names: record.passed,
     commit: () => rebuild(place, record)
   }));
-  const { complete, failed, isAfterFailures, sources } = isPullRequest(place) ? {
+  const { complete, failed, isAfterFailures, ran, sources } = isPullRequest(place) ? {
     complete: false,
     failed: new Set,
     isAfterFailures: () => true,
+    ran: new Map,
     sources: []
   } : yield* readMain(place, config, path6.join(folder, "main"), content.success, wanted, across);
-  const same = new Map([...passed.difference(failed)].map((name) => [
-    name,
-    sources.map(({ record }) => record.kept?.[name]?.ran).find((ran) => ran !== undefined)
-  ]));
+  const same = new Map([...passed.difference(failed)].map((name) => [name, ran.get(name)]));
   const carried = carry(place, config, wanted.filter((name) => !same.has(name)), known, content.success, [
     ...sources,
     ...pulls.map((pull) => ({
