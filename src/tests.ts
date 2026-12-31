@@ -587,17 +587,26 @@ const readMain = Effect.fnUntraced(function* (
       failures.every(
         ({ head, names }) => !names.has(name) || contains(commit, head),
       ),
-    // The newest record comes first, and the last entry of a name stays.
+    // The newest record comes first, and the last entry of a name stays. That record can belong to a failed commit that ran again.
     ran: new Map(
-      passes.map(({ head, name }) => [name, head] as const).reverse(),
+      passes
+        .filter(({ head, name }) =>
+          failures.every(
+            ({ later, names }) => !names.has(name) || later.has(head),
+          ),
+        )
+        .map(({ head, name }) => [name, head] as const)
+        .reverse(),
     ),
   };
 });
 
 interface Plan {
   readonly run: ReadonlyArray<string>;
-  /** Names that ran and passed on this very content, each with the newest commit of main on which it ran. */
-  readonly same: ReadonlyMap<string, string | undefined>;
+  /** Names that ran and passed on this very content. */
+  readonly same: ReadonlySet<string>;
+  /** The commit of main on which each name last ran and passed, unless it has failed since. */
+  readonly ran: ReadonlyMap<string, string>;
   /** Names that passed for an earlier push, or in a merged pull request, and that the change since can't affect. */
   readonly carried: ReadonlyMap<string, Passed>;
   /** Names that failed on main and have not passed on a later commit. */
@@ -621,7 +630,8 @@ const plan = Effect.fnUntraced(function* (
   if (!reuses || folder === "" || Result.isFailure(content)) {
     return {
       run: wanted,
-      same: new Map(),
+      same: new Set(),
+      ran: new Map(),
       carried: new Map(),
       failed: new Set(),
       leftToDaily: new Set(),
@@ -666,9 +676,7 @@ const plan = Effect.fnUntraced(function* (
         wanted,
         across,
       );
-  const same = new Map(
-    [...passed.difference(failed)].map((name) => [name, ran.get(name)]),
-  );
+  const same = passed.difference(failed);
   const carried = carry(
     place,
     config,
@@ -695,6 +703,7 @@ const plan = Effect.fnUntraced(function* (
   return {
     run: open.filter((name) => !leftToDaily.has(name)),
     same,
+    ran,
     carried,
     failed,
     leftToDaily,
@@ -878,7 +887,7 @@ export const runTests = Effect.fn("runTests")(function* (
   if (Result.isFailure(content) && isPullRequest(place)) {
     yield* Console.log(`Every pass counts only here: ${content.failure}.`);
   }
-  const { carried, failed, leftToDaily, run, same } = yield* plan(
+  const { carried, failed, leftToDaily, ran, run, same } = yield* plan(
     place,
     config,
     wanted,
@@ -910,22 +919,18 @@ export const runTests = Effect.fn("runTests")(function* (
   }
   if (options.list) return 0;
 
-  const passed = new Set(same.keys());
+  const passed = new Set(same);
   const kept = new Map(
     [...carried].flatMap(([name, record]) => {
       const pass = record.kept?.[name];
       return pass === undefined ? [] : [[name, pass] as const];
     }),
   );
-  const inPulls = new Map(
-    [...carried.keys()]
-      .filter((name) => !kept.has(name))
-      .map((name) => [name, undefined]),
-  );
+  const inPulls = [...carried.keys()].filter((name) => !kept.has(name));
   /** Files in which a test was skipped count here too, because the runs on main see the same computer. */
   const passesNow = Effect.fnUntraced(function* (
     names: Iterable<string>,
-    reused?: Plan["same"],
+    reused?: Plan["ran"],
   ) {
     if (Result.isFailure(content)) return;
     const { head } = content.success;
@@ -934,9 +939,9 @@ export const runTests = Effect.fn("runTests")(function* (
       kept.set(name, { head, at, ran: reused ? reused.get(name) : head });
     }
   });
-  yield* passesNow(same.keys(), same);
-  // A pass from a merged pull request counts for the later pushes too, and still answers no failure on main.
-  if (!isPullRequest(place)) yield* passesNow(inPulls.keys(), inPulls);
+  yield* passesNow(same, ran);
+  // A pass from a merged pull request counts for the later pushes too. Only an earlier run on main answers a failure there.
+  if (!isPullRequest(place)) yield* passesNow(inPulls, ran);
   const keep = Effect.fnUntraced(function* () {
     const name = place.env[RECORD] ?? "";
     if (name === "" || Result.isFailure(content)) return;

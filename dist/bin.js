@@ -4123,7 +4123,7 @@ var readMain = Effect10.fnUntraced(function* (place, config, folder, content, wa
     })),
     complete: true,
     isAfterFailures: (name, commit) => failures.every(({ head, names }) => !names.has(name) || contains(commit, head)),
-    ran: new Map(passes.map(({ head, name }) => [name, head]).reverse())
+    ran: new Map(passes.filter(({ head, name }) => failures.every(({ later, names }) => !names.has(name) || later.has(head))).map(({ head, name }) => [name, head]).reverse())
   };
 });
 var plan = Effect10.fnUntraced(function* (place, config, wanted, known, content) {
@@ -4132,7 +4132,8 @@ var plan = Effect10.fnUntraced(function* (place, config, wanted, known, content)
   if (!reuses || folder === "" || Result13.isFailure(content)) {
     return {
       run: wanted,
-      same: new Map,
+      same: new Set,
+      ran: new Map,
       carried: new Map,
       failed: new Set,
       leftToDaily: new Set
@@ -4155,7 +4156,7 @@ var plan = Effect10.fnUntraced(function* (place, config, wanted, known, content)
     ran: new Map,
     sources: []
   } : yield* readMain(place, config, path11.join(folder, "main"), content.success, wanted, across);
-  const same = new Map([...passed.difference(failed)].map((name) => [name, ran.get(name)]));
+  const same = passed.difference(failed);
   const carried = carry(place, config, wanted.filter((name) => !same.has(name)), known, content.success, [
     ...sources,
     ...pulls.map((pull) => ({
@@ -4168,6 +4169,7 @@ var plan = Effect10.fnUntraced(function* (place, config, wanted, known, content)
   return {
     run: open.filter((name) => !leftToDaily.has(name)),
     same,
+    ran,
     carried,
     failed,
     leftToDaily
@@ -4284,7 +4286,7 @@ var runTests = Effect10.fn("runTests")(function* (place, options) {
   if (Result13.isFailure(content) && isPullRequest(place)) {
     yield* Console4.log(`Every pass counts only here: ${content.failure}.`);
   }
-  const { carried, failed, leftToDaily, run, same } = yield* plan(place, config, wanted, known, content);
+  const { carried, failed, leftToDaily, ran, run, same } = yield* plan(place, config, wanted, known, content);
   yield* listNames("Passed on exactly this content", wanted.filter((name) => same.has(name)));
   yield* listNames("Passed for an earlier push or in a merged pull request, and the change since can't affect them", carried.keys());
   yield* listNames("Failed on main, and not passed on a later commit", failed);
@@ -4300,12 +4302,12 @@ var runTests = Effect10.fn("runTests")(function* (place, options) {
   }
   if (options.list)
     return 0;
-  const passed = new Set(same.keys());
+  const passed = new Set(same);
   const kept = new Map([...carried].flatMap(([name, record]) => {
     const pass = record.kept?.[name];
     return pass === undefined ? [] : [[name, pass]];
   }));
-  const inPulls = new Map([...carried.keys()].filter((name) => !kept.has(name)).map((name) => [name, undefined]));
+  const inPulls = [...carried.keys()].filter((name) => !kept.has(name));
   const passesNow = Effect10.fnUntraced(function* (names, reused) {
     if (Result13.isFailure(content))
       return;
@@ -4315,9 +4317,9 @@ var runTests = Effect10.fn("runTests")(function* (place, options) {
       kept.set(name, { head, at, ran: reused ? reused.get(name) : head });
     }
   });
-  yield* passesNow(same.keys(), same);
+  yield* passesNow(same, ran);
   if (!isPullRequest(place))
-    yield* passesNow(inPulls.keys(), inPulls);
+    yield* passesNow(inPulls, ran);
   const keep = Effect10.fnUntraced(function* () {
     const name = place.env[RECORD] ?? "";
     if (name === "" || Result13.isFailure(content))
@@ -9885,7 +9887,7 @@ var readMain2 = Effect16.fnUntraced(function* (place, config, folder, content, w
     })),
     complete: true,
     isAfterFailures: (name, commit) => failures.every(({ head, names }) => !names.has(name) || contains(commit, head)),
-    ran: new Map(passes.map(({ head, name }) => [name, head]).reverse())
+    ran: new Map(passes.filter(({ head, name }) => failures.every(({ later, names }) => !names.has(name) || later.has(head))).map(({ head, name }) => [name, head]).reverse())
   };
 });
 var plan2 = Effect16.fnUntraced(function* (place, config, wanted, known, content) {
@@ -9894,7 +9896,8 @@ var plan2 = Effect16.fnUntraced(function* (place, config, wanted, known, content
   if (!reuses || folder === "" || Result19.isFailure(content)) {
     return {
       run: wanted,
-      same: new Map,
+      same: new Set,
+      ran: new Map,
       carried: new Map,
       failed: new Set,
       leftToDaily: new Set
@@ -9917,7 +9920,7 @@ var plan2 = Effect16.fnUntraced(function* (place, config, wanted, known, content
     ran: new Map,
     sources: []
   } : yield* readMain2(place, config, path18.join(folder, "main"), content.success, wanted, across);
-  const same = new Map([...passed.difference(failed)].map((name) => [name, ran.get(name)]));
+  const same = passed.difference(failed);
   const carried = carry2(place, config, wanted.filter((name) => !same.has(name)), known, content.success, [
     ...sources,
     ...pulls.map((pull) => ({
@@ -9930,6 +9933,7 @@ var plan2 = Effect16.fnUntraced(function* (place, config, wanted, known, content
   return {
     run: open.filter((name) => !leftToDaily.has(name)),
     same,
+    ran,
     carried,
     failed,
     leftToDaily
@@ -10046,7 +10050,7 @@ var runTests2 = Effect16.fn("runTests")(function* (place, options) {
   if (Result19.isFailure(content) && isPullRequest(place)) {
     yield* Console7.log(`Every pass counts only here: ${content.failure}.`);
   }
-  const { carried, failed, leftToDaily, run, same } = yield* plan2(place, config, wanted, known, content);
+  const { carried, failed, leftToDaily, ran, run, same } = yield* plan2(place, config, wanted, known, content);
   yield* listNames2("Passed on exactly this content", wanted.filter((name) => same.has(name)));
   yield* listNames2("Passed for an earlier push or in a merged pull request, and the change since can't affect them", carried.keys());
   yield* listNames2("Failed on main, and not passed on a later commit", failed);
@@ -10062,12 +10066,12 @@ var runTests2 = Effect16.fn("runTests")(function* (place, options) {
   }
   if (options.list)
     return 0;
-  const passed = new Set(same.keys());
+  const passed = new Set(same);
   const kept = new Map([...carried].flatMap(([name, record]) => {
     const pass = record.kept?.[name];
     return pass === undefined ? [] : [[name, pass]];
   }));
-  const inPulls = new Map([...carried.keys()].filter((name) => !kept.has(name)).map((name) => [name, undefined]));
+  const inPulls = [...carried.keys()].filter((name) => !kept.has(name));
   const passesNow = Effect16.fnUntraced(function* (names, reused) {
     if (Result19.isFailure(content))
       return;
@@ -10077,9 +10081,9 @@ var runTests2 = Effect16.fn("runTests")(function* (place, options) {
       kept.set(name, { head, at, ran: reused ? reused.get(name) : head });
     }
   });
-  yield* passesNow(same.keys(), same);
+  yield* passesNow(same, ran);
   if (!isPullRequest(place))
-    yield* passesNow(inPulls.keys(), inPulls);
+    yield* passesNow(inPulls, ran);
   const keep = Effect16.fnUntraced(function* () {
     const name = place.env[RECORD2] ?? "";
     if (name === "" || Result19.isFailure(content))
