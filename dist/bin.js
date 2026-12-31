@@ -3927,6 +3927,7 @@ var parseTests = (text) => Result13.mapError(Result13.gen(function* () {
 }), (message) => `${TESTS_FILE}: ${message}`);
 var listCommands = ({
   also,
+  anyProcessor = "",
   inputs = "",
   run,
   select = ""
@@ -3934,6 +3935,7 @@ var listCommands = ({
   run,
   select,
   inputs,
+  anyProcessor,
   ...Object.values(also ?? {})
 ];
 function select(place, command, base, known, baseInputs = "") {

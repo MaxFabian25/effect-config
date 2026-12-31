@@ -167,6 +167,7 @@ export const parseTests = (text: string): Result.Result<TestsConfig, string> =>
 /** Every command that `effect-config tests` can start. */
 export const listCommands = ({
   also,
+  anyProcessor = "",
   inputs = "",
   run,
   select = "",
@@ -174,6 +175,7 @@ export const listCommands = ({
   run,
   select,
   inputs,
+  anyProcessor,
   ...Object.values(also ?? {}),
 ];
 

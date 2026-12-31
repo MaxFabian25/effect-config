@@ -1838,6 +1838,20 @@ ${extra}
       },
       ["`cargo test` through .effect-tests.json"],
     ],
+    ...["run", "select", "inputs", "anyProcessor"].map(
+      (key): [string, Record<string, string>, ReadonlyArray<string>] => [
+        `the command "${key}" of the tests`,
+        {
+          [RUST]: `on: push\njobs:\n  build:\n    uses: ${SHARED}/effect-verify.yml@main`,
+          ".effect-tests.json": JSON.stringify({
+            files: ["tests/*.ts"],
+            run: "bun test",
+            [key]: "cargo test",
+          }),
+        },
+        ["`cargo test` through .effect-tests.json"],
+      ],
+    ),
     [
       "the last command of a pull request",
       {
