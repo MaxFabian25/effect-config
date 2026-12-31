@@ -6008,7 +6008,8 @@ function matrixSuffix(strategy, matrix) {
     return " (?)";
   if (matrix.size === 0)
     return "";
-  if (asFields(strategy["matrix"])["include"] !== undefined)
+  const { include, exclude: _, ...axes } = asFields(strategy["matrix"]);
+  if (include !== undefined && Object.keys(axes).length > 0)
     return " (?)";
   const values = [...matrix.values()].map(([value, ...others]) => value !== undefined && isKnown(value) && others.length === 0 && !Predicate9.isObjectOrArray(value.value) ? toText(value.value) : "?");
   return ` (${values.join(", ")})`;
@@ -6017,19 +6018,22 @@ var SKIPPED = [known({ result: "skipped" })];
 var RUNS_ANYWAY_RE = /\b(?:always|cancelled|failure)\s*\(/iu;
 function findSkipped(jobs, context, github) {
   const skipped = new Map;
-  const isSkipped = (job) => {
-    const needs = [job["needs"]].flat().map((id) => toText(id).toLowerCase());
-    return needs.some((id) => skipped.has(id)) && !RUNS_ANYWAY_RE.test(toText(job["if"])) || !canRun(job["if"], {
-      ...context,
-      matrix: undefined,
-      run: { github, needs: skipped }
-    });
-  };
-  for (let size = -1;size !== skipped.size; ) {
-    size = skipped.size;
-    for (const [id, job] of Object.entries(jobs)) {
-      if (isSkipped(asFields(job)))
+  const behind = new Set;
+  const isBehind = (job) => [job["needs"]].flat().some((id) => behind.has(toText(id).toLowerCase()));
+  const isSkipped = (job) => isBehind(job) && !RUNS_ANYWAY_RE.test(toText(job["if"])) || !canRun(job["if"], {
+    ...context,
+    matrix: undefined,
+    run: { github, needs: skipped }
+  });
+  for (let size = -1;size !== skipped.size + behind.size; ) {
+    size = skipped.size + behind.size;
+    for (const [id, value] of Object.entries(jobs)) {
+      const job = asFields(value);
+      const isLeftOut = isSkipped(job);
+      if (isLeftOut)
         skipped.set(id.toLowerCase(), SKIPPED);
+      if (isLeftOut || isBehind(job))
+        behind.add(id.toLowerCase());
     }
   }
   return skipped;
