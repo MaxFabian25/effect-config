@@ -310,8 +310,10 @@ describe("the names of the checks", () => {
         "workflow_call",
       ),
       "inner.yml": workflow(
-        { check: `name: "Run \${{ inputs.tool }}"\n${RUNS}` },
-        "{ workflow_call: { inputs: { tool: { type: string } } } }",
+        {
+          check: `name: "Run \${{ inputs.tool }} on \${{ inputs.on }}"\n${RUNS}`,
+        },
+        "{ workflow_call: { inputs: { tool: { type: string }, on: { type: string, default: linux } } } }",
       ),
       // One that calls itself ends.
       "loop.yml": workflow(
@@ -319,9 +321,11 @@ describe("the names of the checks", () => {
         "[pull_request, workflow_call]",
       ),
     };
-    expect(auditChecks(["Verify / inner / Run tsc"], workflows)).toBe("");
+    expect(auditChecks(["Verify / inner / Run tsc on linux"], workflows)).toBe(
+      "",
+    );
     expect(auditChecks(["Verify"], workflows)).toContain(
-      missing("Verify / inner / Run tsc"),
+      missing("Verify / inner / Run tsc on linux"),
     );
   });
 
@@ -352,7 +356,7 @@ describe("the names of the checks", () => {
         lint: `name: "Lint on \${{ matrix.os }}"\n${matrix}\n${RUNS}`,
         // Without an expression in the name, GitHub adds the values.
         check: `name: Check\n${matrix}\n${RUNS}`,
-        verify: `${RUNS}\nstrategy: { matrix: { include: [{ os: linux }] } }`,
+        verify: `${RUNS}\nstrategy: { matrix: { include: [{ os: linux }, { os: mac }] } }`,
       }),
     };
     const required = [
@@ -363,14 +367,21 @@ describe("the names of the checks", () => {
       "verify (linux)",
     ];
     expect(auditChecks(required, workflows)).toContain(
-      missing("Lint on mac", "Check (mac, 2)"),
+      missing("Lint on mac", "Check (mac, 2)", "verify (mac)"),
     );
     expect(
-      auditChecks([...required, "Lint on mac", "Check (mac, 2)"], workflows),
+      auditChecks(
+        [...required, "Lint on mac", "Check (mac, 2)", "verify (mac)"],
+        workflows,
+      ),
     ).toBe("");
   });
 
   test("a part that only a run knows can be anything", () => {
+    const matrix = "strategy: { matrix: { os: ['${{ vars.OS }}'] } }";
+    const onMatrix = { "ci.yml": workflow({ lint: `${matrix}\n${RUNS}` }) };
+    expect(auditChecks(["lint (linux)"], onMatrix)).toBe("");
+    expect(auditChecks(["Other"], onMatrix)).toContain(missing("lint (?)"));
     const workflows = {
       "ci.yml": workflow({
         a: `name: "Lint \${{ vars.TOOL }} (all)"\n${RUNS}`,
@@ -410,6 +421,8 @@ describe("the names of the checks", () => {
         "check-after": `needs: [build]\n${RUNS}`,
         "check-report": `needs: build\nif: always() && needs.build.result != 'skipped'\n${RUNS}`,
         "check-anyway": `needs: build\nif: always()\n${RUNS}`,
+        // GitHub skips this one, because a job further back was skipped.
+        "check-last": `needs: check-anyway\n${RUNS}`,
         build: `if: github.event_name == 'push'\n${RUNS}`,
       }),
       "queue.yml": workflow({ typescript: RUNS }, "merge_group"),

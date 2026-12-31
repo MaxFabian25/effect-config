@@ -735,7 +735,6 @@ export const findSelfHosted = Effect.fn("findSelfHosted")(function* (
         : { use: result.use, through: [...result.through, step] },
     );
 
-  /** What a caller passes, or else the default. */
   const actions = new Map<string, Fields | undefined>();
   const readAction = Effect.fnUntraced(function* (folder: string) {
     if (actions.has(folder)) return actions.get(folder);

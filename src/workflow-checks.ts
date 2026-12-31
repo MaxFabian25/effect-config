@@ -43,8 +43,9 @@ const EVENTS: ReadonlyMap<string, Values> = new Map([
 function matrixSuffix(strategy: Fields, matrix: Values | undefined): string {
   if (matrix === undefined) return " (?)";
   if (matrix.size === 0) return "";
-  // `include` can add values that GitHub leaves out of the name.
-  if (asFields(strategy["matrix"])["include"] !== undefined) return " (?)";
+  // Beside other keys, `include` can add values that GitHub leaves out of the name.
+  const { include, exclude: _, ...axes } = asFields(strategy["matrix"]);
+  if (include !== undefined && Object.keys(axes).length > 0) return " (?)";
   const values = [...matrix.values()].map(([value, ...others]) =>
     value !== undefined &&
     isKnown(value) &&
@@ -57,7 +58,7 @@ function matrixSuffix(strategy: Fields, matrix: Values | undefined): string {
 }
 
 const SKIPPED: ReadonlyArray<Value> = [known({ result: "skipped" })];
-/** Without one of these, a job waits for each job that it needs to pass. */
+/** Without one of these, a job waits for each job before it to pass, however far back. */
 const RUNS_ANYWAY_RE = /\b(?:always|cancelled|failure)\s*\(/iu;
 
 /** The jobs that no run for this event starts, as the context `needs` has them. */
@@ -67,24 +68,26 @@ function findSkipped(
   github: Values,
 ): Values {
   const skipped = new Map<string, ReadonlyArray<Value>>();
-  const isSkipped = (job: Fields): boolean => {
-    const needs = [job["needs"]].flat().map((id) => toText(id).toLowerCase());
-    return (
-      (needs.some((id) => skipped.has(id)) &&
-        !RUNS_ANYWAY_RE.test(toText(job["if"]))) ||
-      // A job's `if` can't see the matrix.
-      !canRun(job["if"], {
-        ...context,
-        matrix: undefined,
-        run: { github, needs: skipped },
-      })
-    );
-  };
+  /** The skipped jobs, and those that come after one of them. */
+  const behind = new Set<string>();
+  const isBehind = (job: Fields): boolean =>
+    [job["needs"]].flat().some((id) => behind.has(toText(id).toLowerCase()));
+  const isSkipped = (job: Fields): boolean =>
+    (isBehind(job) && !RUNS_ANYWAY_RE.test(toText(job["if"]))) ||
+    // A job's `if` can't see the matrix.
+    !canRun(job["if"], {
+      ...context,
+      matrix: undefined,
+      run: { github, needs: skipped },
+    });
   // A skipped job can make others skip that stand before it.
-  for (let size = -1; size !== skipped.size;) {
-    size = skipped.size;
-    for (const [id, job] of Object.entries(jobs)) {
-      if (isSkipped(asFields(job))) skipped.set(id.toLowerCase(), SKIPPED);
+  for (let size = -1; size !== skipped.size + behind.size;) {
+    size = skipped.size + behind.size;
+    for (const [id, value] of Object.entries(jobs)) {
+      const job = asFields(value);
+      const isLeftOut = isSkipped(job);
+      if (isLeftOut) skipped.set(id.toLowerCase(), SKIPPED);
+      if (isLeftOut || isBehind(job)) behind.add(id.toLowerCase());
     }
   }
   return skipped;
