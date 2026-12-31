@@ -140,7 +140,7 @@ describe("a baseline for a group with more cycles than the list holds", () => {
       Effect.fnUntraced(function* ({ status, output }, dir, baseline) {
         expect(status, output).toBe(1);
         expect(output.match(/^FAIL.*$/gmu)).toEqual([
-          "FAIL [no-circular-dependency] src/f1.ts -> src/f7.ts (this new import closes a cycle)",
+          "FAIL [no-circular-dependency] src/f1.ts -> src/f7.ts (this import is on a cycle that the baseline doesn't have)",
         ]);
         const before = yield* readBaseline(dir);
         const update = yield* runCli("--update-baseline", baseline, dir);
@@ -256,9 +256,7 @@ describe("a baseline for a group with more cycles than the list holds", () => {
           expect(status).toBe(1);
           // All 42 imports of the seven files, less the 12 between the first four.
           expect(output.match(/^FAIL.*$/gmu)).toHaveLength(30);
-          expect(output).not.toContain(
-            "src/f1.ts -> src/f2.ts (this new import",
-          );
+          expect(output).not.toContain("src/f1.ts -> src/f2.ts (this import");
         }),
     ),
   );

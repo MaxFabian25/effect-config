@@ -806,7 +806,7 @@ bunx --no-install effect-boundaries --update-baseline .module-boundaries-baselin
 
 `effect-boundaries` finds the packages through `workspaces` in `package.json`, as a list or an object with nested globs, and through `packages` in `pnpm-workspace.yaml`. With the latter, it also checks `src` and `lib` in the top folder, because pnpm counts that folder as a package. Pass `--runtime-only` to ignore type-only import/export edges during cycle checks.
 
-For each group of files that import each other, the list of cycles stops at 250, and the output says so. A baseline records the imports of such a group in `imports`, and a check compares those instead of the cycles, so a new import between these files fails and a removed one passes. Versions up to 0.6.0 can't read a baseline with that field. A baseline that they wrote still works, but it lacks the imports. Until you run `--update-baseline`, the output counts the imports that may be new, and `--json` lists them under `ratchet.uncheckedImports`.
+For each group of files that import each other, the list of cycles stops at 250, and the output says so. A baseline records the imports of such a group in `imports`, and a check compares those instead of the cycles, so a new import between these files fails and a removed one passes. Versions without this comparison can't read a baseline with that field. A baseline that they wrote still works, but it lacks the imports. Until you run `--update-baseline`, the output counts the imports that may be new, and `--json` lists them under `ratchet.uncheckedImports`.
 
 The checker looks up a name in this order, as TypeScript does:
 

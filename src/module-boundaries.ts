@@ -1337,7 +1337,7 @@ export function formatModuleBoundaryReport(
       }
       for (const key of r.newImports) {
         lines.push(
-          `FAIL [no-circular-dependency] ${key} (this new import closes a cycle)`,
+          `FAIL [no-circular-dependency] ${key} (this import is on a cycle that the baseline doesn't have)`,
         );
       }
     }
