@@ -7846,7 +7846,8 @@ var BaselineFileSchema = Schema14.Struct({
   version: Schema14.optional(Schema14.Finite),
   violations: Schema14.Array(Schema14.String),
   cycles: Schema14.Array(Schema14.String),
-  sccs: Schema14.optional(Schema14.Array(Schema14.String))
+  sccs: Schema14.optional(Schema14.Array(Schema14.String)),
+  imports: Schema14.optional(Schema14.Array(Schema14.String))
 });
 var decodeBoundaryConfig = Schema14.decodeUnknownResult(BoundaryConfigSchema, {
   onExcessProperty: "error"
@@ -8379,6 +8380,39 @@ function findElementaryCycles(adjacency, sccs) {
   }
   return [...byKey.values()].sort((a, b) => compareCodepoints(a.key, b.key));
 }
+function importsAlong(cycleKey) {
+  const files = cycleKey.split(" -> ");
+  return files.slice(1).map((to, i) => `${files[i] ?? ""} -> ${to}`);
+}
+function importsWithin(scc, adjacency) {
+  const files = new Set(scc.nodes);
+  return scc.nodes.flatMap((from) => (adjacency.get(from) ?? []).filter((to) => files.has(to)).map((to) => `${from} -> ${to}`));
+}
+function isCut(files, cycleStarts) {
+  return cycleStarts.filter((start) => files.has(start)).length >= MAX_CYCLES_PER_SCC;
+}
+function compareCycles(baseline, cycles, cutGroups, currentImports) {
+  const listed = new Set(baseline.cycles);
+  const recorded = new Set(baseline.imports);
+  const known = new Set([
+    ...recorded,
+    ...baseline.cycles.flatMap(importsAlong)
+  ]);
+  const cycleStarts = baseline.cycles.map((key) => key.split(" -> ")[0] ?? "");
+  const unrecordedGroups = baseline.imports === undefined ? (baseline.sccs ?? []).map((key) => new Set(key.split(" | "))).filter((files) => isCut(files, cycleStarts)) : [];
+  const mayBeOld = (key) => {
+    const [from = "", to = ""] = key.split(" -> ");
+    return unrecordedGroups.some((files) => files.has(from) && files.has(to));
+  };
+  const cutFiles = new Set(cutGroups.flatMap((group) => group.files));
+  return {
+    newCycles: cycles.filter((c) => !cutFiles.has(c.nodes[0] ?? "") && !listed.has(c.key) && !importsAlong(c.key).every((key) => recorded.has(key) || mayBeOld(key))),
+    staleCycles: [...listed].filter((cycle) => importsAlong(cycle).some((key) => !currentImports.has(key))).sort(),
+    newImports: cutGroups.flatMap((group) => group.imports).filter((key) => !known.has(key) && !mayBeOld(key)),
+    staleImports: [...recorded].filter((key) => !currentImports.has(key)).sort(),
+    uncheckedImports: [...currentImports].filter((key) => !known.has(key) && mayBeOld(key))
+  };
+}
 var checkModuleBoundaries = Effect14.fn("checkModuleBoundaries")(function* (rootInput, options = {}) {
   const givenRoot = path15.resolve(rootInput);
   if (!fs8.existsSync(givenRoot)) {
@@ -8548,6 +8582,11 @@ var checkModuleBoundaries = Effect14.fn("checkModuleBoundaries")(function* (root
   violations.sort((a, b) => compareCodepoints(a.key, b.key));
   const sccs = enforceAcyclic ? findCyclicSccs(cycleAdjacency) : [];
   const cycles = enforceAcyclic ? findElementaryCycles(cycleAdjacency, sccs) : [];
+  const cycleStarts = cycles.map((c) => c.nodes[0] ?? "");
+  const cutGroups = sccs.filter((scc) => isCut(new Set(scc.nodes), cycleStarts)).map((scc) => ({
+    files: scc.nodes,
+    imports: importsWithin(scc, cycleAdjacency)
+  }));
   let ratchet;
   if (options.baselinePath !== undefined) {
     const resolvedBaseline = path15.resolve(options.baselinePath);
@@ -8564,22 +8603,17 @@ var checkModuleBoundaries = Effect14.fn("checkModuleBoundaries")(function* (root
       });
     }
     const baselineViolationSet = new Set(baselineDecoded.success.violations);
-    const baselineCycleSet = new Set(baselineDecoded.success.cycles);
     const currentViolationSet = new Set(violations.map((v) => v.key));
-    const currentCycleSet = new Set(cycles.map((c) => c.key));
     const newViolations = violations.filter((v) => !baselineViolationSet.has(v.key));
-    const newCycles = cycles.filter((c) => !baselineCycleSet.has(c.key));
     const staleViolations = [...baselineViolationSet].filter((k) => !currentViolationSet.has(k)).sort();
-    const staleCycles = [...baselineCycleSet].filter((k) => !currentCycleSet.has(k)).sort();
     ratchet = {
       baselinePath: resolvedBaseline,
       newViolations,
-      newCycles,
       staleViolations,
-      staleCycles
+      ...compareCycles(baselineDecoded.success, cycles, cutGroups, new Set(sccs.flatMap((scc) => importsWithin(scc, cycleAdjacency))))
     };
   }
-  const failed = ratchet !== undefined ? ratchet.newViolations.length > 0 || ratchet.newCycles.length > 0 : violations.length > 0 || cycles.length > 0;
+  const failed = ratchet !== undefined ? ratchet.newViolations.length > 0 || ratchet.newCycles.length > 0 || ratchet.newImports.length > 0 : violations.length > 0 || cycles.length > 0;
   const report = {
     root,
     filesScanned: files.length,
@@ -8588,17 +8622,26 @@ var checkModuleBoundaries = Effect14.fn("checkModuleBoundaries")(function* (root
     violations,
     sccs,
     cycles,
+    cutGroups,
     ratchet,
     exitCode: failed ? 1 : 0
   };
   return report;
 });
+function cutNotes(report) {
+  const notes = report.cutGroups.map(({ files, imports }) => `INFO the list of cycles stops at ${String(MAX_CYCLES_PER_SCC)} for a group of ${String(files.length)} files, the first of which is ${files[0] ?? ""}. A baseline compares the group's ${String(imports.length)} imports instead.`);
+  const unchecked = report.ratchet?.uncheckedImports.length ?? 0;
+  if (unchecked > 0) {
+    notes.push(`INFO ${String(unchecked)} import(s) may be new, because an earlier version cut the baseline's list of cycles. Read them under ratchet.uncheckedImports in the --json output, then accept them via --update-baseline.`);
+  }
+  return notes;
+}
 function formatModuleBoundaryReport(report) {
   const lines = [];
   const modeLabel = report.runtimeOnly ? "runtime-only" : "all-edges";
   if (report.ratchet !== undefined) {
     const r = report.ratchet;
-    if (r.newViolations.length === 0 && r.newCycles.length === 0) {
+    if (report.exitCode === 0) {
       lines.push(`PASS module-boundaries (${String(report.filesScanned)} files, ${String(report.workspacesDetected)} workspaces, ${modeLabel}, 0 new violations, 0 new cycles; baseline=${r.baselinePath})`);
     } else {
       for (const v of r.newViolations) {
@@ -8607,9 +8650,14 @@ function formatModuleBoundaryReport(report) {
       for (const c of r.newCycles) {
         lines.push(`FAIL [no-circular-dependency] ${c.key}`);
       }
+      for (const key of r.newImports) {
+        lines.push(`FAIL [no-circular-dependency] ${key} (this import is on a cycle that the baseline doesn't have)`);
+      }
     }
-    if (r.staleViolations.length > 0 || r.staleCycles.length > 0) {
-      lines.push(`INFO baseline can be tightened (${String(r.staleViolations.length)} resolved violation(s), ${String(r.staleCycles.length)} resolved cycle(s)) via --update-baseline.`);
+    lines.push(...cutNotes(report));
+    if (r.staleViolations.length > 0 || r.staleCycles.length > 0 || r.staleImports.length > 0) {
+      const resolvedImports = r.staleImports.length > 0 ? `, ${String(r.staleImports.length)} resolved import(s)` : "";
+      lines.push(`INFO baseline can be tightened (${String(r.staleViolations.length)} resolved violation(s), ${String(r.staleCycles.length)} resolved cycle(s)${resolvedImports}) via --update-baseline.`);
     }
     return lines.join(`
 `);
@@ -8628,6 +8676,7 @@ function formatModuleBoundaryReport(report) {
   for (const c of report.cycles) {
     lines.push(`FAIL [no-circular-dependency] ${c.key}`);
   }
+  lines.push(...cutNotes(report));
   return lines.join(`
 `);
 }
@@ -8636,7 +8685,10 @@ var writeBaseline = Effect14.fnUntraced(function* (target, report) {
     version: 1,
     violations: report.violations.map((v) => v.key),
     cycles: report.cycles.map((c) => c.key),
-    sccs: report.sccs.map((s) => s.key)
+    sccs: report.sccs.map((s) => s.key),
+    ...report.cutGroups.length > 0 && {
+      imports: report.cutGroups.flatMap((group) => group.imports)
+    }
   };
   const failed = (error) => new ModuleBoundaryError({
     message: error instanceof Error ? error.message : String(error)
@@ -8773,7 +8825,11 @@ ${MODULE_BOUNDARIES_USAGE}`);
     if (parsed.json) {
       yield* Console5.log(JSON.stringify(report, null, 2));
     } else {
-      yield* Console5.log(`Wrote module-boundaries baseline to ${target} (${String(snapshot.violations.length)} violation(s), ${String(snapshot.cycles.length)} cycle(s)).`);
+      yield* Console5.log([
+        `Wrote module-boundaries baseline to ${target} (${String(snapshot.violations.length)} violation(s), ${String(snapshot.cycles.length)} cycle(s)).`,
+        ...cutNotes(report)
+      ].join(`
+`));
     }
     return 0;
   }
@@ -8791,7 +8847,11 @@ ${MODULE_BOUNDARIES_USAGE}`);
     if (parsed.json) {
       yield* Console5.log(JSON.stringify(report, null, 2));
     } else {
-      yield* Console5.log(`Updated module-boundaries baseline at ${target} (${String(snapshot.violations.length)} violation(s), ${String(snapshot.cycles.length)} cycle(s)).`);
+      yield* Console5.log([
+        `Updated module-boundaries baseline at ${target} (${String(snapshot.violations.length)} violation(s), ${String(snapshot.cycles.length)} cycle(s)).`,
+        ...cutNotes(report)
+      ].join(`
+`));
     }
     return 0;
   }
