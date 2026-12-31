@@ -1084,6 +1084,39 @@ describe("effect-boundaries / module-boundaries", () => {
     );
   });
 
+  it.effect(
+    "takes no linked folder, build output or folder outside the root for a package",
+    () => {
+      const names = ["repo/packages/a", "repo/packages/dist", "outside", "far"];
+      return withFixture(
+        {
+          "repo/package.json": JSON.stringify({
+            workspaces: ["packages/*", "packages/far", "../outside"],
+          }),
+          ...Object.fromEntries(
+            names.map((name) => [
+              `${name}/package.json`,
+              JSON.stringify({ name: path.basename(name) }),
+            ]),
+          ),
+        },
+        (dir) =>
+          Effect.gen(function* () {
+            const repo = path.join(dir, "repo");
+            yield* Effect.promise(() =>
+              fs.symlink(
+                path.join(dir, "far"),
+                path.join(repo, "packages", "far"),
+                "junction",
+              ),
+            );
+            const report = yield* checkModuleBoundaries(repo);
+            expect(report.workspacesDetected).toBe(1);
+          }),
+      );
+    },
+  );
+
   it.effect("follows the source and the node condition of a package", () =>
     withFixture(
       {
