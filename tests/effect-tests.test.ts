@@ -401,7 +401,7 @@ describe("a test file that fails", () => {
     }
   });
 
-  /** The same three files under the real Vitest. */
+  /** The same three files under the real Vitest, which takes half a minute to start on a busy computer. */
   const underVitest = (a: string, b = "") => {
     const box = repository(
       { a, b },
@@ -439,7 +439,7 @@ describe("a test file that fails", () => {
       files: ["a", "a", "b", "c"],
       passed: [B, C],
     });
-  });
+  }, 180_000);
 
   test("under Vitest proves nothing beside an uncaught error of another file", () => {
     using box = underVitest(
@@ -455,7 +455,7 @@ describe("a test file that fails", () => {
       passed: [],
     });
     expect(ran.output).toContain("late");
-  });
+  }, 180_000);
 
   test("under Vitest proves nothing when no reporter says that all errors were caught", () => {
     using box = repository(
