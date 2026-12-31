@@ -5550,7 +5550,7 @@ function readScriptCall(words) {
     }
     if (runner === "npm")
       name = NPM_SHORTHANDS.get(name ?? "");
-    else if (BUILT_IN.has(name ?? "") || (runner === "bun" ? BUN_BUILT_IN : PNPM_OR_YARN_BUILT_IN).has(name ?? "") || runner === "bun" && /^(?:check|fmt)$/u.test(name ?? "") && args.includes("--no-script")) {
+    else if (BUILT_IN.has(name ?? "") || (runner === "bun" ? BUN_BUILT_IN : PNPM_OR_YARN_BUILT_IN).has(name ?? "") || runner === "bun" && /^(?:check|compile|fmt|lint)$/u.test(name ?? "") && args.includes("--no-script")) {
       return;
     }
   }

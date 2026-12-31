@@ -426,9 +426,9 @@ export function readScriptCall(
       (runner === "bun" ? BUN_BUILT_IN : PNPM_OR_YARN_BUILT_IN).has(
         name ?? "",
       ) ||
-      // Bun's own checker and formatter, which a script of the same name otherwise hides.
+      // Bun's own tools, which a script of the same name otherwise hides.
       (runner === "bun" &&
-        /^(?:check|fmt)$/u.test(name ?? "") &&
+        /^(?:check|compile|fmt|lint)$/u.test(name ?? "") &&
         args.includes("--no-script"))
     ) {
       return undefined;

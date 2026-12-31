@@ -1761,6 +1761,9 @@ ${extra}
     // Bun's own checker, not the script `check`.
     ["- run: bun check --no-script", false],
     ["- run: bun --no-script check", false],
+    ["- run: bun lint --no-script", false],
+    ["- run: bun compile", true],
+    ["- run: bun compile --no-script", false],
     ["- run: bun build", false],
     // Unknown to npm without `run`.
     ["- run: npm check", false],
@@ -1779,6 +1782,7 @@ ${extra}
           test: "bun run check",
           build: "bun run check",
           prune: "bun run check",
+          compile: "bun run check",
         }),
         ".github/workflows/ci.yml": job("ubuntu-latest", step, REST),
       });
