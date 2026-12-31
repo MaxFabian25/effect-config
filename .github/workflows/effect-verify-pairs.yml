@@ -349,6 +349,11 @@ jobs:
       # GitHub merges a pull request when its branch changes, and not when main
       # does. A run that waited for a runner, or a rerun, would test that older
       # main. The base of a stacked pull request is gone once its parent merged.
+      # The run itself keeps the caller's workflow from its start. Once main has
+      # changed that file, the two may no longer fit together, such as when main
+      # has removed a script that the old file calls. So the run then takes the
+      # newest main from before that change. GitHub's merge commit names the main
+      # from the start. When GitHub no longer hands it out, the newest one stays.
       - name: Merge the pull request into the newest main
         if: ${{ github.event_name == 'pull_request' }}
         working-directory: .
@@ -357,8 +362,26 @@ jobs:
           MAIN: origin/${{ inputs.branch }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PARTNER: ${{ steps.pair.outputs.partner }}
+          START_SHA: ${{ github.sha }}
+          CALLER: ${{ github.workflow_ref }}
+          TOKEN: ${{ github.token }}
         run: |
           base="$(git rev-parse --verify --quiet "$BASE^{commit}" || git rev-parse --verify "$MAIN^{commit}")"
+          fetch_start() {
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+              git fetch --quiet --no-tags origin "$START_SHA"
+          }
+          if git cat-file -e "$START_SHA^{commit}" 2>/dev/null || fetch_start; then
+            file="${CALLER%%@*}"
+            changed="$(git rev-list --reverse --first-parent "$START_SHA^1..$base" -- ":(literal)${file#*/*/}" | sed -n 1p)"
+            if [ -n "$changed" ]; then
+              base="$(git rev-parse --verify "$changed^1")"
+              echo "::notice::This run still has the workflow from before $changed, so it tests with the main before that commit. Merge main into the branch to test with the newest one."
+            fi
+          else
+            echo "::notice::GitHub didn't hand out $START_SHA, so this run can't tell whether main has changed its workflow since."
+          fi
           if [ -n "$PARTNER" ]; then
             git checkout --quiet --detach "$HEAD_SHA"
             git -c user.name=tests -c user.email=tests@localhost merge --quiet --no-ff -m "Join $HEAD_SHA and $PARTNER" "$PARTNER"
@@ -818,6 +841,11 @@ jobs:
       # GitHub merges a pull request when its branch changes, and not when main
       # does. A run that waited for a runner, or a rerun, would test that older
       # main. The base of a stacked pull request is gone once its parent merged.
+      # The run itself keeps the caller's workflow from its start. Once main has
+      # changed that file, the two may no longer fit together, such as when main
+      # has removed a script that the old file calls. So the run then takes the
+      # newest main from before that change. GitHub's merge commit names the main
+      # from the start. When GitHub no longer hands it out, the newest one stays.
       - name: Merge the pull request into the newest main
         if: ${{ github.event_name == 'pull_request' }}
         working-directory: .
@@ -825,8 +853,26 @@ jobs:
           BASE: origin/${{ github.base_ref }}
           MAIN: origin/${{ inputs.branch }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          START_SHA: ${{ github.sha }}
+          CALLER: ${{ github.workflow_ref }}
+          TOKEN: ${{ github.token }}
         run: |
           base="$(git rev-parse --verify --quiet "$BASE^{commit}" || git rev-parse --verify "$MAIN^{commit}")"
+          fetch_start() {
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+              git fetch --quiet --no-tags origin "$START_SHA"
+          }
+          if git cat-file -e "$START_SHA^{commit}" 2>/dev/null || fetch_start; then
+            file="${CALLER%%@*}"
+            changed="$(git rev-list --reverse --first-parent "$START_SHA^1..$base" -- ":(literal)${file#*/*/}" | sed -n 1p)"
+            if [ -n "$changed" ]; then
+              base="$(git rev-parse --verify "$changed^1")"
+              echo "::notice::This run still has the workflow from before $changed, so it tests with the main before that commit. Merge main into the branch to test with the newest one."
+            fi
+          else
+            echo "::notice::GitHub didn't hand out $START_SHA, so this run can't tell whether main has changed its workflow since."
+          fi
           git checkout --quiet --detach "$base"
           git -c user.name=tests -c user.email=tests@localhost merge --quiet --no-ff -m "Merge $HEAD_SHA into $base" "$HEAD_SHA"
           echo "::notice::Tests $HEAD_SHA merged into $base"
