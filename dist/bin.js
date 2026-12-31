@@ -2,7 +2,7 @@
 
 // src/bin.ts
 import { parseArgs } from "util";
-import { Console as Console8, Effect as Effect18, Layer as Layer4, Result as Result20 } from "effect";
+import { Console as Console8, Effect as Effect18, Layer as Layer4, Result as Result21 } from "effect";
 
 // src/audit.ts
 import { spawn } from "node:child_process";
@@ -2443,7 +2443,7 @@ var inspectDocsRepositories = Effect7.fn("inspectDocsRepositories")(function* (d
 
 // src/doctor.ts
 import * as path14 from "node:path";
-import { Effect as Effect13, Option as Option5, Predicate as Predicate9, Result as Result15 } from "effect";
+import { Effect as Effect13, Option as Option5, Predicate as Predicate10, Result as Result16 } from "effect";
 
 // src/docs.ts
 import * as path9 from "node:path";
@@ -3143,10 +3143,12 @@ var inspectDocsRepositories2 = Effect8.fn("inspectDocsRepositories")(function* (
 
 // src/github.ts
 import { spawn as spawn3 } from "node:child_process";
-import { Context as Context2, Effect as Effect9, Layer as Layer2, Predicate as Predicate6, Result as Result10, Schema as Schema9 } from "effect";
+import { Context as Context2, Effect as Effect9, Layer as Layer2, Result as Result10, Schema as Schema9 } from "effect";
+
 class DoctorGitHubError extends Schema9.TaggedError()("DoctorGitHubError", {
   repo: Schema9.String,
-  message: Schema9.String
+  message: Schema9.String,
+  status: Schema9.optional(Schema9.Finite)
 }) {
 }
 
@@ -3200,126 +3202,143 @@ var runGhApi = Effect9.fn("runGhApi")(function* (host, endpoint) {
     })
   });
 });
-function parseJsonObject(text) {
-  const parsed = parseJsonc(text);
-  if (Result10.isFailure(parsed) || !isRecord(parsed.success)) {
-    return;
-  }
-  return parsed.success;
-}
-function parseJsonArray(text) {
-  const parsed = parseJsonc(text);
-  if (Result10.isFailure(parsed) || !Array.isArray(parsed.success)) {
-    return;
-  }
-  const items = parsed.success;
-  return items;
-}
-var inspectGitHubViaGh = Effect9.fn("inspectGitHubViaGh")(function* (target) {
-  const repoSlug = `${target.owner}/${target.repo}`;
-  const repoRes = yield* runGhApi(target.host, `repos/${repoSlug}`);
-  if (repoRes.exitCode !== 0) {
+var HTTP_STATUS_RE = /\(HTTP (\d{3})\)/u;
+var request = Effect9.fn("request")(function* (host, endpoint, schema) {
+  const { exitCode, stdout, stderr } = yield* runGhApi(host, endpoint);
+  if (exitCode !== 0) {
+    const status = HTTP_STATUS_RE.exec(stderr)?.[1];
     return yield* new DoctorGitHubError({
-      repo: repoSlug,
-      message: repoRes.stderr.trim() || `gh api exited ${String(repoRes.exitCode)}`
+      repo: endpoint,
+      message: stderr.trim() || `gh api exited ${String(exitCode)}`,
+      status: status === undefined ? undefined : Number(status)
     });
   }
-  const repoObj = parseJsonObject(repoRes.stdout);
-  const defaultBranch = repoObj !== undefined && Predicate6.isString(repoObj.default_branch) ? repoObj.default_branch : "main";
-  let hasProtectionOrRuleset = false;
-  let requiresPullRequest = false;
-  const requiredChecks = new Set;
-  let note;
-  const protRes = yield* runGhApi(target.host, `repos/${repoSlug}/branches/${defaultBranch}/protection`);
-  if (protRes.exitCode === 0) {
-    const protObj = parseJsonObject(protRes.stdout);
-    if (protObj !== undefined) {
-      hasProtectionOrRuleset = true;
-      if (isRecord(protObj.required_pull_request_reviews)) {
-        requiresPullRequest = true;
-      }
-      if (isRecord(protObj.required_status_checks)) {
-        const contexts = protObj.required_status_checks.contexts;
-        if (Array.isArray(contexts)) {
-          for (const ctx of contexts) {
-            if (Predicate6.isString(ctx))
-              requiredChecks.add(ctx);
-          }
-        }
-        const checks = protObj.required_status_checks.checks;
-        if (Array.isArray(checks)) {
-          for (const entry of checks) {
-            if (isRecord(entry) && Predicate6.isString(entry.context)) {
-              requiredChecks.add(entry.context);
-            }
-          }
-        }
-      }
-    }
+  return yield* Schema9.decodeEffect(Schema9.fromJsonString(schema))(stdout).pipe(Effect9.mapError((error) => new DoctorGitHubError({
+    repo: endpoint,
+    message: `unexpected answer from ${endpoint}: ${error.message}`
+  })));
+});
+var Checks = Schema9.Array(Schema9.Struct({ context: Schema9.String }));
+var StatusChecks = Schema9.Struct({
+  contexts: Schema9.optional(Schema9.Array(Schema9.String)),
+  checks: Schema9.optional(Checks)
+});
+var Repository = Schema9.Struct({ default_branch: Schema9.String });
+var Protection = Schema9.Struct({
+  required_pull_request_reviews: Schema9.optional(Schema9.Unknown),
+  required_status_checks: Schema9.optional(StatusChecks)
+});
+var Branch = Schema9.Struct({
+  protection: Schema9.Struct({
+    enabled: Schema9.Boolean,
+    required_status_checks: Schema9.optional(StatusChecks)
+  })
+});
+var Rules = Schema9.Array(Schema9.Struct({
+  type: Schema9.String,
+  parameters: Schema9.optional(Schema9.Struct({ required_status_checks: Schema9.optional(Checks) }))
+}));
+var listChecks = (required) => [
+  ...required?.contexts ?? [],
+  ...(required?.checks ?? []).map(({ context }) => context)
+];
+var isPlanLimit = (error) => error.status === 403 && /upgrade to github/iu.test(error.message);
+var NO_CLASSIC = {
+  isProtected: false,
+  requiresPullRequest: false,
+  checks: []
+};
+var readClassicProtection = Effect9.fn("readClassicProtection")(function* (host, branchPath) {
+  const read = yield* Effect9.result(request(host, `${branchPath}/protection`, Protection));
+  if (Result10.isSuccess(read)) {
+    const protection = read.success;
+    return {
+      isProtected: true,
+      requiresPullRequest: protection.required_pull_request_reviews !== undefined,
+      checks: listChecks(protection.required_status_checks)
+    };
   }
-  const rulesetsRes = yield* runGhApi(target.host, `repos/${repoSlug}/rulesets`);
-  if (rulesetsRes.exitCode === 0) {
-    const summaries = parseJsonArray(rulesetsRes.stdout) ?? [];
-    for (const summary of summaries) {
-      if (!isRecord(summary))
-        continue;
-      if (summary.enforcement !== "active")
-        continue;
-      if (summary.target !== "branch")
-        continue;
-      const id = summary.id;
-      if (!Predicate6.isNumber(id))
-        continue;
-      const detailRes = yield* runGhApi(target.host, `repos/${repoSlug}/rulesets/${String(id)}`);
-      if (detailRes.exitCode !== 0)
-        continue;
-      const detail = parseJsonObject(detailRes.stdout);
-      if (detail === undefined)
-        continue;
-      hasProtectionOrRuleset = true;
-      const rules = Array.isArray(detail.rules) ? detail.rules : [];
-      for (const rule of rules) {
-        if (!isRecord(rule))
-          continue;
-        if (rule.type === "pull_request") {
-          requiresPullRequest = true;
-        }
-        if (rule.type === "required_status_checks" && isRecord(rule.parameters)) {
-          const rsc = rule.parameters.required_status_checks;
-          if (Array.isArray(rsc)) {
-            for (const entry of rsc) {
-              if (isRecord(entry) && Predicate6.isString(entry.context)) {
-                requiredChecks.add(entry.context);
-              }
-            }
-          }
-        }
-      }
+  const error = read.failure;
+  if (error.status === 404 && error.message.includes("Branch not protected")) {
+    return NO_CLASSIC;
+  }
+  if (isPlanLimit(error))
+    return NO_CLASSIC;
+  if (error.status !== 403 && error.status !== 404)
+    return yield* error;
+  const { protection } = yield* request(host, branchPath, Branch);
+  return protection.enabled ? {
+    isProtected: true,
+    requiresPullRequest: undefined,
+    checks: listChecks(protection.required_status_checks)
+  } : NO_CLASSIC;
+});
+var RULES_PER_PAGE = 100;
+var readRules = Effect9.fn("readRules")(function* (host, rulesPath) {
+  const rules = [];
+  for (let page = 1;; page += 1) {
+    const read = yield* Effect9.result(request(host, `${rulesPath}?per_page=${String(RULES_PER_PAGE)}&page=${String(page)}`, Rules));
+    if (Result10.isFailure(read)) {
+      if (isPlanLimit(read.failure))
+        return;
+      return yield* read.failure;
     }
-  } else if (rulesetsRes.stderr.includes("403")) {
-    note = "GitHub rulesets API returned HTTP 403 (plan does not enable rulesets on this private repository).";
+    rules.push(...read.success);
+    if (read.success.length < RULES_PER_PAGE)
+      return rules;
+  }
+});
+var inspectGitHubViaGh = Effect9.fn("inspectGitHubViaGh")(function* (target) {
+  const repoPath = `repos/${target.owner}/${target.repo}`;
+  const { default_branch: defaultBranch } = yield* request(target.host, repoPath, Repository);
+  const branch = encodeURIComponent(defaultBranch);
+  const [classic, found] = yield* Effect9.all([
+    readClassicProtection(target.host, `${repoPath}/branches/${branch}`),
+    readRules(target.host, `${repoPath}/rules/branches/${branch}`)
+  ], { concurrency: 2 });
+  const rules = found ?? [];
+  const requiresPullRequest = rules.some(({ type }) => type === "pull_request") || classic.requiresPullRequest;
+  if (requiresPullRequest === undefined) {
+    return yield* new DoctorGitHubError({
+      repo: repoPath,
+      message: `only an administrator can see whether the classic protection of \`${defaultBranch}\` requires pull requests`
+    });
   }
   return {
     defaultBranch,
-    hasProtectionOrRuleset,
+    hasProtectionOrRuleset: classic.isProtected || rules.length > 0,
     requiresPullRequest,
-    requiredStatusChecks: [...requiredChecks],
-    note
+    requiredStatusChecks: [
+      ...new Set([
+        ...classic.checks,
+        ...rules.flatMap(({ type, parameters }) => type === "required_status_checks" ? (parameters?.required_status_checks ?? []).map(({ context }) => context) : [])
+      ])
+    ],
+    note: found === undefined ? "GitHub rulesets API returned HTTP 403 (plan does not enable rulesets on this private repository)." : undefined
   };
 });
 var TS_JOB_NAME_RE = /\b(typescript|effect|verify|check|lint)\b/iu;
-function findMissingTypeScriptStatusChecks(state, workflowJobNames) {
-  if (state.requiredStatusChecks.length === 0 || workflowJobNames.length === 0) {
+function fitsName(check, name) {
+  const text = check.toLowerCase();
+  const [first = "", ...parts] = name.toLowerCase().split("?");
+  const last = parts.pop();
+  if (last === undefined)
+    return text === first;
+  if (!text.startsWith(first))
+    return false;
+  let at = first.length;
+  for (const part of parts) {
+    const found = text.indexOf(part, at);
+    if (found === -1)
+      return false;
+    at = found + part.length;
+  }
+  return text.length - last.length >= at && text.endsWith(last);
+}
+function findMissingTypeScriptStatusChecks(state, checkNames) {
+  if (state.requiredStatusChecks.length === 0)
     return [];
-  }
-  const requiredLower = new Set(state.requiredStatusChecks.map((name) => name.toLowerCase()));
-  const missing = [];
-  for (const jobName of workflowJobNames) {
-    if (TS_JOB_NAME_RE.test(jobName) && !requiredLower.has(jobName.toLowerCase())) {
-      missing.push(jobName);
-    }
-  }
-  return missing;
+  return checkNames.filter((name) => TS_JOB_NAME_RE.test(name) && !state.requiredStatusChecks.some((check) => fitsName(check, name)));
 }
 
 // src/import-reader.ts
@@ -3782,8 +3801,7 @@ var PLAYWRIGHT = {
 
 // src/self-hosted.ts
 import * as path12 from "node:path";
-import { Effect as Effect11, Option as Option4, Predicate as Predicate8, Result as Result14 } from "effect";
-import * as Yaml from "effect/encoding/Yaml";
+import { Effect as Effect11, Option as Option4, Predicate as Predicate8, Result as Result15 } from "effect";
 
 // src/tests.ts
 import * as fs6 from "node:fs";
@@ -4392,7 +4410,7 @@ ${name}: ${command}`);
 });
 
 // src/github-expressions.ts
-import { Array as Arr, Data, Equal, Option as Option3, Predicate as Predicate7, Schema as Schema12 } from "effect";
+import { Array as Arr, Data, Equal, Option as Option3, Predicate as Predicate6, Schema as Schema12 } from "effect";
 var Value = Data.taggedEnum();
 var isKnown = Value.$is("Known");
 var known = (value) => Value.Known({ value });
@@ -4441,16 +4459,16 @@ function truth(value) {
 function toNumber(value) {
   if (value === null)
     return 0;
-  if (Predicate7.isString(value) || Predicate7.isBoolean(value)) {
+  if (Predicate6.isString(value) || Predicate6.isBoolean(value)) {
     return Number(value);
   }
-  return Predicate7.isNumber(value) ? value : Number.NaN;
+  return Predicate6.isNumber(value) ? value : Number.NaN;
 }
 function areEqual(left, right) {
   if (!isKnown(left) || !isKnown(right))
     return UNKNOWN;
   const [a, b] = [left.value, right.value];
-  if (Predicate7.isString(a) && Predicate7.isString(b)) {
+  if (Predicate6.isString(a) && Predicate6.isString(b)) {
     return known(a.toLowerCase() === b.toLowerCase());
   }
   return known(toNumber(a) === toNumber(b));
@@ -4467,7 +4485,7 @@ function dig(value, names) {
     if (!isKnown(current) || name === undefined)
       return UNKNOWN;
     const parent = current.value;
-    const entries = Predicate7.isObjectOrArray(parent) ? Object.entries(parent) : [];
+    const entries = Predicate6.isObjectOrArray(parent) ? Object.entries(parent) : [];
     const entry = entries.find(([key]) => key.toLowerCase() === name);
     current = asValue(entry?.[1] ?? null);
   }
@@ -4483,6 +4501,10 @@ function lookUp(context, names, scope) {
   if (context === "runner" && name === "environment") {
     return [known("self-hosted")];
   }
+  if (context === "github" || context === "needs") {
+    const values = scope.run?.[context].get(name) ?? [UNKNOWN];
+    return values.map((value) => dig(value, rest));
+  }
   if (context !== "inputs" && context !== "matrix")
     return [UNKNOWN];
   const values = scope[context];
@@ -4497,7 +4519,7 @@ function formatText(args) {
     return part !== undefined && isKnown(part) && others.length === 0 ? toText(part.value) : "?";
   })) : template);
 }
-var isText = Predicate7.not(Predicate7.isObjectOrArray);
+var isText = Predicate6.not(Predicate6.isObjectOrArray);
 function ask(name, left, right) {
   if (!isKnown(left) || !isKnown(right))
     return UNKNOWN;
@@ -4651,7 +4673,7 @@ function evaluateExpression(source, scope) {
 function toText(value) {
   if (value === null || value === undefined)
     return "";
-  if (Predicate7.isString(value))
+  if (Predicate6.isString(value))
     return value;
   return Option3.getOrElse(printJson(value), () => "");
 }
@@ -4679,7 +4701,7 @@ function wholeExpression(text) {
   return others.length === 0 && match?.[0] === text.trim() ? match[1] : undefined;
 }
 function evaluate(setting, scope) {
-  if (!Predicate7.isString(setting))
+  if (!Predicate6.isString(setting))
     return [asValue(setting)];
   const source = wholeExpression(setting);
   if (source !== undefined)
@@ -4706,7 +4728,7 @@ function evaluateDeep(setting, scope, parents = []) {
 function canRun(condition, scope) {
   if (condition === undefined || condition === null)
     return true;
-  const source = Predicate7.isString(condition) ? wholeExpression(condition) ?? condition : undefined;
+  const source = Predicate6.isString(condition) ? wholeExpression(condition) ?? condition : undefined;
   if (source?.includes("${{") === true)
     return true;
   const values = source === undefined ? [known(condition)] : evaluateExpression(source, scope);
@@ -5247,6 +5269,44 @@ ${quote}@` : quote;
   return readBlock(undefined, false);
 }
 
+// src/workflows.ts
+import { Predicate as Predicate7, Result as Result14 } from "effect";
+import * as Yaml from "effect/encoding/Yaml";
+var SHARED_WORKFLOW_RE = /^MaxFabian25\/effect-config\/\.github\/workflows\/(effect-verify|run-tests)(?:-pairs)?\.yml@/iu;
+var LOCAL_WORKFLOW_RE = /^\.\/\.github\/workflows\/([^/@]+)$/u;
+var asFields = (value) => isRecord(value) ? value : {};
+var asList = (value) => Array.isArray(value) ? value : [];
+function readYaml(text) {
+  const parsed = Yaml.parse(text);
+  return Result14.isSuccess(parsed) && isRecord(parsed.success) ? parsed.success : undefined;
+}
+var readWorkflows = (texts) => new Map([...texts].flatMap(([file, text]) => {
+  const workflow = readYaml(text);
+  return workflow === undefined ? [] : [[file, workflow]];
+}));
+function readEvents(on) {
+  const names = Predicate7.isString(on) ? [on] : asList(on).filter(Predicate7.isString);
+  return names.length === 0 ? asFields(on) : Object.fromEntries(names.map((name) => [name, null]));
+}
+var readInputs = (declared, passed, scope, fallback) => {
+  const given = new Map(Object.entries(asFields(passed)).map(([name, value]) => [name.toLowerCase(), value]));
+  return new Map(Object.entries(asFields(declared)).map(([name, input]) => {
+    const key = name.toLowerCase();
+    return [
+      key,
+      given.has(key) ? evaluate(given.get(key), scope) : fallback(asFields(input))
+    ];
+  }));
+};
+function defaultOf(input) {
+  const { default: value, type } = input;
+  if (value !== undefined && value !== null)
+    return value;
+  if (type === "boolean")
+    return false;
+  return type === "number" ? 0 : "";
+}
+
 // src/self-hosted.ts
 var OWN_LABEL_RE = /self-hosted/iu;
 var GITHUB_LABEL_RE = /^(?:ubuntu|macos|windows)-|(?:^|[^a-z])(?:ubuntu|macos|windows)-(?:latest|\d)/iu;
@@ -5254,8 +5314,6 @@ var CLOUD_LABEL_RE = /^(?:(?:blacksmith|buildjet|codspeed|depot|namespace-profil
 var WINDOWS_LABEL_RE = /(?<![a-z])win(?:dows)?(?![a-z])/iu;
 var UNIX_LABEL_RE = /linux|ubuntu|macos|darwin/iu;
 var RUNNER_VARIABLE_RE = /^CI_(?:\w+_)?RUNNER$|SELF_HOSTED/u;
-var SHARED_WORKFLOW_RE = /^MaxFabian25\/effect-config\/\.github\/workflows\/(effect-verify|run-tests)(?:-pairs)?\.yml@/iu;
-var LOCAL_WORKFLOW_RE = /^\.\/\.github\/workflows\/([^/@]+)$/u;
 var COMMAND_ACTION_RE = /^(?:nick-(?:fields|invision)\/retry|wandalen\/wretry\.action|gabrielbb\/xvfb-action|coactions\/setup-xvfb)@/iu;
 var WRAPPERS = new Map([
   ["sudo", /^(?:-[ugpCDRTUrth]|--(?:user|group|prompt|chdir|host))$/u],
@@ -5418,8 +5476,6 @@ var INSTALL_SCRIPTS = [
 ];
 var ELSEWHERE_RE = /^(?:--filter|--workspaces?|--recursive|--global|-[Frwg])(?:=|$)/u;
 var isElsewhereFlag = (flag, runner) => ELSEWHERE_RE.test(flag) && !(flag === "-w" && runner === "pnpm");
-var asFields = (value) => isRecord(value) ? value : {};
-var asList = (value) => Array.isArray(value) ? value : [];
 function firstFound(items, find) {
   return Effect11.gen(function* () {
     for (const item of items) {
@@ -5620,10 +5676,6 @@ function readFolder(setting, scope) {
   const [folder, ...others] = evaluate(setting ?? ".", scope);
   return folder !== undefined && isKnown(folder) && others.length === 0 ? enter(".", toText(folder.value) || ".") : undefined;
 }
-function readEvents(on) {
-  const names = Predicate8.isString(on) ? [on] : asList(on).filter(Predicate8.isString);
-  return names.length === 0 ? asFields(on) : Object.fromEntries(names.map((name) => [name, null]));
-}
 function readShell2(settings, scope) {
   for (const setting of settings) {
     const [shell = UNKNOWN] = evaluate(setting ?? "", scope);
@@ -5642,14 +5694,7 @@ function readShell2(settings, scope) {
 }
 var findSelfHosted = Effect11.fn("findSelfHosted")(function* (tool, root, workflowTexts) {
   const fsSvc = yield* DoctorFileSystem;
-  const readYaml = (text) => {
-    const parsed = Yaml.parse(text);
-    return Result14.isSuccess(parsed) && isRecord(parsed.success) ? parsed.success : undefined;
-  };
-  const workflows = new Map([...workflowTexts].flatMap(([file, text]) => {
-    const workflow = readYaml(text);
-    return workflow === undefined ? [] : [[file, workflow]];
-  }));
+  const workflows = readWorkflows(workflowTexts);
   const packages = new Map;
   const readScripts = Effect11.fnUntraced(function* (folder) {
     let current = folder;
@@ -5763,7 +5808,7 @@ var findSelfHosted = Effect11.fn("findSelfHosted")(function* (tool, root, workfl
     seen.add(file);
     const text = yield* fsSvc.readText(path12.join(root, file)).pipe(Effect11.orElseSucceed(() => ""));
     const config = parseChecks(text);
-    if (Result14.isFailure(config))
+    if (Result15.isFailure(config))
       return;
     return yield* firstFound(config.success.checks, ({ name, run }) => through(`check \`${name}\` in ${file}`, findInScript(run ?? "", folder, seen)));
   });
@@ -5774,7 +5819,7 @@ var findSelfHosted = Effect11.fn("findSelfHosted")(function* (tool, root, workfl
     seen.add(file);
     const text = yield* fsSvc.readText(path12.join(root, file)).pipe(Effect11.orElseSucceed(() => ""));
     const config = parseTests(text);
-    if (Result14.isFailure(config))
+    if (Result15.isFailure(config))
       return;
     return yield* firstFound(listCommands(config.success), (command) => through(file, findInScript(command, folder, seen)));
   });
@@ -5787,16 +5832,6 @@ var findSelfHosted = Effect11.fn("findSelfHosted")(function* (tool, root, workfl
     return searched.get(key);
   });
   const through = (step, found) => Effect11.map(found, (result) => result === undefined ? undefined : { use: result.use, through: [...result.through, step] });
-  const readInputs = (declared, passed, scope, fallback) => {
-    const given = new Map(Object.entries(asFields(passed)).map(([name, value]) => [name.toLowerCase(), value]));
-    return new Map(Object.entries(asFields(declared)).map(([name, input]) => {
-      const key = name.toLowerCase();
-      return [
-        key,
-        given.has(key) ? evaluate(given.get(key), scope) : fallback(asFields(input))
-      ];
-    }));
-  };
   const actions = new Map;
   const readAction = Effect11.fnUntraced(function* (folder) {
     if (actions.has(folder))
@@ -5971,13 +6006,100 @@ var findSelfHosted = Effect11.fn("findSelfHosted")(function* (tool, root, workfl
   }
   return findings;
 });
-function defaultOf(input) {
-  const { default: value, type } = input;
-  if (value !== undefined && value !== null)
-    return value;
-  if (type === "boolean")
-    return false;
-  return type === "number" ? 0 : "";
+
+// src/workflow-checks.ts
+import { Predicate as Predicate9 } from "effect";
+var SHARED_CHECKS = new Map([
+  ["effect-verify", "Effect verify"],
+  ["run-tests", "Test"]
+]);
+var EVENTS = new Map([
+  [
+    "pull_request",
+    new Map([
+      ["event_name", [known("pull_request")]],
+      ["ref", [known("refs/pull/1/merge")]]
+    ])
+  ],
+  ["merge_group", new Map([["event_name", [known("merge_group")]]])]
+]);
+function matrixSuffix(strategy, matrix) {
+  if (matrix === undefined)
+    return " (?)";
+  if (matrix.size === 0)
+    return "";
+  const { include, exclude: _, ...axes } = asFields(strategy["matrix"]);
+  if (include !== undefined && Object.keys(axes).length > 0)
+    return " (?)";
+  const values = [...matrix.values()].map(([value, ...others]) => value !== undefined && isKnown(value) && others.length === 0 && !Predicate9.isObjectOrArray(value.value) ? toText(value.value) : "?").filter((value) => value !== "");
+  return values.length === 0 ? "" : ` (${values.join(", ")})`;
+}
+var cutName = (name) => name.length > 100 ? `${name.slice(0, 97)}...` : name;
+var SKIPPED = [known({ result: "skipped" })];
+var RUNS_ANYWAY_RE = /\b(?:always|cancelled|failure)\s*\(/iu;
+function findSkipped(jobs, context, github) {
+  const skipped = new Map;
+  const behind = new Set;
+  const isBehind = (job) => [job["needs"]].flat().some((id) => behind.has(toText(id).toLowerCase()));
+  const isSkipped = (job) => isBehind(job) && !RUNS_ANYWAY_RE.test(toText(job["if"])) || !canRun(job["if"], {
+    ...context,
+    matrix: undefined,
+    run: { github, needs: skipped }
+  });
+  for (let size = -1;size !== skipped.size + behind.size; ) {
+    size = skipped.size + behind.size;
+    for (const [id, value] of Object.entries(jobs)) {
+      const job = asFields(value);
+      const isLeftOut = isSkipped(job);
+      if (isLeftOut)
+        skipped.set(id.toLowerCase(), SKIPPED);
+      if (isLeftOut || isBehind(job))
+        behind.add(id.toLowerCase());
+    }
+  }
+  return skipped;
+}
+function pullRequestChecks(workflowTexts) {
+  const workflows = readWorkflows(workflowTexts);
+  const readJobs = (workflow, inputs, github, trail) => {
+    const jobs = asFields(workflow["jobs"]);
+    const needs = findSkipped(jobs, { inputs }, github);
+    const outer = { inputs, matrix: undefined, run: { github, needs } };
+    return Object.entries(jobs).flatMap(([id, value]) => {
+      if (needs.has(id.toLowerCase()))
+        return [];
+      const job = asFields(value);
+      if (job["continue-on-error"] === true)
+        return [];
+      const strategy = asFields(job["strategy"]);
+      return matrixRows(strategy, outer).flatMap((matrix) => {
+        const scope = { ...outer, matrix };
+        const setting = toText(job["name"]);
+        const names = setting.includes("${{") ? fillTexts(setting, scope) : [cutName(`${setting || id}${matrixSuffix(strategy, matrix)}`)];
+        const { uses } = job;
+        if (!Predicate9.isString(uses))
+          return names;
+        const inner = readCalled(uses, job["with"], scope, github, trail);
+        return names.flatMap((name) => inner.map((check) => `${name} / ${check}`));
+      });
+    });
+  };
+  const readCalled = (uses, passed, scope, github, trail) => {
+    const shared = SHARED_WORKFLOW_RE.exec(uses)?.[1]?.toLowerCase() ?? "";
+    const file = LOCAL_WORKFLOW_RE.exec(uses)?.[1] ?? "";
+    if (trail.includes(file))
+      return [];
+    const called = workflows.get(file);
+    if (called === undefined)
+      return [SHARED_CHECKS.get(shared) ?? "?"];
+    const inputs = readInputs(asFields(readEvents(called["on"])["workflow_call"])["inputs"], passed, scope, (input) => evaluate(defaultOf(input), scope));
+    return readJobs(called, inputs, github, [...trail, file]);
+  };
+  const checks = [...workflows].flatMap(([file, workflow]) => Object.keys(readEvents(workflow["on"])).flatMap((event) => {
+    const github = EVENTS.get(event);
+    return github === undefined ? [] : readJobs(workflow, undefined, github, [file]);
+  }));
+  return [...new Set(checks)];
 }
 
 // src/workspaces.ts
@@ -6080,7 +6202,7 @@ function getStringMap(value) {
   if (!isRecord(value))
     return result;
   for (const [key, entry] of Object.entries(value)) {
-    if (Predicate9.isString(entry)) {
+    if (Predicate10.isString(entry)) {
       result[key] = entry;
     }
   }
@@ -6214,15 +6336,15 @@ var readPackageJson = Effect13.fn("readPackageJson")(function* (filePath) {
     });
   }
   let repositoryUrl;
-  if (Predicate9.isString(raw.repository)) {
+  if (Predicate10.isString(raw.repository)) {
     repositoryUrl = raw.repository;
-  } else if (isRecord(raw.repository) && Predicate9.isString(raw.repository.url)) {
+  } else if (isRecord(raw.repository) && Predicate10.isString(raw.repository.url)) {
     repositoryUrl = raw.repository.url;
   }
   const info = {
     filePath,
-    name: Predicate9.isString(raw.name) ? raw.name : path14.basename(path14.dirname(filePath)),
-    packageManager: Predicate9.isString(raw.packageManager) ? raw.packageManager : undefined,
+    name: Predicate10.isString(raw.name) ? raw.name : path14.basename(path14.dirname(filePath)),
+    packageManager: Predicate10.isString(raw.packageManager) ? raw.packageManager : undefined,
     repositoryUrl,
     dependencies: getStringMap(raw.dependencies),
     devDependencies: getStringMap(raw.devDependencies),
@@ -6468,50 +6590,6 @@ function expandScriptCommands(text, scripts, home) {
   return parts.join(`
 `);
 }
-function extractWorkflowJobNames(yamlText) {
-  const names = [];
-  const lines = yamlText.split(/\r?\n/u);
-  let inJobs = false;
-  let currentJobId;
-  let currentJobNamed = false;
-  for (const line of lines) {
-    if (/^jobs:\s*$/u.test(line)) {
-      inJobs = true;
-      continue;
-    }
-    if (inJobs && /^[A-Za-z0-9_-]+:/u.test(line)) {
-      if (currentJobId !== undefined && !currentJobNamed) {
-        names.push(currentJobId);
-      }
-      inJobs = false;
-      currentJobId = undefined;
-      currentJobNamed = false;
-      continue;
-    }
-    if (!inJobs)
-      continue;
-    const jobMatch = /^ {2}([A-Za-z0-9_-]+):\s*$/u.exec(line);
-    if (jobMatch !== null) {
-      if (currentJobId !== undefined && !currentJobNamed) {
-        names.push(currentJobId);
-      }
-      currentJobId = jobMatch[1];
-      currentJobNamed = false;
-      continue;
-    }
-    if (currentJobId !== undefined && !currentJobNamed) {
-      const nameMatch = /^ {4}name:\s*["']?([^"'#]+?)["']?\s*$/u.exec(line);
-      if (nameMatch !== null && nameMatch[1] !== undefined) {
-        names.push(nameMatch[1].trim());
-        currentJobNamed = true;
-      }
-    }
-  }
-  if (currentJobId !== undefined && !currentJobNamed) {
-    names.push(currentJobId);
-  }
-  return names;
-}
 var GIT_ORIGIN_URL_RE = /\[remote\s+"origin"\][\s\S]*?^\s*url\s*=\s*(\S+)\s*$/mu;
 var readGitOriginUrl = Effect13.fn("readGitOriginUrl")(function* (repoDir) {
   const fsSvc = yield* DoctorFileSystem;
@@ -6545,7 +6623,7 @@ var inspectRepository = Effect13.fn("inspectRepository")(function* (rawDir, opti
     };
   }
   const rootPkgResult = yield* Effect13.result(readPackageJson(pkgPath));
-  if (Result15.isFailure(rootPkgResult)) {
+  if (Result16.isFailure(rootPkgResult)) {
     pushFinding("package-json-invalid", "error", rootPkgResult.failure.message, "package.json");
     return {
       path: repoDir,
@@ -6556,10 +6634,10 @@ var inspectRepository = Effect13.fn("inspectRepository")(function* (rawDir, opti
     };
   }
   const pnpmResult = yield* Effect13.result(readPnpmWorkspace(repoDir));
-  if (Result15.isFailure(pnpmResult)) {
+  if (Result16.isFailure(pnpmResult)) {
     pushFinding("pnpm-workspace-invalid", "error", pnpmResult.failure.message, "pnpm-workspace.yaml");
   }
-  const pnpm = Result15.isSuccess(pnpmResult) ? pnpmResult.success : {};
+  const pnpm = Result16.isSuccess(pnpmResult) ? pnpmResult.success : {};
   const catalogs = new Map([
     ...readCatalogs([pnpm]),
     ...rootPkgResult.success.catalogs
@@ -6576,7 +6654,7 @@ var inspectRepository = Effect13.fn("inspectRepository")(function* (rawDir, opti
   ])) {
     const file = path14.join(folder, "package.json");
     const result = yield* Effect13.result(readPackageJson(path14.join(repoDir, file)));
-    if (Result15.isSuccess(result)) {
+    if (Result16.isSuccess(result)) {
       workspacePkgs.push(resolveCatalogs(result.success, catalogs));
     } else {
       pushFinding("package-json-invalid", "error", result.failure.message, file);
@@ -6725,7 +6803,7 @@ var inspectRepository = Effect13.fn("inspectRepository")(function* (rawDir, opti
   const tsconfigPath = path14.join(repoDir, "tsconfig.json");
   if (yield* fsSvc.exists(tsconfigPath)) {
     const resolvedResult = yield* Effect13.result(resolveTsconfig(tsconfigPath));
-    if (Result15.isFailure(resolvedResult)) {
+    if (Result16.isFailure(resolvedResult)) {
       pushFinding("tsconfig-invalid", "error", resolvedResult.failure.message, "tsconfig.json");
     } else {
       const { compilerOptions, unresolvedExtends } = resolvedResult.success;
@@ -6778,7 +6856,7 @@ var inspectRepository = Effect13.fn("inspectRepository")(function* (rawDir, opti
   const oxlintPath = path14.join(repoDir, ".oxlintrc.json");
   if (yield* fsSvc.exists(oxlintPath)) {
     const oxlintResult = yield* Effect13.result(readJsoncFile(oxlintPath));
-    if (Result15.isFailure(oxlintResult)) {
+    if (Result16.isFailure(oxlintResult)) {
       pushFinding("oxlint-config-invalid", "error", oxlintResult.failure.message, ".oxlintrc.json");
     } else if (isRecord(oxlintResult.success)) {
       const cfg = oxlintResult.success;
@@ -6806,7 +6884,7 @@ var inspectRepository = Effect13.fn("inspectRepository")(function* (rawDir, opti
         }
       }
       if (allDepsFlat["effect-config"] !== undefined) {
-        const extendsList = Predicate9.isString(cfg.extends) ? [cfg.extends] : getStringArray(cfg.extends);
+        const extendsList = Predicate10.isString(cfg.extends) ? [cfg.extends] : getStringArray(cfg.extends);
         if (!extendsList.some((entry) => entry.includes("effect-config/oxlint/"))) {
           pushFinding("oxlint-extends-effect-config", "warn", 'effect-config is installed, but .oxlintrc.json does not extend `"./node_modules/effect-config/oxlint/base.json"`.', ".oxlintrc.json");
         }
@@ -6877,8 +6955,8 @@ var inspectRepository = Effect13.fn("inspectRepository")(function* (rawDir, opti
       pushFinding("vscode-ts7-settings-missing", "warn", 'Missing `.vscode/settings.json` configuring TypeScript 7 (`"js/ts.experimental.useTsgo": true` and `"js/ts.tsdk.path": "./node_modules/typescript/bin"`). Copy from `effect-config/vscode/settings.json`.', ".vscode/settings.json");
     } else {
       const vscodeResult = yield* Effect13.result(readJsoncFile(vscodeSettingsPath));
-      if (Result15.isFailure(vscodeResult) || !isRecord(vscodeResult.success)) {
-        pushFinding("vscode-ts7-settings-invalid", "warn", Result15.isFailure(vscodeResult) ? vscodeResult.failure.message : ".vscode/settings.json root must be a JSON object.", ".vscode/settings.json");
+      if (Result16.isFailure(vscodeResult) || !isRecord(vscodeResult.success)) {
+        pushFinding("vscode-ts7-settings-invalid", "warn", Result16.isFailure(vscodeResult) ? vscodeResult.failure.message : ".vscode/settings.json root must be a JSON object.", ".vscode/settings.json");
       } else {
         const settings = vscodeResult.success;
         const missingKeys = [];
@@ -6886,7 +6964,7 @@ var inspectRepository = Effect13.fn("inspectRepository")(function* (rawDir, opti
           missingKeys.push('"js/ts.experimental.useTsgo": true');
         }
         const tsdkPath = settings["js/ts.tsdk.path"];
-        if (!Predicate9.isString(tsdkPath) || !tsdkPath.includes("typescript/bin")) {
+        if (!Predicate10.isString(tsdkPath) || !tsdkPath.includes("typescript/bin")) {
           missingKeys.push('"js/ts.tsdk.path": "./node_modules/typescript/bin"');
         }
         if (missingKeys.length > 0) {
@@ -6944,20 +7022,14 @@ ${text}`;
   const workflowsRoot = (yield* fsSvc.exists(path14.join(repoDir, ".github", "workflows"))) ? path14.join(repoDir, ".github", "workflows") : parentHasGit ? path14.join(parentDir, ".github", "workflows") : path14.join(repoDir, ".github", "workflows");
   const emptyWfEntries = [];
   const workflowFiles = (yield* fsSvc.listDir(workflowsRoot).pipe(Effect13.orElseSucceed(() => emptyWfEntries))).filter((name) => /\.(?:ya?ml)$/u.test(name));
-  const workflowJobNames = [];
+  const workflowTexts = new Map;
   if (workflowFiles.length > 0) {
     let combinedWorkflowText = "";
-    const workflowTexts = new Map;
     for (const wfName of workflowFiles) {
       const wfText = yield* fsSvc.readText(path14.join(workflowsRoot, wfName)).pipe(Effect13.orElseSucceed(() => ""));
       combinedWorkflowText += `
 ${removeCommentLines(wfText)}`;
       workflowTexts.set(wfName, wfText);
-      if (/\bpull_request\b|\bmerge_group\b/u.test(wfText)) {
-        for (const jobName of extractWorkflowJobNames(wfText)) {
-          workflowJobNames.push(jobName);
-        }
-      }
     }
     for (const [tool, code, advice] of [
       [
@@ -7083,7 +7155,7 @@ ${removeCommentLines(wfText)}`;
         pushFinding("github-repository-url-missing", "warn", "Cannot audit GitHub rulesets because neither package.json `repository.url` nor `.git/config` origin URL could be parsed.", "package.json");
       } else {
         const ghResult = yield* Effect13.result(githubSvcOption.value.inspectDefaultBranchProtection(repoRef));
-        if (Result15.isFailure(ghResult)) {
+        if (Result16.isFailure(ghResult)) {
           pushFinding("github-audit-failed", "warn", `GitHub ruleset check failed for ${repoRef.owner}/${repoRef.repo}: ${ghResult.failure.message}`);
         } else {
           const state = ghResult.success;
@@ -7096,9 +7168,10 @@ ${removeCommentLines(wfText)}`;
             if (state.requiredStatusChecks.length === 0) {
               pushFinding("github-ruleset-no-status-checks", "error", `Default branch \`${state.defaultBranch}\` on ${repoRef.owner}/${repoRef.repo} has no required status checks.`);
             } else {
-              const missingTsChecks = findMissingTypeScriptStatusChecks(state, workflowJobNames);
+              const missingTsChecks = findMissingTypeScriptStatusChecks(state, pullRequestChecks(workflowTexts));
+              const hasGap = missingTsChecks.some((name) => name.includes("?"));
               if (missingTsChecks.length > 0) {
-                pushFinding("github-ruleset-missing-ts-check", "error", `GitHub required status checks on \`${state.defaultBranch}\` omit TypeScript/Effect CI job(s): ${missingTsChecks.join(", ")}.`);
+                pushFinding("github-ruleset-missing-ts-check", "error", `GitHub required status checks on \`${state.defaultBranch}\` omit TypeScript/Effect CI job(s): ${missingTsChecks.join(", ")}.${hasGap ? " A `?` stands for a part of the name that only a run or another repository knows." : ""}`);
               }
             }
           }
@@ -7737,10 +7810,12 @@ function runBundledEffectTsgo(options) {
 
 // src/github.ts
 import { spawn as spawn4 } from "node:child_process";
-import { Context as Context3, Effect as Effect14, Layer as Layer3, Predicate as Predicate10, Result as Result16, Schema as Schema13 } from "effect";
+import { Context as Context3, Effect as Effect14, Layer as Layer3, Result as Result17, Schema as Schema13 } from "effect";
+
 class DoctorGitHubError2 extends Schema13.TaggedError()("DoctorGitHubError", {
   repo: Schema13.String,
-  message: Schema13.String
+  message: Schema13.String,
+  status: Schema13.optional(Schema13.Finite)
 }) {
 }
 
@@ -7778,111 +7853,119 @@ var runGhApi2 = Effect14.fn("runGhApi")(function* (host, endpoint) {
     })
   });
 });
-function parseJsonObject2(text) {
-  const parsed = parseJsonc(text);
-  if (Result16.isFailure(parsed) || !isRecord(parsed.success)) {
-    return;
-  }
-  return parsed.success;
-}
-function parseJsonArray2(text) {
-  const parsed = parseJsonc(text);
-  if (Result16.isFailure(parsed) || !Array.isArray(parsed.success)) {
-    return;
-  }
-  const items = parsed.success;
-  return items;
-}
-var inspectGitHubViaGh2 = Effect14.fn("inspectGitHubViaGh")(function* (target) {
-  const repoSlug = `${target.owner}/${target.repo}`;
-  const repoRes = yield* runGhApi2(target.host, `repos/${repoSlug}`);
-  if (repoRes.exitCode !== 0) {
+var HTTP_STATUS_RE2 = /\(HTTP (\d{3})\)/u;
+var request2 = Effect14.fn("request")(function* (host, endpoint, schema) {
+  const { exitCode, stdout, stderr } = yield* runGhApi2(host, endpoint);
+  if (exitCode !== 0) {
+    const status = HTTP_STATUS_RE2.exec(stderr)?.[1];
     return yield* new DoctorGitHubError2({
-      repo: repoSlug,
-      message: repoRes.stderr.trim() || `gh api exited ${String(repoRes.exitCode)}`
+      repo: endpoint,
+      message: stderr.trim() || `gh api exited ${String(exitCode)}`,
+      status: status === undefined ? undefined : Number(status)
     });
   }
-  const repoObj = parseJsonObject2(repoRes.stdout);
-  const defaultBranch = repoObj !== undefined && Predicate10.isString(repoObj.default_branch) ? repoObj.default_branch : "main";
-  let hasProtectionOrRuleset = false;
-  let requiresPullRequest = false;
-  const requiredChecks = new Set;
-  let note;
-  const protRes = yield* runGhApi2(target.host, `repos/${repoSlug}/branches/${defaultBranch}/protection`);
-  if (protRes.exitCode === 0) {
-    const protObj = parseJsonObject2(protRes.stdout);
-    if (protObj !== undefined) {
-      hasProtectionOrRuleset = true;
-      if (isRecord(protObj.required_pull_request_reviews)) {
-        requiresPullRequest = true;
-      }
-      if (isRecord(protObj.required_status_checks)) {
-        const contexts = protObj.required_status_checks.contexts;
-        if (Array.isArray(contexts)) {
-          for (const ctx of contexts) {
-            if (Predicate10.isString(ctx))
-              requiredChecks.add(ctx);
-          }
-        }
-        const checks = protObj.required_status_checks.checks;
-        if (Array.isArray(checks)) {
-          for (const entry of checks) {
-            if (isRecord(entry) && Predicate10.isString(entry.context)) {
-              requiredChecks.add(entry.context);
-            }
-          }
-        }
-      }
-    }
+  return yield* Schema13.decodeEffect(Schema13.fromJsonString(schema))(stdout).pipe(Effect14.mapError((error) => new DoctorGitHubError2({
+    repo: endpoint,
+    message: `unexpected answer from ${endpoint}: ${error.message}`
+  })));
+});
+var Checks2 = Schema13.Array(Schema13.Struct({ context: Schema13.String }));
+var StatusChecks2 = Schema13.Struct({
+  contexts: Schema13.optional(Schema13.Array(Schema13.String)),
+  checks: Schema13.optional(Checks2)
+});
+var Repository2 = Schema13.Struct({ default_branch: Schema13.String });
+var Protection2 = Schema13.Struct({
+  required_pull_request_reviews: Schema13.optional(Schema13.Unknown),
+  required_status_checks: Schema13.optional(StatusChecks2)
+});
+var Branch2 = Schema13.Struct({
+  protection: Schema13.Struct({
+    enabled: Schema13.Boolean,
+    required_status_checks: Schema13.optional(StatusChecks2)
+  })
+});
+var Rules2 = Schema13.Array(Schema13.Struct({
+  type: Schema13.String,
+  parameters: Schema13.optional(Schema13.Struct({ required_status_checks: Schema13.optional(Checks2) }))
+}));
+var listChecks2 = (required) => [
+  ...required?.contexts ?? [],
+  ...(required?.checks ?? []).map(({ context }) => context)
+];
+var isPlanLimit2 = (error) => error.status === 403 && /upgrade to github/iu.test(error.message);
+var NO_CLASSIC2 = {
+  isProtected: false,
+  requiresPullRequest: false,
+  checks: []
+};
+var readClassicProtection2 = Effect14.fn("readClassicProtection")(function* (host, branchPath) {
+  const read = yield* Effect14.result(request2(host, `${branchPath}/protection`, Protection2));
+  if (Result17.isSuccess(read)) {
+    const protection = read.success;
+    return {
+      isProtected: true,
+      requiresPullRequest: protection.required_pull_request_reviews !== undefined,
+      checks: listChecks2(protection.required_status_checks)
+    };
   }
-  const rulesetsRes = yield* runGhApi2(target.host, `repos/${repoSlug}/rulesets`);
-  if (rulesetsRes.exitCode === 0) {
-    const summaries = parseJsonArray2(rulesetsRes.stdout) ?? [];
-    for (const summary of summaries) {
-      if (!isRecord(summary))
-        continue;
-      if (summary.enforcement !== "active")
-        continue;
-      if (summary.target !== "branch")
-        continue;
-      const id = summary.id;
-      if (!Predicate10.isNumber(id))
-        continue;
-      const detailRes = yield* runGhApi2(target.host, `repos/${repoSlug}/rulesets/${String(id)}`);
-      if (detailRes.exitCode !== 0)
-        continue;
-      const detail = parseJsonObject2(detailRes.stdout);
-      if (detail === undefined)
-        continue;
-      hasProtectionOrRuleset = true;
-      const rules = Array.isArray(detail.rules) ? detail.rules : [];
-      for (const rule of rules) {
-        if (!isRecord(rule))
-          continue;
-        if (rule.type === "pull_request") {
-          requiresPullRequest = true;
-        }
-        if (rule.type === "required_status_checks" && isRecord(rule.parameters)) {
-          const rsc = rule.parameters.required_status_checks;
-          if (Array.isArray(rsc)) {
-            for (const entry of rsc) {
-              if (isRecord(entry) && Predicate10.isString(entry.context)) {
-                requiredChecks.add(entry.context);
-              }
-            }
-          }
-        }
-      }
+  const error = read.failure;
+  if (error.status === 404 && error.message.includes("Branch not protected")) {
+    return NO_CLASSIC2;
+  }
+  if (isPlanLimit2(error))
+    return NO_CLASSIC2;
+  if (error.status !== 403 && error.status !== 404)
+    return yield* error;
+  const { protection } = yield* request2(host, branchPath, Branch2);
+  return protection.enabled ? {
+    isProtected: true,
+    requiresPullRequest: undefined,
+    checks: listChecks2(protection.required_status_checks)
+  } : NO_CLASSIC2;
+});
+var RULES_PER_PAGE2 = 100;
+var readRules2 = Effect14.fn("readRules")(function* (host, rulesPath) {
+  const rules = [];
+  for (let page = 1;; page += 1) {
+    const read = yield* Effect14.result(request2(host, `${rulesPath}?per_page=${String(RULES_PER_PAGE2)}&page=${String(page)}`, Rules2));
+    if (Result17.isFailure(read)) {
+      if (isPlanLimit2(read.failure))
+        return;
+      return yield* read.failure;
     }
-  } else if (rulesetsRes.stderr.includes("403")) {
-    note = "GitHub rulesets API returned HTTP 403 (plan does not enable rulesets on this private repository).";
+    rules.push(...read.success);
+    if (read.success.length < RULES_PER_PAGE2)
+      return rules;
+  }
+});
+var inspectGitHubViaGh2 = Effect14.fn("inspectGitHubViaGh")(function* (target) {
+  const repoPath = `repos/${target.owner}/${target.repo}`;
+  const { default_branch: defaultBranch } = yield* request2(target.host, repoPath, Repository2);
+  const branch = encodeURIComponent(defaultBranch);
+  const [classic, found] = yield* Effect14.all([
+    readClassicProtection2(target.host, `${repoPath}/branches/${branch}`),
+    readRules2(target.host, `${repoPath}/rules/branches/${branch}`)
+  ], { concurrency: 2 });
+  const rules = found ?? [];
+  const requiresPullRequest = rules.some(({ type }) => type === "pull_request") || classic.requiresPullRequest;
+  if (requiresPullRequest === undefined) {
+    return yield* new DoctorGitHubError2({
+      repo: repoPath,
+      message: `only an administrator can see whether the classic protection of \`${defaultBranch}\` requires pull requests`
+    });
   }
   return {
     defaultBranch,
-    hasProtectionOrRuleset,
+    hasProtectionOrRuleset: classic.isProtected || rules.length > 0,
     requiresPullRequest,
-    requiredStatusChecks: [...requiredChecks],
-    note
+    requiredStatusChecks: [
+      ...new Set([
+        ...classic.checks,
+        ...rules.flatMap(({ type, parameters }) => type === "required_status_checks" ? (parameters?.required_status_checks ?? []).map(({ context }) => context) : [])
+      ])
+    ],
+    note: found === undefined ? "GitHub rulesets API returned HTTP 403 (plan does not enable rulesets on this private repository)." : undefined
   };
 });
 
@@ -7891,7 +7974,7 @@ import * as fs8 from "node:fs";
 import * as fsp2 from "node:fs/promises";
 import { builtinModules } from "node:module";
 import * as path16 from "node:path";
-import { Console as Console5, Effect as Effect15, Predicate as Predicate11, Result as Result17, Schema as Schema14 } from "effect";
+import { Console as Console5, Effect as Effect15, Predicate as Predicate11, Result as Result18, Schema as Schema14 } from "effect";
 class ModuleBoundaryError extends Schema14.TaggedError()("ModuleBoundaryError", {
   message: Schema14.String
 }) {
@@ -8000,7 +8083,7 @@ function readJsoncSync(filePath) {
     const text = fs8.readFileSync(filePath, "utf8");
     return parseJsonc(text);
   } catch (error) {
-    return Result17.fail(error instanceof Error ? error.message : String(error));
+    return Result18.fail(error instanceof Error ? error.message : String(error));
   }
 }
 function isBuildOutput(rel) {
@@ -8016,7 +8099,7 @@ function preferSource(candidates) {
 }
 function resolveFolder(root, absDir) {
   const parsed = readJsoncSync(path16.join(absDir, "package.json"));
-  const manifest = Result17.isSuccess(parsed) && isRecord(parsed.success) ? parsed.success : {};
+  const manifest = Result18.isSuccess(parsed) && isRecord(parsed.success) ? parsed.success : {};
   const named = (field) => {
     const entry = manifest[field];
     if (!Predicate11.isString(entry))
@@ -8081,7 +8164,7 @@ var isLinked = Effect15.fnUntraced(function* (root, dirRel) {
 var discoverWorkspaces = Effect15.fnUntraced(function* (root, pnpmPatterns, scopeOf) {
   const rootPkgRes = readJsoncSync(path16.join(root, "package.json"));
   const patterns = [
-    ...Result17.isSuccess(rootPkgRes) ? readWorkspacePatterns(rootPkgRes.success) : [],
+    ...Result18.isSuccess(rootPkgRes) ? readWorkspacePatterns(rootPkgRes.success) : [],
     ...pnpmPatterns
   ];
   if (patterns.length === 0)
@@ -8091,7 +8174,7 @@ var discoverWorkspaces = Effect15.fnUntraced(function* (root, pnpmPatterns, scop
   const rawPackages = [];
   for (const dirRel of dirs) {
     const parsed = readJsoncSync(path16.join(root, dirRel, "package.json"));
-    if (Result17.isFailure(parsed) || !isRecord(parsed.success))
+    if (Result18.isFailure(parsed) || !isRecord(parsed.success))
       continue;
     const { name } = parsed.success;
     if (!Predicate11.isString(name) || name.length === 0)
@@ -8454,7 +8537,7 @@ var checkModuleBoundaries = Effect15.fn("checkModuleBoundaries")(function* (root
     const manifest = readJsoncSync(path16.join(dir, "package.json"));
     const scope = {
       tsconfigs: own === undefined ? outer.tsconfigs : [own, ...scopes.get(root)?.tsconfigs ?? []],
-      manifest: Result17.isSuccess(manifest) && isRecord(manifest.success) ? { dir, fields: manifest.success } : outer.manifest
+      manifest: Result18.isSuccess(manifest) && isRecord(manifest.success) ? { dir, fields: manifest.success } : outer.manifest
     };
     scopes.set(dir, scope);
     return scope;
@@ -8639,13 +8722,13 @@ var checkModuleBoundaries = Effect15.fn("checkModuleBoundaries")(function* (root
   if (options.baselinePath !== undefined) {
     const resolvedBaseline = path16.resolve(options.baselinePath);
     const baselineRaw = readJsoncSync(resolvedBaseline);
-    if (Result17.isFailure(baselineRaw)) {
+    if (Result18.isFailure(baselineRaw)) {
       return yield* new ModuleBoundaryError({
         message: `Failed to read baseline ${resolvedBaseline}: ${baselineRaw.failure}`
       });
     }
     const baselineDecoded = decodeBaselineFile(baselineRaw.success);
-    if (Result17.isFailure(baselineDecoded)) {
+    if (Result18.isFailure(baselineDecoded)) {
       return yield* new ModuleBoundaryError({
         message: `Invalid baseline schema in ${resolvedBaseline}: ${baselineDecoded.failure.message}`
       });
@@ -8851,12 +8934,12 @@ ${MODULE_BOUNDARIES_USAGE}`);
   let config = {};
   if (effectiveCfgPath !== undefined) {
     const rawCfg = readJsoncSync(effectiveCfgPath);
-    if (Result17.isFailure(rawCfg)) {
+    if (Result18.isFailure(rawCfg)) {
       yield* Console5.error(`Error: Failed to read ${effectiveCfgPath}: ${rawCfg.failure}`);
       return 2;
     }
     const decoded = decodeBoundaryConfig(rawCfg.success);
-    if (Result17.isFailure(decoded)) {
+    if (Result18.isFailure(decoded)) {
       yield* Console5.error(`Error: Invalid ${effectiveCfgPath}: ${decoded.failure.message}`);
       return 2;
     }
@@ -8923,7 +9006,7 @@ import * as fs10 from "node:fs";
 import * as os3 from "node:os";
 import * as path18 from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
-import { Console as Console6, Effect as Effect16, Result as Result18, Schema as Schema15 } from "effect";
+import { Console as Console6, Effect as Effect16, Result as Result19, Schema as Schema15 } from "effect";
 
 // src/effect-tsgo-env.ts
 import * as fs9 from "node:fs";
@@ -9512,9 +9595,9 @@ var attempt = (what, run) => Effect16.try({
   try: run,
   catch: (cause) => new RatchetError({ message: `Cannot ${what}: ${ownText(cause)}` })
 });
-var orFail = (result, what) => Effect16.fromResult(Result18.mapError(result, (reason) => new RatchetError({ message: `${what}: ${reason}` })));
+var orFail = (result, what) => Effect16.fromResult(Result19.mapError(result, (reason) => new RatchetError({ message: `${what}: ${reason}` })));
 var packageRoot = path18.resolve(path18.dirname(fileURLToPath3(import.meta.url)), "..");
-var readReport = (stdout) => Result18.flatMap(Result18.mapError(parseJsonc(stdout.slice(Math.max(0, stdout.search(/\{\s*"diagnostics"/u)))), String), (value) => Result18.mapError(decodeReport(value), String));
+var readReport = (stdout) => Result19.flatMap(Result19.mapError(parseJsonc(stdout.slice(Math.max(0, stdout.search(/\{\s*"diagnostics"/u)))), String), (value) => Result19.mapError(decodeReport(value), String));
 var lint = Effect16.fn("lint")(function* (files, settings, env) {
   if (files.size === 0)
     return { found: [], unreadable: [] };
@@ -9575,7 +9658,7 @@ var lint = Effect16.fn("lint")(function* (files, settings, env) {
       })
     });
   }), (copies) => Effect16.sync(() => fs10.rmSync(copies, { recursive: true, force: true })));
-  const report = yield* orFail(Result18.mapError(readReport(run.stdout), (reason) => run.error?.message ?? (run.stderr.trim() || run.stdout.trim().slice(0, 2000) || reason)), "Oxlint gave no report");
+  const report = yield* orFail(Result19.mapError(readReport(run.stdout), (reason) => run.error?.message ?? (run.stderr.trim() || run.stdout.trim().slice(0, 2000) || reason)), "Oxlint gave no report");
   const all = report.diagnostics.map(({ code, message, filename, labels }) => {
     const file = filename.replaceAll("\\", "/");
     const line = labels[0]?.span.line ?? 1;
@@ -9595,7 +9678,7 @@ var lint = Effect16.fn("lint")(function* (files, settings, env) {
 var readSettings = Effect16.fn("readSettings")(function* (root) {
   const target = path18.join(root, RATCHET_FILE);
   const text = yield* attempt(`read ${target}`, () => fs10.existsSync(target) ? fs10.readFileSync(target, "utf8") : "{}");
-  const settings = yield* orFail(Result18.flatMap(Result18.mapError(parseJsonc(text), String), (value) => Result18.mapError(decodeSettings(value), String)), `${target} isn't valid`);
+  const settings = yield* orFail(Result19.flatMap(Result19.mapError(parseJsonc(text), String), (value) => Result19.mapError(decodeSettings(value), String)), `${target} isn't valid`);
   const gone = yield* attempt("look for files", () => Object.keys(settings.exempt ?? {}).filter((file) => !fs10.existsSync(path18.join(root, file))));
   if (gone.length > 0) {
     return yield* new RatchetError({
@@ -9661,7 +9744,7 @@ var readBefore = (project, base, files) => Effect16.try({
     }
     for (const file of remaining) {
       const text = git(project, "show", `${base}:${file}`);
-      if (Result18.isSuccess(text))
+      if (Result19.isSuccess(text))
         out.set(file, text.success);
     }
     return out;
@@ -9745,7 +9828,7 @@ import * as fs11 from "node:fs";
 import * as os4 from "node:os";
 import * as path19 from "node:path";
 import { gzipSync as gzipSync2 } from "node:zlib";
-import { Clock as Clock2, Console as Console7, Effect as Effect17, Option as Option6, Result as Result19, Schema as Schema16 } from "effect";
+import { Clock as Clock2, Console as Console7, Effect as Effect17, Option as Option6, Result as Result20, Schema as Schema16 } from "effect";
 var TESTS_FILE2 = ".effect-tests.json";
 var TestsConfig2 = Schema16.Struct({
   $schema: Schema16.optional(Schema16.String),
@@ -9823,25 +9906,25 @@ var readText2 = (file) => Effect17.try({
   catch: (error) => failWith2(String(error))
 });
 var encodePassed2 = Schema16.encodeEffect(Schema16.fromJsonString(Passed2));
-var parseTests2 = (text) => Result19.mapError(Result19.gen(function* () {
+var parseTests2 = (text) => Result20.mapError(Result20.gen(function* () {
   const value = yield* parseJsonc(text);
-  const config = yield* Result19.mapError(decodeConfig4(value), (error) => error.message);
+  const config = yield* Result20.mapError(decodeConfig4(value), (error) => error.message);
   const { also = {}, daily = [] } = config;
   const unknown = daily.find((name) => !Object.hasOwn(also, name));
-  return unknown === undefined ? config : yield* Result19.fail(`"daily" names ${unknown}, which "also" lacks`);
+  return unknown === undefined ? config : yield* Result20.fail(`"daily" names ${unknown}, which "also" lacks`);
 }), (message) => `${TESTS_FILE2}: ${message}`);
 function select2(place, command, base, known, baseInputs = "") {
   if (command === undefined) {
     return { everything: `${TESTS_FILE2} has no "select"` };
   }
-  const selection = Result19.gen(function* () {
+  const selection = Result20.gen(function* () {
     const said = yield* readShell({
       ...place,
       env: { ...place.env, BASE_SHA: base, BASE_INPUTS: baseInputs }
     }, command);
-    return yield* Result19.mapError(Result19.flatMap(parseJsonc(said), decodeSelection2), (error) => typeof error === "string" ? error : error.message);
+    return yield* Result20.mapError(Result20.flatMap(parseJsonc(said), decodeSelection2), (error) => typeof error === "string" ? error : error.message);
   });
-  if (Result19.isFailure(selection)) {
+  if (Result20.isFailure(selection)) {
     return { everything: `the selection failed: ${selection.failure}` };
   }
   const names = selection.success;
@@ -9854,7 +9937,7 @@ function select2(place, command, base, known, baseInputs = "") {
     };
   }
   const changed = changedFiles(place, base);
-  if (Result19.isFailure(changed))
+  if (Result20.isFailure(changed))
     return { everything: changed.failure };
   const missed = changed.success.find((file) => known.has(file) && !names.includes(file));
   return missed === undefined ? names : { everything: `the selection leaves out ${missed}, which changed` };
@@ -9875,7 +9958,7 @@ function acrossProcessors2(place, { anyProcessor }, { system }) {
     if (record.system === system || platform(record.system) !== platform(system)) {
       return record;
     }
-    names ??= new Set(Result19.getOrElse(Result19.flatMap(Result19.flatMap(readShell(place, anyProcessor), parseJsonc), decodeNames2), () => []));
+    names ??= new Set(Result20.getOrElse(Result20.flatMap(Result20.flatMap(readShell(place, anyProcessor), parseJsonc), decodeNames2), () => []));
     const counts = (name) => names?.has(name) === true;
     return {
       ...record,
@@ -9888,15 +9971,15 @@ function acrossProcessors2(place, { anyProcessor }, { system }) {
   };
 }
 function nameContent2(place, config) {
-  return Result19.gen(function* () {
+  return Result20.gen(function* () {
     const left = yield* git(place, "status", "--porcelain");
     if (left !== "") {
-      return yield* Result19.fail("the checkout holds changes without a commit");
+      return yield* Result20.fail("the checkout holds changes without a commit");
     }
-    const commit = (name) => Result19.map(git(place, "rev-parse", "--verify", name), (sha) => sha.trim());
+    const commit = (name) => Result20.map(git(place, "rev-parse", "--verify", name), (sha) => sha.trim());
     const inputs = config.inputs === undefined ? "" : (yield* readShell(place, config.inputs)).trim();
     if (config.inputs !== undefined && inputs === "") {
-      return yield* Result19.fail(`"inputs" printed nothing`);
+      return yield* Result20.fail(`"inputs" printed nothing`);
     }
     const pair = place.env[PAIR] ?? "";
     return {
@@ -9915,18 +9998,18 @@ var readRecords3 = Effect17.fnUntraced(function* (folder) {
     try: () => fs11.readdirSync(folder),
     catch: (error) => failWith2(String(error))
   }).pipe(Effect17.orElseSucceed(() => []));
-  return yield* Effect17.forEach(names.filter((name) => name.endsWith(".json")).sort((a, b) => a.localeCompare(b, "en", { numeric: true })), (name) => readText2(path19.join(folder, name)).pipe(Effect17.flatMap((text) => Effect17.fromResult(Result19.flatMap(parseJsonc(text), decodePassed2))), Effect17.option), { concurrency: 1 });
+  return yield* Effect17.forEach(names.filter((name) => name.endsWith(".json")).sort((a, b) => a.localeCompare(b, "en", { numeric: true })), (name) => readText2(path19.join(folder, name)).pipe(Effect17.flatMap((text) => Effect17.fromResult(Result20.flatMap(parseJsonc(text), decodePassed2))), Effect17.option), { concurrency: 1 });
 });
 function rebuild2(place, { base, head, pair, tree }) {
-  const merge = (one, other) => Result19.map(git(place, "merge-tree", "--write-tree", one, other), (merged) => merged.trim());
-  const commit = (content, ...parents) => Result19.map(git(place, "-c", "user.name=tests", "-c", "user.email=tests@localhost", "commit-tree", content, ...parents.flatMap((parent) => ["-p", parent]), "-m", "Content of an earlier run"), (sha) => sha.trim());
-  return Result19.gen(function* () {
+  const merge = (one, other) => Result20.map(git(place, "merge-tree", "--write-tree", one, other), (merged) => merged.trim());
+  const commit = (content, ...parents) => Result20.map(git(place, "-c", "user.name=tests", "-c", "user.email=tests@localhost", "commit-tree", content, ...parents.flatMap((parent) => ["-p", parent]), "-m", "Content of an earlier run"), (sha) => sha.trim());
+  return Result20.gen(function* () {
     if (base === undefined)
-      return yield* Result19.fail("it has no base");
+      return yield* Result20.fail("it has no base");
     const [first, second] = pair ?? [];
     const tested = first === undefined || second === undefined ? head : yield* commit(yield* merge(first, second), first, second);
     if ((yield* merge(base, tested)) !== tree) {
-      return yield* Result19.fail("its content can't be made again");
+      return yield* Result20.fail("its content can't be made again");
     }
     return yield* commit(tree);
   });
@@ -9936,12 +10019,12 @@ function carry2(place, config, wanted, known, { inputs }, sources) {
   const left = new Set(wanted);
   const refused = [];
   for (const { commit, names, record } of sources) {
-    const later = refused.filter(({ head }) => Result19.isSuccess(git(place, "merge-base", "--is-ancestor", record.head, head)));
+    const later = refused.filter(({ head }) => Result20.isSuccess(git(place, "merge-base", "--is-ancestor", record.head, head)));
     const open = names.filter((name) => left.has(name) && !later.some((refusal) => refusal.names.has(name)));
     if (open.length === 0)
       continue;
     const from = commit();
-    if (Result19.isFailure(from))
+    if (Result20.isFailure(from))
       continue;
     const since = select2(place, config.select, from.success, known, record.inputs === inputs ? "" : record.inputs.slice(record.inputs.indexOf(`
 `) + 1));
@@ -9970,7 +10053,7 @@ var readMain2 = Effect17.fnUntraced(function* (place, config, folder, content, w
       ran: new Map
     };
   }
-  const contains = (later, earlier) => Result19.isSuccess(git(place, "merge-base", "--is-ancestor", earlier, later));
+  const contains = (later, earlier) => Result20.isSuccess(git(place, "merge-base", "--is-ancestor", earlier, later));
   const all = records.flatMap(Option6.toArray);
   const here = all.map(across).filter(({ head, system }) => system === content.system && contains(content.head, head));
   const usable = here.filter(comparable2(config, content));
@@ -9995,7 +10078,7 @@ var readMain2 = Effect17.fnUntraced(function* (place, config, folder, content, w
     sources: usable.map((record) => ({
       record,
       names: Object.entries(record.kept ?? {}).filter(([name, { at, ran = "" }]) => now - at < LONGEST2 && failures.every(({ later, names }) => !names.has(name) || later.has(ran))).map(([name]) => name),
-      commit: () => Result19.succeed(record.head)
+      commit: () => Result20.succeed(record.head)
     })),
     complete: true,
     isAfterFailures: (name, commit) => failures.every(({ head, names }) => !names.has(name) || contains(commit, head)),
@@ -10005,7 +10088,7 @@ var readMain2 = Effect17.fnUntraced(function* (place, config, folder, content, w
 var plan2 = Effect17.fnUntraced(function* (place, config, wanted, known, content) {
   const reuses = ["pull_request", "push"].includes(place.env["GITHUB_EVENT_NAME"] ?? "");
   const folder = place.env[EARLIER2] ?? "";
-  if (!reuses || folder === "" || Result19.isFailure(content)) {
+  if (!reuses || folder === "" || Result20.isFailure(content)) {
     return {
       run: wanted,
       same: new Set,
@@ -10077,7 +10160,7 @@ var runFiles2 = Effect17.fnUntraced(function* (place, config, files) {
     failed: files,
     exitCode: exitCode === 0 ? 1 : exitCode
   };
-  if (Result19.isFailure(results)) {
+  if (Result20.isFailure(results)) {
     yield* Console7.error(`::error::After the tests: ${results.failure}.`);
     return unclear;
   }
@@ -10105,7 +10188,7 @@ var runFiles2 = Effect17.fnUntraced(function* (place, config, files) {
 }, Effect17.scoped);
 function whyNoSecondTry2(place, base, failed, before) {
   const after = git(place, "status", "--porcelain");
-  if (Result19.isFailure(before) || Result19.isFailure(after)) {
+  if (Result20.isFailure(before) || Result20.isFailure(after)) {
     return "Git can't read the checkout";
   }
   if (before.success !== after.success) {
@@ -10113,8 +10196,8 @@ function whyNoSecondTry2(place, base, failed, before) {
   }
   if (!isPullRequest(place))
     return;
-  const changed = Result19.flatMap(base, (commit) => changedFiles(place, commit));
-  if (Result19.isFailure(changed))
+  const changed = Result20.flatMap(base, (commit) => changedFiles(place, commit));
+  if (Result20.isFailure(changed))
     return "the pull request's files are unknown";
   const own = changed.success.find((file) => failed.includes(file));
   return own === undefined ? undefined : `this pull request changes ${own}`;
@@ -10139,8 +10222,8 @@ ${all.join(`
   yield* Console7.log("::endgroup::");
 });
 var runTests2 = Effect17.fn("runTests")(function* (place, options) {
-  const config = yield* readText2(path19.join(place.cwd, TESTS_FILE2)).pipe(Effect17.flatMap((text) => Effect17.fromResult(Result19.mapError(parseTests2(text), failWith2))));
-  const listed = yield* Effect17.fromResult(Result19.mapError(listFiles(place), failWith2));
+  const config = yield* readText2(path19.join(place.cwd, TESTS_FILE2)).pipe(Effect17.flatMap((text) => Effect17.fromResult(Result20.mapError(parseTests2(text), failWith2))));
+  const listed = yield* Effect17.fromResult(Result20.mapError(listFiles(place), failWith2));
   const files = listed.filter(matches(config.files)).filter((file) => fs11.existsSync(path19.join(place.cwd, file))).sort();
   if (files.length === 0) {
     return yield* failWith2(`${TESTS_FILE2}: "files" matches no file`);
@@ -10152,14 +10235,14 @@ var runTests2 = Effect17.fn("runTests")(function* (place, options) {
   const also = Object.entries(config.also ?? {});
   const known = new Set([...files, ...also.map(([name]) => name)]);
   const base = findBase(place, options);
-  const selection = Result19.isSuccess(base) ? select2(place, config.select, base.success, known) : { everything: base.failure };
+  const selection = Result20.isSuccess(base) ? select2(place, config.select, base.success, known) : { everything: base.failure };
   const chosen = "everything" in selection ? known : new Set(selection);
   const wanted = [...known].filter((name) => chosen.has(name));
   if ("everything" in selection) {
     yield* Console7.log(`Every test is selected: ${selection.everything}.`);
   }
   const content = nameContent2(place, config);
-  if (Result19.isFailure(content) && isPullRequest(place)) {
+  if (Result20.isFailure(content) && isPullRequest(place)) {
     yield* Console7.log(`Every pass counts only here: ${content.failure}.`);
   }
   const { carried, failed, leftToDaily, ran, run, same } = yield* plan2(place, config, wanted, known, content);
@@ -10170,8 +10253,8 @@ var runTests2 = Effect17.fn("runTests")(function* (place, options) {
   yield* listNames2("To run", run);
   yield* Console7.log(`${run.length} of ${known.size} to run, ${wanted.length - run.length - leftToDaily.size} passed before, ${leftToDaily.size} left to the daily run, ${known.size - wanted.length} not affected.`);
   if (wanted.length === 0) {
-    const changed = Result19.flatMap(base, (commit) => changedFiles(place, commit));
-    const names = Result19.getOrElse(changed, () => []);
+    const changed = Result20.flatMap(base, (commit) => changedFiles(place, commit));
+    const names = Result20.getOrElse(changed, () => []);
     const said = `No test reads what changed: ${names.slice(0, 20).join(", ") || "no file"}${names.length > 20 ? ` and ${names.length - 20} more` : ""}.`;
     yield* Console7.log(`::notice title=Nothing to test::${said}`);
     yield* appendSummary2(place, `**Nothing to test:** ${said}`);
@@ -10185,7 +10268,7 @@ var runTests2 = Effect17.fn("runTests")(function* (place, options) {
   }));
   const inPulls = [...carried.keys()].filter((name) => !kept.has(name));
   const passesNow = Effect17.fnUntraced(function* (names, reused) {
-    if (Result19.isFailure(content))
+    if (Result20.isFailure(content))
       return;
     const { head } = content.success;
     const at = yield* Clock2.currentTimeMillis;
@@ -10198,7 +10281,7 @@ var runTests2 = Effect17.fn("runTests")(function* (place, options) {
     yield* passesNow(inPulls, ran);
   const keep = Effect17.fnUntraced(function* () {
     const name = place.env[RECORD2] ?? "";
-    if (name === "" || Result19.isFailure(content))
+    if (name === "" || Result20.isFailure(content))
       return;
     const record = yield* encodePassed2({
       ...content.success,
@@ -10446,7 +10529,7 @@ function checksCommand(argv) {
   if (run === undefined)
     return;
   const place = { cwd: process.cwd(), env: process.env };
-  const parsed = Result20.try(() => parseArgs({
+  const parsed = Result21.try(() => parseArgs({
     args,
     options: {
       base: { type: "string" },
@@ -10454,7 +10537,7 @@ function checksCommand(argv) {
       list: { type: "boolean", default: false }
     }
   }));
-  return Result20.isSuccess(parsed) ? run(place, {
+  return Result21.isSuccess(parsed) ? run(place, {
     ...parsed.success.values,
     base: parsed.success.values.base
   }) : usageError(String(parsed.failure));
@@ -10465,8 +10548,8 @@ function ratchetCommand(argv) {
     return;
   if (name !== "ratchet")
     return;
-  const parsed = Result20.try(() => parseArgs({ args, options: { all: { type: "boolean", default: false } } }));
-  return Result20.isSuccess(parsed) ? runRatchet({ cwd: process.cwd(), env: process.env }, parsed.success.values) : usageError(String(parsed.failure));
+  const parsed = Result21.try(() => parseArgs({ args, options: { all: { type: "boolean", default: false } } }));
+  return Result21.isSuccess(parsed) ? runRatchet({ cwd: process.cwd(), env: process.env }, parsed.success.values) : usageError(String(parsed.failure));
 }
 function auditCommand(argv) {
   const [name, ...args] = argv;
@@ -10475,11 +10558,11 @@ function auditCommand(argv) {
   if (name !== "audit")
     return;
   return Effect18.suspend(() => {
-    const parsed = Result20.try(() => parseArgs({
+    const parsed = Result21.try(() => parseArgs({
       args,
       options: { "audit-level": { type: "string", default: "high" } }
     }));
-    if (Result20.isFailure(parsed))
+    if (Result21.isFailure(parsed))
       return usageError(String(parsed.failure));
     const given = parsed.success.values["audit-level"];
     const level = LEVELS.find((one) => one === given);
