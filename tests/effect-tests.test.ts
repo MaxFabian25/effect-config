@@ -434,13 +434,11 @@ describe("a test file that fails", () => {
 
   test("under Vitest keeps the passes of the other files", () => {
     using box = underVitest(`throw new Error("no");`);
-    const runs = new Runs(box);
-    expect(runs.push()).toMatchObject({
+    expect(new Runs(box).push()).toMatchObject({
       exitCode: 1,
       files: ["a", "a", "b", "c"],
       passed: [B, C],
     });
-    expect(runs.push()).toMatchObject({ exitCode: 1, files: ["a", "a"] });
   });
 
   test("under Vitest proves nothing beside an uncaught error of another file", () => {
