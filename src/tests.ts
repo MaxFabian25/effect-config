@@ -143,15 +143,29 @@ const SETTINGS = "EFFECT_TESTS_SETTINGS";
 const LONGEST = 30 * 60 * 60 * 1000;
 
 const REPORT: Readonly<
-  Record<"bun" | "vitest", (file: string) => ReadonlyArray<string>>
+  Record<
+    "bun" | "vitest",
+    (file: string, reporter: string) => ReadonlyArray<string>
+  >
 > = {
   bun: (file) => ["--reporter=junit", `--reporter-outfile=${file}`],
-  vitest: (file) => [
+  vitest: (file, reporter) => [
     "--reporter=default",
     "--reporter=junit",
     `--outputFile.junit=${file}`,
+    `--reporter=${reporter}`,
   ],
 };
+
+/** A reporter for Vitest, whose JUnit report leaves out the errors that no test caught. It writes down that none came. */
+const noUncaughtReporter = (file: string): string =>
+  `import { writeFileSync } from "node:fs";
+export default class {
+  onTestRunEnd(files, errors, reason) {
+    if (errors.length === 0 && reason !== "interrupted") writeFileSync(${JSON.stringify(file)}, "");
+  }
+}
+`;
 
 const failWith = (message: string) => new CiError({ message });
 
@@ -708,8 +722,16 @@ const runFiles = Effect.fnUntraced(function* (
       Effect.sync(() => fs.rmSync(made, { recursive: true, force: true })),
   );
   const report = path.join(folder, "report.xml");
+  const reporter = path.join(folder, "reporter.mjs");
+  const noUncaught = path.join(folder, "no-uncaught-error");
+  if (config.runner === "vitest") {
+    yield* Effect.try({
+      try: () => fs.writeFileSync(reporter, noUncaughtReporter(noUncaught)),
+      catch: (error) => failWith(String(error)),
+    });
+  }
   const exitCode = runShell(place, `${config.run} "$@"`, [
-    ...REPORT[config.runner ?? "bun"](report),
+    ...REPORT[config.runner ?? "bun"](report, reporter),
     ...files.map((file) => `./${file}`),
   ]);
   const results = yield* readText(report).pipe(
@@ -735,8 +757,8 @@ const runFiles = Effect.fnUntraced(function* (
     );
     return unclear;
   }
-  // Vitest's report leaves out an error that no test caught.
-  if (exitCode !== 0 && (failed.length === 0 || config.runner === "vitest")) {
+  const mayHideError = config.runner === "vitest" && !fs.existsSync(noUncaught);
+  if (exitCode !== 0 && (failed.length === 0 || mayHideError)) {
     return unclear;
   }
   const unexplained = files.filter(
