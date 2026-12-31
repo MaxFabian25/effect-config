@@ -40,7 +40,7 @@ const failures = (attributes: string): number =>
 export function readJunit(
   text: string,
   cwd: string,
-  { isAbsolute, relative, sep }: path.PlatformPath = path,
+  { isAbsolute, relative, sep }: typeof path.win32 = path,
 ): Result.Result<FileResults, string> {
   const xml = text.replaceAll(/<!\[CDATA\[.*?\]\]>/gsu, "");
   if (!/<\/testsuites>\s*$|<testsuites\b[^>]*\/>\s*$/u.test(xml)) {
