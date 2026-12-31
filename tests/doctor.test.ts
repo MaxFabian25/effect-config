@@ -1711,8 +1711,7 @@ ${extra}
   );
 
   const CI_CHECKS = ["ci-missing-effect-tsgo-tsc", "ci-missing-oxlint"];
-  const REST =
-    "- run: bun fmt --check && bun audit && actionlint && bun run verify:faults";
+  const REST = "- run: bun fmt --check && bun audit && actionlint";
   it.effect.each<readonly [step: string, isFollowed: boolean]>([
     ["- run: bun check", true],
     ["- run: bun --silent check", true],
