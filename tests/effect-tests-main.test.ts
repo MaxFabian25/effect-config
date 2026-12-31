@@ -88,6 +88,35 @@ describe("a push to main with the records of its earlier commits", () => {
     return { box, main };
   };
 
+  test("takes the named passes of another processor, and each of its failures", () => {
+    using box = repository({}, { anyProcessor: `echo '["${A}","${B}"]'` });
+    const main = new Main(box);
+    main.change = () => {
+      const folder = path.join(box.root, ".git/earlier/main");
+      for (const name of fs.readdirSync(folder)) {
+        const file = `.git/earlier/main/${name}`;
+        box.write({
+          [file]: box
+            .read(file)
+            .replace(
+              `"${process.platform}-${process.arch}"`,
+              `"${process.platform}-other"`,
+            ),
+        });
+      }
+    };
+    expect(main.push().files).toEqual(["a", "b", "c", "plants"]);
+    expect(main.merge({ "src/a.txt": "x" }).files).toEqual([
+      "a",
+      "c",
+      "plants",
+    ]);
+    // Without src/b.txt its test fails.
+    fs.rmSync(path.join(box.root, "src/b.txt"));
+    expect(main.merge({}).exitCode).toBe(1);
+    expect(main.merge({ "src/a.txt": "y" }).files).toContain("b");
+  });
+
   test("runs what changed since each test last passed", () => {
     const { box, main } = start();
     using _ = box;

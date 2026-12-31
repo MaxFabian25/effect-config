@@ -61,6 +61,11 @@ const TestsConfig = Schema.Struct({
    * file counts as passed.
    */
   sameMachines: Schema.optional(Schema.Boolean),
+  /**
+   * Prints a JSON list of the names whose pass on one processor, such as ARM,
+   * also counts on another with the same operating system. When it fails, none does.
+   */
+  anyProcessor: Schema.optional(Schema.NonEmptyString),
 });
 type TestsConfig = typeof TestsConfig.Type;
 
@@ -162,6 +167,7 @@ export const parseTests = (text: string): Result.Result<TestsConfig, string> =>
 /** Every command that `effect-config tests` can start. */
 export const listCommands = ({
   also,
+  anyProcessor = "",
   inputs = "",
   run,
   select = "",
@@ -169,6 +175,7 @@ export const listCommands = ({
   run,
   select,
   inputs,
+  anyProcessor,
   ...Object.values(also ?? {}),
 ];
 
@@ -232,6 +239,52 @@ const comparable =
       (selectInputs &&
         !record.inputs.endsWith("\n") &&
         record.inputs.split("\n", 1)[0] === inputs.split("\n", 1)[0]));
+
+const decodeNames = Schema.decodeUnknownResult(Schema.Array(Schema.String), {
+  onExcessProperty: "error",
+});
+
+/**
+ * Takes a record from the same operating system on another processor as one from
+ * here, with the passes that `anyProcessor` names. Its failures all stay.
+ */
+function acrossProcessors(
+  place: Place,
+  { anyProcessor }: TestsConfig,
+  { system }: Content,
+): (record: Passed) => Passed {
+  if (anyProcessor === undefined) return (record) => record;
+  const platform = (name: string) => name.split("-", 1)[0];
+  let names: ReadonlySet<string> | undefined;
+  return (record) => {
+    if (
+      record.system === system ||
+      platform(record.system) !== platform(system)
+    ) {
+      return record;
+    }
+    names ??= new Set(
+      Result.getOrElse(
+        Result.flatMap(
+          Result.flatMap(readShell(place, anyProcessor), parseJsonc),
+          decodeNames,
+        ),
+        () => [],
+      ),
+    );
+    const counts = (name: string) => names?.has(name) === true;
+    return {
+      ...record,
+      system,
+      passed: record.passed.filter(counts),
+      ...(record.kept && {
+        kept: Object.fromEntries(
+          Object.entries(record.kept).filter(([name]) => counts(name)),
+        ),
+      }),
+    };
+  };
+}
 
 /** Names what the tests see, or says why it has no name. */
 function nameContent(
@@ -400,6 +453,7 @@ const readMain = Effect.fnUntraced(function* (
   folder: string,
   content: Content,
   wanted: ReadonlyArray<string>,
+  across: (record: Passed) => Passed,
 ): Effect.fn.Return<{
   readonly failed: ReadonlySet<string>;
   readonly sources: ReadonlyArray<Source>;
@@ -433,6 +487,7 @@ const readMain = Effect.fnUntraced(function* (
     Result.isSuccess(git(place, "merge-base", "--is-ancestor", earlier, later));
   const all = records.flatMap(Option.toArray);
   const usable = all
+    .map(across)
     .filter(comparable(config, content))
     .filter((record) => contains(content.head, record.head));
   const passes = usable.flatMap(({ kept = {} }) =>
@@ -520,8 +575,10 @@ const plan = Effect.fnUntraced(function* (
   const { inputs, tree } = content.success;
   const isSame = (record: Passed) =>
     record.tree === tree && record.inputs === inputs;
+  const across = acrossProcessors(place, config, content.success);
   const earlier = (yield* readRecords(folder))
     .flatMap(Option.toArray)
+    .map(across)
     .filter(comparable(config, content.success));
   const passed = new Set(
     earlier
@@ -549,6 +606,7 @@ const plan = Effect.fnUntraced(function* (
         path.join(folder, "main"),
         content.success,
         wanted,
+        across,
       );
   const same = new Map(
     [...passed.difference(failed)].map((name) => [

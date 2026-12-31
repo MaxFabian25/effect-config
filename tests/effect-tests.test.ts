@@ -157,6 +157,40 @@ describe("main after a pull request", () => {
     expect(ran.files).toContain("b");
   });
 
+  test.each<[string, string, string | undefined, boolean]>([
+    ["counts for a test that the list names", "", `echo '["${B}"]'`, false],
+    ["doesn't count for another test", "", `echo '["${A}"]'`, true],
+    ["doesn't count without a list", "", undefined, true],
+    ["doesn't count when the list fails", "", "exit 3", true],
+    [
+      "doesn't count from another operating system",
+      "another-",
+      `echo '["${B}"]'`,
+      true,
+    ],
+  ])(
+    "a pass on another processor %s",
+    (_, platform, anyProcessor, runsAgain) => {
+      const ran = afterMerge(
+        (box) => {
+          const file = ".git/earlier/999.json";
+          const text = box.read(file);
+          const here = `${process.platform}-${process.arch}`;
+          const other = text.replace(
+            here,
+            `${platform || `${process.platform}-`}other`,
+          );
+          expect(other).not.toBe(text);
+          box.write({ [file]: other });
+        },
+        "push",
+        { anyProcessor },
+      );
+      expect(ran.exitCode).toBe(0);
+      expect(ran.files.includes("b")).toBe(runsAgain);
+    },
+  );
+
   test("runs everything when the record can't be read", () => {
     const ran = afterMerge((box) =>
       box.write({ ".git/earlier/999.json": '{"tree":"' }),

@@ -366,6 +366,7 @@ By default a pull request runs the full `test-command`. List the test files in `
 - **`also`** holds commands that run after the test files. `select` can name them too. Each runs once per content.
 - **`inputs`** is a command that prints what the tests read from outside the checkout, such as the commit of another repository. A pass counts later only when it prints the same.
 - **`selectInputs`**, set to `true`, lets `select` also judge a change of `inputs`, so that not every test runs again after it. `select` then finds what `inputs` printed for the earlier pass in `$BASE_INPUTS`, and names the tests that the difference can affect as well. The variable is empty when `inputs` still prints the same.
+- **`anyProcessor`** is a command that prints a JSON list of the names whose pass on one processor also counts on another with the same operating system, such as ARM and x64 on Linux. Leave out each test that compiles, starts a compiled program or names a platform, because its result can differ. A failure counts on every processor. Without this command, or when it fails, a pass counts only on its own processor.
 - **`sameMachines`**, set to `true`, says that all runs on one system have the same tools, as on GitHub's own machines. A file with a skipped test then counts as passed in a pull request too, because `main` would skip that test again.
 
 `bunx --no-install effect-config tests` runs the same choice on your computer, and `--list` only names it.
