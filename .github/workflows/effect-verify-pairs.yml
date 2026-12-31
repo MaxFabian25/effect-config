@@ -621,7 +621,7 @@ jobs:
           fi
 
       # The list of notices changes at any hour, so only one that this change brings in fails the run.
-      - name: Audit locked dependencies with bun audit
+      - name: Audit locked dependencies
         if: ${{ inputs.run-audit }}
         timeout-minutes: 15
         env:
@@ -1083,7 +1083,7 @@ jobs:
           fi
 
       # The list of notices changes at any hour, so only one that this change brings in fails the run.
-      - name: Audit locked dependencies with bun audit
+      - name: Audit locked dependencies
         if: ${{ inputs.run-audit }}
         timeout-minutes: 15
         env:

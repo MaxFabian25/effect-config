@@ -278,7 +278,9 @@ describe.each(WORKFLOWS)("%s", (workflow, job) => {
     );
     for (const { name = "", "timeout-minutes": limit } of definition().steps ??
       []) {
-      if (/^Install|^Set up (?:uv|Node|Bun$)|bun audit|actionlint/u.test(name))
+      if (
+        /^Install|^Set up (?:uv|Node|Bun$)|^Audit locked|actionlint/u.test(name)
+      )
         expect(limit).toBe(15);
       if (/test suite|have to run|checks whose|^Set up$/u.test(name))
         expect(limit).toBe(
