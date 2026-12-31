@@ -2285,10 +2285,12 @@ var REPORT = {
     `--reporter=${reporter}`
   ]
 };
-var noUncaughtReporter = (file) => `import { writeFileSync } from "node:fs";
+var NO_UNCAUGHT = "no-uncaught-error";
+var REPORTER = `import { writeFileSync } from "node:fs";
 export default class {
   onTestRunEnd(files, errors, reason) {
-    if (errors.length === 0 && reason !== "interrupted") writeFileSync(${JSON.stringify(file)}, "");
+    if (errors.length === 0 && reason !== "interrupted")
+      writeFileSync(new URL("${NO_UNCAUGHT}", import.meta.url), "");
   }
 }
 `;
@@ -2544,10 +2546,10 @@ var runFiles = Effect5.fnUntraced(function* (place, config, files) {
   }), (made) => Effect5.sync(() => fs4.rmSync(made, { recursive: true, force: true })));
   const report = path6.join(folder, "report.xml");
   const reporter = path6.join(folder, "reporter.mjs");
-  const noUncaught = path6.join(folder, "no-uncaught-error");
+  const noUncaught = path6.join(folder, NO_UNCAUGHT);
   if (config.runner === "vitest") {
     yield* Effect5.try({
-      try: () => fs4.writeFileSync(reporter, noUncaughtReporter(noUncaught)),
+      try: () => fs4.writeFileSync(reporter, REPORTER),
       catch: (error) => failWith(String(error))
     });
   }

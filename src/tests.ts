@@ -157,12 +157,16 @@ const REPORT: Readonly<
   ],
 };
 
-/** A reporter for Vitest, whose JUnit report leaves out the errors that no test caught. It writes down that none came. */
-const noUncaughtReporter = (file: string): string =>
-  `import { writeFileSync } from "node:fs";
+const NO_UNCAUGHT = "no-uncaught-error";
+/**
+ * A reporter for Vitest, whose JUnit report leaves out the errors that no test
+ * caught. It leaves a file beside itself when the run ended without one.
+ */
+const REPORTER = `import { writeFileSync } from "node:fs";
 export default class {
   onTestRunEnd(files, errors, reason) {
-    if (errors.length === 0 && reason !== "interrupted") writeFileSync(${JSON.stringify(file)}, "");
+    if (errors.length === 0 && reason !== "interrupted")
+      writeFileSync(new URL("${NO_UNCAUGHT}", import.meta.url), "");
   }
 }
 `;
@@ -723,10 +727,10 @@ const runFiles = Effect.fnUntraced(function* (
   );
   const report = path.join(folder, "report.xml");
   const reporter = path.join(folder, "reporter.mjs");
-  const noUncaught = path.join(folder, "no-uncaught-error");
+  const noUncaught = path.join(folder, NO_UNCAUGHT);
   if (config.runner === "vitest") {
     yield* Effect.try({
-      try: () => fs.writeFileSync(reporter, noUncaughtReporter(noUncaught)),
+      try: () => fs.writeFileSync(reporter, REPORTER),
       catch: (error) => failWith(String(error)),
     });
   }

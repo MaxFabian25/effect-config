@@ -3919,10 +3919,12 @@ var REPORT = {
     `--reporter=${reporter}`
   ]
 };
-var noUncaughtReporter = (file) => `import { writeFileSync } from "node:fs";
+var NO_UNCAUGHT = "no-uncaught-error";
+var REPORTER = `import { writeFileSync } from "node:fs";
 export default class {
   onTestRunEnd(files, errors, reason) {
-    if (errors.length === 0 && reason !== "interrupted") writeFileSync(${JSON.stringify(file)}, "");
+    if (errors.length === 0 && reason !== "interrupted")
+      writeFileSync(new URL("${NO_UNCAUGHT}", import.meta.url), "");
   }
 }
 `;
@@ -4178,10 +4180,10 @@ var runFiles = Effect10.fnUntraced(function* (place, config, files) {
   }), (made) => Effect10.sync(() => fs6.rmSync(made, { recursive: true, force: true })));
   const report = path11.join(folder, "report.xml");
   const reporter = path11.join(folder, "reporter.mjs");
-  const noUncaught = path11.join(folder, "no-uncaught-error");
+  const noUncaught = path11.join(folder, NO_UNCAUGHT);
   if (config.runner === "vitest") {
     yield* Effect10.try({
-      try: () => fs6.writeFileSync(reporter, noUncaughtReporter(noUncaught)),
+      try: () => fs6.writeFileSync(reporter, REPORTER),
       catch: (error) => failWith(String(error))
     });
   }
@@ -9691,10 +9693,12 @@ var REPORT2 = {
     `--reporter=${reporter}`
   ]
 };
-var noUncaughtReporter2 = (file) => `import { writeFileSync } from "node:fs";
+var NO_UNCAUGHT2 = "no-uncaught-error";
+var REPORTER2 = `import { writeFileSync } from "node:fs";
 export default class {
   onTestRunEnd(files, errors, reason) {
-    if (errors.length === 0 && reason !== "interrupted") writeFileSync(${JSON.stringify(file)}, "");
+    if (errors.length === 0 && reason !== "interrupted")
+      writeFileSync(new URL("${NO_UNCAUGHT2}", import.meta.url), "");
   }
 }
 `;
@@ -9937,10 +9941,10 @@ var runFiles2 = Effect16.fnUntraced(function* (place, config, files) {
   }), (made) => Effect16.sync(() => fs11.rmSync(made, { recursive: true, force: true })));
   const report = path18.join(folder, "report.xml");
   const reporter = path18.join(folder, "reporter.mjs");
-  const noUncaught = path18.join(folder, "no-uncaught-error");
+  const noUncaught = path18.join(folder, NO_UNCAUGHT2);
   if (config.runner === "vitest") {
     yield* Effect16.try({
-      try: () => fs11.writeFileSync(reporter, noUncaughtReporter2(noUncaught)),
+      try: () => fs11.writeFileSync(reporter, REPORTER2),
       catch: (error) => failWith2(String(error))
     });
   }
