@@ -519,7 +519,7 @@ jobs:
     # The rest stays the same.
 ```
 
-Give your other jobs the same `needs` and `if`, and add `needs.today.outputs.found != 'true'` to the `if` of the job that calls `main-status.yml`. Keep `today` out of that job's `needs`, because a push skips it. The action goes by the job of `effect-verify.yml` or `effect-verify-pairs.yml`, so a workflow without one of them can't use it.
+Give your other jobs the same `needs` and `if`, and add `needs.verify.result != 'skipped'` to the `if` of the job that calls `main-status.yml`, or it counts the jobs that were left out as a failure. Keep `today` out of that job's `needs`, because a push skips it, which would count as a failure too. The action goes by the job of `effect-verify.yml` or `effect-verify-pairs.yml`, so a workflow without one of them can't use it.
 
 Without this, `main-status.yml` still leaves `tested` and the issue alone after such a run. A deployment has to ask for `needs.verify.outputs.tested == 'true'`, because `needs.verify.result` is `success` although nothing was tested.
 
