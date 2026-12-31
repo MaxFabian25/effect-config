@@ -446,6 +446,29 @@ describe("a push to main with the records of its earlier commits", () => {
       ).toEqual(["a"]);
     });
 
+    test("forgets a failure that main answered with another version, also over a reused pass", () => {
+      const started = start();
+      using _ = started.box;
+      const { box, main } = started;
+      for (const [version, hidden] of [
+        ["2", "broken"],
+        ["3", ""],
+      ] as const) {
+        box.write({ hidden });
+        box.commit();
+        const ran = main.start({
+          EFFECT_TESTS_SETTINGS: version,
+          GITHUB_EVENT_NAME: "push",
+        });
+        expect(ran.exitCode).toBe(hidden === "" ? 0 : 1);
+      }
+      const passed = [A, B, C, "plants"];
+      expect(land(started, { "docs/a.md": "x" }, { passed }).files).toEqual([]);
+      // Later the workflow no longer hands over the run that passed.
+      fs.rmSync(path.join(box.root, ".git/earlier/main/997.json"));
+      expect(main.merge({ "docs/a.md": "y" }).files).toEqual([]);
+    });
+
     test("runs everything when the records of main can't be read", () => {
       const started = start();
       using _ = started.box;
@@ -515,6 +538,69 @@ describe("a push to main with the records of its earlier commits", () => {
     // No pass of the other version counts, so this ran everything.
     expect(newer).toMatchObject({ exitCode: 1, files: ["a", "a", "b", "c"] });
     expect(main.merge({ "docs/a.md": "x" }).files).toEqual(["a", "a"]);
+  });
+
+  test("forgets a failure once the test has passed later, whatever the version of the workflow was", () => {
+    const { box, main } = start();
+    using _ = box;
+    const version = (EFFECT_TESTS_SETTINGS: string) => ({
+      EFFECT_TESTS_SETTINGS,
+      GITHUB_EVENT_NAME: "push",
+    });
+    box.write({ hidden: "broken" });
+    box.commit();
+    expect(main.start(version("2")).exitCode).toBe(1);
+    box.write({ hidden: "" });
+    box.commit();
+    expect(main.start(version("3"))).toMatchObject({
+      exitCode: 0,
+      files: EVERYTHING,
+    });
+    expect(main.mergePassed({ "src/a.txt": "x" }).files).toEqual([]);
+    // Later the workflow no longer hands over the run that passed.
+    fs.rmSync(path.join(box.root, ".git/earlier/main/997.json"));
+    expect(main.merge({ "docs/a.md": "x" }).files).toEqual([]);
+  });
+
+  test("forgets a failure that a later commit answered, although the failed one passed again after that", () => {
+    const { box, main } = start(
+      'if (process.getBuiltinModule("node:fs").existsSync(".git/down")) throw new Error("down");',
+    );
+    using _ = box;
+    box.write({ ".git/down": "" });
+    expect(main.merge({ "src/a.txt": "x" }).exitCode).toBe(1);
+    const failed = box.git("rev-parse", "HEAD");
+    fs.rmSync(path.join(box.root, ".git/down"));
+    expect(main.merge({ "docs/a.md": "x" })).toMatchObject({
+      exitCode: 0,
+      files: ["a"],
+    });
+    expect(main.at(failed, "schedule").exitCode).toBe(0);
+    expect(main.mergePassed({ "src/a.txt": "y" }).files).toEqual([]);
+    // Later the workflow no longer hands over the newer commit's run.
+    fs.rmSync(path.join(box.root, ".git/earlier/main/997.json"));
+    expect(main.merge({ "docs/a.md": "y" }).files).toEqual([]);
+  });
+
+  test("repeats what failed here, although it has passed later on another system", () => {
+    const { box, main } = start();
+    using _ = box;
+    box.write({ hidden: "broken" });
+    box.commit();
+    expect(main.start({ GITHUB_EVENT_NAME: "schedule" }).exitCode).toBe(1);
+    box.write({ hidden: "" });
+    box.commit();
+    expect(main.start({ GITHUB_EVENT_NAME: "schedule" }).exitCode).toBe(0);
+    const later = ".git/earlier/main/997.json";
+    box.write({
+      [later]: box
+        .read(later)
+        .replace(/"system":"[^"]+"/u, '"system":"elsewhere-x64"'),
+    });
+    expect(main.mergePassed({ "docs/a.md": "x" }).files).toEqual([
+      "a",
+      "plants",
+    ]);
   });
 
   test("repeats a failed command after the tests", () => {
