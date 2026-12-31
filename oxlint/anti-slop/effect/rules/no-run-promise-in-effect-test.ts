@@ -1,4 +1,5 @@
 import { defineRule } from "@oxlint/plugins";
+import { isPiped } from "../../shared/names.ts";
 import { getEffectMemberName } from "../shared/effect-callbacks.ts";
 
 import type { ESTree } from "@oxlint/plugins";
@@ -67,7 +68,7 @@ export const noRunPromiseInEffectTestRule = defineRule({
     type: "problem",
     docs: {
       description:
-        "Disallow calling Effect.runPromise or Effect.runSync inside test(...) / it(...) callbacks in Vitest test files; use @effect/vitest it.effect / it.live instead. Scoped to files importing vitest, vite-plus/test, or @effect/vitest (excludes native bun:test files).",
+        "Disallow running an Effect with Effect.runPromise or Effect.runSync, called or at the end of a pipe, inside test(...) / it(...) callbacks in Vitest test files; use @effect/vitest it.effect / it.live instead. Scoped to files importing vitest, vite-plus/test, or @effect/vitest (excludes native bun:test files).",
     },
     messages: {
       manualEffectRunInTest:
@@ -90,11 +91,14 @@ export const noRunPromiseInEffectTestRule = defineRule({
           }
         }
       },
-      CallExpression(node) {
+      MemberExpression(node) {
         if (!hasVitestImport) return;
         if (!isTestFile(context.filename)) return;
-        const method = getEffectMemberName(node.callee);
+        const method = getEffectMemberName(node);
         if (method === undefined || !RUN_METHODS.has(method)) return;
+        const isCalled =
+          node.parent.type === "CallExpression" && node.parent.callee === node;
+        if (!isCalled && !isPiped(node)) return;
         if (!isInsideTestCaseCallback(node)) return;
         context.report({
           node,

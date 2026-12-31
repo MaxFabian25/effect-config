@@ -1,6 +1,6 @@
 import { defineRule } from "@oxlint/plugins";
 import { isInsideAnyEffectCallback } from "../shared/effect-callbacks.ts";
-import { isInSrc } from "../../shared/in-src.ts";
+import { folderAround } from "../../shared/in-folder.ts";
 
 import type { ESTree } from "@oxlint/plugins";
 
@@ -20,32 +20,65 @@ function isJsonParseCall(node: ESTree.CallExpression): boolean {
   );
 }
 
-/** Disallow raw JSON.parse inside src/** or inside any Effect callback. */
+const DEFAULT_FOLDERS: ReadonlyArray<string> = ["src"];
+
+function configuredFolders(option: unknown): ReadonlyArray<string> {
+  if (typeof option !== "object" || option === null || !("folders" in option)) {
+    return DEFAULT_FOLDERS;
+  }
+  const { folders } = option;
+  return Array.isArray(folders)
+    ? folders.filter((folder) => typeof folder === "string")
+    : DEFAULT_FOLDERS;
+}
+
+/** Disallow raw JSON.parse inside the configured folders (`src` by default) or inside any Effect callback. */
 export const noRawJsonParseRule = defineRule({
   meta: {
     type: "problem",
     docs: {
       description:
-        "Disallow raw JSON.parse(...) inside src/** or inside Effect callbacks so JSON boundaries decode through Schema.fromJsonString.",
+        "Disallow raw JSON.parse(...) inside src/**, or the folders that the option names, and inside Effect callbacks so JSON boundaries decode through Schema.fromJsonString.",
     },
     messages: {
       rawJsonParse:
-        "Avoid raw `JSON.parse(...)` in `src/` or Effect callbacks because it bypasses Schema validation and throws an untyped SyntaxError. Use `Schema.decodeUnknownEffect(Schema.fromJsonString(...))` or `Schema.decodeUnknownSync(Schema.fromJsonString(...))` instead.",
+        "Avoid raw `JSON.parse(...)` {{place}} because it bypasses Schema validation and throws an untyped SyntaxError. Use `Schema.decodeUnknownEffect(Schema.fromJsonString(...))` or `Schema.decodeUnknownSync(Schema.fromJsonString(...))` instead.",
     },
+    schema: [
+      {
+        type: "object",
+        properties: {
+          folders: {
+            type: "array",
+            items: { type: "string", minLength: 1 },
+            minItems: 1,
+            uniqueItems: true,
+          },
+        },
+        additionalProperties: false,
+      },
+    ],
+    defaultOptions: [{ folders: ["src"] }],
   },
   createOnce(context) {
     return {
       CallExpression(node) {
         if (!isJsonParseCall(node)) return;
-        if (
-          !isInSrc(context.cwd, context.filename) &&
-          !isInsideAnyEffectCallback(node)
-        ) {
-          return;
-        }
+        const folder = folderAround(
+          context.cwd,
+          context.filename,
+          configuredFolders(context.options?.[0]),
+        );
+        if (folder === undefined && !isInsideAnyEffectCallback(node)) return;
         context.report({
           node,
           messageId: "rawJsonParse",
+          data: {
+            place:
+              folder === undefined
+                ? "in an Effect callback"
+                : `in \`${folder}\``,
+          },
         });
       },
     };

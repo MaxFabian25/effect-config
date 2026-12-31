@@ -404,6 +404,57 @@ describe("effect-config boundaries audit", () => {
     }),
   );
 
+  it.effect.each<[string, string]>([
+    ["another function", `Effect.forEach(a, () => { ${thrown} });`],
+    ["another module", `Stream.map(a, () => { ${thrown} });`],
+    ["types", `Effect.map<A, B>(a, () => { ${thrown} });`],
+    ["an object", `Effect.match({ onFailure: () => { ${thrown} } });`],
+    ["a method", `Effect.match({ onFailure() { ${thrown} } });`],
+    ["a method called catch", `Effect.try({ catch() { ${thrown} } });`],
+    ["an argument after an arrow", `Effect.a(() => b, () => { ${thrown} });`],
+    ["a value in brackets", `Effect.map(a, (b ?? (() => { ${thrown} })));`],
+  ])("finds a throw in a callback of an Effect with %s", ([_name, code]) =>
+    Effect.gen(function* () {
+      expect(yield* scan("src/a.ts", code)).toEqual([
+        "raw-throw-native-error@src/a.ts:1",
+      ]);
+    }),
+  );
+
+  it.effect.each<[string, string]>([
+    ["is kept", `Effect.succeed({ a: () => { ${thrown} } });`],
+    ["is kept in a layer", `Layer.succeed(A)({ a() { ${thrown} } });`],
+    ["another call gets", `Effect.forEach(a.map(() => { ${thrown} }), b);`],
+    [
+      "a layer in it keeps",
+      `Effect.provide(Layer.succeed(A, { a() { ${thrown} } }));`,
+    ],
+    ["is in a list", `Effect.forEach([() => { ${thrown} }], b);`],
+    ["a function returns", `Effect.map(a, () => ({ b() { ${thrown} } }));`],
+    [
+      "a function returns after types",
+      `Effect.map(a, () => b<C, D>({ e() { ${thrown} } }));`,
+    ],
+    ["an unknown module runs", `Option.map(a, () => { ${thrown} });`],
+  ])("takes a throw in a function that %s for no finding", ([_name, code]) =>
+    Effect.gen(function* () {
+      expect(yield* scan("src/a.ts", code)).toEqual([]);
+    }),
+  );
+
+  it.effect.each<[string, string, number]>([
+    ["in an arrow function", "Effect.sync(() => JSON.parse(a));", 1],
+    ["after a list", "Effect.sync(() => [a, JSON.parse(b)]);", 1],
+    ["after types", "Effect.sync(() => new Map<A, B>(JSON.parse(b)));", 1],
+    ["in an object", "Effect.match({ a: () => JSON.parse(b) });", 1],
+    ["as an argument", "Effect.forEach(JSON.parse(a), b);", 0],
+    ["after a function", "Effect.map(() => b, JSON.parse(a));", 0],
+  ])("knows JSON.parse %s outside src/", ([_name, code, count]) =>
+    Effect.gen(function* () {
+      expect(yield* scan("lib/a.ts", code)).toHaveLength(count);
+    }),
+  );
+
   it.effect("finds a manual run at the end of a pipe in a test", () =>
     Effect.gen(function* () {
       const source = [
@@ -412,10 +463,13 @@ describe("effect-config boundaries audit", () => {
         'it("b", () => pipe(Effect.void, Effect.runSync));',
         "beforeAll(() => Effect.void.pipe(Effect.runPromise));",
         'it("c", () => use(Effect.runPromise));',
+        'it("d", () => pipe(a, [Effect.runPromise]));',
+        'it.each<[A, B]>([])("e", () => Effect.runPromise(b));',
       ].join("\n");
       expect(yield* scan("tests/a.test.ts", source)).toEqual([
         "manual-effect-run-in-test@tests/a.test.ts:2",
         "manual-effect-run-in-test@tests/a.test.ts:3",
+        "manual-effect-run-in-test@tests/a.test.ts:7",
       ]);
     }),
   );

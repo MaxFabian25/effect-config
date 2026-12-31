@@ -15,6 +15,7 @@ interface LintOutcome {
 async function runOxlintFixture(
   files: Readonly<Record<string, string>>,
   parentSubdir?: string,
+  rules: Readonly<Record<string, unknown>> = {},
 ): Promise<LintOutcome> {
   const baseTmp = await fs.mkdtemp(
     path.join(os.tmpdir(), "effect-config-antislop-"),
@@ -36,6 +37,7 @@ async function runOxlintFixture(
             "anti-slop/no-raw-json-parse": "error",
             "anti-slop/no-throw-in-effect": "error",
             "anti-slop/no-run-promise-in-effect-test": "error",
+            ...rules,
           },
         },
         null,
@@ -298,10 +300,13 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
         "export const load = (s: string) => Effect.gen(function* () { return JSON.parse(s); });",
         "export const syncLoad = (s: string) => Effect.sync(() => JSON.parse(s));",
         "export const fnLoad = Effect.fn('load')(function* (s: string) { return JSON.parse(s); });",
+        "export const each = Effect.forEach(['1'], (s) => Effect.succeed(JSON.parse(s)));",
         "",
       ].join("\n"),
     });
     expect(badInEffectOutsideSrc.exitCode).toBe(1);
+    expect(badInEffectOutsideSrc.output).toContain("scripts/bad.ts:5:");
+    expect(badInEffectOutsideSrc.output).toContain("in an Effect callback");
     expect(badInEffectOutsideSrc.output).toContain("no-raw-json-parse");
 
     // Parent dir named `src/example-repo` must NOT false-positive on scripts/ outside repo src/.
@@ -320,6 +325,73 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
       "src/example-repo",
     );
     expect(okOutsideSrcUnderSrcParent.exitCode).toBe(0);
+  });
+
+  test("no-raw-json-parse checks the folders that the option names", async () => {
+    const parse = "export const parse = (s: string) => JSON.parse(s);\n";
+    const files = {
+      "scripts/a.ts": parse,
+      "packages/b/scripts/c.ts": parse,
+      "other/d.ts": parse,
+      "src/e.ts": parse,
+    };
+    const lint = (folders: ReadonlyArray<string>) =>
+      runOxlintFixture(files, undefined, {
+        "anti-slop/no-raw-json-parse": ["error", { folders }],
+      });
+    const [named, everywhere] = await Promise.all([
+      lint(["src", "./scripts/"]),
+      lint(["."]),
+    ]);
+    const found = (output: string) =>
+      [...output.matchAll(/^(\S+\.ts):\d+/gmu)]
+        .map((match) =>
+          match[1]?.replace(/^.*effect-config-antislop-[^/]+\//u, ""),
+        )
+        .toSorted();
+    expect(found(named.output)).toEqual([
+      "packages/b/scripts/c.ts",
+      "scripts/a.ts",
+      "src/e.ts",
+    ]);
+    expect(named.output).toContain("in `./scripts/` because");
+    expect(found(everywhere.output)).toHaveLength(4);
+  });
+
+  test("no-throw-in-effect flags a throw in every callback that a call into Effect runs", async () => {
+    const thrown = '{ throw new Error("x"); }';
+    const refused = [
+      `Effect.forEach(items, () => ${thrown})`,
+      `Effect.catchTag("A", () => ${thrown})`,
+      `Effect.match({ onFailure: () => ${thrown}, onSuccess() ${thrown} })`,
+      `Effect.map(items, ok ? () => ${thrown} : f)`,
+      `Stream.map(() => ${thrown})`,
+      `Layer.effect(Tag)(Effect.promise(async () => ${thrown}))`,
+      `Effect.try({ try: f, catch: () => ${thrown} })`,
+    ];
+    const allowed = [
+      `Effect.try({ try: () => ${thrown}, catch: f })`,
+      `Effect.succeed({ read: () => ${thrown} })`,
+      `Layer.succeed(Tag)({ read() ${thrown} })`,
+      `Effect.provideService(Tag, { read: () => ${thrown} })`,
+      `Effect.map(items, (a) => ({ read: () => ${thrown} }))`,
+      `Effect.forEach(items.map(() => ${thrown}), f)`,
+      `Effect.map(items, () => { function g() ${thrown} return g; })`,
+      `Option.map(() => ${thrown})`,
+    ];
+    const res = await runOxlintFixture({
+      "lib/a.ts": [...refused, ...allowed].join(";\n"),
+    });
+    const lines = [...res.output.matchAll(/a\.ts:(\d+):.*no-throw-in-effect/gu)]
+      .map((match) => Number(match[1]))
+      .toSorted((a, b) => a - b);
+    expect([...new Set(lines)], res.output).toEqual(
+      refused.map((_, index) => index + 1),
+    );
+    // One line has two callbacks.
+    expect(lines).toHaveLength(refused.length + 1);
+    expect(res.output).toContain("inside `Effect.forEach` creates");
+    expect(res.output).toContain("inside `Stream.map` creates");
   });
 
   test("no-throw-in-effect flags direct throw inside Effect bodies but allows Effect.try, Effect.tryPromise, and nested plain functions", async () => {

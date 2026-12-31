@@ -1,5 +1,5 @@
 import { defineRule } from "@oxlint/plugins";
-import { isInSrc } from "../shared/in-src.ts";
+import { isInSrc } from "../shared/in-folder.ts";
 
 import type { ESTree } from "@oxlint/plugins";
 
