@@ -1,5 +1,6 @@
 import type { Definition, ESTree, Scope, Variable } from "@oxlint/plugins";
 import { defineRule } from "@oxlint/plugins";
+import { fixedText, isPiped, keyName, memberName } from "../../shared/names.ts";
 import { isInsideEffectCall } from "../shared/effect-callbacks.ts";
 import {
   globalPart,
@@ -9,26 +10,6 @@ import {
   runtimeModule,
 } from "../shared/runtime-parts.ts";
 import type { FixedArgument, Part } from "../shared/runtime-parts.ts";
-
-/** The text of `"fs"` or a template without a variable. */
-function fixedText(node: ESTree.Node | undefined): string | undefined {
-  if (node?.type === "TemplateLiteral" && node.expressions.length === 0) {
-    return node.quasis[0]?.value.cooked ?? undefined;
-  }
-  return node?.type === "Literal" && typeof node.value === "string"
-    ? node.value
-    : undefined;
-}
-
-const keyName = (
-  key: ESTree.Node,
-  computed: boolean | undefined,
-): string | undefined =>
-  !computed && key.type === "Identifier" ? key.name : fixedText(key);
-
-/** The name after the dot, or undefined when it's calculated. */
-const memberName = (node: ESTree.MemberExpression): string | undefined =>
-  keyName(node.property, node.computed);
 
 const exportedName = (name: ESTree.ModuleExportName): string =>
   name.type === "Literal" ? name.value : name.name;
@@ -148,15 +129,6 @@ function declaratorOf(
   return parent?.type === "VariableDeclarator" && parent.init === value
     ? parent
     : undefined;
-}
-
-/** `program.pipe(Effect.runPromise)` and `pipe(program, Effect.runPromise)` */
-function isPiped({ parent }: ESTree.Node): boolean {
-  if (parent?.type !== "CallExpression") return false;
-  const { callee } = parent;
-  return callee.type === "MemberExpression"
-    ? memberName(callee) === "pipe"
-    : callee.type === "Identifier" && callee.name === "pipe";
 }
 
 function isInFunction(node: ESTree.Node): boolean {

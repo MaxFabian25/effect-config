@@ -1,28 +1,28 @@
 import { defineRule } from "@oxlint/plugins";
-import { getEnclosingEffectBodyForThrow } from "../shared/effect-callbacks.ts";
+import { effectThatRuns } from "../shared/effect-callbacks.ts";
 
-/** Disallow throwing directly inside Effect bodies where throws become untyped Defects. */
+/** Disallow `throw` in every function that a call into Effect runs, where it becomes an untyped defect. */
 export const noThrowInEffectRule = defineRule({
   meta: {
     type: "problem",
     docs: {
       description:
-        "Disallow ThrowStatement directly inside Effect bodies (Effect.gen, Effect.fn, Effect.sync, etc.) so failures stay in the typed error channel.",
+        "Disallow ThrowStatement in a function that a call into Effect runs, such as Effect.gen, Effect.forEach or Stream.map, so failures stay in the typed error channel.",
     },
     messages: {
       throwInEffect:
-        "Throwing directly inside `Effect.{{method}}` creates an untyped Defect instead of a typed failure. Return `yield* new MyTaggedError(...)` or `Effect.fail(...)` with a `Schema.TaggedError` instead.",
+        "Throwing directly inside `{{name}}` creates an untyped Defect instead of a typed failure. Return `yield* new MyTaggedError(...)` or `Effect.fail(...)` with a `Schema.TaggedError` instead.",
     },
   },
   createOnce(context) {
     return {
       ThrowStatement(node) {
-        const method = getEnclosingEffectBodyForThrow(node);
-        if (method === undefined) return;
+        const name = effectThatRuns(node);
+        if (name === undefined) return;
         context.report({
           node,
           messageId: "throwInEffect",
-          data: { method },
+          data: { name },
         });
       },
     };

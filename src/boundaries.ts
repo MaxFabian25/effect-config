@@ -1,9 +1,6 @@
 import * as path from "node:path";
 import { Effect, Predicate, Result, Schema } from "effect";
-import {
-  EFFECT_BODY_METHODS,
-  EFFECT_TRY_METHODS,
-} from "../oxlint/anti-slop/effect/shared/effect-callbacks.ts";
+import { effectCallKind } from "../oxlint/anti-slop/effect/shared/effect-callbacks.ts";
 import { DoctorFileSystem } from "./fs.ts";
 import type { DirEntry } from "./fs.ts";
 import { parseJsonc } from "./jsonc.ts";
@@ -115,78 +112,146 @@ function isInsideSrc(relPosix: string): boolean {
   return relPosix.startsWith("src/") || relPosix.includes("/src/");
 }
 
+type FunctionRole = "effect-body-fn" | "effect-try-fn" | "plain-fn";
+
 type DelimRole =
+  | FunctionRole
+  /** It changes nothing about who runs a function in it, such as `(a)` or an object. */
   | "other"
+  /** Something else than an Effect gets the function, such as a call or a list. */
+  | "keeps"
   | "effect-body-call"
   | "effect-try-call"
   | "effect-try-obj"
-  | "effect-body-fn"
-  | "effect-try-fn"
-  | "plain-fn"
+  | "pipe-call"
   | "test-call"
   | "hook-call";
 
 interface DelimFrame {
-  readonly open: "(" | "{";
+  readonly open: "(" | "{" | "[";
   readonly role: DelimRole;
+  /** An arrow function without braces, such as `(a) => b(a)`, up to the next comma. */
+  arrow?: FunctionRole | undefined;
 }
 
 const nameOf = (tok: Token | undefined): string | undefined =>
   tok?.kind === "ident" ? tok.value : undefined;
 
-/** Where the bracket opens that the `)` at `closeIdx` closes, or -1. */
-function openingOf(tokens: ReadonlyArray<Token>, closeIdx: number): number {
-  let depth = 0;
-  for (let k = closeIdx; k >= 0; k -= 1) {
-    if (isPunct(tokens[k], ")")) depth += 1;
-    else if (opensBracket(tokens[k])) {
-      depth -= 1;
-      if (depth === 0) return k;
+/** Leads from each round or square bracket to the one that closes or opens it. */
+type Partners = ReadonlyMap<number, number>;
+
+function pairBrackets(tokens: ReadonlyArray<Token>): Partners {
+  const partners = new Map<number, number>();
+  const round: Array<number> = [];
+  const square: Array<number> = [];
+  for (const [at, tok] of tokens.entries()) {
+    if (tok.kind !== "punct") continue;
+    const open = isPunct(tok, "[") || isPunct(tok, "]") ? square : round;
+    if (opensBracket(tok) || isPunct(tok, "[")) open.push(at);
+    else if (isPunct(tok, ")") || isPunct(tok, "]")) {
+      const from = open.pop();
+      if (from === undefined) continue;
+      partners.set(from, at);
+      partners.set(at, from);
     }
   }
-  return -1;
+  return partners;
 }
 
+/** Where the `(` is that follows `<A, B>`, when the `<` at `openIdx` opens the types of a call. */
+function parenAfterTypes(
+  tokens: ReadonlyArray<Token>,
+  openIdx: number,
+): number | undefined {
+  let angles = 0;
+  let brackets = 0;
+  for (let k = openIdx; k < tokens.length; k += 1) {
+    const tok = tokens[k];
+    if (opensBracket(tok) || isPunct(tok, "{") || isPunct(tok, "[")) {
+      brackets += 1;
+    } else if (isPunct(tok, ")") || isPunct(tok, "}") || isPunct(tok, "]")) {
+      brackets -= 1;
+      if (brackets < 0) return undefined;
+    } else if (brackets > 0) {
+      continue;
+    } else if (isPunct(tok, ";")) {
+      return undefined;
+    } else if (isPunct(tok, "<")) {
+      angles += 1;
+    } else if (isPunct(tok, ">")) {
+      angles -= 1;
+      if (angles === 0) return isPunct(tokens[k + 1], "(") ? k + 1 : undefined;
+    }
+  }
+  return undefined;
+}
+
+/** A bracket after one of these groups a value and calls nothing. */
+const WORDS_BEFORE_VALUE: ReadonlySet<string> = new Set([
+  "await",
+  "case",
+  "default",
+  "else",
+  "in",
+  "instanceof",
+  "of",
+  "return",
+  "throw",
+  "typeof",
+  "void",
+  "yield",
+]);
+
+/** `typesOf` leads from the `(` of a call to the `<` of its types, as in `it.each<A>(…)`. */
 function classifyCallBeforeParen(
   tokens: ReadonlyArray<Token>,
   parenIdx: number,
+  partners: Partners,
+  typesOf: ReadonlyMap<number, number>,
 ): DelimRole {
-  // Pattern 1: Effect.<method>(...)
-  const prev1 = tokens[parenIdx - 1];
-  const prev2 = tokens[parenIdx - 2];
-  const prev3 = tokens[parenIdx - 3];
+  // A value in a template or a tag
+  if (!isPunct(tokens[parenIdx], "(")) return "keeps";
+
+  const nameIdx = (typesOf.get(parenIdx) ?? parenIdx) - 1;
+  const last = tokens[nameIdx];
+  const name = nameOf(last);
+
+  // Pattern 1: Effect.<method>(...), or another module of Effect
+  const module = nameOf(tokens[nameIdx - 2]);
   if (
-    prev1 !== undefined &&
-    prev1.kind === "ident" &&
-    isPunct(prev2, ".") &&
-    isIdent(prev3, "Effect") &&
-    !isMemberName(tokens, parenIdx - 3)
+    name !== undefined &&
+    module !== undefined &&
+    isPunct(tokens[nameIdx - 1], ".") &&
+    !isMemberName(tokens, nameIdx - 2)
   ) {
-    if (EFFECT_BODY_METHODS.has(prev1.value)) return "effect-body-call";
-    if (EFFECT_TRY_METHODS.has(prev1.value)) return "effect-try-call";
+    const kind = effectCallKind(module, name);
+    if (kind === "runs") return "effect-body-call";
+    if (kind === "catches") return "effect-try-call";
   }
 
   // Pattern 2: Effect.fn("traceName")(...)
-  if (isPunct(prev1, ")")) {
-    const openIdx = openingOf(tokens, parenIdx - 1);
-    if (openIdx >= 3) {
-      const m = tokens[openIdx - 1];
-      const dot = tokens[openIdx - 2];
-      const obj = tokens[openIdx - 3];
-      if (isIdent(m, "fn") && isPunct(dot, ".") && isIdent(obj, "Effect")) {
-        return "effect-body-call";
-      }
+  if (isPunct(last, ")")) {
+    const openIdx = partners.get(nameIdx);
+    if (
+      openIdx !== undefined &&
+      classifyCallBeforeParen(tokens, openIdx, partners, typesOf) ===
+        "effect-body-call"
+    ) {
+      return "effect-body-call";
     }
   }
 
-  // Pattern 3: test(...), it(...), test.only(...), test.each(...)(...), beforeAll(...)
-  let cursor = parenIdx - 1;
+  // Pattern 3: value.pipe(...) and pipe(value, ...)
+  if (name === "pipe") return "pipe-call";
+
+  // Pattern 4: test(...), it(...), test.only(...), test.each(...)(...), beforeAll(...)
+  let cursor = nameIdx;
   while (cursor >= 0) {
     const t = tokens[cursor];
     if (isPunct(t, ")")) {
-      const matched = openingOf(tokens, cursor);
-      if (matched < 0) break;
-      cursor = matched - 1;
+      const matched = partners.get(cursor);
+      if (matched === undefined) break;
+      cursor = (typesOf.get(matched) ?? matched) - 1;
       continue;
     }
     if (isIdent(t) && cursor >= 1 && isPunct(tokens[cursor - 1], ".")) {
@@ -200,7 +265,11 @@ function classifyCallBeforeParen(
     break;
   }
 
-  return "other";
+  const isCalled =
+    name === undefined
+      ? last?.kind === "string" || isPunct(last, ")") || isPunct(last, "]")
+      : isMemberName(tokens, nameIdx) || !WORDS_BEFORE_VALUE.has(name);
+  return isCalled ? "keeps" : "other";
 }
 
 function hasVitestImport(tokens: ReadonlyArray<Token>): boolean {
@@ -254,13 +323,14 @@ function skipBalanced(
 }
 
 /**
- * Given the token index of `function` or a shorthand method name (`try` / `catch`),
+ * Given the token index of `function` or the name of a short method,
  * return the token index of its body opening `{`, skipping parameter lists (including
  * inline object types and destructured defaults) and TypeScript return type annotations.
  */
 function findFunctionBodyBraceIndex(
   tokens: ReadonlyArray<Token>,
   startIdx: number,
+  partners: Partners,
 ): number | undefined {
   let j = startIdx + 1;
   if (isPunct(tokens[j], "*")) j += 1;
@@ -272,18 +342,9 @@ function findFunctionBodyBraceIndex(
   if (isPunct(tokens[j], "<")) j = skipBalanced(tokens, j, ["<", ">"]);
 
   if (!isPunct(tokens[j], "(")) return undefined;
-  let parenDepth = 0;
-  while (j < tokens.length) {
-    if (opensBracket(tokens[j])) parenDepth += 1;
-    else if (isPunct(tokens[j], ")")) {
-      parenDepth -= 1;
-      if (parenDepth === 0) {
-        j += 1;
-        break;
-      }
-    }
-    j += 1;
-  }
+  const closeIdx = partners.get(j);
+  if (closeIdx === undefined) return undefined;
+  j = closeIdx + 1;
 
   if (isPunct(tokens[j], "{")) return j;
   if (!isPunct(tokens[j], ":")) return undefined;
@@ -296,8 +357,13 @@ function findFunctionBodyBraceIndex(
     if (opensBracket(tok) || isPunct(tok, "[") || isPunct(tok, "<")) {
       depth += 1;
     } else if (isPunct(tok, ")") || isPunct(tok, "]") || isPunct(tok, ">")) {
-      depth = Math.max(0, depth - 1);
-    } else if (isPunct(tok, ";") && depth === 0) {
+      depth -= 1;
+      if (depth < 0) return undefined;
+    } else if (
+      isPunct(tok, "}") ||
+      (depth === 0 && (isPunct(tok, ";") || isPunct(tok, ",")))
+    ) {
+      // The type ends, and no body came: a method in an interface, or a value after `? … :`
       return undefined;
     } else if (isPunct(tok, "{")) {
       const prev = tokens[j - 1];
@@ -316,6 +382,73 @@ function findFunctionBodyBraceIndex(
   return undefined;
 }
 
+/** Words that a bracket and a block can follow without a method. */
+const NO_METHOD_NAMES: ReadonlySet<string> = new Set([
+  "await",
+  "catch",
+  "for",
+  "function",
+  "if",
+  "switch",
+  "while",
+  "with",
+]);
+
+const METHOD_MODIFIERS: ReadonlySet<string> = new Set([
+  "async",
+  "get",
+  "override",
+  "private",
+  "protected",
+  "public",
+  "set",
+  "static",
+]);
+
+/**
+ * Where the body opens of a short method such as `plain() { … }`, whose name ends
+ * at `nameIdx` right inside an object or a class.
+ */
+function findMethodBodyBraceIndex(
+  tokens: ReadonlyArray<Token>,
+  nameIdx: number,
+  partners: Partners,
+): number | undefined {
+  const next = tokens[nameIdx + 1];
+  if (!isPunct(next, "(") && !isPunct(next, "<")) return undefined;
+  const last = tokens[nameIdx];
+  const isCalculated = isPunct(last, "]");
+  if (last === undefined || (last.kind === "punct" && !isCalculated)) {
+    return undefined;
+  }
+  let before = (isCalculated ? (partners.get(nameIdx) ?? 0) : nameIdx) - 1;
+  if (isPunct(tokens[before], "#")) before -= 1;
+  else if (NO_METHOD_NAMES.has(nameOf(last) ?? "")) return undefined;
+  if (isPunct(tokens[before], ".") || isIdent(tokens[before], "extends")) {
+    return undefined;
+  }
+  const paramsIdx = isPunct(next, "(")
+    ? nameIdx + 1
+    : parenAfterTypes(tokens, nameIdx + 1);
+  const closeIdx = partners.get(paramsIdx ?? -1);
+  if (closeIdx === undefined) return undefined;
+  if (isPunct(tokens[closeIdx + 1], "{")) return closeIdx + 1;
+  if (!isPunct(tokens[closeIdx + 1], ":")) return undefined;
+  // `b(c): d {` also stands in `a ? b(c) : d` with a block after it.
+  while (
+    isPunct(tokens[before], "*") ||
+    METHOD_MODIFIERS.has(nameOf(tokens[before]) ?? "")
+  ) {
+    before -= 1;
+  }
+  const isFirst = ["{", "}", ",", ";"].some((mark) =>
+    isPunct(tokens[before], mark),
+  );
+  return isFirst
+    ? findFunctionBodyBraceIndex(tokens, nameIdx, partners)
+    : undefined;
+}
+
 function scanFileBoundaries(
   relPosix: string,
   source: string,
@@ -327,6 +460,8 @@ function scanFileBoundaries(
 
   const stack: Array<DelimFrame> = [];
   const fnBodyRoles = new Map<number, DelimRole>();
+  const partners = pairBrackets(tokens);
+  const typesOf = new Map<number, number>();
   let signatureSkipUntil = -1;
   let pendingTryKey: "try" | "catch" | undefined;
 
@@ -337,13 +472,9 @@ function scanFileBoundaries(
   };
 
   const isInsideAnyEffect = (): boolean =>
-    stack.some(
-      ({ role }) =>
-        role === "effect-body-fn" ||
-        role === "effect-try-fn" ||
-        role === "effect-body-call" ||
-        role === "effect-try-call",
-    );
+    stack
+      .flatMap(({ role, arrow }) => [role, arrow])
+      .some((role) => role === "effect-body-fn" || role === "effect-try-fn");
 
   const nearestFunctionRole = (): DelimRole | undefined =>
     stack.findLast(
@@ -357,24 +488,20 @@ function scanFileBoundaries(
     stack.findLast(({ role }) => role === "hook-call" || role === "test-call")
       ?.role === "test-call";
 
-  const enclosingCallRole = (): DelimRole => {
-    for (let s = stack.length - 1; s >= 0; s -= 1) {
-      const frame = stack[s];
-      if (frame === undefined) continue;
-      if (frame.role === "effect-try-obj") {
-        if (pendingTryKey === "try") return "effect-try-fn";
-        if (pendingTryKey === "catch") return "effect-body-fn";
-        return "plain-fn";
+  /** Who runs a function that starts here. `fateOf` answers the same for the lint rules. */
+  const enclosingCallRole = (): FunctionRole => {
+    for (const { role, arrow } of stack.toReversed()) {
+      if (arrow !== undefined) return "plain-fn";
+      if (role === "other") continue;
+      if (role === "effect-body-call") return "effect-body-fn";
+      if (role === "effect-try-call") return "effect-try-fn";
+      if (role === "effect-try-obj" && pendingTryKey === "try") {
+        return "effect-try-fn";
       }
-      if (frame.role === "effect-body-call") return "effect-body-fn";
-      if (frame.role === "effect-try-call") return "effect-try-fn";
-      if (
-        frame.role === "effect-body-fn" ||
-        frame.role === "effect-try-fn" ||
-        frame.role === "plain-fn"
-      ) {
-        return "plain-fn";
+      if (role === "effect-try-obj" && pendingTryKey === "catch") {
+        return "effect-body-fn";
       }
+      return "plain-fn";
     }
     return "plain-fn";
   };
@@ -397,7 +524,7 @@ function scanFileBoundaries(
         keyName !== undefined &&
         (isPunct(tokens[i + 1], "(") || isPunct(tokens[i + 1], "<"))
       ) {
-        const bodyIdx = findFunctionBodyBraceIndex(tokens, i);
+        const bodyIdx = findFunctionBodyBraceIndex(tokens, i, partners);
         if (bodyIdx !== undefined) {
           fnBodyRoles.set(
             bodyIdx,
@@ -414,7 +541,7 @@ function scanFileBoundaries(
     // from nested non-Effect functions and Effect.try callbacks.
     if (isIdent(tok, "function") && i > signatureSkipUntil) {
       const role = enclosingCallRole();
-      const bodyIdx = findFunctionBodyBraceIndex(tokens, i);
+      const bodyIdx = findFunctionBodyBraceIndex(tokens, i, partners);
       if (bodyIdx !== undefined) {
         fnBodyRoles.set(bodyIdx, role);
         signatureSkipUntil = Math.max(signatureSkipUntil, bodyIdx - 1);
@@ -424,12 +551,42 @@ function scanFileBoundaries(
     if (isPunct(tok, "=>") && i > signatureSkipUntil) {
       if (isPunct(tokens[i + 1], "{")) {
         fnBodyRoles.set(i + 1, enclosingCallRole());
+      } else {
+        const frame = stack.at(-1);
+        if (frame !== undefined) frame.arrow = enclosingCallRole();
+      }
+      continue;
+    }
+    // This comes before the look for a method, which can have the name `[a]`.
+    if (isPunct(tok, "]")) {
+      const s = stack.findLastIndex(({ open }) => open === "[");
+      if (s >= 0) stack.splice(s);
+    }
+    if (stack.at(-1)?.open === "{" && i > signatureSkipUntil) {
+      const bodyIdx = findMethodBodyBraceIndex(tokens, i, partners);
+      if (bodyIdx !== undefined) {
+        fnBodyRoles.set(bodyIdx, enclosingCallRole());
+        signatureSkipUntil = bodyIdx - 1;
+      }
+    }
+    if (isPunct(tok, ",")) {
+      const frame = stack.at(-1);
+      if (frame !== undefined) frame.arrow = undefined;
+      continue;
+    }
+
+    // The commas in `a<B, C>(…)` separate no arguments.
+    if (isPunct(tok, "<") && tokens[i - 1]?.kind === "ident") {
+      const parenIdx = parenAfterTypes(tokens, i);
+      if (parenIdx !== undefined) {
+        typesOf.set(parenIdx, i);
+        i = parenIdx - 1;
       }
       continue;
     }
 
     if (opensBracket(tok)) {
-      const callRole = classifyCallBeforeParen(tokens, i);
+      const callRole = classifyCallBeforeParen(tokens, i, partners, typesOf);
       stack.push({ open: "(", role: callRole });
       continue;
     }
@@ -441,6 +598,11 @@ function scanFileBoundaries(
           break;
         }
       }
+      continue;
+    }
+
+    if (isPunct(tok, "[")) {
+      stack.push({ open: "[", role: "keeps" });
       continue;
     }
 
@@ -512,19 +674,24 @@ function scanFileBoundaries(
       continue;
     }
 
-    // 3. manual-effect-run-in-test: Effect.runPromise(...) / Effect.runSync(...) inside test/it in Vitest test files
+    // 3. manual-effect-run-in-test: Effect.runPromise(...), Effect.runSync(...) or value.pipe(Effect.runPromise) inside test/it in Vitest test files
     if (tok.value === "Effect") {
+      const after = tokens[i + 3];
+      const isPiped =
+        stack.at(-1)?.role === "pipe-call" &&
+        (isPunct(tokens[i - 1], "(") || isPunct(tokens[i - 1], ",")) &&
+        (isPunct(after, ")") || isPunct(after, ","));
       if (
         inVitestTest &&
         member !== undefined &&
         EFFECT_RUN_METHODS.has(member) &&
-        isPunct(tokens[i + 3], "(") &&
+        (isPunct(after, "(") || isPiped) &&
         isInsideTestCall()
       ) {
         report(
           tok.at,
           "manual-effect-run-in-test",
-          `Manual \`Effect.${member}(...)\` inside a test callback; use \`it.effect\` or \`it.live\` from \`@effect/vitest\`.`,
+          `Manual \`Effect.${member}\` inside a test callback; use \`it.effect\` or \`it.live\` from \`@effect/vitest\`.`,
         );
       }
       continue;

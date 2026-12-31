@@ -3,21 +3,6 @@ import * as path3 from "node:path";
 import { Effect as Effect3, Predicate as Predicate3, Result as Result3, Schema as Schema2 } from "effect";
 
 // oxlint/anti-slop/effect/shared/effect-callbacks.ts
-var EFFECT_BODY_METHODS = new Set([
-  "gen",
-  "fn",
-  "fnUntraced",
-  "sync",
-  "suspend",
-  "map",
-  "flatMap",
-  "andThen",
-  "tap"
-]);
-var EFFECT_TRY_METHODS = new Set([
-  "try",
-  "tryPromise"
-]);
 var EFFECT_MODULES = new Set([
   "Channel",
   "Effect",
@@ -29,6 +14,12 @@ var EFFECT_MODULES = new Set([
   "SubscriptionRef",
   "SynchronizedRef"
 ]);
+var HANDS_ON = /^(?:add|as|getAndSet|make|mock|provideService|push|set|setAndGet|succeed\w*|unshift)$/u;
+function effectCallKind(module, method) {
+  if (!EFFECT_MODULES.has(module) || HANDS_ON.test(method))
+    return "keeps";
+  return module === "Effect" && (method === "try" || method === "tryPromise") ? "catches" : "runs";
+}
 
 // src/fs.ts
 import { spawn } from "node:child_process";
@@ -727,48 +718,95 @@ function isInsideSrc(relPosix) {
   return relPosix.startsWith("src/") || relPosix.includes("/src/");
 }
 var nameOf = (tok) => tok?.kind === "ident" ? tok.value : undefined;
-function openingOf(tokens, closeIdx) {
-  let depth = 0;
-  for (let k = closeIdx;k >= 0; k -= 1) {
-    if (isPunct(tokens[k], ")"))
-      depth += 1;
-    else if (opensBracket(tokens[k])) {
-      depth -= 1;
-      if (depth === 0)
-        return k;
+function pairBrackets(tokens) {
+  const partners = new Map;
+  const round = [];
+  const square = [];
+  for (const [at, tok] of tokens.entries()) {
+    if (tok.kind !== "punct")
+      continue;
+    const open = isPunct(tok, "[") || isPunct(tok, "]") ? square : round;
+    if (opensBracket(tok) || isPunct(tok, "["))
+      open.push(at);
+    else if (isPunct(tok, ")") || isPunct(tok, "]")) {
+      const from = open.pop();
+      if (from === undefined)
+        continue;
+      partners.set(from, at);
+      partners.set(at, from);
     }
   }
-  return -1;
+  return partners;
 }
-function classifyCallBeforeParen(tokens, parenIdx) {
-  const prev1 = tokens[parenIdx - 1];
-  const prev2 = tokens[parenIdx - 2];
-  const prev3 = tokens[parenIdx - 3];
-  if (prev1 !== undefined && prev1.kind === "ident" && isPunct(prev2, ".") && isIdent(prev3, "Effect") && !isMemberName(tokens, parenIdx - 3)) {
-    if (EFFECT_BODY_METHODS.has(prev1.value))
+function parenAfterTypes(tokens, openIdx) {
+  let angles = 0;
+  let brackets = 0;
+  for (let k = openIdx;k < tokens.length; k += 1) {
+    const tok = tokens[k];
+    if (opensBracket(tok) || isPunct(tok, "{") || isPunct(tok, "[")) {
+      brackets += 1;
+    } else if (isPunct(tok, ")") || isPunct(tok, "}") || isPunct(tok, "]")) {
+      brackets -= 1;
+      if (brackets < 0)
+        return;
+    } else if (brackets > 0) {
+      continue;
+    } else if (isPunct(tok, ";")) {
+      return;
+    } else if (isPunct(tok, "<")) {
+      angles += 1;
+    } else if (isPunct(tok, ">")) {
+      angles -= 1;
+      if (angles === 0)
+        return isPunct(tokens[k + 1], "(") ? k + 1 : undefined;
+    }
+  }
+  return;
+}
+var WORDS_BEFORE_VALUE = new Set([
+  "await",
+  "case",
+  "default",
+  "else",
+  "in",
+  "instanceof",
+  "of",
+  "return",
+  "throw",
+  "typeof",
+  "void",
+  "yield"
+]);
+function classifyCallBeforeParen(tokens, parenIdx, partners, typesOf) {
+  if (!isPunct(tokens[parenIdx], "("))
+    return "keeps";
+  const nameIdx = (typesOf.get(parenIdx) ?? parenIdx) - 1;
+  const last = tokens[nameIdx];
+  const name = nameOf(last);
+  const module = nameOf(tokens[nameIdx - 2]);
+  if (name !== undefined && module !== undefined && isPunct(tokens[nameIdx - 1], ".") && !isMemberName(tokens, nameIdx - 2)) {
+    const kind = effectCallKind(module, name);
+    if (kind === "runs")
       return "effect-body-call";
-    if (EFFECT_TRY_METHODS.has(prev1.value))
+    if (kind === "catches")
       return "effect-try-call";
   }
-  if (isPunct(prev1, ")")) {
-    const openIdx = openingOf(tokens, parenIdx - 1);
-    if (openIdx >= 3) {
-      const m = tokens[openIdx - 1];
-      const dot = tokens[openIdx - 2];
-      const obj = tokens[openIdx - 3];
-      if (isIdent(m, "fn") && isPunct(dot, ".") && isIdent(obj, "Effect")) {
-        return "effect-body-call";
-      }
+  if (isPunct(last, ")")) {
+    const openIdx = partners.get(nameIdx);
+    if (openIdx !== undefined && classifyCallBeforeParen(tokens, openIdx, partners, typesOf) === "effect-body-call") {
+      return "effect-body-call";
     }
   }
-  let cursor = parenIdx - 1;
+  if (name === "pipe")
+    return "pipe-call";
+  let cursor = nameIdx;
   while (cursor >= 0) {
     const t = tokens[cursor];
     if (isPunct(t, ")")) {
-      const matched = openingOf(tokens, cursor);
-      if (matched < 0)
+      const matched = partners.get(cursor);
+      if (matched === undefined)
         break;
-      cursor = matched - 1;
+      cursor = (typesOf.get(matched) ?? matched) - 1;
       continue;
     }
     if (isIdent(t) && cursor >= 1 && isPunct(tokens[cursor - 1], ".")) {
@@ -783,7 +821,8 @@ function classifyCallBeforeParen(tokens, parenIdx) {
     }
     break;
   }
-  return "other";
+  const isCalled = name === undefined ? last?.kind === "string" || isPunct(last, ")") || isPunct(last, "]") : isMemberName(tokens, nameIdx) || !WORDS_BEFORE_VALUE.has(name);
+  return isCalled ? "keeps" : "other";
 }
 function hasVitestImport(tokens) {
   for (let i = 0;i < tokens.length; i += 1) {
@@ -829,7 +868,7 @@ function skipBalanced(tokens, openIdx, [open, close]) {
   }
   return j;
 }
-function findFunctionBodyBraceIndex(tokens, startIdx) {
+function findFunctionBodyBraceIndex(tokens, startIdx, partners) {
   let j = startIdx + 1;
   if (isPunct(tokens[j], "*"))
     j += 1;
@@ -840,19 +879,10 @@ function findFunctionBodyBraceIndex(tokens, startIdx) {
     j = skipBalanced(tokens, j, ["<", ">"]);
   if (!isPunct(tokens[j], "("))
     return;
-  let parenDepth = 0;
-  while (j < tokens.length) {
-    if (opensBracket(tokens[j]))
-      parenDepth += 1;
-    else if (isPunct(tokens[j], ")")) {
-      parenDepth -= 1;
-      if (parenDepth === 0) {
-        j += 1;
-        break;
-      }
-    }
-    j += 1;
-  }
+  const closeIdx = partners.get(j);
+  if (closeIdx === undefined)
+    return;
+  j = closeIdx + 1;
   if (isPunct(tokens[j], "{"))
     return j;
   if (!isPunct(tokens[j], ":"))
@@ -864,8 +894,10 @@ function findFunctionBodyBraceIndex(tokens, startIdx) {
     if (opensBracket(tok) || isPunct(tok, "[") || isPunct(tok, "<")) {
       depth += 1;
     } else if (isPunct(tok, ")") || isPunct(tok, "]") || isPunct(tok, ">")) {
-      depth = Math.max(0, depth - 1);
-    } else if (isPunct(tok, ";") && depth === 0) {
+      depth -= 1;
+      if (depth < 0)
+        return;
+    } else if (isPunct(tok, "}") || depth === 0 && (isPunct(tok, ";") || isPunct(tok, ","))) {
       return;
     } else if (isPunct(tok, "{")) {
       const prev = tokens[j - 1];
@@ -879,6 +911,57 @@ function findFunctionBodyBraceIndex(tokens, startIdx) {
   }
   return;
 }
+var NO_METHOD_NAMES = new Set([
+  "await",
+  "catch",
+  "for",
+  "function",
+  "if",
+  "switch",
+  "while",
+  "with"
+]);
+var METHOD_MODIFIERS = new Set([
+  "async",
+  "get",
+  "override",
+  "private",
+  "protected",
+  "public",
+  "set",
+  "static"
+]);
+function findMethodBodyBraceIndex(tokens, nameIdx, partners) {
+  const next = tokens[nameIdx + 1];
+  if (!isPunct(next, "(") && !isPunct(next, "<"))
+    return;
+  const last = tokens[nameIdx];
+  const isCalculated = isPunct(last, "]");
+  if (last === undefined || last.kind === "punct" && !isCalculated) {
+    return;
+  }
+  let before = (isCalculated ? partners.get(nameIdx) ?? 0 : nameIdx) - 1;
+  if (isPunct(tokens[before], "#"))
+    before -= 1;
+  else if (NO_METHOD_NAMES.has(nameOf(last) ?? ""))
+    return;
+  if (isPunct(tokens[before], ".") || isIdent(tokens[before], "extends")) {
+    return;
+  }
+  const paramsIdx = isPunct(next, "(") ? nameIdx + 1 : parenAfterTypes(tokens, nameIdx + 1);
+  const closeIdx = partners.get(paramsIdx ?? -1);
+  if (closeIdx === undefined)
+    return;
+  if (isPunct(tokens[closeIdx + 1], "{"))
+    return closeIdx + 1;
+  if (!isPunct(tokens[closeIdx + 1], ":"))
+    return;
+  while (isPunct(tokens[before], "*") || METHOD_MODIFIERS.has(nameOf(tokens[before]) ?? "")) {
+    before -= 1;
+  }
+  const isFirst = ["{", "}", ",", ";"].some((mark) => isPunct(tokens[before], mark));
+  return isFirst ? findFunctionBodyBraceIndex(tokens, nameIdx, partners) : undefined;
+}
 function scanFileBoundaries(relPosix, source) {
   const tokens = readTokens(source, relPosix);
   const sites = [];
@@ -886,6 +969,8 @@ function scanFileBoundaries(relPosix, source) {
   const inVitestTest = TEST_FILE_RE.test(relPosix) && hasVitestImport(tokens);
   const stack = [];
   const fnBodyRoles = new Map;
+  const partners = pairBrackets(tokens);
+  const typesOf = new Map;
   let signatureSkipUntil = -1;
   let pendingTryKey;
   const report = (at, category, message) => {
@@ -894,28 +979,26 @@ function scanFileBoundaries(relPosix, source) {
     const location = `${relPosix}:${String(line)}`;
     sites.push({ category, file: relPosix, line, location, message });
   };
-  const isInsideAnyEffect = () => stack.some(({ role }) => role === "effect-body-fn" || role === "effect-try-fn" || role === "effect-body-call" || role === "effect-try-call");
+  const isInsideAnyEffect = () => stack.flatMap(({ role, arrow }) => [role, arrow]).some((role) => role === "effect-body-fn" || role === "effect-try-fn");
   const nearestFunctionRole = () => stack.findLast(({ role }) => role === "effect-body-fn" || role === "effect-try-fn" || role === "plain-fn")?.role;
   const isInsideTestCall = () => stack.findLast(({ role }) => role === "hook-call" || role === "test-call")?.role === "test-call";
   const enclosingCallRole = () => {
-    for (let s = stack.length - 1;s >= 0; s -= 1) {
-      const frame = stack[s];
-      if (frame === undefined)
+    for (const { role, arrow } of stack.toReversed()) {
+      if (arrow !== undefined)
+        return "plain-fn";
+      if (role === "other")
         continue;
-      if (frame.role === "effect-try-obj") {
-        if (pendingTryKey === "try")
-          return "effect-try-fn";
-        if (pendingTryKey === "catch")
-          return "effect-body-fn";
-        return "plain-fn";
-      }
-      if (frame.role === "effect-body-call")
+      if (role === "effect-body-call")
         return "effect-body-fn";
-      if (frame.role === "effect-try-call")
+      if (role === "effect-try-call")
         return "effect-try-fn";
-      if (frame.role === "effect-body-fn" || frame.role === "effect-try-fn" || frame.role === "plain-fn") {
-        return "plain-fn";
+      if (role === "effect-try-obj" && pendingTryKey === "try") {
+        return "effect-try-fn";
       }
+      if (role === "effect-try-obj" && pendingTryKey === "catch") {
+        return "effect-body-fn";
+      }
+      return "plain-fn";
     }
     return "plain-fn";
   };
@@ -928,7 +1011,7 @@ function scanFileBoundaries(relPosix, source) {
       if (keyName !== undefined && isPunct(tokens[i + 1], ":")) {
         pendingTryKey = keyName;
       } else if (keyName !== undefined && (isPunct(tokens[i + 1], "(") || isPunct(tokens[i + 1], "<"))) {
-        const bodyIdx = findFunctionBodyBraceIndex(tokens, i);
+        const bodyIdx = findFunctionBodyBraceIndex(tokens, i, partners);
         if (bodyIdx !== undefined) {
           fnBodyRoles.set(bodyIdx, keyName === "try" ? "effect-try-fn" : "effect-body-fn");
           signatureSkipUntil = Math.max(signatureSkipUntil, bodyIdx - 1);
@@ -939,7 +1022,7 @@ function scanFileBoundaries(relPosix, source) {
     }
     if (isIdent(tok, "function") && i > signatureSkipUntil) {
       const role = enclosingCallRole();
-      const bodyIdx = findFunctionBodyBraceIndex(tokens, i);
+      const bodyIdx = findFunctionBodyBraceIndex(tokens, i, partners);
       if (bodyIdx !== undefined) {
         fnBodyRoles.set(bodyIdx, role);
         signatureSkipUntil = Math.max(signatureSkipUntil, bodyIdx - 1);
@@ -949,11 +1032,41 @@ function scanFileBoundaries(relPosix, source) {
     if (isPunct(tok, "=>") && i > signatureSkipUntil) {
       if (isPunct(tokens[i + 1], "{")) {
         fnBodyRoles.set(i + 1, enclosingCallRole());
+      } else {
+        const frame = stack.at(-1);
+        if (frame !== undefined)
+          frame.arrow = enclosingCallRole();
+      }
+      continue;
+    }
+    if (isPunct(tok, "]")) {
+      const s = stack.findLastIndex(({ open }) => open === "[");
+      if (s >= 0)
+        stack.splice(s);
+    }
+    if (stack.at(-1)?.open === "{" && i > signatureSkipUntil) {
+      const bodyIdx = findMethodBodyBraceIndex(tokens, i, partners);
+      if (bodyIdx !== undefined) {
+        fnBodyRoles.set(bodyIdx, enclosingCallRole());
+        signatureSkipUntil = bodyIdx - 1;
+      }
+    }
+    if (isPunct(tok, ",")) {
+      const frame = stack.at(-1);
+      if (frame !== undefined)
+        frame.arrow = undefined;
+      continue;
+    }
+    if (isPunct(tok, "<") && tokens[i - 1]?.kind === "ident") {
+      const parenIdx = parenAfterTypes(tokens, i);
+      if (parenIdx !== undefined) {
+        typesOf.set(parenIdx, i);
+        i = parenIdx - 1;
       }
       continue;
     }
     if (opensBracket(tok)) {
-      const callRole = classifyCallBeforeParen(tokens, i);
+      const callRole = classifyCallBeforeParen(tokens, i, partners, typesOf);
       stack.push({ open: "(", role: callRole });
       continue;
     }
@@ -964,6 +1077,10 @@ function scanFileBoundaries(relPosix, source) {
           break;
         }
       }
+      continue;
+    }
+    if (isPunct(tok, "[")) {
+      stack.push({ open: "[", role: "keeps" });
       continue;
     }
     if (isPunct(tok, "{")) {
@@ -1011,8 +1128,10 @@ function scanFileBoundaries(relPosix, source) {
       continue;
     }
     if (tok.value === "Effect") {
-      if (inVitestTest && member !== undefined && EFFECT_RUN_METHODS.has(member) && isPunct(tokens[i + 3], "(") && isInsideTestCall()) {
-        report(tok.at, "manual-effect-run-in-test", `Manual \`Effect.${member}(...)\` inside a test callback; use \`it.effect\` or \`it.live\` from \`@effect/vitest\`.`);
+      const after = tokens[i + 3];
+      const isPiped = stack.at(-1)?.role === "pipe-call" && (isPunct(tokens[i - 1], "(") || isPunct(tokens[i - 1], ",")) && (isPunct(after, ")") || isPunct(after, ","));
+      if (inVitestTest && member !== undefined && EFFECT_RUN_METHODS.has(member) && (isPunct(after, "(") || isPiped) && isInsideTestCall()) {
+        report(tok.at, "manual-effect-run-in-test", `Manual \`Effect.${member}\` inside a test callback; use \`it.effect\` or \`it.live\` from \`@effect/vitest\`.`);
       }
       continue;
     }

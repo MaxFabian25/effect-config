@@ -15,6 +15,7 @@ interface LintOutcome {
 async function runOxlintFixture(
   files: Readonly<Record<string, string>>,
   parentSubdir?: string,
+  rules: Readonly<Record<string, unknown>> = {},
 ): Promise<LintOutcome> {
   const baseTmp = await fs.mkdtemp(
     path.join(os.tmpdir(), "effect-config-antislop-"),
@@ -36,6 +37,7 @@ async function runOxlintFixture(
             "anti-slop/no-raw-json-parse": "error",
             "anti-slop/no-throw-in-effect": "error",
             "anti-slop/no-run-promise-in-effect-test": "error",
+            ...rules,
           },
         },
         null,
@@ -298,10 +300,13 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
         "export const load = (s: string) => Effect.gen(function* () { return JSON.parse(s); });",
         "export const syncLoad = (s: string) => Effect.sync(() => JSON.parse(s));",
         "export const fnLoad = Effect.fn('load')(function* (s: string) { return JSON.parse(s); });",
+        "export const each = Effect.forEach(['1'], (s) => Effect.succeed(JSON.parse(s)));",
         "",
       ].join("\n"),
     });
     expect(badInEffectOutsideSrc.exitCode).toBe(1);
+    expect(badInEffectOutsideSrc.output).toContain("scripts/bad.ts:5:");
+    expect(badInEffectOutsideSrc.output).toContain("in an Effect callback");
     expect(badInEffectOutsideSrc.output).toContain("no-raw-json-parse");
 
     // Parent dir named `src/example-repo` must NOT false-positive on scripts/ outside repo src/.
@@ -320,6 +325,76 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
       "src/example-repo",
     );
     expect(okOutsideSrcUnderSrcParent.exitCode).toBe(0);
+  });
+
+  test("no-raw-json-parse checks the folders that the option names", async () => {
+    const parse = "export const parse = (s: string) => JSON.parse(s);\n";
+    const files = {
+      "scripts/a.ts": parse,
+      "packages/b/scripts/c.ts": parse,
+      "other/d.ts": parse,
+      "src/e.ts": parse,
+    };
+    const lint = (folders: ReadonlyArray<string>) =>
+      runOxlintFixture(files, undefined, {
+        "anti-slop/no-raw-json-parse": ["error", { folders }],
+      });
+    const [named, everywhere, pattern] = await Promise.all([
+      lint(["./scripts/"]),
+      lint(["."]),
+      lint(["scripts/**"]),
+    ]);
+    const found = (output: string) =>
+      [...output.matchAll(/^(\S+\.ts):\d+/gmu)]
+        .map((match) => String(match[1]))
+        .toSorted((a, b) => a.localeCompare(b));
+    expect(found(named.output)).toEqual([
+      "packages/b/scripts/c.ts",
+      "scripts/a.ts",
+      "src/e.ts",
+    ]);
+    expect(named.output).toContain("in `./scripts/` because");
+    expect(found(everywhere.output)).toHaveLength(4);
+    expect(pattern.exitCode).not.toBe(0);
+    expect(pattern.output).toContain(
+      "Options validation failed for rule 'anti-slop/no-raw-json-parse'",
+    );
+  });
+
+  test("no-throw-in-effect flags a throw in every callback that a call into Effect runs", async () => {
+    const thrown = '{ throw new Error("x"); }';
+    const refused = [
+      `Effect.forEach(items, () => ${thrown})`,
+      `Effect.catchTag("A", () => ${thrown})`,
+      `Effect.match({ onFailure: () => ${thrown}, onSuccess() ${thrown} })`,
+      `Effect.map(items, ok ? () => ${thrown} : f)`,
+      `Stream.map(() => ${thrown})`,
+      `Layer.effect(Tag)(Effect.promise(async () => ${thrown}))`,
+      `Effect.try({ try: f, catch: () => ${thrown} })`,
+    ];
+    const allowed = [
+      `Effect.try({ try: () => ${thrown}, catch: f })`,
+      `Effect.succeed({ read: () => ${thrown} })`,
+      `Layer.succeed(Tag)({ read() ${thrown} })`,
+      `Effect.provideService(Tag, { read: () => ${thrown} })`,
+      `Effect.map(items, (a) => ({ read: () => ${thrown} }))`,
+      `Effect.forEach(items.map(() => ${thrown}), f)`,
+      `Effect.map(items, () => { function g() ${thrown} return g; })`,
+      `Option.map(() => ${thrown})`,
+    ];
+    const res = await runOxlintFixture({
+      "lib/a.ts": [...refused, ...allowed].join(";\n"),
+    });
+    const lines = [...res.output.matchAll(/a\.ts:(\d+):.*no-throw-in-effect/gu)]
+      .map((match) => Number(match[1]))
+      .toSorted((a, b) => a - b);
+    expect([...new Set(lines)], res.output).toEqual(
+      refused.map((_, index) => index + 1),
+    );
+    // One line has two callbacks.
+    expect(lines).toHaveLength(refused.length + 1);
+    expect(res.output).toContain("inside `Effect.forEach` creates");
+    expect(res.output).toContain("inside `Stream.map` creates");
   });
 
   test("no-throw-in-effect flags direct throw inside Effect bodies but allows Effect.try, Effect.tryPromise, and nested plain functions", async () => {
@@ -389,12 +464,27 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
     // @effect/vitest 4 has no `it.scoped`, because `it.effect` is scoped.
     expect(bad.output).not.toContain("it.scoped");
 
+    const piped = await runOxlintFixture({
+      "tests/piped.test.ts": [
+        'import { Effect, pipe } from "effect";',
+        'import { test } from "vitest";',
+        'test("a", () => Effect.succeed(1).pipe(Effect.runPromise));',
+        'test("b", () => pipe(Effect.succeed(1), Effect.runSync));',
+        "",
+      ].join("\n"),
+    });
+    expect(piped.exitCode).toBe(1);
+    expect(piped.output).toContain("piped.test.ts:3:");
+    expect(piped.output).toContain("piped.test.ts:4:");
+
     const allowed = await runOxlintFixture({
       "tests/hooks.test.ts": [
         'import { Effect } from "effect";',
-        'import { afterAll, beforeAll } from "vite-plus/test";',
+        'import { afterAll, beforeAll, test } from "vite-plus/test";',
         "beforeAll(() => Effect.runPromise(Effect.void));",
         "afterAll(() => Effect.runSync(Effect.void));",
+        "beforeAll(() => Effect.void.pipe(Effect.runPromise));",
+        'test("passes the function on", () => use(Effect.runPromise));',
         "export const helper = () => Effect.runPromise(Effect.void);",
         "",
       ].join("\n"),

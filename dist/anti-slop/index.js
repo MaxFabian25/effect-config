@@ -224,12 +224,19 @@ var noChainedTypeAssertionsRule = defineRule({
   }
 });
 
-// oxlint/anti-slop/shared/in-src.ts
+// oxlint/anti-slop/shared/in-folder.ts
 import * as path from "node:path";
-function isInSrc(cwd, filename) {
+var plainFolder = (folder) => path.posix.normalize(folder.replaceAll("\\", "/")).replace(/^\/+|\/+$/gu, "").replace(/^\.$/u, "");
+function folderAround(cwd, filename, folders) {
   const relative2 = (cwd.length > 0 && path.isAbsolute(filename) ? path.relative(cwd, filename) : filename).replaceAll("\\", "/");
-  return !relative2.startsWith("../") && (relative2.startsWith("src/") || relative2.includes("/src/"));
+  if (relative2.startsWith("../"))
+    return;
+  return folders.find((folder) => {
+    const plain = plainFolder(folder);
+    return plain === "" || `/${relative2}`.includes(`/${plain}/`);
+  });
 }
+var isInSrc = (cwd, filename) => folderAround(cwd, filename, ["src"]) !== undefined;
 
 // oxlint/anti-slop/rules/no-cloud-sdk-in-src.ts
 var DEFAULT_VENDOR_PREFIXES = [
@@ -524,84 +531,28 @@ var noManualTaggedConstructionRule = defineRule({
   }
 });
 
+// oxlint/anti-slop/shared/names.ts
+function fixedText(node) {
+  if (node?.type === "TemplateLiteral" && node.expressions.length === 0) {
+    return node.quasis[0]?.value.cooked ?? undefined;
+  }
+  return node?.type === "Literal" && typeof node.value === "string" ? node.value : undefined;
+}
+var keyName = (key, computed) => !computed && key.type === "Identifier" ? key.name : fixedText(key);
+var memberName = (node) => keyName(node.property, node.computed);
+function isPiped({ parent }) {
+  if (parent?.type !== "CallExpression")
+    return false;
+  const { callee } = parent;
+  return callee.type === "MemberExpression" ? memberName(callee) === "pipe" : callee.type === "Identifier" && callee.name === "pipe";
+}
+
 // oxlint/anti-slop/effect/shared/effect-callbacks.ts
-var EFFECT_BODY_METHODS = new Set([
-  "gen",
-  "fn",
-  "fnUntraced",
-  "sync",
-  "suspend",
-  "map",
-  "flatMap",
-  "andThen",
-  "tap"
-]);
-var EFFECT_TRY_METHODS = new Set([
-  "try",
-  "tryPromise"
-]);
 function getEffectMemberName(node) {
   if (node.type === "MemberExpression" && !node.computed && node.object.type === "Identifier" && node.object.name === "Effect" && node.property.type === "Identifier") {
     return node.property.name;
   }
   return;
-}
-function getPropertyKeyName(prop) {
-  if (prop.computed)
-    return;
-  if (prop.key.type === "Identifier")
-    return prop.key.name;
-  if (prop.key.type === "Literal" && typeof prop.key.value === "string") {
-    return prop.key.value;
-  }
-  return;
-}
-function getEffectCallbackInfo(fn) {
-  const parent = fn.parent;
-  if (parent === null || parent === undefined)
-    return;
-  if (parent.type === "CallExpression" && parent.arguments.includes(fn)) {
-    const directName = getEffectMemberName(parent.callee);
-    if (directName !== undefined) {
-      if (EFFECT_BODY_METHODS.has(directName)) {
-        return { method: directName, role: "body" };
-      }
-      if (directName === "try" || directName === "tryPromise") {
-        return { method: directName, role: "try" };
-      }
-    }
-    if (parent.callee.type === "CallExpression") {
-      const curriedName = getEffectMemberName(parent.callee.callee);
-      if (curriedName === "fn") {
-        return { method: "fn", role: "body" };
-      }
-    }
-    return;
-  }
-  if (parent.type === "Property" && parent.value === fn && parent.parent?.type === "ObjectExpression" && parent.parent.parent?.type === "CallExpression") {
-    const call = parent.parent.parent;
-    const method = getEffectMemberName(call.callee);
-    if (method === "try" || method === "tryPromise") {
-      const key = getPropertyKeyName(parent);
-      if (key === "try")
-        return { method, role: "try" };
-      if (key === "catch")
-        return { method, role: "catch" };
-    }
-  }
-  return;
-}
-function isInsideAnyEffectCallback(node) {
-  let current = node.parent;
-  while (current !== null && current !== undefined) {
-    if (current.type === "FunctionExpression" || current.type === "ArrowFunctionExpression") {
-      if (getEffectCallbackInfo(current) !== undefined) {
-        return true;
-      }
-    }
-    current = current.parent;
-  }
-  return false;
 }
 var EFFECT_MODULES = new Set([
   "Channel",
@@ -614,84 +565,83 @@ var EFFECT_MODULES = new Set([
   "SubscriptionRef",
   "SynchronizedRef"
 ]);
-function isEffectCall({ callee }) {
-  return callee.type === "CallExpression" ? isEffectCall(callee) : callee.type === "MemberExpression" && callee.object.type === "Identifier" && EFFECT_MODULES.has(callee.object.name);
-}
-var isFunction = (node) => node.type === "ArrowFunctionExpression" || node.type === "FunctionDeclaration" || node.type === "FunctionExpression";
 var HANDS_ON = /^(?:add|as|getAndSet|make|mock|provideService|push|set|setAndGet|succeed\w*|unshift)$/u;
 var CHOOSES = /^(?:match|tags|tagsExhaustive|valueTags)$/u;
+function effectCallKind(module, method) {
+  if (!EFFECT_MODULES.has(module) || HANDS_ON.test(method))
+    return "keeps";
+  return module === "Effect" && (method === "try" || method === "tryPromise") ? "catches" : "runs";
+}
+var isFunction = (node) => node.type === "ArrowFunctionExpression" || node.type === "FunctionDeclaration" || node.type === "FunctionExpression";
 function calledName(call) {
   let { callee } = call;
   while (callee.type === "CallExpression")
     ({ callee } = callee);
-  return callee.type === "MemberExpression" && callee.property.type === "Identifier" ? callee.property.name : undefined;
+  if (callee.type !== "MemberExpression")
+    return { module: "", method: "" };
+  return {
+    module: callee.object.type === "Identifier" ? callee.object.name : "",
+    method: memberName(callee) ?? ""
+  };
 }
 function fateOf(fn) {
   if (fn.type === "FunctionDeclaration")
-    return "named";
+    return { kind: "named" };
   let node = fn;
   let isInObject = false;
+  let key;
   while (node.parent?.type === "ConditionalExpression" || node.parent?.type === "LogicalExpression" || node.parent?.type === "ObjectExpression" || node.parent?.type === "Property" || node.parent?.type === "TSAsExpression" || node.parent?.type === "TSSatisfiesExpression") {
     node = node.parent;
+    if (node.type === "Property")
+      key = keyName(node.key, node.computed);
     isInObject ||= node.type === "ObjectExpression";
   }
   const { parent } = node;
   if (parent?.type === "NewExpression") {
-    return isInObject ? "plain" : "callback";
+    return { kind: isInObject ? "plain" : "callback" };
   }
   if (parent?.type === "CallExpression") {
-    const name = calledName(parent) ?? "";
-    if (HANDS_ON.test(name))
-      return "plain";
-    if (isEffectCall(parent)) {
-      return EFFECT_TRY_METHODS.has(name) ? "caught" : "effect";
-    }
-    return isInObject && !CHOOSES.test(name) ? "plain" : "callback";
+    const { module, method } = calledName(parent);
+    const kind = effectCallKind(module, method);
+    if (kind === "catches" && key !== "catch")
+      return { kind: "caught" };
+    if (kind !== "keeps")
+      return { kind: "effect", by: `${module}.${method}` };
+    const isKept = HANDS_ON.test(method) || isInObject && !CHOOSES.test(method);
+    return { kind: isKept ? "plain" : "callback" };
   }
-  return parent?.type === "VariableDeclarator" && !isInObject ? "named" : "plain";
+  return {
+    kind: parent?.type === "VariableDeclarator" && !isInObject ? "named" : "plain"
+  };
+}
+function* fatesAround(node) {
+  let current = node;
+  while (current !== null && current !== undefined) {
+    if (isFunction(current))
+      yield fateOf(current);
+    current = current.parent;
+  }
 }
 function isInsideEffectCall(node) {
   let isNamed = false;
-  let current = node;
-  while (current !== null && current !== undefined) {
-    if (isFunction(current)) {
-      const fate = fateOf(current);
-      if (fate === "plain")
-        return false;
-      if (fate === "caught" || fate === "effect" && !isNamed)
-        return true;
-      isNamed ||= fate === "named";
-    }
-    current = current.parent;
+  for (const { kind } of fatesAround(node)) {
+    if (kind === "plain")
+      return false;
+    if (kind === "caught" || kind === "effect" && !isNamed)
+      return true;
+    isNamed ||= kind === "named";
   }
   return false;
+}
+function isInsideAnyEffectCallback(node) {
+  return fatesAround(node).some(({ kind }) => kind === "effect" || kind === "caught");
 }
 function isInsideEffectTry(node) {
-  let current = node.parent;
-  while (current !== null && current !== undefined) {
-    if ((current.type === "FunctionExpression" || current.type === "ArrowFunctionExpression") && getEffectCallbackInfo(current)?.role === "try") {
-      return true;
-    }
-    current = current.parent;
-  }
-  return false;
+  return fatesAround(node).some(({ kind }) => kind === "caught");
 }
-function getEnclosingEffectBodyForThrow(node) {
-  let current = node.parent;
-  while (current !== null && current !== undefined) {
-    if (current.type === "FunctionDeclaration") {
-      return;
-    }
-    if (current.type === "FunctionExpression" || current.type === "ArrowFunctionExpression") {
-      const info = getEffectCallbackInfo(current);
-      if (info !== undefined && (info.role === "body" || info.role === "catch")) {
-        return info.method;
-      }
-      return;
-    }
-    current = current.parent;
-  }
-  return;
+function effectThatRuns(node) {
+  const { value: fate } = fatesAround(node).next();
+  return fate?.kind === "effect" ? fate.by : undefined;
 }
 
 // oxlint/anti-slop/effect/rules/no-raw-json-parse.ts
@@ -707,27 +657,56 @@ function isJsonParseCall(node) {
   }
   return callee.property.type === "Literal" && callee.property.value === "parse";
 }
+var DEFAULT_FOLDERS = ["src"];
+function configuredFolders(option) {
+  if (typeof option !== "object" || option === null || !("folders" in option)) {
+    return DEFAULT_FOLDERS;
+  }
+  const { folders } = option;
+  return Array.isArray(folders) ? [
+    ...DEFAULT_FOLDERS,
+    ...folders.filter((folder) => typeof folder === "string")
+  ] : DEFAULT_FOLDERS;
+}
 var noRawJsonParseRule = defineRule({
   meta: {
     type: "problem",
     docs: {
-      description: "Disallow raw JSON.parse(...) inside src/** or inside Effect callbacks so JSON boundaries decode through Schema.fromJsonString."
+      description: "Disallow raw JSON.parse(...) inside src/**, the folders that the option adds, and inside Effect callbacks so JSON boundaries decode through Schema.fromJsonString."
     },
     messages: {
-      rawJsonParse: "Avoid raw `JSON.parse(...)` in `src/` or Effect callbacks because it bypasses Schema validation and throws an untyped SyntaxError. Use `Schema.decodeUnknownEffect(Schema.fromJsonString(...))` or `Schema.decodeUnknownSync(Schema.fromJsonString(...))` instead."
-    }
+      rawJsonParse: "Avoid raw `JSON.parse(...)` {{place}} because it bypasses Schema validation and throws an untyped SyntaxError. Use `Schema.decodeUnknownEffect(Schema.fromJsonString(...))` or `Schema.decodeUnknownSync(Schema.fromJsonString(...))` instead."
+    },
+    schema: [
+      {
+        type: "object",
+        properties: {
+          folders: {
+            type: "array",
+            items: { type: "string", minLength: 1, pattern: "^[^*]*$" },
+            minItems: 1,
+            uniqueItems: true
+          }
+        },
+        additionalProperties: false
+      }
+    ],
+    defaultOptions: [{ folders: ["src"] }]
   },
   createOnce(context) {
     return {
       CallExpression(node) {
         if (!isJsonParseCall(node))
           return;
-        if (!isInSrc(context.cwd, context.filename) && !isInsideAnyEffectCallback(node)) {
+        const folder = folderAround(context.cwd, context.filename, configuredFolders(context.options?.[0]));
+        if (folder === undefined && !isInsideAnyEffectCallback(node))
           return;
-        }
         context.report({
           node,
-          messageId: "rawJsonParse"
+          messageId: "rawJsonParse",
+          data: {
+            place: folder === undefined ? "in an Effect callback" : `in \`${folder}\``
+          }
         });
       }
     };
@@ -789,7 +768,7 @@ var noRunPromiseInEffectTestRule = defineRule({
   meta: {
     type: "problem",
     docs: {
-      description: "Disallow calling Effect.runPromise or Effect.runSync inside test(...) / it(...) callbacks in Vitest test files; use @effect/vitest it.effect / it.live instead. Scoped to files importing vitest, vite-plus/test, or @effect/vitest (excludes native bun:test files)."
+      description: "Disallow running an Effect with Effect.runPromise or Effect.runSync, called or at the end of a pipe, inside test(...) / it(...) callbacks in Vitest test files; use @effect/vitest it.effect / it.live instead. Scoped to files importing vitest, vite-plus/test, or @effect/vitest (excludes native bun:test files)."
     },
     messages: {
       manualEffectRunInTest: "Avoid calling `Effect.{{method}}` inside a Vitest test callback. Use `it.effect` or `it.live` from `@effect/vitest` instead."
@@ -807,13 +786,16 @@ var noRunPromiseInEffectTestRule = defineRule({
           }
         }
       },
-      CallExpression(node) {
+      MemberExpression(node) {
         if (!hasVitestImport)
           return;
         if (!isTestFile(context.filename))
           return;
-        const method = getEffectMemberName(node.callee);
+        const method = getEffectMemberName(node);
         if (method === undefined || !RUN_METHODS.has(method))
+          return;
+        const isCalled = node.parent.type === "CallExpression" && node.parent.callee === node;
+        if (!isCalled && !isPiped(node))
           return;
         if (!isInsideTestCaseCallback(node))
           return;
@@ -832,22 +814,22 @@ var noThrowInEffectRule = defineRule({
   meta: {
     type: "problem",
     docs: {
-      description: "Disallow ThrowStatement directly inside Effect bodies (Effect.gen, Effect.fn, Effect.sync, etc.) so failures stay in the typed error channel."
+      description: "Disallow ThrowStatement in a function that a call into Effect runs, such as Effect.gen, Effect.forEach or Stream.map, so failures stay in the typed error channel."
     },
     messages: {
-      throwInEffect: "Throwing directly inside `Effect.{{method}}` creates an untyped Defect instead of a typed failure. Return `yield* new MyTaggedError(...)` or `Effect.fail(...)` with a `Schema.TaggedError` instead."
+      throwInEffect: "Throwing directly inside `{{name}}` creates an untyped Defect instead of a typed failure. Return `yield* new MyTaggedError(...)` or `Effect.fail(...)` with a `Schema.TaggedError` instead."
     }
   },
   createOnce(context) {
     return {
       ThrowStatement(node) {
-        const method = getEnclosingEffectBodyForThrow(node);
-        if (method === undefined)
+        const name = effectThatRuns(node);
+        if (name === undefined)
           return;
         context.report({
           node,
           messageId: "throwInEffect",
-          data: { method }
+          data: { name }
         });
       }
     };
@@ -1083,14 +1065,6 @@ var runsEffect = (name) => RUNS.test(name);
 var leavesEffect = (name) => RUNS.test(name) || THROWS.test(name);
 
 // oxlint/anti-slop/effect/rules/require-effect.ts
-function fixedText(node) {
-  if (node?.type === "TemplateLiteral" && node.expressions.length === 0) {
-    return node.quasis[0]?.value.cooked ?? undefined;
-  }
-  return node?.type === "Literal" && typeof node.value === "string" ? node.value : undefined;
-}
-var keyName = (key, computed) => !computed && key.type === "Identifier" ? key.name : fixedText(key);
-var memberName = (node) => keyName(node.property, node.computed);
 var exportedName = (name) => name.type === "Literal" ? name.value : name.name;
 var isExported = (declarator) => declarator.parent.parent?.type === "ExportNamedDeclaration";
 var TYPE_PARENTS = new Set([
@@ -1141,12 +1115,6 @@ function declaratorOf(node) {
   const value = outermost(node);
   const { parent } = value;
   return parent?.type === "VariableDeclarator" && parent.init === value ? parent : undefined;
-}
-function isPiped({ parent }) {
-  if (parent?.type !== "CallExpression")
-    return false;
-  const { callee } = parent;
-  return callee.type === "MemberExpression" ? memberName(callee) === "pipe" : callee.type === "Identifier" && callee.name === "pipe";
 }
 function isInFunction(node) {
   let current = node.parent;
