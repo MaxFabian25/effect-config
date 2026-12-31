@@ -3867,7 +3867,8 @@ var TestsConfig = Schema11.Struct({
   also: Schema11.optional(Schema11.Record(Schema11.NonEmptyString, Schema11.NonEmptyString)),
   daily: Schema11.optional(Schema11.Array(Schema11.NonEmptyString)),
   inputs: Schema11.optional(Schema11.NonEmptyString),
-  selectInputs: Schema11.optional(Schema11.Boolean)
+  selectInputs: Schema11.optional(Schema11.Boolean),
+  sameMachines: Schema11.optional(Schema11.Boolean)
 });
 var decodeConfig3 = Schema11.decodeUnknownResult(TestsConfig, {
   onExcessProperty: "error"
@@ -4147,7 +4148,11 @@ var runFiles = Effect10.fnUntraced(function* (place, config, files) {
   if (exitCode !== 0 && (failed.length === 0 || config.runner === "vitest")) {
     return unexplained;
   }
-  return { passed: passed.difference(incomplete), failed, exitCode };
+  return {
+    passed: config.sameMachines ? passed : passed.difference(incomplete),
+    failed,
+    exitCode
+  };
 }, Effect10.scoped);
 function whyNoSecondTry(place, base, failed, before) {
   const after = git(place, "status", "--porcelain");
@@ -9550,7 +9555,8 @@ var TestsConfig2 = Schema16.Struct({
   also: Schema16.optional(Schema16.Record(Schema16.NonEmptyString, Schema16.NonEmptyString)),
   daily: Schema16.optional(Schema16.Array(Schema16.NonEmptyString)),
   inputs: Schema16.optional(Schema16.NonEmptyString),
-  selectInputs: Schema16.optional(Schema16.Boolean)
+  selectInputs: Schema16.optional(Schema16.Boolean),
+  sameMachines: Schema16.optional(Schema16.Boolean)
 });
 var decodeConfig4 = Schema16.decodeUnknownResult(TestsConfig2, {
   onExcessProperty: "error"
@@ -9819,7 +9825,11 @@ var runFiles2 = Effect16.fnUntraced(function* (place, config, files) {
   if (exitCode !== 0 && (failed.length === 0 || config.runner === "vitest")) {
     return unexplained;
   }
-  return { passed: passed.difference(incomplete), failed, exitCode };
+  return {
+    passed: config.sameMachines ? passed : passed.difference(incomplete),
+    failed,
+    exitCode
+  };
 }, Effect16.scoped);
 function whyNoSecondTry2(place, base, failed, before) {
   const after = git(place, "status", "--porcelain");

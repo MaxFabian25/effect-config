@@ -2233,7 +2233,8 @@ var TestsConfig = Schema7.Struct({
   also: Schema7.optional(Schema7.Record(Schema7.NonEmptyString, Schema7.NonEmptyString)),
   daily: Schema7.optional(Schema7.Array(Schema7.NonEmptyString)),
   inputs: Schema7.optional(Schema7.NonEmptyString),
-  selectInputs: Schema7.optional(Schema7.Boolean)
+  selectInputs: Schema7.optional(Schema7.Boolean),
+  sameMachines: Schema7.optional(Schema7.Boolean)
 });
 var decodeConfig2 = Schema7.decodeUnknownResult(TestsConfig, {
   onExcessProperty: "error"
@@ -2513,7 +2514,11 @@ var runFiles = Effect5.fnUntraced(function* (place, config, files) {
   if (exitCode !== 0 && (failed.length === 0 || config.runner === "vitest")) {
     return unexplained;
   }
-  return { passed: passed.difference(incomplete), failed, exitCode };
+  return {
+    passed: config.sameMachines ? passed : passed.difference(incomplete),
+    failed,
+    exitCode
+  };
 }, Effect5.scoped);
 function whyNoSecondTry(place, base, failed, before) {
   const after = git(place, "status", "--porcelain");

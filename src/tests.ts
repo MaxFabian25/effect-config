@@ -55,6 +55,12 @@ const TestsConfig = Schema.Struct({
    * a change runs everything.
    */
   selectInputs: Schema.optional(Schema.Boolean),
+  /**
+   * All runs on one system have the same tools, as on GitHub's own machines. So
+   * a test that a pull request skipped would be skipped on main too, and its
+   * file counts as passed.
+   */
+  sameMachines: Schema.optional(Schema.Boolean),
 });
 type TestsConfig = typeof TestsConfig.Type;
 
@@ -585,7 +591,7 @@ const plan = Effect.fnUntraced(function* (
 });
 
 interface Ran {
-  /** Files in which every test ran and passed. */
+  /** Files in which every test ran and passed. With `sameMachines`, also those with a skipped test or without any. */
   readonly passed: ReadonlySet<string>;
   readonly failed: ReadonlyArray<string>;
   readonly exitCode: number;
@@ -639,7 +645,11 @@ const runFiles = Effect.fnUntraced(function* (
   if (exitCode !== 0 && (failed.length === 0 || config.runner === "vitest")) {
     return unexplained;
   }
-  return { passed: passed.difference(incomplete), failed, exitCode };
+  return {
+    passed: config.sameMachines ? passed : passed.difference(incomplete),
+    failed,
+    exitCode,
+  };
 }, Effect.scoped);
 
 /** Why the failed files get no second try, if they don't. */

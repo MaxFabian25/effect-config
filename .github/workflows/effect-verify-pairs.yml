@@ -139,6 +139,8 @@ jobs:
     timeout-minutes: ${{ inputs.timeout-minutes }}
     defaults:
       run:
+        # Windows would take PowerShell.
+        shell: bash
         working-directory: ${{ inputs.working-directory }}
     steps:
       - name: Check out repository
@@ -457,10 +459,15 @@ jobs:
               return {};
             }
 
+            /** Whether a job ran on one of GitHub's own machines with another system. It says nothing about this one, and each log costs a request. */
+            const isElsewhere = ({ labels = [] }) => Object.entries({ macos: "darwin", ubuntu: "linux", windows: "win32" })
+              .some(([name, platform]) => platform !== process.platform && labels.some((label) => label.startsWith(`${name}-`)));
+
             /** What the jobs of a run left, also those of its earlier tries. */
             async function readRun({ head_sha, id }) {
               const jobs = await github.paginate(actions.listJobsForWorkflowRun, { ...repo, run_id: id, filter: "all", per_page: 100 });
               return Promise.all(jobs
+                .filter((job) => !isElsewhere(job))
                 // One that ended before its tests, or while it waited for a runner, says nothing about them.
                 .filter(({ conclusion, name, steps }) => conclusion && /(^| \/ )Effect verify( on main| once approved)?$/u.test(name) &&
                   steps.some((step) => step.name === "Run the tests that have to run" && step.conclusion !== "skipped"))
@@ -788,6 +795,8 @@ jobs:
     timeout-minutes: ${{ inputs.timeout-minutes }}
     defaults: &defaults
       run:
+        # Windows would take PowerShell.
+        shell: bash
         working-directory: ${{ inputs.working-directory }}
     steps: &steps
       - name: Fail when the tests of this pull request alone have failed
@@ -912,10 +921,15 @@ jobs:
               return {};
             }
 
+            /** Whether a job ran on one of GitHub's own machines with another system. It says nothing about this one, and each log costs a request. */
+            const isElsewhere = ({ labels = [] }) => Object.entries({ macos: "darwin", ubuntu: "linux", windows: "win32" })
+              .some(([name, platform]) => platform !== process.platform && labels.some((label) => label.startsWith(`${name}-`)));
+
             /** What the jobs of a run left, also those of its earlier tries. */
             async function readRun({ head_sha, id }) {
               const jobs = await github.paginate(actions.listJobsForWorkflowRun, { ...repo, run_id: id, filter: "all", per_page: 100 });
               return Promise.all(jobs
+                .filter((job) => !isElsewhere(job))
                 // One that ended before its tests, or while it waited for a runner, says nothing about them.
                 .filter(({ conclusion, name, steps }) => conclusion && /(^| \/ )Effect verify( on main| once approved)?$/u.test(name) &&
                   steps.some((step) => step.name === "Run the tests that have to run" && step.conclusion !== "skipped"))
