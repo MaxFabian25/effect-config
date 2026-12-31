@@ -345,10 +345,8 @@ describe("new anti-slop rules (real effect-tsgo oxlint planted faults + clean co
     ]);
     const found = (output: string) =>
       [...output.matchAll(/^(\S+\.ts):\d+/gmu)]
-        .map((match) =>
-          match[1]?.replace(/^.*effect-config-antislop-[^/]+\//u, ""),
-        )
-        .toSorted();
+        .map((match) => String(match[1]))
+        .toSorted((a, b) => a.localeCompare(b));
     expect(found(named.output)).toEqual([
       "packages/b/scripts/c.ts",
       "scripts/a.ts",
