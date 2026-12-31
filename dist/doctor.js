@@ -2234,7 +2234,8 @@ var TestsConfig = Schema7.Struct({
   daily: Schema7.optional(Schema7.Array(Schema7.NonEmptyString)),
   inputs: Schema7.optional(Schema7.NonEmptyString),
   selectInputs: Schema7.optional(Schema7.Boolean),
-  sameMachines: Schema7.optional(Schema7.Boolean)
+  sameMachines: Schema7.optional(Schema7.Boolean),
+  anyProcessor: Schema7.optional(Schema7.NonEmptyString)
 });
 var decodeConfig2 = Schema7.decodeUnknownResult(TestsConfig, {
   onExcessProperty: "error"
@@ -2325,6 +2326,30 @@ var comparable = ({ selectInputs = false }, { inputs, system }) => (record) => r
 `) && record.inputs.split(`
 `, 1)[0] === inputs.split(`
 `, 1)[0]);
+var decodeNames = Schema7.decodeUnknownResult(Schema7.Array(Schema7.String), {
+  onExcessProperty: "error"
+});
+function acrossProcessors(place, { anyProcessor }, { system }) {
+  if (anyProcessor === undefined)
+    return (record) => record;
+  const platform = (name) => name.split("-", 1)[0];
+  let names;
+  return (record) => {
+    if (record.system === system || platform(record.system) !== platform(system)) {
+      return record;
+    }
+    names ??= new Set(Result8.getOrElse(Result8.flatMap(Result8.flatMap(readShell(place, anyProcessor), parseJsonc), decodeNames), () => []));
+    const counts = (name) => names?.has(name) === true;
+    return {
+      ...record,
+      system,
+      passed: record.passed.filter(counts),
+      ...record.kept && {
+        kept: Object.fromEntries(Object.entries(record.kept).filter(([name]) => counts(name)))
+      }
+    };
+  };
+}
 function nameContent(place, config) {
   return Result8.gen(function* () {
     const left = yield* git(place, "status", "--porcelain");
@@ -2394,7 +2419,7 @@ function carry(place, config, wanted, known, { inputs }, sources) {
   }
   return carried;
 }
-var readMain = Effect5.fnUntraced(function* (place, config, folder, content, wanted) {
+var readMain = Effect5.fnUntraced(function* (place, config, folder, content, wanted, across) {
   const failed = new Set;
   const failures = [];
   const lost = yield* readText(path6.join(folder, "lost")).pipe(Effect5.option);
@@ -2409,7 +2434,7 @@ var readMain = Effect5.fnUntraced(function* (place, config, folder, content, wan
   }
   const contains = (later, earlier) => Result8.isSuccess(git(place, "merge-base", "--is-ancestor", earlier, later));
   const all = records.flatMap(Option2.toArray);
-  const usable = all.filter(comparable(config, content)).filter((record) => contains(content.head, record.head));
+  const usable = all.map(across).filter(comparable(config, content)).filter((record) => contains(content.head, record.head));
   const passes = usable.flatMap(({ kept = {} }) => Object.entries(kept).flatMap(([name, { ran }]) => ran === undefined ? [] : [{ name, head: ran }]));
   for (const { head, names } of [
     ...all.map((record) => ({ head: record.head, names: record.failed ?? [] })),
@@ -2451,7 +2476,8 @@ var plan = Effect5.fnUntraced(function* (place, config, wanted, known, content) 
   }
   const { inputs, tree } = content.success;
   const isSame = (record) => record.tree === tree && record.inputs === inputs;
-  const earlier = (yield* readRecords(folder)).flatMap(Option2.toArray).filter(comparable(config, content.success));
+  const across = acrossProcessors(place, config, content.success);
+  const earlier = (yield* readRecords(folder)).flatMap(Option2.toArray).map(across).filter(comparable(config, content.success));
   const passed = new Set(earlier.filter(isSame).flatMap((record) => record.passed).filter((name) => known.has(name)));
   const pulls = earlier.filter((record) => !isSame(record)).map((record) => ({
     record,
@@ -2463,7 +2489,7 @@ var plan = Effect5.fnUntraced(function* (place, config, wanted, known, content) 
     failed: new Set,
     isAfterFailures: () => true,
     sources: []
-  } : yield* readMain(place, config, path6.join(folder, "main"), content.success, wanted);
+  } : yield* readMain(place, config, path6.join(folder, "main"), content.success, wanted, across);
   const same = new Map([...passed.difference(failed)].map((name) => [
     name,
     sources.map(({ record }) => record.kept?.[name]?.ran).find((ran) => ran !== undefined)

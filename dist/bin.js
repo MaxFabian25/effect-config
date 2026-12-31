@@ -3868,7 +3868,8 @@ var TestsConfig = Schema11.Struct({
   daily: Schema11.optional(Schema11.Array(Schema11.NonEmptyString)),
   inputs: Schema11.optional(Schema11.NonEmptyString),
   selectInputs: Schema11.optional(Schema11.Boolean),
-  sameMachines: Schema11.optional(Schema11.Boolean)
+  sameMachines: Schema11.optional(Schema11.Boolean),
+  anyProcessor: Schema11.optional(Schema11.NonEmptyString)
 });
 var decodeConfig3 = Schema11.decodeUnknownResult(TestsConfig, {
   onExcessProperty: "error"
@@ -3959,6 +3960,30 @@ var comparable = ({ selectInputs = false }, { inputs, system }) => (record) => r
 `) && record.inputs.split(`
 `, 1)[0] === inputs.split(`
 `, 1)[0]);
+var decodeNames = Schema11.decodeUnknownResult(Schema11.Array(Schema11.String), {
+  onExcessProperty: "error"
+});
+function acrossProcessors(place, { anyProcessor }, { system }) {
+  if (anyProcessor === undefined)
+    return (record) => record;
+  const platform = (name) => name.split("-", 1)[0];
+  let names;
+  return (record) => {
+    if (record.system === system || platform(record.system) !== platform(system)) {
+      return record;
+    }
+    names ??= new Set(Result13.getOrElse(Result13.flatMap(Result13.flatMap(readShell(place, anyProcessor), parseJsonc), decodeNames), () => []));
+    const counts = (name) => names?.has(name) === true;
+    return {
+      ...record,
+      system,
+      passed: record.passed.filter(counts),
+      ...record.kept && {
+        kept: Object.fromEntries(Object.entries(record.kept).filter(([name]) => counts(name)))
+      }
+    };
+  };
+}
 function nameContent(place, config) {
   return Result13.gen(function* () {
     const left = yield* git(place, "status", "--porcelain");
@@ -4028,7 +4053,7 @@ function carry(place, config, wanted, known, { inputs }, sources) {
   }
   return carried;
 }
-var readMain = Effect10.fnUntraced(function* (place, config, folder, content, wanted) {
+var readMain = Effect10.fnUntraced(function* (place, config, folder, content, wanted, across) {
   const failed = new Set;
   const failures = [];
   const lost = yield* readText(path11.join(folder, "lost")).pipe(Effect10.option);
@@ -4043,7 +4068,7 @@ var readMain = Effect10.fnUntraced(function* (place, config, folder, content, wa
   }
   const contains = (later, earlier) => Result13.isSuccess(git(place, "merge-base", "--is-ancestor", earlier, later));
   const all = records.flatMap(Option2.toArray);
-  const usable = all.filter(comparable(config, content)).filter((record) => contains(content.head, record.head));
+  const usable = all.map(across).filter(comparable(config, content)).filter((record) => contains(content.head, record.head));
   const passes = usable.flatMap(({ kept = {} }) => Object.entries(kept).flatMap(([name, { ran }]) => ran === undefined ? [] : [{ name, head: ran }]));
   for (const { head, names } of [
     ...all.map((record) => ({ head: record.head, names: record.failed ?? [] })),
@@ -4085,7 +4110,8 @@ var plan = Effect10.fnUntraced(function* (place, config, wanted, known, content)
   }
   const { inputs, tree } = content.success;
   const isSame = (record) => record.tree === tree && record.inputs === inputs;
-  const earlier = (yield* readRecords(folder)).flatMap(Option2.toArray).filter(comparable(config, content.success));
+  const across = acrossProcessors(place, config, content.success);
+  const earlier = (yield* readRecords(folder)).flatMap(Option2.toArray).map(across).filter(comparable(config, content.success));
   const passed = new Set(earlier.filter(isSame).flatMap((record) => record.passed).filter((name) => known.has(name)));
   const pulls = earlier.filter((record) => !isSame(record)).map((record) => ({
     record,
@@ -4097,7 +4123,7 @@ var plan = Effect10.fnUntraced(function* (place, config, wanted, known, content)
     failed: new Set,
     isAfterFailures: () => true,
     sources: []
-  } : yield* readMain(place, config, path11.join(folder, "main"), content.success, wanted);
+  } : yield* readMain(place, config, path11.join(folder, "main"), content.success, wanted, across);
   const same = new Map([...passed.difference(failed)].map((name) => [
     name,
     sources.map(({ record }) => record.kept?.[name]?.ran).find((ran) => ran !== undefined)
@@ -9556,7 +9582,8 @@ var TestsConfig2 = Schema16.Struct({
   daily: Schema16.optional(Schema16.Array(Schema16.NonEmptyString)),
   inputs: Schema16.optional(Schema16.NonEmptyString),
   selectInputs: Schema16.optional(Schema16.Boolean),
-  sameMachines: Schema16.optional(Schema16.Boolean)
+  sameMachines: Schema16.optional(Schema16.Boolean),
+  anyProcessor: Schema16.optional(Schema16.NonEmptyString)
 });
 var decodeConfig4 = Schema16.decodeUnknownResult(TestsConfig2, {
   onExcessProperty: "error"
@@ -9636,6 +9663,30 @@ var comparable2 = ({ selectInputs = false }, { inputs, system }) => (record) => 
 `) && record.inputs.split(`
 `, 1)[0] === inputs.split(`
 `, 1)[0]);
+var decodeNames2 = Schema16.decodeUnknownResult(Schema16.Array(Schema16.String), {
+  onExcessProperty: "error"
+});
+function acrossProcessors2(place, { anyProcessor }, { system }) {
+  if (anyProcessor === undefined)
+    return (record) => record;
+  const platform = (name) => name.split("-", 1)[0];
+  let names;
+  return (record) => {
+    if (record.system === system || platform(record.system) !== platform(system)) {
+      return record;
+    }
+    names ??= new Set(Result19.getOrElse(Result19.flatMap(Result19.flatMap(readShell(place, anyProcessor), parseJsonc), decodeNames2), () => []));
+    const counts = (name) => names?.has(name) === true;
+    return {
+      ...record,
+      system,
+      passed: record.passed.filter(counts),
+      ...record.kept && {
+        kept: Object.fromEntries(Object.entries(record.kept).filter(([name]) => counts(name)))
+      }
+    };
+  };
+}
 function nameContent2(place, config) {
   return Result19.gen(function* () {
     const left = yield* git(place, "status", "--porcelain");
@@ -9705,7 +9756,7 @@ function carry2(place, config, wanted, known, { inputs }, sources) {
   }
   return carried;
 }
-var readMain2 = Effect16.fnUntraced(function* (place, config, folder, content, wanted) {
+var readMain2 = Effect16.fnUntraced(function* (place, config, folder, content, wanted, across) {
   const failed = new Set;
   const failures = [];
   const lost = yield* readText2(path18.join(folder, "lost")).pipe(Effect16.option);
@@ -9720,7 +9771,7 @@ var readMain2 = Effect16.fnUntraced(function* (place, config, folder, content, w
   }
   const contains = (later, earlier) => Result19.isSuccess(git(place, "merge-base", "--is-ancestor", earlier, later));
   const all = records.flatMap(Option6.toArray);
-  const usable = all.filter(comparable2(config, content)).filter((record) => contains(content.head, record.head));
+  const usable = all.map(across).filter(comparable2(config, content)).filter((record) => contains(content.head, record.head));
   const passes = usable.flatMap(({ kept = {} }) => Object.entries(kept).flatMap(([name, { ran }]) => ran === undefined ? [] : [{ name, head: ran }]));
   for (const { head, names } of [
     ...all.map((record) => ({ head: record.head, names: record.failed ?? [] })),
@@ -9762,7 +9813,8 @@ var plan2 = Effect16.fnUntraced(function* (place, config, wanted, known, content
   }
   const { inputs, tree } = content.success;
   const isSame = (record) => record.tree === tree && record.inputs === inputs;
-  const earlier = (yield* readRecords3(folder)).flatMap(Option6.toArray).filter(comparable2(config, content.success));
+  const across = acrossProcessors2(place, config, content.success);
+  const earlier = (yield* readRecords3(folder)).flatMap(Option6.toArray).map(across).filter(comparable2(config, content.success));
   const passed = new Set(earlier.filter(isSame).flatMap((record) => record.passed).filter((name) => known.has(name)));
   const pulls = earlier.filter((record) => !isSame(record)).map((record) => ({
     record,
@@ -9774,7 +9826,7 @@ var plan2 = Effect16.fnUntraced(function* (place, config, wanted, known, content
     failed: new Set,
     isAfterFailures: () => true,
     sources: []
-  } : yield* readMain2(place, config, path18.join(folder, "main"), content.success, wanted);
+  } : yield* readMain2(place, config, path18.join(folder, "main"), content.success, wanted, across);
   const same = new Map([...passed.difference(failed)].map((name) => [
     name,
     sources.map(({ record }) => record.kept?.[name]?.ran).find((ran) => ran !== undefined)
