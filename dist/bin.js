@@ -3912,12 +3912,22 @@ var SETTINGS = "EFFECT_TESTS_SETTINGS";
 var LONGEST = 30 * 60 * 60 * 1000;
 var REPORT = {
   bun: (file) => ["--reporter=junit", `--reporter-outfile=${file}`],
-  vitest: (file) => [
+  vitest: (file, reporter) => [
     "--reporter=default",
     "--reporter=junit",
-    `--outputFile.junit=${file}`
+    `--outputFile.junit=${file}`,
+    `--reporter=${reporter}`
   ]
 };
+var NO_UNCAUGHT = "no-uncaught-error";
+var REPORTER = `import { writeFileSync } from "node:fs";
+export default class {
+  onTestRunEnd(files, errors, reason) {
+    if (errors.length === 0 && reason !== "interrupted")
+      writeFileSync(new URL("${NO_UNCAUGHT}", import.meta.url), "");
+  }
+}
+`;
 var failWith = (message) => new CiError({ message });
 var readText = (file) => Effect10.try({
   try: () => fs6.readFileSync(file, "utf8"),
@@ -4169,8 +4179,16 @@ var runFiles = Effect10.fnUntraced(function* (place, config, files) {
     catch: (error) => failWith(String(error))
   }), (made) => Effect10.sync(() => fs6.rmSync(made, { recursive: true, force: true })));
   const report = path11.join(folder, "report.xml");
+  const reporter = path11.join(folder, "reporter.mjs");
+  const noUncaught = path11.join(folder, NO_UNCAUGHT);
+  if (config.runner === "vitest") {
+    yield* Effect10.try({
+      try: () => fs6.writeFileSync(reporter, REPORTER),
+      catch: (error) => failWith(String(error))
+    });
+  }
   const exitCode = runShell(place, `${config.run} "$@"`, [
-    ...REPORT[config.runner ?? "bun"](report),
+    ...REPORT[config.runner ?? "bun"](report, reporter),
     ...files.map((file) => `./${file}`)
   ]);
   const results = yield* readText(report).pipe(Effect10.mapError(() => "the tests left no report"), Effect10.flatMap((text) => Effect10.fromResult(readJunit(text, place.cwd))), Effect10.result);
@@ -4190,7 +4208,8 @@ var runFiles = Effect10.fnUntraced(function* (place, config, files) {
     yield* Console4.error(`::error::The test command ended with 0, but its report shows no pass for ${failed.join(", ")}.`);
     return unclear;
   }
-  if (exitCode !== 0 && (failed.length === 0 || config.runner === "vitest")) {
+  const mayHideError = config.runner === "vitest" && !fs6.existsSync(noUncaught);
+  if (exitCode !== 0 && (failed.length === 0 || mayHideError)) {
     return unclear;
   }
   const unexplained = files.filter((file) => incomplete.has(file) && !maySkip(config, file));
@@ -9667,12 +9686,22 @@ var SETTINGS2 = "EFFECT_TESTS_SETTINGS";
 var LONGEST2 = 30 * 60 * 60 * 1000;
 var REPORT2 = {
   bun: (file) => ["--reporter=junit", `--reporter-outfile=${file}`],
-  vitest: (file) => [
+  vitest: (file, reporter) => [
     "--reporter=default",
     "--reporter=junit",
-    `--outputFile.junit=${file}`
+    `--outputFile.junit=${file}`,
+    `--reporter=${reporter}`
   ]
 };
+var NO_UNCAUGHT2 = "no-uncaught-error";
+var REPORTER2 = `import { writeFileSync } from "node:fs";
+export default class {
+  onTestRunEnd(files, errors, reason) {
+    if (errors.length === 0 && reason !== "interrupted")
+      writeFileSync(new URL("${NO_UNCAUGHT2}", import.meta.url), "");
+  }
+}
+`;
 var failWith2 = (message) => new CiError({ message });
 var readText2 = (file) => Effect16.try({
   try: () => fs11.readFileSync(file, "utf8"),
@@ -9911,8 +9940,16 @@ var runFiles2 = Effect16.fnUntraced(function* (place, config, files) {
     catch: (error) => failWith2(String(error))
   }), (made) => Effect16.sync(() => fs11.rmSync(made, { recursive: true, force: true })));
   const report = path18.join(folder, "report.xml");
+  const reporter = path18.join(folder, "reporter.mjs");
+  const noUncaught = path18.join(folder, NO_UNCAUGHT2);
+  if (config.runner === "vitest") {
+    yield* Effect16.try({
+      try: () => fs11.writeFileSync(reporter, REPORTER2),
+      catch: (error) => failWith2(String(error))
+    });
+  }
   const exitCode = runShell(place, `${config.run} "$@"`, [
-    ...REPORT2[config.runner ?? "bun"](report),
+    ...REPORT2[config.runner ?? "bun"](report, reporter),
     ...files.map((file) => `./${file}`)
   ]);
   const results = yield* readText2(report).pipe(Effect16.mapError(() => "the tests left no report"), Effect16.flatMap((text) => Effect16.fromResult(readJunit(text, place.cwd))), Effect16.result);
@@ -9932,7 +9969,8 @@ var runFiles2 = Effect16.fnUntraced(function* (place, config, files) {
     yield* Console7.error(`::error::The test command ended with 0, but its report shows no pass for ${failed.join(", ")}.`);
     return unclear;
   }
-  if (exitCode !== 0 && (failed.length === 0 || config.runner === "vitest")) {
+  const mayHideError = config.runner === "vitest" && !fs11.existsSync(noUncaught);
+  if (exitCode !== 0 && (failed.length === 0 || mayHideError)) {
     return unclear;
   }
   const unexplained = files.filter((file) => incomplete.has(file) && !maySkip2(config, file));

@@ -2278,12 +2278,22 @@ var SETTINGS = "EFFECT_TESTS_SETTINGS";
 var LONGEST = 30 * 60 * 60 * 1000;
 var REPORT = {
   bun: (file) => ["--reporter=junit", `--reporter-outfile=${file}`],
-  vitest: (file) => [
+  vitest: (file, reporter) => [
     "--reporter=default",
     "--reporter=junit",
-    `--outputFile.junit=${file}`
+    `--outputFile.junit=${file}`,
+    `--reporter=${reporter}`
   ]
 };
+var NO_UNCAUGHT = "no-uncaught-error";
+var REPORTER = `import { writeFileSync } from "node:fs";
+export default class {
+  onTestRunEnd(files, errors, reason) {
+    if (errors.length === 0 && reason !== "interrupted")
+      writeFileSync(new URL("${NO_UNCAUGHT}", import.meta.url), "");
+  }
+}
+`;
 var failWith = (message) => new CiError({ message });
 var readText = (file) => Effect5.try({
   try: () => fs4.readFileSync(file, "utf8"),
@@ -2535,8 +2545,16 @@ var runFiles = Effect5.fnUntraced(function* (place, config, files) {
     catch: (error) => failWith(String(error))
   }), (made) => Effect5.sync(() => fs4.rmSync(made, { recursive: true, force: true })));
   const report = path6.join(folder, "report.xml");
+  const reporter = path6.join(folder, "reporter.mjs");
+  const noUncaught = path6.join(folder, NO_UNCAUGHT);
+  if (config.runner === "vitest") {
+    yield* Effect5.try({
+      try: () => fs4.writeFileSync(reporter, REPORTER),
+      catch: (error) => failWith(String(error))
+    });
+  }
   const exitCode = runShell(place, `${config.run} "$@"`, [
-    ...REPORT[config.runner ?? "bun"](report),
+    ...REPORT[config.runner ?? "bun"](report, reporter),
     ...files.map((file) => `./${file}`)
   ]);
   const results = yield* readText(report).pipe(Effect5.mapError(() => "the tests left no report"), Effect5.flatMap((text) => Effect5.fromResult(readJunit(text, place.cwd))), Effect5.result);
@@ -2556,7 +2574,8 @@ var runFiles = Effect5.fnUntraced(function* (place, config, files) {
     yield* Console2.error(`::error::The test command ended with 0, but its report shows no pass for ${failed.join(", ")}.`);
     return unclear;
   }
-  if (exitCode !== 0 && (failed.length === 0 || config.runner === "vitest")) {
+  const mayHideError = config.runner === "vitest" && !fs4.existsSync(noUncaught);
+  if (exitCode !== 0 && (failed.length === 0 || mayHideError)) {
     return unclear;
   }
   const unexplained = files.filter((file) => incomplete.has(file) && !maySkip(config, file));

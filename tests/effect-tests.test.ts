@@ -401,15 +401,70 @@ describe("a test file that fails", () => {
     }
   });
 
-  test("under Vitest may hide an uncaught error of another file, so all run again", () => {
+  /** The same three files under the real Vitest, which takes half a minute to start on a busy computer. */
+  const underVitest = (a: string, b = "") => {
+    const box = repository(
+      { a, b },
+      {
+        run: "node_modules/.bin/vp test run",
+        runner: "vitest",
+        also: {},
+      },
+    );
+    fs.symlinkSync(
+      path.join(import.meta.dirname, "../node_modules"),
+      path.join(box.root, "node_modules"),
+      "junction",
+    );
+    box.write({
+      ".gitignore": "node_modules\n",
+      "package.json": '{ "name": "sandbox", "private": true }\n',
+      "vite.config.ts":
+        'export default { test: { include: ["tests/*.test.ts"] } };\n',
+      ...Object.fromEntries(
+        [A, B, C].map((file) => [
+          file,
+          box.read(file).replace("bun:test", "vite-plus/test"),
+        ]),
+      ),
+    });
+    box.commit();
+    return box;
+  };
+
+  test("under Vitest keeps the passes of the other files", () => {
+    using box = underVitest(`throw new Error("no");`);
+    expect(new Runs(box).push()).toMatchObject({
+      exitCode: 1,
+      files: ["a", "a", "b", "c"],
+      passed: [B, C],
+    });
+  }, 180_000);
+
+  test("under Vitest proves nothing beside an uncaught error of another file", () => {
+    using box = underVitest(
+      `throw new Error("no");`,
+      `setTimeout(() => { throw new Error("late"); }, 0);
+}); test("waits", async () => {
+  await new Promise((done) => setTimeout(done, 200));`,
+    );
+    const ran = new Runs(box).push();
+    expect(ran).toMatchObject({
+      exitCode: 1,
+      files: ["a", "a", "b", "b", "c", "c"],
+      passed: [],
+    });
+    expect(ran.output).toContain("late");
+  }, 180_000);
+
+  test("under Vitest proves nothing when no reporter says that all errors were caught", () => {
     using box = repository(
       {},
       { run: "bash vitest.sh", runner: "vitest", also: {} },
     );
-    // Vitest ends with 1 for the error, and its report names only the test that failed.
     box.write({
       "vitest.sh": `report="\${3#--outputFile.junit=}"
-shift 3
+shift 4
 printf '%s\\n' "$@" >> .git/ran
 {
   echo '<testsuites failures="1">'
