@@ -406,6 +406,27 @@ test("a file with a skipped test passes, and runs again on the same content", ()
   expect(runs.push()).toMatchObject({ exitCode: 0, files: ["a"] });
 });
 
+test("a file with a skipped test runs once where every run has the same tools", () => {
+  using box = repository(
+    { a: '}); test.skip("needs a tool", () => {' },
+    { sameMachines: true },
+  );
+  const runs = new Runs(box);
+  expect(runs.push()).toMatchObject({
+    exitCode: 0,
+    passed: ["plants", A, B, C],
+  });
+  expect(runs.push()).toMatchObject({ exitCode: 0, files: [] });
+  box.write({
+    "tests/a.test.ts": testFile(
+      "a",
+      '}); test.skip("x", () => {}); test("y", () => { throw new Error("no");',
+    ),
+  });
+  box.commit();
+  expect(runs.push()).toMatchObject({ exitCode: 1, passed: [B, C] });
+});
+
 test("a file that registers no test passes, and runs again on the same content", () => {
   using box = repository();
   box.write({
@@ -471,6 +492,17 @@ test("a command after the tests runs when selected, and fails the run without co
   const broken = runs.start(box.pullRequest({ "plants/broken": "" }));
   expect(broken).toMatchObject({ exitCode: 1, files: ["plants"], passed: [] });
   expect(broken.output).toContain("plants failed.");
+});
+
+test("a report from Windows names its files as Git does", () => {
+  const xml = `<testsuites><testsuite name="a" file="packages\\a\\a.test.ts"><testcase name="x" file="packages\\a\\a.test.ts"/></testsuite><testsuite name="D:\\work\\b.test.ts"><testcase name="y"><failure/></testcase></testsuite></testsuites>`;
+  expect(readJunit(xml, "D:\\work", path.win32)).toEqual(
+    Result.succeed({
+      passed: new Set(["packages/a/a.test.ts"]),
+      failed: new Set(["b.test.ts"]),
+      incomplete: new Set(),
+    }),
+  );
 });
 
 describe("the report of Vitest", () => {

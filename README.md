@@ -366,6 +366,7 @@ By default a pull request runs the full `test-command`. List the test files in `
 - **`also`** holds commands that run after the test files. `select` can name them too. Each runs once per content.
 - **`inputs`** is a command that prints what the tests read from outside the checkout, such as the commit of another repository. A pass counts later only when it prints the same.
 - **`selectInputs`**, set to `true`, lets `select` also judge a change of `inputs`, so that not every test runs again after it. `select` then finds what `inputs` printed for the earlier pass in `$BASE_INPUTS`, and names the tests that the difference can affect as well. The variable is empty when `inputs` still prints the same.
+- **`sameMachines`**, set to `true`, says that all runs on one system have the same tools, as on GitHub's own machines. A file with a skipped test then counts as passed in a pull request too, because `main` would skip that test again.
 
 `bunx --no-install effect-config tests` runs the same choice on your computer, and `--list` only names it.
 
@@ -377,6 +378,28 @@ The command runs each test only when it has to:
 - **A run by hand** runs everything.
 
 Each run writes the names of the files that passed into its own log, packed into one line, and later runs read them there. Logs don't count towards the storage of a private account, which can be full for the rest of a month. The run fails when the report and the exit code disagree or when a chosen file is missing from the report, so a broken test launcher can't hide a failure.
+
+#### Test on several systems
+
+Call the workflow once for each system with a `matrix`. It runs on GitHub's Linux, macOS and Windows machines. A pass counts only on the same system and processor.
+
+```yaml
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    # The rights stay the same.
+    uses: MaxFabian25/effect-config/.github/workflows/effect-verify.yml@<sha>
+    with:
+      runs-on: ${{ matrix.os }}
+      report: false
+      # The workflow downloads actionlint for Linux only.
+      run-actionlint: ${{ matrix.os == 'ubuntu-latest' }}
+```
+
+Report with `main-status.yml` and `needs: test`, so that `tested` moves only when every system has passed.
 
 #### Run less on `main`, and everything once a day
 

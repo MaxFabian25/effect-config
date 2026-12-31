@@ -2172,7 +2172,7 @@ function attribute(attributes, name) {
   return [...attributes.matchAll(/\s([\w:.-]+)="([^"]*)"/gu)].find(([, key]) => key === name)?.[2]?.replaceAll(/&(?:amp|lt|gt|quot|apos);/gu, (one) => ENTITIES[one] ?? one);
 }
 var failures = (attributes) => Number(attribute(attributes, "failures") ?? 0) + Number(attribute(attributes, "errors") ?? 0);
-function readJunit(text, cwd) {
+function readJunit(text, cwd, { isAbsolute, relative, sep } = path5) {
   const xml = text.replaceAll(/<!\[CDATA\[.*?\]\]>/gsu, "");
   if (!/<\/testsuites>\s*$|<testsuites\b[^>]*\/>\s*$/u.test(xml)) {
     return Result7.fail("the report of the tests has no end");
@@ -2201,7 +2201,7 @@ function readJunit(text, cwd) {
       continue;
     }
     const named = attribute(attributes, "file") ?? around ?? (tag === "testsuite" ? attribute(attributes, "name") : undefined);
-    const file = named === undefined ? undefined : path5.posix.normalize(path5.isAbsolute(named) ? path5.relative(cwd, named) : named);
+    const file = named === undefined ? undefined : path5.posix.normalize((isAbsolute(named) ? relative(cwd, named) : named).replaceAll(sep, "/"));
     if (file !== undefined) {
       seen.add(file);
       if (tag === "testcase")
@@ -2233,7 +2233,8 @@ var TestsConfig = Schema7.Struct({
   also: Schema7.optional(Schema7.Record(Schema7.NonEmptyString, Schema7.NonEmptyString)),
   daily: Schema7.optional(Schema7.Array(Schema7.NonEmptyString)),
   inputs: Schema7.optional(Schema7.NonEmptyString),
-  selectInputs: Schema7.optional(Schema7.Boolean)
+  selectInputs: Schema7.optional(Schema7.Boolean),
+  sameMachines: Schema7.optional(Schema7.Boolean)
 });
 var decodeConfig2 = Schema7.decodeUnknownResult(TestsConfig, {
   onExcessProperty: "error"
@@ -2513,7 +2514,11 @@ var runFiles = Effect5.fnUntraced(function* (place, config, files) {
   if (exitCode !== 0 && (failed.length === 0 || config.runner === "vitest")) {
     return unexplained;
   }
-  return { passed: passed.difference(incomplete), failed, exitCode };
+  return {
+    passed: config.sameMachines ? passed : passed.difference(incomplete),
+    failed,
+    exitCode
+  };
 }, Effect5.scoped);
 function whyNoSecondTry(place, base, failed, before) {
   const after = git(place, "status", "--porcelain");
