@@ -1,9 +1,17 @@
 import { describe, expect, it, test } from "@effect/vitest";
 import { spawnSync } from "node:child_process";
+import { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
+import fsDefault from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Console, Effect, Schema } from "effect";
+import packageJson from "../package.json" with { type: "json" };
+import {
+  isTypesVersion,
+  TYPESCRIPT_VERSION,
+} from "../src/import-conditions.ts";
 import {
   canonicalizeCycle,
   checkModuleBoundaries,
@@ -2403,23 +2411,547 @@ describe("effect-boundaries / module-boundaries", () => {
             };
             expect(keysOf(yield* checkModuleBoundaries(dir))).toEqual(expected);
             yield* Effect.promise(async () => {
-              for (const [name, other] of [
-                ["a", "b"],
-                ["b", "a"],
-              ]) {
-                const lib = path.join(dir, "packages", name ?? "", "lib");
+              for (const name of ["a", "b"]) {
+                const lib = path.join(dir, "packages", name, "lib");
                 await fs.mkdir(lib);
-                await fs.writeFile(
-                  path.join(lib, "index.js"),
-                  `import "${other ?? ""}";\n`,
-                );
+                await fs.writeFile(path.join(lib, "index.js"), "");
                 await fs.writeFile(path.join(lib, "index.d.ts"), "");
               }
             });
             expect(keysOf(yield* checkModuleBoundaries(dir))).toEqual(expected);
+            // A script in `lib` may be written by hand, so its imports count as well.
+            yield* writeFiles(dir, {
+              "packages/a/lib/index.js": 'import "b";\n',
+              "packages/b/lib/index.js": 'import "a";\n',
+            });
+            expect(keysOf(yield* checkModuleBoundaries(dir)).cycles).toEqual([
+              cycleOf("lib/index.js"),
+              cycleOf("src/index.ts"),
+            ]);
           }),
       ),
   );
+
+  /**
+   * Packages `a` and `b` with these `exports`. Of their files, only `src/<from>` and `src/<to>`
+   * import the other package.
+   */
+  const twoPackages = (
+    exportsOf: readonly [unknown, unknown],
+    [from, to]: readonly [string, string],
+  ): Record<string, string> => {
+    const member = (
+      name: string,
+      other: string,
+      entry: unknown,
+      importing: string,
+    ) => ({
+      [`packages/${name}/package.json`]: JSON.stringify({
+        name,
+        exports: { ".": entry },
+        dependencies: { [other]: "workspace:*" },
+      }),
+      ...Object.fromEntries(
+        [...JSON.stringify(entry).matchAll(/"\.\/src\/([^"]+)"/gu)].map(
+          ([, file = ""]) => [
+            `packages/${name}/src/${file}`,
+            file === importing ? `import "${other}";\n` : "",
+          ],
+        ),
+      ),
+    });
+    return {
+      "package.json": JSON.stringify({ workspaces: ["packages/*"] }),
+      ...member("a", "b", exportsOf[0], from),
+      ...member("b", "a", exportsOf[1], to),
+    };
+  };
+  /** An entry that leads each of these conditions to the file of the same name. */
+  const byName = (...names: ReadonlyArray<string>) =>
+    Object.fromEntries(names.map((name) => [name, `./src/${name}.ts`]));
+  const defaultFirst = byName("default", "node", "browser");
+
+  it.effect.each<
+    [
+      string,
+      { readonly all: boolean; readonly running: boolean },
+      readonly [unknown, unknown],
+      readonly [string, string],
+    ]
+  >([
+    [
+      "a platform that the other entry lacks",
+      { all: false, running: false },
+      [byName("node", "deno"), byName("node", "browser")],
+      ["node.ts", "browser.ts"],
+    ],
+    [
+      "default and types, which only TypeScript reads",
+      { all: true, running: false },
+      [byName("node", "default"), byName("types", "import", "require")],
+      ["default.ts", "types.ts"],
+    ],
+    [
+      "one unknown name and a platform",
+      { all: false, running: false },
+      [byName("node", "web"), byName("web", "node")],
+      ["node.ts", "web.ts"],
+    ],
+    [
+      "the same unknown name",
+      { all: true, running: true },
+      [byName("node", "web"), byName("web", "node")],
+      ["web.ts", "web.ts"],
+    ],
+    [
+      "react-server and a platform",
+      { all: true, running: true },
+      [byName("node", "default"), byName("react-server", "default")],
+      ["node.ts", "react-server.ts"],
+    ],
+    [
+      "development and production",
+      { all: false, running: false },
+      [byName("production", "default"), byName("development", "default")],
+      ["production.ts", "development.ts"],
+    ],
+    [
+      "node after default",
+      { all: false, running: false },
+      [defaultFirst, defaultFirst],
+      ["node.ts", "node.ts"],
+    ],
+    [
+      "node after default inside a condition",
+      { all: false, running: false },
+      [{ import: defaultFirst }, { import: defaultFirst }],
+      ["node.ts", "node.ts"],
+    ],
+    [
+      "default before node",
+      { all: true, running: true },
+      [defaultFirst, defaultFirst],
+      ["default.ts", "default.ts"],
+    ],
+    [
+      "default where null stops the browser",
+      { all: false, running: false },
+      [
+        { browser: null, default: "./src/default.ts" },
+        byName("browser", "default"),
+      ],
+      ["default.ts", "browser.ts"],
+    ],
+    [
+      "default where a condition inside browser doesn't hold",
+      { all: true, running: true },
+      [
+        { browser: byName("deno"), default: "./src/default.ts" },
+        byName("browser", "default"),
+      ],
+      ["default.ts", "browser.ts"],
+    ],
+    [
+      "the target after null in an array",
+      { all: true, running: true },
+      [
+        { browser: [null, "./src/second.ts"], default: "./src/default.ts" },
+        byName("browser", "default"),
+      ],
+      ["second.ts", "browser.ts"],
+    ],
+    [
+      "the target after the first in an array",
+      { all: false, running: false },
+      [
+        {
+          browser: ["./src/first.ts", "./src/second.ts"],
+          default: "./src/default.ts",
+        },
+        byName("browser", "default"),
+      ],
+      ["second.ts", "browser.ts"],
+    ],
+    [
+      "types for another version of TypeScript",
+      { all: false, running: false },
+      [
+        { default: byName("types@<5", "types", "default") },
+        { default: byName("types@<5", "types", "default") },
+      ],
+      ["types@<5.ts", "types@<5.ts"],
+    ],
+  ])(
+    "judges a cycle through %s as the real tools do",
+    ([, expected, exportsOf, importing]) =>
+      withFixture(twoPackages(exportsOf, importing), (dir) =>
+        Effect.gen(function* () {
+          const [from, to] = importing;
+          const cycle = `packages/a/src/${from} -> packages/b/src/${to} -> packages/a/src/${from}`;
+          const cyclesOf = (runtimeOnly: boolean) =>
+            Effect.map(
+              checkModuleBoundaries(dir, { runtimeOnly }),
+              (report) => keysOf(report).cycles,
+            );
+          expect(yield* cyclesOf(false)).toEqual(expected.all ? [cycle] : []);
+          expect(yield* cyclesOf(true)).toEqual(
+            expected.running ? [cycle] : [],
+          );
+        }),
+      ),
+  );
+
+  it.effect(
+    "doesn't mix platforms where a #name stands for a package from outside",
+    () =>
+      withFixture(
+        {
+          ...twoPackages(
+            [byName("node", "default"), "./src/index.ts"],
+            ["node.ts", "index.ts"],
+          ),
+          "packages/a/package.json": JSON.stringify({
+            name: "a",
+            imports: { "#b": { node: "far-away", browser: "b" } },
+            exports: byName("node", "default"),
+            dependencies: { b: "workspace:*" },
+          }),
+          "packages/a/src/node.ts": 'import "#b";\n',
+        },
+        (dir) =>
+          Effect.gen(function* () {
+            expect(keysOf(yield* checkModuleBoundaries(dir)).cycles).toEqual(
+              [],
+            );
+          }),
+      ),
+  );
+
+  it.effect(
+    "follows a script by hand that has a declaration file beside it",
+    () =>
+      withFixture(
+        {
+          "package.json": JSON.stringify({
+            name: "core",
+            exports: {
+              node: "./src/node/index.js",
+              browser: "./src/web/index.ts",
+            },
+          }),
+          "src/node/index.js": 'import "./other.js";\n',
+          "src/node/index.d.ts": "",
+          "src/node/other.js": 'import "core";\n',
+          "src/web/index.ts": "",
+        },
+        (dir) =>
+          Effect.gen(function* () {
+            expect(keysOf(yield* checkModuleBoundaries(dir)).cycles).toEqual([
+              "src/node/index.js -> src/node/other.js -> src/node/index.js",
+            ]);
+          }),
+      ),
+  );
+
+  it.effect(
+    "follows a main that names a folder both to its script and to the source",
+    () =>
+      withFixture(
+        {
+          "package.json": JSON.stringify({ workspaces: ["packages/*"] }),
+          "packages/a/package.json": JSON.stringify({ name: "a", main: "lib" }),
+          "packages/a/tsconfig.json": JSON.stringify({
+            compilerOptions: { outDir: "lib", rootDir: "src" },
+          }),
+          "packages/a/lib/index.js": 'import "./own.js";\n',
+          "packages/a/lib/own.js": 'import "a";\n',
+          "packages/a/src/index.ts": 'import "./own.ts";\n',
+          "packages/a/src/own.ts": 'import "a";\n',
+        },
+        (dir) =>
+          Effect.gen(function* () {
+            expect(keysOf(yield* checkModuleBoundaries(dir)).cycles).toEqual([
+              "packages/a/lib/index.js -> packages/a/lib/own.js -> packages/a/lib/index.js",
+              "packages/a/src/index.ts -> packages/a/src/own.ts -> packages/a/src/index.ts",
+            ]);
+          }),
+      ),
+  );
+
+  /** Lets `node:fs/promises` answer as a disk does that ignores letter case, while `use` runs. */
+  const withPatchedFs = <A, E>(
+    patch: Partial<Pick<typeof fsDefault, "readdir" | "realpath">>,
+    use: Effect.Effect<A, E>,
+  ) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const { readdir, realpath } = fsDefault;
+        Object.assign(fsDefault, patch);
+        syncBuiltinESMExports();
+        return { readdir, realpath };
+      }),
+      () => use,
+      (original) =>
+        Effect.sync(() => {
+          Object.assign(fsDefault, original);
+          syncBuiltinESMExports();
+        }),
+    );
+
+  it.effect("reads a config that the disk lists in other letter case", () =>
+    withFixture(
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { paths: { "@b": ["./src/b.ts"] } },
+        }),
+        "src/a.ts": 'import "@b";\n',
+        "src/b.ts": 'import "./a.ts";\n',
+      },
+      (dir) => {
+        // On such a disk, `tsconfig.json` opens the file that the folder lists as `TSConfig.json`.
+        const readdir = new Proxy(fsDefault.readdir, {
+          apply: async (target, self, args) => {
+            const listed: unknown = await Reflect.apply(target, self, args);
+            return (Array.isArray(listed) ? listed : []).map(
+              (entry: unknown) => {
+                if (typeof entry === "string") {
+                  return entry.replace("tsconfig", "TSConfig");
+                }
+                if (entry instanceof Dirent) {
+                  const name = String(entry.name);
+                  entry.name = name.replace("tsconfig", "TSConfig");
+                }
+                return entry;
+              },
+            );
+          },
+        });
+        return withPatchedFs(
+          { readdir },
+          Effect.gen(function* () {
+            expect(yield* Effect.promise(() => fs.readdir(dir))).toContain(
+              "TSConfig.json",
+            );
+            expect(keysOf(yield* checkModuleBoundaries(dir)).cycles).toEqual([
+              "src/a.ts -> src/b.ts -> src/a.ts",
+            ]);
+          }),
+        );
+      },
+    ),
+  );
+
+  it.effect(
+    "applies a zone that the disk has in other letter case, and refuses a link out of the root",
+    () =>
+      withFixture(
+        {
+          "repo/src/ui/a.ts": 'import "../b.ts";\n',
+          "repo/src/b.ts": "",
+          "outside/c.ts": "",
+        },
+        (dir) =>
+          Effect.gen(function* () {
+            const root = path.join(dir, "repo");
+            const check = (ui: string) =>
+              checkModuleBoundaries(root, {
+                config: {
+                  zones: { ui, b: "src/b.ts" },
+                  forbidden: [{ from: "ui", to: "b", rule: "no-b" }],
+                },
+              });
+            const realpath = new Proxy(fsDefault.realpath, {
+              apply: (target, self, args) =>
+                Reflect.apply(target, self, [
+                  String(args[0]).replace(/UI$/u, "ui"),
+                ]),
+            });
+            const report = yield* withPatchedFs({ realpath }, check("src/UI"));
+            expect(keysOf(report).violations).toEqual([
+              "[no-b] src/ui/a.ts -> src/b.ts (../b.ts)",
+            ]);
+            yield* Effect.promise(() =>
+              fs.symlink(path.join(dir, "outside"), path.join(root, "src/out")),
+            );
+            const error = yield* Effect.flip(check("src/out"));
+            expect(error.message).toContain('"zones" names what is missing');
+          }),
+      ),
+  );
+
+  it.effect(
+    "warns about a broken tsconfig.json of a checked package whose files have a nearer one",
+    () =>
+      withFixture(
+        {
+          "package.json": JSON.stringify({ workspaces: ["packages/*"] }),
+          "packages/a/package.json": JSON.stringify({ name: "a" }),
+          "packages/a/tsconfig.json": "{ nope",
+          "packages/a/src/tsconfig.json": "{}",
+          "packages/a/src/index.ts": "",
+        },
+        (dir) =>
+          Effect.gen(function* () {
+            expect((yield* checkModuleBoundaries(dir)).warnings).toEqual([
+              expect.stringMatching(
+                /^packages\/a\/tsconfig\.json can't be read/u,
+              ),
+            ]);
+          }),
+      ),
+  );
+
+  it.effect(
+    "reports one message of each rule for a name, and checks each file that it reaches",
+    () =>
+      withFixture(
+        {
+          "package.json": JSON.stringify({ workspaces: ["packages/*"] }),
+          "packages/a/package.json": JSON.stringify({
+            name: "a",
+            imports: {
+              "#deep": { node: "b", browser: "b/internal.ts" },
+              "#never": { default: "b", browser: "b/internal.ts" },
+              "#ui": { node: "./ui/node.ts", default: "./ui/other.ts" },
+            },
+            dependencies: { b: "workspace:*" },
+          }),
+          "packages/a/index.ts":
+            'import "#deep";\nimport "#never";\nimport "#ui";\n',
+          "packages/a/ui/node.ts": "",
+          "packages/a/ui/other.ts": "",
+          "packages/b/package.json": JSON.stringify({
+            name: "b",
+            exports: { ".": "./index.ts" },
+          }),
+          "packages/b/index.ts": "",
+          "packages/b/internal.ts": "",
+        },
+        (dir) =>
+          Effect.gen(function* () {
+            const report = yield* checkModuleBoundaries(dir, {
+              config: {
+                zones: { ui: "packages/a/ui" },
+                forbidden: [{ from: "a", to: "ui", rule: "no-ui" }],
+              },
+            });
+            expect(keysOf(report).violations).toEqual([
+              "[no-deep-internal-import] packages/a/index.ts -> packages/b/internal.ts (#deep)",
+              "[no-ui] packages/a/index.ts -> packages/a/ui/node.ts (#ui)",
+            ]);
+          }),
+      ),
+  );
+
+  it.effect(
+    "fails on a new import where the cycles of two conditions fill the baseline",
+    () => {
+      // 128 cycles for each condition, so that no search is cut, but the baseline holds 256.
+      const rungs = Array.from({ length: 7 }, (_, i) => i);
+      const both = (i: number) =>
+        `import "./l${String(i)}a.ts";\nimport "./l${String(i)}b.ts";\n`;
+      const ladder = {
+        "package.json": JSON.stringify({
+          name: "ladder",
+          imports: {
+            "#platform": { node: "./src/node.ts", default: "./src/other.ts" },
+          },
+        }),
+        "src/a.ts": 'import "#platform";\n',
+        "src/node.ts": both(0),
+        "src/other.ts": both(0),
+        ...Object.fromEntries(
+          rungs.flatMap((i) =>
+            ["a", "b"].map((side) => [
+              `src/l${String(i)}${side}.ts`,
+              i === rungs.length - 1 ? 'import "./a.ts";\n' : both(i + 1),
+            ]),
+          ),
+        ),
+      };
+      return ratchetMesh(
+        ladder,
+        { "src/l0a.ts": `${both(1)}import "./a.ts";\n` },
+        Effect.fnUntraced(function* ({ status, output }, dir, baseline) {
+          expect(status, output).toBe(1);
+          expect(output).toContain(
+            "FAIL [no-circular-dependency] src/a.ts -> src/node.ts -> src/l0a.ts -> src/a.ts",
+          );
+          expect(output).toContain(
+            "FAIL [no-circular-dependency] src/a.ts -> src/other.ts -> src/l0a.ts -> src/a.ts",
+          );
+          expect(output).not.toContain("may be new");
+          expect(decodeBaseline(yield* readBaseline(dir)).imports).toEqual([]);
+          yield* writeFiles(dir, { "src/l0a.ts": both(1) });
+          const unchanged = yield* runCli("--baseline", baseline, dir);
+          expect(unchanged.status, unchanged.output).toBe(0);
+        }),
+      );
+    },
+  );
+
+  it.effect(
+    "fails when an import of a cut group that only a browser had now always holds",
+    () =>
+      ratchetMesh(
+        {
+          ...mesh(7),
+          "package.json": JSON.stringify({
+            name: "mesh",
+            imports: {
+              "#p": { browser: "./src/d.ts", default: "./src/n.ts" },
+              "#q": { browser: "./src/k.ts", default: "./src/m.ts" },
+            },
+          }),
+          "src/a.ts": 'import "#p";\n',
+          "src/n.ts": 'import "./f1.ts";\nimport "./m.ts";\n',
+          "src/m.ts": 'import "./a.ts";\nimport "./d.ts";\n',
+          "src/d.ts": 'import "#q";\n',
+          "src/k.ts": 'import "./a.ts";\n',
+          "src/f1.ts": `${mesh(7)["src/f1.ts"] ?? ""}import "./a.ts";\n`,
+        },
+        // Each import of the new cycle `a -> d -> m -> a` lay on another cycle before.
+        { "src/a.ts": 'import "#p";\nimport "./d.ts";\n' },
+        ({ status, output }, dir) =>
+          Effect.gen(function* () {
+            expect(status, output).toBe(1);
+            expect(output).toContain("src/a.ts -> src/d.ts (this import");
+            expect(decodeBaseline(yield* readBaseline(dir)).imports).toContain(
+              "src/a.ts -> src/d.ts (conditional)",
+            );
+          }),
+      ),
+  );
+
+  it("knows the version of TypeScript that the package brings along", () => {
+    expect(packageJson.dependencies.typescript).toMatch(
+      new RegExp(`^${TYPESCRIPT_VERSION.join("\\.")}\\.`, "u"),
+    );
+    const [major] = TYPESCRIPT_VERSION;
+    const next = String(major + 1);
+    for (const range of [
+      `>=${String(major)}`,
+      `^${String(major)}`,
+      `${String(major)}.x`,
+      "*",
+      `>=5 <${next}`,
+      `<5 || >=${String(major)}.0`,
+      `<=${String(major)}`,
+    ]) {
+      expect(isTypesVersion(range), range).toBe(true);
+    }
+    for (const range of [
+      "<5",
+      "^5",
+      `>${String(major)}`,
+      `>=${next}`,
+      `<${String(major)}.0`,
+      `<5 || ${next}`,
+      "latest",
+    ]) {
+      expect(isTypesVersion(range), range).toBe(false);
+    }
+  });
 
   it.effect.each<[string, Record<string, string>]>([
     ["rootDir", { outDir: "dist", rootDir: "src" }],

@@ -22,19 +22,23 @@ import { builtinModules } from "node:module";
 import * as path from "node:path";
 import { Console, Effect, Predicate, Result, Schema } from "effect";
 import { DoctorFileSystem } from "./fs.ts";
+import {
+  conditionChains,
+  findEnvironments,
+  walkEntry,
+} from "./import-conditions.ts";
+import type { Environment, Reader } from "./import-conditions.ts";
 import { extractModuleImports, isRuntimeKind } from "./import-reader.ts";
 import type { ImportKind } from "./import-reader.ts";
 import { parseJsonc } from "./jsonc.ts";
 import {
-  allChoices,
   allTargets,
-  choicesOf,
   exportEntries,
   isRecord,
+  lookUp,
   matchPattern,
   targetsOf,
 } from "./package-names.ts";
-import type { TargetChoice } from "./package-names.ts";
 import { getStringArray, resolveTsconfigPaths } from "./tsconfig.ts";
 import type { TsconfigPaths } from "./tsconfig.ts";
 import {
@@ -79,8 +83,10 @@ const BaselineFileSchema = Schema.Struct({
   cycles: Schema.Array(Schema.String),
   sccs: Schema.optional(Schema.Array(Schema.String)),
   /**
-   * Each import inside a group whose list of cycles was cut. Without a cut group the field is left
-   * out, because earlier versions refuse a baseline with a field that they don't know.
+   * Each import inside a group whose list of cycles was cut. It is empty where no list was cut, but
+   * the baseline would look as if one was. Otherwise the field is left out, because earlier
+   * versions refuse a baseline with a field that they don't know. An import that lies on a cycle
+   * only under some conditions ends with `CONDITIONAL`.
    */
   imports: Schema.optional(Schema.Array(Schema.String)),
 });
@@ -89,20 +95,14 @@ export type ZoneRule = typeof ZoneRuleSchema.Type;
 export type ModuleBoundaryConfig = typeof BoundaryConfigSchema.Type;
 export type ModuleBoundaryBaseline = typeof BaselineFileSchema.Type;
 
-/** A source that an entry names, and the conditions under which the entry leads there. */
-interface SourceChoice {
-  readonly fileRel: string;
-  readonly conditions: ReadonlyArray<string>;
-}
-
 export interface WorkspacePackage {
   readonly dirRel: string;
   readonly name: string;
   readonly entryFilesRel: ReadonlySet<string>;
-  /** For each name without a `*`, the likeliest file and every source. */
+  /** For each name without a `*`, the likeliest file and the entry itself. */
   readonly exportSubpaths: ReadonlyMap<
     string,
-    { readonly fileRel: string; readonly sources: ReadonlyArray<SourceChoice> }
+    { readonly fileRel: string; readonly entry: unknown }
   >;
   /**
    * The entry in `exports` of each name with a `*` that the package exports, and of each name
@@ -138,6 +138,8 @@ export interface CutCycleGroup {
   readonly files: ReadonlyArray<string>;
   /** Each import from one of these files to another, as `from -> to`. */
   readonly imports: ReadonlyArray<string>;
+  /** Those of `imports` that lie on a cycle only under some conditions. */
+  readonly conditionalImports: ReadonlyArray<string>;
 }
 
 export interface BaselineRatchetResult {
@@ -183,27 +185,50 @@ interface ImportScope {
   readonly manifest:
     | { readonly dir: string; readonly fields: Record<string, unknown> }
     | undefined;
-  /** What can't be read in `tsconfigs`. The user hears of it once something asks for this scope. */
+  /**
+   * What can't be read in the `tsconfig.json` of this folder and of those above it. The user hears
+   * of it once something asks for this scope.
+   */
   readonly warnings: ReadonlyArray<string>;
 }
 
-interface ImportTarget {
-  /** The likeliest file. */
+/** A file that an import leads to. */
+interface Place {
   readonly fileRel: string;
   readonly ws: WorkspacePackage | undefined;
   /** Whether the import enters `ws` where that package lets others in. */
   readonly isDeclared: boolean;
-  /**
-   * Where the name leads under which conditions, when that isn't always the same source. The
-   * first choice whose conditions hold counts, and `fileRel` where none does.
-   */
-  readonly choices: ReadonlyArray<ImportChoice>;
 }
 
-interface ImportChoice {
-  readonly conditions: ReadonlyArray<string>;
-  /** Undefined stands for a package from outside the repository. */
-  readonly target: ImportTarget | undefined;
+/** Where one name leads. */
+interface ImportTarget {
+  /** The one file that counts without regard to conditions. A message names it first. */
+  readonly likeliest: Place | undefined;
+  /** The source of `likeliest`, where that is only an output folder. */
+  readonly source?: Place | undefined;
+  /** What decides under given conditions, when the name has an entry with conditions. */
+  readonly conditional?: ConditionalEntry | undefined;
+}
+
+interface ConditionalEntry {
+  readonly entry: unknown;
+  /**
+   * Where a target of `entry` leads, `null` when it is no valid target, and undefined when this
+   * reader goes on to the next condition. An empty target leads to nothing that is checked.
+   */
+  readonly follow: (
+    target: string,
+    reader: Reader,
+  ) => ImportTarget | null | undefined;
+}
+
+/** One import, with what decides whether `import` or `require` holds for it. */
+interface FollowedImport {
+  readonly specifier: string;
+  readonly kind: ImportKind;
+  readonly target: ImportTarget;
+  /** Whether a build to CommonJS can turn this `import` into `require`. */
+  readonly canBeCompiled: boolean;
 }
 
 const decodeBoundaryConfig = Schema.decodeUnknownResult(BoundaryConfigSchema, {
@@ -219,7 +244,6 @@ const SOURCE_FILE_RE = /\.(?:[cm]?[tj]s|[tj]sx)$/u;
 const TEST_FILE_RE = /\.(?:test|spec)\.(?:[cm]?[tj]s|[tj]sx)$/u;
 const DECL_FILE_RE = /\.d\.[cm]?ts$/u;
 const TS_SOURCE_RE = /(?<!\.d)\.(?:[cm]?ts|tsx)$/u;
-const SCRIPT_RE = /\.(?:[cm]?js|jsx)$/u;
 const DEFAULT_EXCLUDED_DIRS = new Set<string>([
   "node_modules",
   ".git",
@@ -260,6 +284,8 @@ const INDEX_CANDIDATES = [
 
 const MAX_CYCLES_PER_SCC = 250;
 
+const CONDITIONAL = " (conditional)";
+
 /** The zone of a file that lies in no zone and no package. */
 const OTHER_ZONE = "other";
 
@@ -283,16 +309,36 @@ function isMissing(error: unknown): boolean {
 }
 
 /**
- * Whether the folder `dir` has something of this name, also a link that leads nowhere. Where
- * `dir` can't be listed, it may have one.
+ * Whether the disk has a file by this path, or a link that leads nowhere. The path itself is
+ * looked up, because a listing of its folder can show the name in other letter case. Where
+ * the folder is shut, there may be one.
  */
-const isNamed = Effect.fnUntraced(function* (dir: string, name: string) {
-  const fsSvc = yield* DoctorFileSystem;
-  return yield* fsSvc.readDirEntries(dir).pipe(
-    Effect.map((entries) => entries.some((entry) => entry.name === name)),
-    Effect.orElseSucceed(() => true),
+const isNamed = (absPath: string): Effect.Effect<boolean> =>
+  Effect.tryPromise({
+    // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- fs.stat accepts no AbortSignal
+    try: () => fsp.stat(absPath),
+    catch: () => undefined,
+  }).pipe(
+    Effect.map((stats) => stats.isFile()),
+    Effect.catch(() =>
+      Effect.tryPromise({
+        // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- fs.lstat accepts no AbortSignal
+        try: () => fsp.lstat(absPath),
+        catch: isMissing,
+      }).pipe(
+        Effect.as(true),
+        Effect.catch((isGone) => Effect.succeed(!isGone)),
+      ),
+    ),
   );
-});
+
+/** The real path of `absPath` in the letter case of the disk, or undefined where nothing is there. */
+const realPathOf = (absPath: string): Effect.Effect<string | undefined> =>
+  Effect.tryPromise({
+    // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- fs.realpath accepts no AbortSignal
+    try: () => fsp.realpath(absPath),
+    catch: () => undefined,
+  }).pipe(Effect.orElseSucceed(() => undefined));
 
 /** Whether `absDir` is there, but can't be listed. */
 const isShutFolder = (absDir: string): Effect.Effect<boolean> =>
@@ -360,37 +406,6 @@ function preferSource(
   return candidates
     .filter(Predicate.isNotUndefined)
     .toSorted((a, b) => rank(a) - rank(b))[0];
-}
-
-/**
- * The files of one entry without the scripts that TypeScript built from another of them.
- * `lib/index.js` is one when `lib/index.d.ts` lies beside it and the entry also names an
- * `index.ts` in another folder. A script without these signs may be written by hand.
- */
-function withoutBuilt(
-  root: string,
-  files: ReadonlyArray<string>,
-): ReadonlyArray<string> {
-  const sources = files.filter(
-    (rel) => TS_SOURCE_RE.test(rel) && !isBuildOutput(rel),
-  );
-  return files.filter((rel) => {
-    const { dir, name, ext } = path.posix.parse(rel);
-    const isBuilt =
-      SCRIPT_RE.test(rel) &&
-      sources.some((source) => {
-        const other = path.posix.parse(source);
-        return other.name === name && other.dir !== dir;
-      }) &&
-      isFileSync(
-        path.join(
-          root,
-          dir,
-          `${name}.d${ext.replace("js", "ts").replace("x", "")}`,
-        ),
-      );
-    return !isBuilt;
-  });
 }
 
 /**
@@ -524,7 +539,7 @@ const discoverWorkspaces = Effect.fnUntraced(function* (
     const entryFilesRel = new Set<string>();
     const exportSubpaths = new Map<
       string,
-      { fileRel: string; sources: ReadonlyArray<SourceChoice> }
+      { fileRel: string; entry: unknown }
     >();
     const wildcardExports = new Map<string, unknown>();
 
@@ -541,9 +556,11 @@ const discoverWorkspaces = Effect.fnUntraced(function* (
       }
       const files = filesOfTargets(root, targets, tsconfig);
       for (const file of files) entryFilesRel.add(file);
+      const source = sourceOfFolder(root, exported, dirRel, tsconfig);
+      if (source !== undefined) entryFilesRel.add(source);
       exportSubpaths.set(fullSpec, {
-        fileRel: preferSource(withoutBuilt(root, files)) ?? first,
-        sources: sourcesInPackage(root, dirRel, allChoices(exported), tsconfig),
+        fileRel: preferSource(files) ?? first,
+        entry: exported,
       });
     };
 
@@ -618,20 +635,21 @@ function resolveAlias(
 
 /**
  * Where a name leads that the importing package gives itself, either a `#name` from
- * `imports` or its own name through `exports`. `file` is the likeliest one, and `bare` holds the
- * packages that a `#name` stands for. `choices` holds each source and package with its conditions.
+ * `imports` or its own name through `exports`. `file` is the likeliest one. Without one, `bare`
+ * is the package that a `#name` stands for.
  */
 function resolveOwnName(
   root: string,
   specifier: string,
   { manifest, tsconfigs }: ImportScope,
+  placeOf: (fileRel: string) => Place,
+  resolveBare: (name: string) => ImportTarget | undefined,
 ): {
-  readonly file: string | undefined;
-  readonly bare: ReadonlyArray<string>;
-  readonly choices: ReadonlyArray<SourceChoice | BareChoice>;
+  readonly file?: string | undefined;
+  readonly bare?: string | undefined;
+  readonly conditional?: ConditionalEntry | undefined;
 } {
-  const none = { file: undefined, bare: [], choices: [] };
-  if (manifest === undefined) return none;
+  if (manifest === undefined) return {};
   const { dir, fields } = manifest;
   const name = fields["name"];
   const isPrivate = specifier.startsWith("#");
@@ -646,43 +664,30 @@ function resolveOwnName(
     entries = exportEntries(fields["exports"]);
     key = `.${specifier.slice(name.length)}`;
   }
-  if (!isRecord(entries)) return none;
+  if (!isRecord(entries)) return {};
 
-  const isBare = (target: string) => isPrivate && !/^[.#/]/u.test(target);
-  const absolute = (target: string) => {
-    const abs = path.join(dir, target);
-    return target.startsWith("./") && inDir(normPosix(abs), normPosix(dir))
-      ? abs
-      : undefined;
-  };
+  const [tsconfig] = tsconfigs;
   const targets = targetsOf(entries, key);
-  const choices = choicesOf(entries, key);
-  const sources = sourcesOfTargets(
-    root,
-    choices.map(({ target }) => absolute(target)),
-    tsconfigs[0],
+  const isBare = (target: string) => isPrivate && !/^[.#/]/u.test(target);
+  const { entry, fill } = lookUp(entries, key);
+  const file = preferSource(
+    filesOfTargets(
+      root,
+      targets
+        .map((target) => targetInside(dir, target))
+        .filter(Predicate.isNotUndefined),
+      tsconfig,
+    ),
   );
   return {
-    file: likeliestFile(
-      root,
-      targets.map(absolute).filter(Predicate.isNotUndefined),
-      tsconfigs[0],
-    ),
-    bare: targets.filter(isBare),
-    choices: choices.flatMap<SourceChoice | BareChoice>(
-      ({ target, conditions }, i) => {
-        if (isBare(target)) return [{ bare: target, conditions }];
-        const fileRel = sources[i];
-        return fileRel === undefined ? [] : [{ fileRel, conditions }];
-      },
-    ),
+    file,
+    bare: file === undefined ? targets.find(isBare) : undefined,
+    conditional: conditionalEntry(root, dir, tsconfig, entry, placeOf, {
+      fill,
+      resolveBare: (target) =>
+        isBare(target) ? (resolveBare(target) ?? NOWHERE) : undefined,
+    }),
   };
-}
-
-/** A package that a `#name` stands for under these conditions. */
-interface BareChoice {
-  readonly bare: string;
-  readonly conditions: ReadonlyArray<string>;
 }
 
 /** The path from the root of a file that the package in `dirRel` names. */
@@ -690,156 +695,146 @@ function pathInPackage(dirRel: string, target: string): string {
   return normPosix(path.posix.join(dirRel, target));
 }
 
-/** The likeliest file of an entry with these targets. */
-function likeliestFile(
+/** The path that a target of `exports` or `imports` names, where the lookup accepts it. */
+function targetInside(dir: string, target: string): string | undefined {
+  const abs = path.join(dir, target);
+  return target.startsWith("./") && inDir(normPosix(abs), normPosix(dir))
+    ? abs
+    : undefined;
+}
+
+/** Where a name leads that leads to no file of the repository. */
+const NOWHERE: ImportTarget = { likeliest: undefined };
+
+/** What an entry of the package in `dir` decides by conditions, unless it is only one path. */
+function conditionalEntry(
   root: string,
-  targets: ReadonlyArray<string>,
+  dir: string,
+  tsconfig: TsconfigPaths | undefined,
+  entry: unknown,
+  placeOf: (fileRel: string) => Place,
+  options: {
+    readonly fill?: (target: string) => string;
+    readonly resolveBare?: (target: string) => ImportTarget | undefined;
+  } = {},
+): ConditionalEntry | undefined {
+  if (!isRecord(entry) && !Array.isArray(entry)) return undefined;
+  const known = new Map<string, ImportTarget | null | undefined>();
+  const find = (given: string, reader: Reader) => {
+    const target = options.fill?.(given) ?? given;
+    const bare = options.resolveBare?.(target);
+    if (bare !== undefined) return bare;
+    const abs = targetInside(dir, target);
+    if (abs === undefined) return reader === "types" ? undefined : null;
+    const file =
+      reader === "types"
+        ? typesOf(root, abs, tsconfig)
+        : (sourceOfOutput(root, abs, tsconfig) ??
+          folderBehind(root, abs, tsconfig) ??
+          resolveFileCandidate(root, abs));
+    if (file === undefined) return reader === "types" ? undefined : NOWHERE;
+    return isBuildOutput(file) || DECL_FILE_RE.test(file)
+      ? NOWHERE
+      : { likeliest: placeOf(file) };
+  };
+  return {
+    entry,
+    follow: (target, reader) => {
+      const key = `${reader} ${target}`;
+      if (!known.has(key)) known.set(key, find(target, reader));
+      return known.get(key);
+    },
+  };
+}
+
+/** The file that TypeScript reads for the target `abs`. It skips a script without types. */
+function typesOf(
+  root: string,
+  abs: string,
   tsconfig: TsconfigPaths | undefined,
 ): string | undefined {
-  return preferSource(
-    withoutBuilt(root, filesOfTargets(root, targets, tsconfig)),
+  const source = sourceOfOutput(root, abs, tsconfig);
+  if (source !== undefined && TS_SOURCE_RE.test(source)) return source;
+  const { dir, name, ext } = path.parse(abs);
+  const beside = path.join(dir, name);
+  const found = [
+    ...(JS_TO_TS_EXTS[ext] ?? []).map((tsExt) => `${beside}${tsExt}`),
+    `${beside}.d${ext.replace("js", "ts").replace("x", "")}`,
+    abs,
+  ].find(
+    (file) =>
+      (TS_SOURCE_RE.test(file) || DECL_FILE_RE.test(file)) && isFileSync(file),
   );
+  return found && normPosix(path.relative(root, found));
 }
 
-/**
- * The source behind each target of one entry, in their order, or undefined where none is
- * known, such as for a build output.
- */
-function sourcesOfTargets(
-  root: string,
-  targets: ReadonlyArray<string | undefined>,
-  tsconfig: TsconfigPaths | undefined,
-): ReadonlyArray<string | undefined> {
-  const found = targets.map((target) =>
-    target === undefined ? [] : filesOfTargets(root, [target], tsconfig),
-  );
-  const kept = new Set(withoutBuilt(root, found.flat()));
-  return found.map((files) => {
-    const file = preferSource(files);
-    return file !== undefined &&
-      kept.has(file) &&
-      !isBuildOutput(file) &&
-      !DECL_FILE_RE.test(file)
-      ? file
-      : undefined;
-  });
-}
-
-/** Every source that an entry of the package in `dirRel` names, with its conditions. */
-function sourcesInPackage(
-  root: string,
-  dirRel: string,
-  choices: ReadonlyArray<TargetChoice>,
-  tsconfig: TsconfigPaths | undefined,
-): ReadonlyArray<SourceChoice> {
-  const sources = sourcesOfTargets(
-    root,
-    choices.map(({ target }) => pathInPackage(dirRel, target)),
-    tsconfig,
-  );
-  return choices.flatMap(({ conditions }, i) => {
-    const fileRel = sources[i];
-    return fileRel === undefined ? [] : [{ fileRel, conditions }];
-  });
-}
-
-/** `target` with these choices, unless they all lead to the same place. */
-function withChoices(
-  target: ImportTarget,
-  choices: ReadonlyArray<ImportChoice>,
-): ImportTarget {
-  const places = new Set(choices.map((choice) => choice.target?.fileRel));
-  return places.size > 1 ? { ...target, choices } : target;
-}
-
-/** `target` and everywhere else that its name can lead to. */
-function allPlaces(target: ImportTarget): ReadonlyArray<ImportTarget> {
+/** The entry that decides for `target`, and those of the packages that it names. */
+function entriesBehind(target: ImportTarget): ReadonlyArray<unknown> {
+  const { conditional } = target;
+  if (conditional === undefined) return [];
   return [
-    target,
-    ...target.choices.flatMap((choice) =>
-      choice.target === undefined ? [] : allPlaces(choice.target),
-    ),
+    conditional.entry,
+    ...allTargets(conditional.entry).flatMap((name) => {
+      const inner = conditional.follow(name, "program");
+      return inner ? entriesBehind(inner) : [];
+    }),
   ];
 }
 
-/** The file that a name leads to where these conditions hold. */
-function fileUnder(
-  target: ImportTarget,
-  holding: ReadonlySet<string>,
-): string | undefined {
-  const choice = target.choices.find(({ conditions }) =>
-    conditions.every((condition) => holding.has(condition)),
-  );
-  if (choice === undefined) return target.fileRel;
-  return choice.target && fileUnder(choice.target, holding);
-}
-
-/**
- * Conditions of one line never hold together, except where one entry nests them. All other
- * conditions form one more line, and most of them name a platform, such as `node` and `browser`.
- */
-const CONDITION_AXES = [
-  /^types(?:@|$)/u,
-  /^(?:import|require|module|module-sync)$/u,
-  /^(?:development|production)$/u,
-] as const;
-
-/** Every set of conditions that can hold together and leads one of these names elsewhere. */
-function findEnvironments(
-  targets: ReadonlyArray<ImportTarget>,
-  runtimeOnly: boolean,
-): ReadonlyArray<ReadonlySet<string>> {
-  const used = targets
-    .flatMap(allPlaces)
-    .flatMap(({ choices }) => choices.map(({ conditions }) => conditions));
-  if (used.length === 0) return [];
-  const axisOf = (condition: string) =>
-    CONDITION_AXES.findIndex((axis) => axis.test(condition));
-  let environments: ReadonlyArray<ReadonlyArray<string>> = [[]];
-  for (const axis of [-1, ...CONDITION_AXES.keys()]) {
-    // Only TypeScript reads `types`, and it isn't there when the program runs.
-    if (runtimeOnly && axis === 0) continue;
-    const options = new Map<string, ReadonlyArray<string>>([["", []]]);
-    for (const conditions of used) {
-      const onAxis = conditions.filter((name) => axisOf(name) === axis);
-      options.set(onAxis.toSorted().join(" "), onAxis);
-    }
-    environments = environments.flatMap((held) =>
-      [...options.values()].map((more) => [...held, ...more]),
+/** Where an import leads in this environment, or undefined where that is nothing to check. */
+function placeUnder(
+  { kind, canBeCompiled, target }: FollowedImport,
+  { reader, conditions, isCompiled }: Environment,
+): Place | undefined {
+  const syntax =
+    kind === "require-call" || (isCompiled && canBeCompiled)
+      ? "require"
+      : "import";
+  const holds = (condition: string) =>
+    condition === syntax || conditions.has(condition);
+  const placeOf = (given: ImportTarget): Place | undefined => {
+    const { conditional } = given;
+    if (conditional === undefined) return given.source ?? given.likeliest;
+    const inner = walkEntry(conditional.entry, reader, holds, (name) =>
+      conditional.follow(name, reader),
     );
-  }
-  return environments.map((names) => new Set(names));
+    return inner ? placeOf(inner) : undefined;
+  };
+  return placeOf(target);
 }
 
 type ImportGraph = ReadonlyMap<string, ReadonlyArray<string>>;
 
 /**
- * Who imports whom, once by the likeliest file of each name and once for each set of
- * conditions. One graph for all would hold cycles that never run, such as from a file for
- * Node to a file for the browser and back.
+ * Who imports whom, once by the likeliest file of each name and once for each environment. One
+ * graph for all would hold cycles that never run, such as from a file for Node to a file for
+ * the browser and back.
  */
 function buildGraphs(
-  importsOf: ReadonlyMap<string, ReadonlyArray<ImportTarget>>,
+  importsOf: ReadonlyMap<string, ReadonlyArray<FollowedImport>>,
+  environments: ReadonlyArray<Environment>,
   runtimeOnly: boolean,
 ): ReadonlyArray<ImportGraph> {
-  const build = (follow: (target: ImportTarget) => string | undefined) =>
+  const build = (follow: (given: FollowedImport) => Place | undefined) =>
     new Map(
-      [...importsOf].map(([from, targets]) => [
+      [...importsOf].map(([from, imports]) => [
         from,
         [
-          ...new Set(targets.map(follow).filter(Predicate.isNotUndefined)),
+          ...new Set(
+            imports
+              .filter(({ kind }) => !runtimeOnly || isRuntimeKind(kind))
+              .map((given) => follow(given)?.fileRel)
+              .filter(Predicate.isNotUndefined),
+          ),
         ].sort(),
       ]),
     );
-  const environments = findEnvironments(
-    [...importsOf.values()].flat(),
-    runtimeOnly,
-  );
   const graphs = [
-    build((target) => target.fileRel),
-    ...environments.map((holding) =>
-      build((target) => fileUnder(target, holding)),
-    ),
+    build(({ target }) => target.likeliest),
+    ...environments
+      // Only TypeScript reads `types`, and it isn't there when the program runs.
+      .filter(({ reader }) => !runtimeOnly || reader === "program")
+      .map((environment) => build((given) => placeUnder(given, environment))),
   ];
   return [
     ...new Map(
@@ -879,15 +874,43 @@ function sourceOfOutput(
   for (const outDir of tsconfig?.outDirs ?? []) {
     if (!inDir(normPosix(abs), normPosix(outDir))) continue;
     for (const rootDir of tsconfig?.rootDirs ?? []) {
-      const inner = path.relative(outDir, script);
-      const source = path.join(rootDir, inner);
-      const found =
-        (inner === "" ? undefined : resolveFile(root, source)) ??
-        resolveFolderIndex(root, source);
+      const source = path.join(rootDir, path.relative(outDir, script));
+      const found = resolveFile(root, source);
       if (found !== undefined) return found;
     }
   }
   return undefined;
+}
+
+/** The `index` file that the output folder `abs` is built from, going by `outDir` and `rootDir`. */
+function folderBehind(
+  root: string,
+  abs: string,
+  tsconfig: TsconfigPaths | undefined,
+): string | undefined {
+  for (const outDir of tsconfig?.outDirs ?? []) {
+    if (!inDir(normPosix(abs), normPosix(outDir))) continue;
+    for (const rootDir of tsconfig?.rootDirs ?? []) {
+      const inner = path.relative(outDir, abs);
+      const found = resolveFolderIndex(root, path.join(rootDir, inner));
+      if (found !== undefined) return found;
+    }
+  }
+  return undefined;
+}
+
+/** The source of an entry of the package in `dirRel` that is only an output folder, such as `dist`. */
+function sourceOfFolder(
+  root: string,
+  entry: unknown,
+  dirRel: string,
+  tsconfig: TsconfigPaths | undefined,
+): string | undefined {
+  if (!Predicate.isString(entry)) return undefined;
+  const abs = path.join(root, pathInPackage(dirRel, entry));
+  return sourceOfOutput(root, abs, tsconfig) === undefined
+    ? folderBehind(root, abs, tsconfig)
+    : undefined;
 }
 
 function walkSources(
@@ -1150,20 +1173,32 @@ function uniqueByKey<A extends { readonly key: string }>(
   );
 }
 
-/** The cycles of all graphs, and every import that lies on one. */
+/** The cycles of all graphs, and every import that lies on one. The first graph holds always. */
 function findCycles(graphs: ReadonlyArray<ImportGraph>) {
   const searches = graphs.map((graph) => {
     const sccs = findCyclicSccs(graph);
-    return { graph, sccs, cycles: findElementaryCycles(graph, sccs) };
+    const cycles = findElementaryCycles(graph, sccs);
+    const starts = cycles.map((cycle) => cycle.nodes[0] ?? "");
+    const cut = sccs.filter((scc) => isCut(new Set(scc.nodes), starts));
+    const cutFiles = new Set(cut.flatMap((scc) => scc.nodes));
+    return {
+      graph,
+      sccs,
+      cycles,
+      cut,
+      complete: cycles.filter((cycle) => !cutFiles.has(cycle.nodes[0] ?? "")),
+    };
   });
   const sccs = uniqueByKey(searches.flatMap((search) => search.sccs));
   const cutKeys = new Set(
-    searches.flatMap((search) => {
-      const starts = search.cycles.map((cycle) => cycle.nodes[0] ?? "");
-      return search.sccs
-        .filter((scc) => isCut(new Set(scc.nodes), starts))
-        .map((scc) => scc.key);
-    }),
+    searches.flatMap((search) => search.cut.map((scc) => scc.key)),
+  );
+  const unconditional = new Set(
+    searches
+      .slice(0, 1)
+      .flatMap(({ graph, sccs: groups }) =>
+        groups.flatMap((group) => importsWithin(group, graph)),
+      ),
   );
   /** The imports of every group that shares a file with these, in whichever graph. */
   const importsAround = (files: ReadonlySet<string>) =>
@@ -1175,12 +1210,19 @@ function findCycles(graphs: ReadonlyArray<ImportGraph>) {
   return {
     sccs,
     cycles: uniqueByKey(searches.flatMap((search) => search.cycles)),
+    /** The cycles of the groups whose list wasn't cut. */
+    completeCycles: uniqueByKey(searches.flatMap((search) => search.complete)),
     cutGroups: sccs
       .filter((scc) => cutKeys.has(scc.key))
-      .map((scc) => ({
-        files: scc.nodes,
-        imports: [...new Set(importsAround(new Set(scc.nodes)))],
-      })),
+      .map((scc) => {
+        const imports = [...new Set(importsAround(new Set(scc.nodes)))];
+        return {
+          files: scc.nodes,
+          imports,
+          conditionalImports: imports.filter((key) => !unconditional.has(key)),
+        };
+      }),
+    unconditional,
     imports: new Set(
       searches.flatMap(({ graph, sccs: groups }) =>
         groups.flatMap((group) => importsWithin(group, graph)),
@@ -1197,57 +1239,86 @@ function importsOfGroups(
 }
 
 /**
+ * The groups of a baseline whose list of cycles looks cut, although it names no imports. Before
+ * `imports` existed, a baseline kept only the files of a cut group.
+ */
+function unrecordedGroups({
+  cycles,
+  sccs = [],
+  imports,
+}: ModuleBoundaryBaseline): ReadonlyArray<ReadonlySet<string>> {
+  if (imports !== undefined) return [];
+  const starts = cycles.map((key) => key.split(" -> ")[0] ?? "");
+  return sccs
+    .map((key) => new Set(key.split(" | ")))
+    .filter((files) => isCut(files, starts));
+}
+
+/**
  * Compares the cycles with those of the baseline. Which cycles a cut list holds changes with every
  * import, so a cut group is compared by its imports. That misses nothing, because each import
- * inside a cyclic group lies on a cycle: a new cycle needs an import that lay on none before.
+ * inside a cyclic group lies on a cycle: a new cycle needs an import that lay on none before. An
+ * import that lay on one only under some conditions counts as new once it always does.
  */
 function compareCycles(
   baseline: ModuleBoundaryBaseline,
-  cycles: ReadonlyArray<ModuleCycle>,
-  cutGroups: ReadonlyArray<CutCycleGroup>,
-  currentImports: ReadonlySet<string>,
+  {
+    cycles,
+    completeCycles,
+    cutGroups,
+    unconditional,
+    imports: currentImports,
+  }: ReturnType<typeof findCycles>,
 ) {
   const listed = new Set(baseline.cycles);
-  const recorded = new Set(baseline.imports);
-  const known = new Set([
-    ...recorded,
-    ...baseline.cycles.flatMap(importsAlong),
+  const recordedKeys = baseline.imports ?? [];
+  const conditional = new Set(
+    recordedKeys
+      .filter((key) => key.endsWith(CONDITIONAL))
+      .map((key) => key.slice(0, -CONDITIONAL.length)),
+  );
+  const recorded = new Set([
+    ...recordedKeys.filter((key) => !key.endsWith(CONDITIONAL)),
+    ...conditional,
   ]);
+  const inCycles = new Set(baseline.cycles.flatMap(importsAlong));
+  const isNowAlways = (key: string) =>
+    conditional.has(key) && unconditional.has(key);
+  const isRecorded = (key: string) => recorded.has(key) && !isNowAlways(key);
+  const isKnown = (key: string) =>
+    (recorded.has(key) || inCycles.has(key)) && !isNowAlways(key);
 
-  // Before `imports` existed, a baseline kept only the files of a cut group.
-  const cycleStarts = baseline.cycles.map((key) => key.split(" -> ")[0] ?? "");
-  const unrecordedGroups =
-    baseline.imports === undefined
-      ? (baseline.sccs ?? [])
-          .map((key) => new Set(key.split(" | ")))
-          .filter((files) => isCut(files, cycleStarts))
-      : [];
+  const unrecorded = unrecordedGroups(baseline);
   const mayBeOld = (key: string) => {
     const [from = "", to = ""] = key.split(" -> ");
-    return unrecordedGroups.some((files) => files.has(from) && files.has(to));
+    return unrecorded.some((files) => files.has(from) && files.has(to));
   };
 
-  const cutFiles = new Set(cutGroups.flatMap((group) => group.files));
+  const newImports = importsOfGroups(cutGroups).filter(
+    (key) => !isKnown(key) && !mayBeOld(key),
+  );
+  // A baseline with a complete list can't say which of its imports are conditional. A cycle that it
+  // lacks is then new, although each import is known.
+  const isComplete = recorded.size === 0 && unrecorded.length === 0;
+  const comparable =
+    isComplete && newImports.length === 0 ? cycles : completeCycles;
   return {
-    newCycles: cycles.filter(
+    newCycles: comparable.filter(
       (c) =>
-        !cutFiles.has(c.nodes[0] ?? "") &&
         !listed.has(c.key) &&
-        !importsAlong(c.key).every((key) => recorded.has(key) || mayBeOld(key)),
+        !importsAlong(c.key).every((key) => isRecorded(key) || mayBeOld(key)),
     ),
     staleCycles: [...listed]
       .filter((cycle) =>
         importsAlong(cycle).some((key) => !currentImports.has(key)),
       )
       .sort(),
-    newImports: importsOfGroups(cutGroups).filter(
-      (key) => !known.has(key) && !mayBeOld(key),
-    ),
+    newImports,
     staleImports: [...recorded]
       .filter((key) => !currentImports.has(key))
       .sort(),
     uncheckedImports: [...currentImports].filter(
-      (key) => !known.has(key) && mayBeOld(key),
+      (key) => !isKnown(key) && mayBeOld(key),
     ),
   };
 }
@@ -1278,7 +1349,7 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
       if (Result.isSuccess(parsed) && isRecord(parsed.success)) {
         return parsed.success;
       }
-      if (yield* isNamed(dir, "package.json")) {
+      if (yield* isNamed(file)) {
         const reason = Result.isFailure(parsed)
           ? parsed.failure
           : "it holds no object";
@@ -1304,7 +1375,7 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
         const tsconfigRel = normPosix(path.relative(root, tsconfigPath));
         const found: Array<string> = [];
         // A link that leads nowhere is no file, but the user meant one.
-        const own = (yield* isNamed(dir, "tsconfig.json"))
+        const own = (yield* isNamed(tsconfigPath))
           ? yield* resolveTsconfigPaths(tsconfigPath).pipe(
               Effect.catch((error) => {
                 found.push(
@@ -1325,15 +1396,13 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
           );
         }
         const fields = yield* readManifest(dir);
-        const inherited =
-          own === undefined ? outer : (scopes.get(root) ?? outer);
         const scope: ImportScope = {
           tsconfigs:
             own === undefined
               ? outer.tsconfigs
               : [own, ...(scopes.get(root)?.tsconfigs ?? [])],
           manifest: fields === undefined ? outer.manifest : { dir, fields },
-          warnings: [...inherited.warnings, ...found],
+          warnings: [...outer.warnings, ...found],
         };
         scopes.set(dir, scope);
         return scope;
@@ -1366,21 +1435,40 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
     const exportedTarget = (
       ws: WorkspacePackage,
       fileRel: string,
-      sources: ReadonlyArray<SourceChoice>,
+      entry: unknown,
+      fill: (target: string) => string = (target) => target,
     ): ImportTarget => {
-      const target = { fileRel, ws, isDeclared: true, choices: [] };
-      return withChoices(
-        target,
-        sources.map((source) => ({
-          conditions: source.conditions,
-          target: { ...target, fileRel: source.fileRel },
-        })),
+      const [tsconfig] = ws.scope.tsconfigs;
+      const placeOf = (rel: string) => ({ fileRel: rel, ws, isDeclared: true });
+      const source = sourceOfFolder(
+        root,
+        Predicate.isString(entry) ? fill(entry) : entry,
+        ws.dirRel,
+        tsconfig,
       );
+      return {
+        likeliest: placeOf(fileRel),
+        source: source === undefined ? undefined : placeOf(source),
+        conditional: conditionalEntry(
+          root,
+          path.join(root, ws.dirRel),
+          tsconfig,
+          entry,
+          placeOf,
+          { fill },
+        ),
+      };
     };
-    const exportSpecToRel = new Map<string, ImportTarget>();
+    const exportSpecToRel = new Map<
+      string,
+      ImportTarget & { readonly ws: WorkspacePackage }
+    >();
     for (const ws of workspaces) {
-      for (const [spec, { fileRel, sources }] of ws.exportSubpaths) {
-        exportSpecToRel.set(spec, exportedTarget(ws, fileRel, sources));
+      for (const [spec, { fileRel, entry }] of ws.exportSubpaths) {
+        exportSpecToRel.set(spec, {
+          ...exportedTarget(ws, fileRel, entry),
+          ws,
+        });
       }
     }
 
@@ -1406,19 +1494,25 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
         message: `"scanRoots" names what is missing or no readable folder in ${root}: ${quoted(unreadable)}`,
       });
     }
-    const zones = Object.entries(config.zones ?? {}).map(([zone, given]) => {
+    const isOutside = (rel: string) => path.isAbsolute(rel) || inDir(rel, "..");
+    const zones: Array<{ readonly zone: string; readonly prefix: string }> = [];
+    const unknownZones: Array<string> = [];
+    for (const [zone, given] of Object.entries(config.zones ?? {})) {
       const absZone = path.resolve(root, given);
-      return { zone, given, prefix: normPosix(path.relative(root, absZone)) };
-    });
-    const unknownZones = zones.filter(
-      ({ prefix }) =>
-        path.isAbsolute(prefix) ||
-        inDir(prefix, "..") ||
-        !fs.existsSync(path.join(root, prefix)),
-    );
+      const prefix = normPosix(path.relative(root, absZone));
+      const real = yield* realPathOf(absZone);
+      const realRel = real && normPosix(path.relative(root, real));
+      if (realRel === undefined || isOutside(prefix) || isOutside(realRel)) {
+        unknownZones.push(given);
+        continue;
+      }
+      // The disk may find `src/UI` for `src/ui`, and the scanned files have the name on the disk.
+      const isSameName = realRel.toLowerCase() === prefix.toLowerCase();
+      zones.push({ zone, prefix: isSameName ? realRel : prefix });
+    }
     if (unknownZones.length > 0) {
       return yield* new ModuleBoundaryError({
-        message: `"zones" names what is missing or outside ${root}: ${quoted(unknownZones.map(({ given }) => given))}`,
+        message: `"zones" names what is missing or outside ${root}: ${quoted(unknownZones)}`,
       });
     }
     const excludeDirs = new Set<string>([
@@ -1472,18 +1566,29 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
     const workspaceOfFile = (rel: string): WorkspacePackage | undefined =>
       workspaces.find((w) => inDir(rel, w.dirRel));
 
+    /** Shows what can't be read in `scope`, now that an import or a checked file asks for it. */
+    const warnOfScope = (scope: ImportScope | undefined) => {
+      for (const warning of scope?.warnings ?? []) warnings.add(warning);
+    };
+
     /** Where a file that an alias or the like names belongs, and whether others may enter there. */
-    const enter = (fileRel: string): ImportTarget => {
+    const enter = (fileRel: string): Place => {
       const ws = workspaceOfFile(fileRel);
+      warnOfScope(ws?.scope);
       const isDeclared = ws === undefined || ws.entryFilesRel.has(fileRel);
-      return { fileRel, ws, isDeclared, choices: [] };
+      return { fileRel, ws, isDeclared };
     };
 
     const resolvePackage = (specifier: string): ImportTarget | undefined => {
+      warnOfScope(workspaces.find(({ name }) => name === specifier)?.scope);
       const declared = exportSpecToRel.get(specifier);
-      if (declared !== undefined) return declared;
+      if (declared !== undefined) {
+        warnOfScope(declared.ws.scope);
+        return declared;
+      }
       const ws = workspaces.find((w) => specifier.startsWith(`${w.name}/`));
       if (ws === undefined) return undefined;
+      warnOfScope(ws.scope);
       const inner = path.posix.join(
         ws.dirRel,
         specifier.slice(ws.name.length + 1),
@@ -1495,25 +1600,17 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
       );
       const [tsconfig] = ws.scope.tsconfigs;
       if (exported[0] !== undefined) {
-        const file = likeliestFile(root, exported, tsconfig);
+        const file = preferSource(filesOfTargets(root, exported, tsconfig));
         const isBuilt = filesOfTargets(root, exported, undefined).length > 0;
         // Before a build, nothing is there yet. A name that leads to a file by its folders goes deep.
         const isElsewhere = file !== undefined && file !== inside;
         if (isBuilt || isElsewhere || inside === undefined) {
-          return exportedTarget(
-            ws,
-            file ?? exported[0],
-            sourcesInPackage(
-              root,
-              ws.dirRel,
-              choicesOf(entries, specifier),
-              tsconfig,
-            ),
-          );
+          const { entry, fill } = lookUp(entries, specifier);
+          return exportedTarget(ws, file ?? exported[0], entry, fill);
         }
       }
       const fileRel = inside ?? normPosix(inner);
-      return { fileRel, ws, isDeclared: false, choices: [] };
+      return { likeliest: { fileRel, ws, isDeclared: false } };
     };
 
     /** Follows a name in TypeScript's order: an alias, a name of the package itself, another package. */
@@ -1523,38 +1620,29 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
     ): ImportTarget | undefined => {
       const viaPackage = resolvePackage(specifier);
       const viaAlias = (fileRel: string): ImportTarget => {
-        const target = enter(fileRel);
+        const place = enter(fileRel);
+        const other = viaPackage?.likeliest;
         const isExported =
-          viaPackage?.isDeclared === true &&
-          viaPackage.ws?.name === target.ws?.name;
-        return { ...target, isDeclared: target.isDeclared || isExported };
+          other?.isDeclared === true && other.ws?.name === place.ws?.name;
+        return {
+          likeliest: { ...place, isDeclared: place.isDeclared || isExported },
+        };
       };
       const alias = resolveAlias(root, specifier, scope.tsconfigs);
       if (alias !== undefined && !isBuildOutput(alias)) return viaAlias(alias);
 
-      const own = resolveOwnName(root, specifier, scope);
-      let likeliest: ImportTarget | undefined;
-      if (own.file !== undefined) likeliest = enter(own.file);
-      else if (own.bare.length === 0) likeliest = viaPackage;
-      else {
-        likeliest = own.bare
-          .map((bare) => resolveName(bare, scope))
-          .find(Predicate.isNotUndefined);
-      }
-      const other =
-        likeliest &&
-        withChoices(
-          likeliest,
-          own.choices.map((choice) => ({
-            conditions: choice.conditions,
-            target:
-              "bare" in choice
-                ? resolveName(choice.bare, scope)
-                : enter(choice.fileRel),
-          })),
-        );
+      const own = resolveOwnName(root, specifier, scope, enter, (bare) =>
+        resolveName(bare, scope),
+      );
+      let other = viaPackage;
+      if (own.file !== undefined) other = { likeliest: enter(own.file) };
+      else if (own.bare !== undefined) other = resolveName(own.bare, scope);
       // An alias into `dist` counts last, because the others can name the source.
-      return other ?? (alias === undefined ? undefined : viaAlias(alias));
+      const found =
+        other ?? (alias === undefined ? undefined : viaAlias(alias));
+      return own.conditional === undefined
+        ? found
+        : { ...(found ?? NOWHERE), conditional: own.conditional };
     };
 
     const sortedZones = zones.toSorted(
@@ -1574,10 +1662,7 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
 
     const violations: Array<ModuleBoundaryViolation> = [];
     const seenViolationKeys = new Set<string>();
-    const importsOf = new Map<string, ReadonlyArray<ImportTarget>>();
-    const warnOnce = (found: ReadonlyArray<string>) => {
-      for (const warning of found) warnings.add(warning);
-    };
+    const importsOf = new Map<string, ReadonlyArray<FollowedImport>>();
 
     const pushViolation = (
       rule: string,
@@ -1594,8 +1679,6 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
 
     for (const absPath of files) {
       const fromRel = normPosix(path.relative(root, absPath));
-      const fromWs = workspaceOfFile(fromRel);
-      const fromZone = zoneOfFile(fromRel);
       const src = yield* Effect.tryPromise({
         try: (signal) => fsp.readFile(absPath, { encoding: "utf8", signal }),
         catch: (error) =>
@@ -1605,8 +1688,12 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
       });
       const imports = extractModuleImports(src, fromRel);
       const scope = yield* scopeOf(path.dirname(absPath));
-      warnOnce(scope.warnings);
-      const followed: Array<ImportTarget> = [];
+      warnOfScope(scope);
+      const canBeCompiled =
+        fromRel.endsWith(".cts") ||
+        (/\.(?:[jt]s|[jt]sx)$/u.test(fromRel) &&
+          scope.manifest?.fields["type"] !== "module");
+      const followed: Array<FollowedImport> = [];
 
       for (const { specifier, kind } of imports) {
         if (
@@ -1637,74 +1724,82 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
           target =
             fileRel === undefined
               ? undefined
-              : { ...enter(fileRel), isDeclared: false };
+              : { likeliest: { ...enter(fileRel), isDeclared: false } };
         } else {
           target = resolveName(specifier, scope);
         }
         if (target === undefined) continue;
-        if (!runtimeOnly || isRuntimeKind(kind)) followed.push(target);
+        followed.push({ specifier, kind, target, canBeCompiled });
+      }
 
-        const enteredPackages = new Set<string>();
-        for (const { fileRel: targetRel, ws, isDeclared } of allPlaces(
-          target,
-        )) {
-          warnOnce(ws?.scope.warnings ?? []);
+      importsOf.set(fromRel, followed);
+    }
 
-          // One message for each package is enough, however many files its entry names.
-          const targetWs =
-            ws === undefined || enteredPackages.has(ws.name) ? undefined : ws;
-          if (ws !== undefined) enteredPackages.add(ws.name);
+    const entries = new Set(
+      [...importsOf.values()]
+        .flat()
+        .flatMap(({ target }) => entriesBehind(target)),
+    );
+    const environments = findEnvironments(
+      [...entries].flatMap((entry) => conditionChains(entry)),
+    );
 
-          // 1. Entry-point encapsulation check
-          if (
-            enforceEncap &&
-            targetWs !== undefined &&
-            fromWs?.name !== targetWs.name &&
-            !isDeclared
-          ) {
-            pushViolation(
-              "no-deep-internal-import",
-              fromRel,
-              targetRel,
-              specifier,
-              kind,
-            );
-          }
+    for (const [fromRel, followed] of importsOf) {
+      const fromWs = workspaceOfFile(fromRel);
+      const fromZone = zoneOfFile(fromRel);
+      for (const given of followed) {
+        const { specifier, kind, target } = given;
+        const places = [
+          target.likeliest,
+          ...(target.conditional === undefined
+            ? [target.source]
+            : environments.map((environment) =>
+                placeUnder(given, environment),
+              )),
+        ].filter(Predicate.isNotUndefined);
 
-          // 2. Cross-seam / workspace DAG check
-          if (
-            enforceDag &&
-            fromWs !== undefined &&
-            targetWs !== undefined &&
-            fromWs.name !== targetWs.name &&
-            !fromWs.allowedWorkspaceDeps.has(targetWs.name)
-          ) {
-            pushViolation(
-              "no-cross-seam-leak",
-              fromRel,
-              targetRel,
-              specifier,
-              kind,
-            );
+        // One message of each rule is enough for a package or a zone, however many files its
+        // entry names. The likeliest file comes first, so that a baseline keeps its keys.
+        const reported = new Set<string>();
+        const reportOnce = (rule: string, to: string, targetRel: string) => {
+          const key = `${rule} ${to}`;
+          if (reported.has(key)) return;
+          reported.add(key);
+          pushViolation(rule, fromRel, targetRel, specifier, kind);
+        };
+        for (const { fileRel: targetRel, ws: targetWs, isDeclared } of places) {
+          if (targetWs !== undefined && fromWs?.name !== targetWs.name) {
+            // 1. Entry-point encapsulation check
+            if (enforceEncap && !isDeclared) {
+              reportOnce("no-deep-internal-import", targetWs.name, targetRel);
+            }
+
+            // 2. Cross-seam / workspace DAG check
+            if (
+              enforceDag &&
+              fromWs !== undefined &&
+              !fromWs.allowedWorkspaceDeps.has(targetWs.name)
+            ) {
+              reportOnce("no-cross-seam-leak", targetWs.name, targetRel);
+            }
           }
 
           // 3. Explicit zone forbidden rules (if configured)
           const toZone = zoneOfFile(targetRel);
           const explicitRule = forbiddenMap.get(`${fromZone}->${toZone}`);
           if (explicitRule !== undefined) {
-            pushViolation(explicitRule, fromRel, targetRel, specifier, kind);
+            reportOnce(explicitRule, toZone, targetRel);
           }
         }
       }
-
-      importsOf.set(fromRel, followed);
     }
 
     violations.sort((a, b) => compareCodepoints(a.key, b.key));
 
-    const { sccs, cycles, cutGroups, imports } = findCycles(
-      enforceAcyclic ? buildGraphs(importsOf, runtimeOnly) : [],
+    const found = findCycles(
+      enforceAcyclic ? buildGraphs(importsOf, environments, runtimeOnly) : [],
     );
+    const { sccs, cycles, cutGroups } = found;
 
     let ratchet: BaselineRatchetResult | undefined;
     if (options.baselinePath !== undefined) {
@@ -1738,7 +1833,7 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
         baselinePath: resolvedBaseline,
         newViolations,
         staleViolations,
-        ...compareCycles(baselineDecoded.success, cycles, cutGroups, imports),
+        ...compareCycles(baselineDecoded.success, found),
       };
     }
 
@@ -1854,15 +1949,22 @@ const writeBaseline = Effect.fnUntraced(function* (
   target: string,
   report: ModuleBoundaryReport,
 ) {
-  const snapshot: ModuleBoundaryBaseline = {
+  const lists: ModuleBoundaryBaseline = {
     version: 1,
     violations: report.violations.map((v) => v.key),
     cycles: report.cycles.map((c) => c.key),
     sccs: report.sccs.map((s) => s.key),
-    ...(report.cutGroups.length > 0 && {
-      imports: importsOfGroups(report.cutGroups),
-    }),
   };
+  // The cycles of several environments can add up to a full list that looks cut.
+  const looksCut = unrecordedGroups(lists).length > 0;
+  const conditional = new Set(
+    report.cutGroups.flatMap((group) => group.conditionalImports),
+  );
+  const imports = importsOfGroups(report.cutGroups).map((key) =>
+    conditional.has(key) ? `${key}${CONDITIONAL}` : key,
+  );
+  const snapshot: ModuleBoundaryBaseline =
+    report.cutGroups.length > 0 || looksCut ? { ...lists, imports } : lists;
   const failed = (error: unknown) =>
     new ModuleBoundaryError({
       message: error instanceof Error ? error.message : String(error),
