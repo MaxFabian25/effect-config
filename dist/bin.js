@@ -954,8 +954,7 @@ var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect4.gen(function*
     return {
       compilerOptions: {},
       pathsDir: undefined,
-      unresolvedExtends: [],
-      references: []
+      unresolvedExtends: []
     };
   }
   const nextVisited = new Set(visited);
@@ -981,8 +980,7 @@ var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect4.gen(function*
     const parentConfig = yield* resolveTsconfig(resolvedExt, nextVisited).pipe(Effect4.orElseSucceed(() => ({
       compilerOptions: {},
       pathsDir: undefined,
-      unresolvedExtends: [ext],
-      references: []
+      unresolvedExtends: [ext]
     })));
     Object.assign(mergedOptions, parentConfig.compilerOptions);
     pathsDir = parentConfig.pathsDir ?? pathsDir;
@@ -995,35 +993,11 @@ var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect4.gen(function*
     if (raw["compilerOptions"]["paths"] !== undefined)
       pathsDir = dir;
   }
-  const references = Array.isArray(raw["references"]) ? raw["references"] : [];
-  return {
-    compilerOptions: mergedOptions,
-    pathsDir,
-    unresolvedExtends,
-    references: getStringArray(references.map((entry) => isRecord(entry) ? entry["path"] : undefined))
-  };
-});
-var findReferencedOutputs = Effect4.fnUntraced(function* (configDir, references, outDirs) {
-  const fsSvc = yield* DoctorFileSystem;
-  const found = [];
-  for (const given of references) {
-    const named = path5.resolve(configDir, given);
-    const file = given.endsWith(".json") ? named : path5.join(named, "tsconfig.json");
-    if (path5.basename(file) === "tsconfig.json" && (yield* fsSvc.exists(path5.join(path5.dirname(file), "package.json")))) {
-      continue;
-    }
-    const options = yield* resolveTsconfig(file).pipe(Effect4.map(({ compilerOptions }) => compilerOptions), Effect4.orElseSucceed(() => ({})));
-    if (options["noEmit"] === true)
-      continue;
-    const isNew = [options["outDir"], options["declarationDir"]].filter(Predicate2.isString).map((folder) => path5.resolve(folder.replace(CONFIG_DIR, () => path5.dirname(file)))).some((folder) => !outDirs.includes(folder));
-    if (isNew)
-      found.push(given);
-  }
-  return found;
+  return { compilerOptions: mergedOptions, pathsDir, unresolvedExtends };
 });
 var resolveTsconfigPaths = Effect4.fn("resolveTsconfigPaths")(function* (tsconfigPath) {
   const configDir = path5.dirname(path5.resolve(tsconfigPath));
-  const { compilerOptions, pathsDir, unresolvedExtends, references } = yield* resolveTsconfig(tsconfigPath);
+  const { compilerOptions, pathsDir, unresolvedExtends } = yield* resolveTsconfig(tsconfigPath);
   const absolute = (folder, from) => path5.resolve(from, folder.replace(CONFIG_DIR, () => configDir));
   const folder = (key) => {
     const value = compilerOptions[key];
@@ -1036,13 +1010,11 @@ var resolveTsconfigPaths = Effect4.fn("resolveTsconfigPaths")(function* (tsconfi
     aliases.set(alias, getStringArray(targets).map((target) => absolute(target, base)));
   }
   const rootDir = folder("rootDir");
-  const outDirs = [folder("outDir"), folder("declarationDir")].filter(Predicate2.isNotUndefined);
   const result = {
     aliases,
-    outDirs,
+    outDirs: [folder("outDir"), folder("declarationDir")].filter(Predicate2.isNotUndefined),
     rootDirs: rootDir === undefined ? [configDir, path5.join(configDir, "src")] : [rootDir],
-    unresolvedExtends,
-    referencedOutputs: yield* findReferencedOutputs(configDir, references, outDirs)
+    unresolvedExtends
   };
   return result;
 });
@@ -8849,9 +8821,6 @@ var checkModuleBoundaries = Effect15.fn("checkModuleBoundaries")(function* (root
     })) : undefined;
     if (own !== undefined && own.unresolvedExtends.length > 0) {
       found.push(`${tsconfigRel} extends ${quoted(new Set(own.unresolvedExtends))}, which can't be read. Any import through "paths" or "outDir" from there went unchecked.`);
-    }
-    if (own !== undefined && own.referencedOutputs.length > 0) {
-      found.push(`${tsconfigRel} names ${quoted(own.referencedOutputs)} under "references", and only there an "outDir" is set. Any import that leads only into that folder went unchecked.`);
     }
     const { fields, warning } = yield* readManifest(root, dir);
     if (warning !== undefined)

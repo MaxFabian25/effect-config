@@ -1144,11 +1144,6 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
             `${tsconfigRel} extends ${quoted(new Set(own.unresolvedExtends))}, which can't be read. Any import through "paths" or "outDir" from there went unchecked.`,
           );
         }
-        if (own !== undefined && own.referencedOutputs.length > 0) {
-          found.push(
-            `${tsconfigRel} names ${quoted(own.referencedOutputs)} under "references", and only there an "outDir" is set. Any import that leads only into that folder went unchecked.`,
-          );
-        }
         const { fields, warning } = yield* readManifest(root, dir);
         if (warning !== undefined) found.push(warning);
         const scope: ImportScope = {

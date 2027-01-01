@@ -595,8 +595,7 @@ var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect2.gen(function*
     return {
       compilerOptions: {},
       pathsDir: undefined,
-      unresolvedExtends: [],
-      references: []
+      unresolvedExtends: []
     };
   }
   const nextVisited = new Set(visited);
@@ -622,8 +621,7 @@ var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect2.gen(function*
     const parentConfig = yield* resolveTsconfig(resolvedExt, nextVisited).pipe(Effect2.orElseSucceed(() => ({
       compilerOptions: {},
       pathsDir: undefined,
-      unresolvedExtends: [ext],
-      references: []
+      unresolvedExtends: [ext]
     })));
     Object.assign(mergedOptions, parentConfig.compilerOptions);
     pathsDir = parentConfig.pathsDir ?? pathsDir;
@@ -636,35 +634,11 @@ var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect2.gen(function*
     if (raw["compilerOptions"]["paths"] !== undefined)
       pathsDir = dir;
   }
-  const references = Array.isArray(raw["references"]) ? raw["references"] : [];
-  return {
-    compilerOptions: mergedOptions,
-    pathsDir,
-    unresolvedExtends,
-    references: getStringArray(references.map((entry) => isRecord(entry) ? entry["path"] : undefined))
-  };
-});
-var findReferencedOutputs = Effect2.fnUntraced(function* (configDir, references, outDirs) {
-  const fsSvc = yield* DoctorFileSystem;
-  const found = [];
-  for (const given of references) {
-    const named = path2.resolve(configDir, given);
-    const file = given.endsWith(".json") ? named : path2.join(named, "tsconfig.json");
-    if (path2.basename(file) === "tsconfig.json" && (yield* fsSvc.exists(path2.join(path2.dirname(file), "package.json")))) {
-      continue;
-    }
-    const options = yield* resolveTsconfig(file).pipe(Effect2.map(({ compilerOptions }) => compilerOptions), Effect2.orElseSucceed(() => ({})));
-    if (options["noEmit"] === true)
-      continue;
-    const isNew = [options["outDir"], options["declarationDir"]].filter(Predicate2.isString).map((folder) => path2.resolve(folder.replace(CONFIG_DIR, () => path2.dirname(file)))).some((folder) => !outDirs.includes(folder));
-    if (isNew)
-      found.push(given);
-  }
-  return found;
+  return { compilerOptions: mergedOptions, pathsDir, unresolvedExtends };
 });
 var resolveTsconfigPaths = Effect2.fn("resolveTsconfigPaths")(function* (tsconfigPath) {
   const configDir = path2.dirname(path2.resolve(tsconfigPath));
-  const { compilerOptions, pathsDir, unresolvedExtends, references } = yield* resolveTsconfig(tsconfigPath);
+  const { compilerOptions, pathsDir, unresolvedExtends } = yield* resolveTsconfig(tsconfigPath);
   const absolute = (folder, from) => path2.resolve(from, folder.replace(CONFIG_DIR, () => configDir));
   const folder = (key) => {
     const value = compilerOptions[key];
@@ -677,13 +651,11 @@ var resolveTsconfigPaths = Effect2.fn("resolveTsconfigPaths")(function* (tsconfi
     aliases.set(alias, getStringArray(targets).map((target) => absolute(target, base)));
   }
   const rootDir = folder("rootDir");
-  const outDirs = [folder("outDir"), folder("declarationDir")].filter(Predicate2.isNotUndefined);
   const result = {
     aliases,
-    outDirs,
+    outDirs: [folder("outDir"), folder("declarationDir")].filter(Predicate2.isNotUndefined),
     rootDirs: rootDir === undefined ? [configDir, path2.join(configDir, "src")] : [rootDir],
-    unresolvedExtends,
-    referencedOutputs: yield* findReferencedOutputs(configDir, references, outDirs)
+    unresolvedExtends
   };
   return result;
 });

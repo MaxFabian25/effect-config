@@ -2463,22 +2463,26 @@ describe("effect-boundaries / module-boundaries", () => {
       withFixture(
         {
           "tsconfig.json": JSON.stringify({
-            compilerOptions: { paths: { "@b": ["./src/b.ts"] } },
+            files: [],
+            references: [{ path: "./src" }],
+          }),
+          "src/tsconfig.json": JSON.stringify({
+            compilerOptions: { paths: { "@b": ["./b.ts"] } },
           }),
           "src/a.ts": 'import "@b";\n',
           "src/b.ts": 'import "./a.ts";\n',
         },
         (dir) => {
-          let reads = 0;
-          // After the first read, the file holds the start of a save.
+          const seen = new Set<string>();
+          // After the first read, a config holds the start of a save.
           const readFile = new Proxy(fsDefault.readFile, {
             apply: (target, self, args: Array<unknown>) => {
-              const isConfig = String(args[0]).endsWith("tsconfig.json");
-              if (isConfig) reads += 1;
-              const answer: unknown =
-                isConfig && reads > 1
-                  ? Promise.resolve("{")
-                  : Reflect.apply(target, self, args);
+              const file = String(args[0]);
+              const isAgain = seen.has(file);
+              if (file.endsWith("tsconfig.json")) seen.add(file);
+              const answer: unknown = isAgain
+                ? Promise.resolve("{")
+                : Reflect.apply(target, self, args);
               return answer;
             },
           });
@@ -2615,7 +2619,7 @@ describe("effect-boundaries / module-boundaries", () => {
   );
 
   it.effect(
-    "warns about a broken package.json, a dangling tsconfig.json and an outDir under references, and still passes",
+    "warns about a broken package.json and a dangling tsconfig.json, and still passes",
     () =>
       withFixture(
         {
@@ -2626,60 +2630,6 @@ describe("effect-boundaries / module-boundaries", () => {
             name: "dangling",
           }),
           "packages/dangling/a.ts": "",
-          "packages/referring/package.json": JSON.stringify({
-            name: "referring",
-          }),
-          "packages/referring/a.ts": "",
-          "packages/referring/tsconfig.json": JSON.stringify({
-            files: [],
-            references: [
-              { path: "./tsconfig.build.json" },
-              { path: "./tsconfig.test.json" },
-              { path: "./tsconfig.check.json" },
-              { path: "./inner" },
-              { path: "./other" },
-              { path: "./other/tsconfig.json" },
-              { path: "./gone.json" },
-            ],
-          }),
-          "packages/referring/tsconfig.build.json": JSON.stringify({
-            extends: "./tsconfig.out.json",
-          }),
-          "packages/referring/tsconfig.out.json": JSON.stringify({
-            compilerOptions: { outDir: "lib" },
-          }),
-          "packages/referring/tsconfig.test.json": "{}",
-          "packages/referring/tsconfig.check.json": JSON.stringify({
-            extends: "./tsconfig.out.json",
-            compilerOptions: { noEmit: true },
-          }),
-          // The package's own config sets the same folder, so its source is known.
-          "packages/same/package.json": JSON.stringify({ name: "same" }),
-          "packages/same/a.ts": "",
-          // References aren't inherited.
-          "packages/heir/package.json": JSON.stringify({ name: "heir" }),
-          "packages/heir/a.ts": "",
-          "packages/heir/tsconfig.json": JSON.stringify({
-            extends: "./tsconfig.base.json",
-          }),
-          "packages/heir/tsconfig.base.json": JSON.stringify({
-            references: [{ path: "../referring/tsconfig.out.json" }],
-          }),
-          "packages/same/tsconfig.json": JSON.stringify({
-            compilerOptions: { outDir: "lib" },
-            references: [{ path: "./tsconfig.build.json" }],
-          }),
-          "packages/same/tsconfig.build.json": JSON.stringify({
-            compilerOptions: { outDir: "${configDir}/lib" },
-          }),
-          // Files there read this config themselves, but the package's entries don't.
-          "packages/referring/inner/tsconfig.json": JSON.stringify({
-            compilerOptions: { outDir: "../lib" },
-          }),
-          "packages/referring/other/package.json": "{}",
-          "packages/referring/other/tsconfig.json": JSON.stringify({
-            compilerOptions: { outDir: "lib" },
-          }),
         },
         (dir) =>
           Effect.gen(function* () {
@@ -2699,7 +2649,6 @@ describe("effect-boundaries / module-boundaries", () => {
               expect.stringMatching(
                 /^packages\/dangling\/tsconfig\.json can't be read \(.*ENOENT.*\)\. Any import through "paths" or "outDir" from there went unchecked\.$/u,
               ),
-              'packages/referring/tsconfig.json names "./tsconfig.build.json", "./inner" under "references", and only there an "outDir" is set. Any import that leads only into that folder went unchecked.',
             ]);
           }),
       ),
