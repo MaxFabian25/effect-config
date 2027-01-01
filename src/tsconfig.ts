@@ -140,6 +140,8 @@ interface ResolvedTsconfig {
   /** The folder of the file that sets `paths`, because its targets start there. */
   readonly pathsDir: string | undefined;
   readonly unresolvedExtends: ReadonlyArray<string>;
+  /** Each path under `references` in the file itself. What it extends passes none on. */
+  readonly references: ReadonlyArray<string>;
 }
 
 const CONFIG_DIR = "${configDir}";
@@ -170,6 +172,7 @@ export const resolveTsconfig = (
         compilerOptions: {},
         pathsDir: undefined,
         unresolvedExtends: [],
+        references: [],
       };
     }
     const nextVisited = new Set(visited);
@@ -205,6 +208,7 @@ export const resolveTsconfig = (
           compilerOptions: {},
           pathsDir: undefined,
           unresolvedExtends: [ext],
+          references: [],
         })),
       );
       Object.assign(mergedOptions, parentConfig.compilerOptions);
@@ -222,7 +226,19 @@ export const resolveTsconfig = (
       if (raw["compilerOptions"]["paths"] !== undefined) pathsDir = dir;
     }
 
-    return { compilerOptions: mergedOptions, pathsDir, unresolvedExtends };
+    const references = Array.isArray(raw["references"])
+      ? raw["references"]
+      : [];
+    return {
+      compilerOptions: mergedOptions,
+      pathsDir,
+      unresolvedExtends,
+      references: getStringArray(
+        references.map((entry: unknown) =>
+          isRecord(entry) ? entry["path"] : undefined,
+        ),
+      ),
+    };
   });
 
 /** What a `tsconfig.json`, with everything it extends, says about where an import leads. */
@@ -240,26 +256,27 @@ export interface TsconfigPaths {
 
 /**
  * The configs under `references` that set an output folder of their own, which isn't in
- * `outDirs`. A reference to a folder or its `tsconfig.json` is left out, because the files
- * there find that config themselves.
+ * `outDirs`. A `tsconfig.json` beside a `package.json` is left out, because that package's
+ * entries are looked up with it.
  */
 const findReferencedOutputs = Effect.fnUntraced(function* (
-  tsconfigPath: string,
+  configDir: string,
+  references: ReadonlyArray<string>,
   outDirs: ReadonlyArray<string>,
 ) {
-  const raw = yield* readJsoncFile(tsconfigPath);
-  const references = isRecord(raw) ? raw["references"] : undefined;
+  const fsSvc = yield* DoctorFileSystem;
   const found: Array<string> = [];
-  for (const reference of Array.isArray(references) ? references : []) {
-    const given: unknown = isRecord(reference) ? reference["path"] : undefined;
+  for (const given of references) {
+    const named = path.resolve(configDir, given);
+    const file = given.endsWith(".json")
+      ? named
+      : path.join(named, "tsconfig.json");
     if (
-      !Predicate.isString(given) ||
-      !given.endsWith(".json") ||
-      path.basename(given) === "tsconfig.json"
+      path.basename(file) === "tsconfig.json" &&
+      (yield* fsSvc.exists(path.join(path.dirname(file), "package.json")))
     ) {
       continue;
     }
-    const file = path.resolve(path.dirname(tsconfigPath), given);
     const options = yield* resolveTsconfig(file).pipe(
       Effect.map(({ compilerOptions }) => compilerOptions),
       Effect.orElseSucceed((): Record<string, unknown> => ({})),
@@ -280,7 +297,7 @@ const findReferencedOutputs = Effect.fnUntraced(function* (
 export const resolveTsconfigPaths = Effect.fn("resolveTsconfigPaths")(
   function* (tsconfigPath: string) {
     const configDir = path.dirname(path.resolve(tsconfigPath));
-    const { compilerOptions, pathsDir, unresolvedExtends } =
+    const { compilerOptions, pathsDir, unresolvedExtends, references } =
       yield* resolveTsconfig(tsconfigPath);
     const absolute = (folder: string, from: string) =>
       path.resolve(
@@ -317,7 +334,11 @@ export const resolveTsconfigPaths = Effect.fn("resolveTsconfigPaths")(
           ? [configDir, path.join(configDir, "src")]
           : [rootDir],
       unresolvedExtends,
-      referencedOutputs: yield* findReferencedOutputs(tsconfigPath, outDirs),
+      referencedOutputs: yield* findReferencedOutputs(
+        configDir,
+        references,
+        outDirs,
+      ),
     };
     return result;
   },

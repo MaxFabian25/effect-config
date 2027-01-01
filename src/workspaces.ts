@@ -79,18 +79,17 @@ export const findWorkspaceFolders = Effect.fn("findWorkspaceFolders")(
     ): Effect.Effect<void> =>
       Effect.gen(function* () {
         // The root is no member of its own workspace.
-        if (
+        const isWanted =
           folder !== "" &&
           folder !== "." &&
           fits(folder, pattern) &&
-          !unwanted.some((other) => fits(folder, other))
-        ) {
-          if (yield* fsSvc.exists(path.join(root, folder, "package.json"))) {
-            found.add(folder);
-          } else if (depth === 0) {
-            onPassedOver(folder);
-          }
-        }
+          !unwanted.some((other) => fits(folder, other));
+        const isPackage =
+          isWanted &&
+          (yield* fsSvc.exists(path.join(root, folder, "package.json")));
+        if (isPackage) found.add(folder);
+        const isPassedOver = isWanted && !isPackage;
+        if (isPassedOver && depth === 0) onPassedOver(folder);
         if (depth === 0) return;
         const isDeep = depth === Number.POSITIVE_INFINITY;
         const noEntries: ReadonlyArray<DirEntry> = [];
@@ -102,6 +101,13 @@ export const findWorkspaceFolders = Effect.fn("findWorkspaceFolders")(
               return noEntries;
             }),
           );
+        // It can be a link that leads nowhere.
+        if (
+          isPassedOver &&
+          entries.some(({ name }) => name === "package.json")
+        ) {
+          onPassedOver(folder);
+        }
         for (const { name, isDirectory, isSymbolicLink } of entries) {
           if (
             name === "node_modules" ||

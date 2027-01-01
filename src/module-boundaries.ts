@@ -94,6 +94,8 @@ export interface WorkspacePackage {
   /** Each name with a `*` that the package exports, and each name that leads nowhere, such as to `null`. */
   readonly wildcardExports: ReadonlyMap<string, ReadonlyArray<string>>;
   readonly allowedWorkspaceDeps: ReadonlySet<string>;
+  /** The source of a `main` that names only an output folder, such as `dist`. */
+  readonly mainSource: string | undefined;
   /** The nearest `tsconfig.json`, which says what the package is built from. */
   readonly tsconfig: TsconfigPaths | undefined;
   /** What can't be read in the config files that decide where its names lead. */
@@ -161,6 +163,19 @@ export interface CheckModuleBoundariesOptions {
   readonly baselinePath?: string | undefined;
 }
 
+/** A zone of the config by one of its paths, from the root. */
+interface ZonePath {
+  readonly zone: string;
+  readonly prefix: string;
+}
+
+/** The deepest zone first. */
+function byDepth(a: ZonePath, b: ZonePath): number {
+  return (
+    b.prefix.length - a.prefix.length || compareCodepoints(a.prefix, b.prefix)
+  );
+}
+
 /** What decides, for the files of one folder, where a name leads. */
 interface ImportScope {
   /** The nearest `tsconfig.json`, then the one in the root. */
@@ -178,6 +193,8 @@ interface ImportScope {
 
 interface ImportTarget {
   readonly fileRel: string;
+  /** The source that `fileRel` is built from, where that is only an output folder. */
+  readonly source?: string | undefined;
   readonly ws: WorkspacePackage | undefined;
   /** Whether the import enters `ws` where that package lets others in. */
   readonly isDeclared: boolean;
@@ -299,6 +316,52 @@ const realPathOf = (absPath: string): Effect.Effect<string | undefined> =>
     try: () => fsp.realpath(absPath),
     catch: () => undefined,
   }).pipe(Effect.orElseSucceed(() => undefined));
+
+/**
+ * Gives a path below `root` the names that the disk lists for it. They differ from the given ones
+ * only on a disk that finds a name in another letter case or Unicode form, because any other disk
+ * lists each name that it finds. A link stays a link, and what isn't there stays as given.
+ */
+function diskSpelling(root: string) {
+  const fold = (name: string) => name.normalize("NFC").toLowerCase();
+  const listings = new Map<
+    string,
+    {
+      readonly names: ReadonlySet<string>;
+      readonly byFold: Map<string, string>;
+    }
+  >();
+  const listingOf = Effect.fnUntraced(function* (dir: string) {
+    const known = listings.get(dir);
+    if (known !== undefined) return known;
+    const fsSvc = yield* DoctorFileSystem;
+    const names = yield* fsSvc
+      .listDir(dir)
+      .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+    const listing = {
+      names: new Set(names),
+      byFold: new Map(names.map((name) => [fold(name), name])),
+    };
+    listings.set(dir, listing);
+    return listing;
+  });
+  return Effect.fnUntraced(function* (rel: string) {
+    const fsSvc = yield* DoctorFileSystem;
+    const names: Array<string> = [];
+    for (const name of rel.split("/")) {
+      const dir = path.join(root, ...names);
+      const listing = yield* listingOf(dir);
+      const other = listing.names.has(name)
+        ? undefined
+        : listing.byFold.get(fold(name));
+      // Without this, an unbuilt `Src` would count as `src` on a disk that tells them apart.
+      const isSame =
+        other !== undefined && (yield* fsSvc.exists(path.join(dir, name)));
+      names.push(isSame ? other : name);
+    }
+    return names.join("/");
+  });
+}
 
 const isReadableFolder = (absPath: string): Effect.Effect<boolean> =>
   Effect.tryPromise({
@@ -525,6 +588,7 @@ const discoverWorkspaces = Effect.fnUntraced(function* (
     const { tsconfigs, warnings } = yield* scopeOf(path.join(root, dirRel));
     const [tsconfig] = tsconfigs;
     const entryFilesRel = new Set<string>();
+    let mainSource: string | undefined;
     const exportSubpaths = new Map<string, string>();
     const wildcardExports = new Map<string, ReadonlyArray<string>>();
 
@@ -560,16 +624,11 @@ const discoverWorkspaces = Effect.fnUntraced(function* (
     } else {
       const { main } = pkg;
       if (Predicate.isString(main)) {
-        const source = sourceOfFolder(
+        addExportMapping(".", [main]);
+        mainSource = sourceOfFolder(
           root,
           path.join(root, dirRel, main),
           tsconfig,
-        );
-        addExportMapping(
-          ".",
-          source === undefined
-            ? [main]
-            : [path.posix.relative(dirRel, source), main],
         );
       } else if (entry !== undefined) {
         addExportMapping(".", [path.posix.relative(dirRel, entry)]);
@@ -594,6 +653,7 @@ const discoverWorkspaces = Effect.fnUntraced(function* (
       exportSubpaths,
       wildcardExports,
       allowedWorkspaceDeps,
+      mainSource,
       tsconfig,
       warnings,
     });
@@ -1128,7 +1188,12 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
     const exportSpecToRel = new Map<string, ImportTarget>();
     for (const ws of workspaces) {
       for (const [spec, fileRel] of ws.exportSubpaths) {
-        exportSpecToRel.set(spec, { ws, fileRel, isDeclared: true });
+        exportSpecToRel.set(spec, {
+          ws,
+          fileRel,
+          source: ws.mainSource,
+          isDeclared: true,
+        });
       }
     }
 
@@ -1154,22 +1219,26 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
         message: `"scanRoots" names what is missing or no readable folder in ${root}: ${quoted(unreadable)}`,
       });
     }
+    const onDisk = diskSpelling(root);
     const isOutside = (rel: string) => path.isAbsolute(rel) || inDir(rel, "..");
-    const zones: Array<{ readonly zone: string; readonly prefix: string }> = [];
+    // Each zone by the path that the config has, and by the one that the disk has for it.
+    const writtenZones: Array<ZonePath> = [];
+    const diskZones: Array<ZonePath> = [];
     const unknownZones: Array<string> = [];
     for (const [zone, given] of Object.entries(config.zones ?? {})) {
-      const absZone = path.resolve(root, given);
-      const prefix = normPosix(path.relative(root, absZone));
+      const absZone = path.resolve(root, given.replaceAll("\\", "/"));
+      const zoneRel = normPosix(path.relative(root, absZone));
       const real = yield* realPathOf(absZone);
       const realRel = real && normPosix(path.relative(root, real));
-      if (realRel === undefined || isOutside(prefix) || isOutside(realRel)) {
+      if (realRel === undefined || isOutside(zoneRel) || isOutside(realRel)) {
         unknownZones.push(given);
         continue;
       }
-      // The disk may find `src/UI` for `src/ui`, and the scanned files have the name on the disk.
-      const isSameName = realRel.toLowerCase() === prefix.toLowerCase();
-      zones.push({ zone, prefix: isSameName ? realRel : prefix });
+      writtenZones.push({ zone, prefix: normPosix(given) });
+      diskZones.push({ zone, prefix: (yield* onDisk(zoneRel)) || "." });
     }
+    writtenZones.sort(byDepth);
+    diskZones.sort(byDepth);
     if (unknownZones.length > 0) {
       return yield* new ModuleBoundaryError({
         message: `"zones" names what is missing or outside ${root}: ${quoted(unknownZones)}`,
@@ -1221,16 +1290,11 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
     /** Where a file that an alias or the like names belongs, and whether others may enter there. */
     const enter = (fileRel: string): ImportTarget => {
       const ws = workspaceOfFile(fileRel);
-      ws?.warnings.forEach(warn);
       const isDeclared = ws === undefined || ws.entryFilesRel.has(fileRel);
       return { fileRel, ws, isDeclared };
     };
 
     const resolvePackage = (specifier: string): ImportTarget | undefined => {
-      const named = workspaces.find((w) =>
-        `${specifier}/`.startsWith(`${w.name}/`),
-      );
-      named?.warnings.forEach(warn);
       const declared = exportSpecToRel.get(specifier);
       if (declared !== undefined) return declared;
       const ws = workspaces.find((w) => specifier.startsWith(`${w.name}/`));
@@ -1280,23 +1344,31 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
             : resolveName(own.bare, scope)
           : enter(own.file);
       // An alias into `dist` counts last, because the others can name the source.
-      return other ?? (alias === undefined ? undefined : viaAlias(alias));
-    };
-
-    const sortedZones = zones.toSorted(
-      (a, b) =>
-        b.prefix.length - a.prefix.length ||
-        compareCodepoints(a.prefix, b.prefix),
-    );
-
-    const zoneOfFile = (rel: string): string => {
-      for (const { zone, prefix } of sortedZones) {
-        if (inDir(rel, prefix)) return zone;
+      const found =
+        other ?? (alias === undefined ? undefined : viaAlias(alias));
+      if (found === undefined) {
+        // Perhaps the name leads nowhere because a config of its package can't be read.
+        workspaces
+          .find((w) => `${specifier}/`.startsWith(`${w.name}/`))
+          ?.warnings.forEach(warn);
       }
-      const ws = workspaceOfFile(rel);
-      if (ws !== undefined) return ws.name;
-      return OTHER_ZONE;
+      return found;
     };
+
+    const zoneIn = (zones: ReadonlyArray<ZonePath>, rel: string): string =>
+      zones.find(({ prefix }) => inDir(rel, prefix))?.zone ??
+      workspaceOfFile(rel)?.name ??
+      OTHER_ZONE;
+    /**
+     * The zone of a file by the path as it is written, and by the one on the disk. They differ
+     * only where the disk finds a name in other letter case than it lists.
+     */
+    const zonesOfFile = Effect.fnUntraced(function* (rel: string) {
+      if (forbiddenMap.size === 0) return [];
+      const written = zoneIn(writtenZones, rel);
+      const listed = zoneIn(diskZones, yield* onDisk(rel));
+      return written === listed ? [written] : [written, listed];
+    });
 
     const violations: Array<ModuleBoundaryViolation> = [];
     const seenViolationKeys = new Set<string>();
@@ -1318,7 +1390,7 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
     for (const absPath of files) {
       const fromRel = normPosix(path.relative(root, absPath));
       const fromWs = workspaceOfFile(fromRel);
-      const fromZone = zoneOfFile(fromRel);
+      const fromZones = yield* zonesOfFile(fromRel);
       const src = yield* Effect.tryPromise({
         try: (signal) => fsp.readFile(absPath, { encoding: "utf8", signal }),
         catch: (error) =>
@@ -1365,10 +1437,12 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
           target = resolveName(specifier, scope);
         }
         if (target === undefined) continue;
-        const { fileRel: targetRel, ws: targetWs } = target;
+        const { fileRel: targetRel, ws: targetWs, source } = target;
+        targetWs?.warnings.forEach(warn);
 
         if (!runtimeOnly || isRuntimeKind(kind)) {
           cycleNeighbors.add(targetRel);
+          if (source !== undefined) cycleNeighbors.add(source);
         }
 
         // 1. Entry-point encapsulation check
@@ -1405,10 +1479,19 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
         }
 
         // 3. Explicit zone forbidden rules (if configured)
-        const toZone = zoneOfFile(targetRel);
-        const explicitRule = forbiddenMap.get(`${fromZone}->${toZone}`);
-        if (explicitRule !== undefined) {
-          pushViolation(explicitRule, fromRel, targetRel, specifier, kind);
+        const reported = new Set<string>();
+        for (const toRel of source === undefined
+          ? [targetRel]
+          : [targetRel, source]) {
+          const toZones = yield* zonesOfFile(toRel);
+          for (const rule of fromZones.flatMap((from) =>
+            toZones.map((to) => forbiddenMap.get(`${from}->${to}`)),
+          )) {
+            // The source gives no second message for a rule that the folder already broke.
+            if (rule === undefined || reported.has(rule)) continue;
+            reported.add(rule);
+            pushViolation(rule, fromRel, toRel, specifier, kind);
+          }
         }
       }
 

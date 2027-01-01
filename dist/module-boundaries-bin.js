@@ -820,7 +820,8 @@ var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect2.gen(function*
     return {
       compilerOptions: {},
       pathsDir: undefined,
-      unresolvedExtends: []
+      unresolvedExtends: [],
+      references: []
     };
   }
   const nextVisited = new Set(visited);
@@ -846,7 +847,8 @@ var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect2.gen(function*
     const parentConfig = yield* resolveTsconfig(resolvedExt, nextVisited).pipe(Effect2.orElseSucceed(() => ({
       compilerOptions: {},
       pathsDir: undefined,
-      unresolvedExtends: [ext]
+      unresolvedExtends: [ext],
+      references: []
     })));
     Object.assign(mergedOptions, parentConfig.compilerOptions);
     pathsDir = parentConfig.pathsDir ?? pathsDir;
@@ -859,18 +861,23 @@ var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect2.gen(function*
     if (raw["compilerOptions"]["paths"] !== undefined)
       pathsDir = dir;
   }
-  return { compilerOptions: mergedOptions, pathsDir, unresolvedExtends };
+  const references = Array.isArray(raw["references"]) ? raw["references"] : [];
+  return {
+    compilerOptions: mergedOptions,
+    pathsDir,
+    unresolvedExtends,
+    references: getStringArray(references.map((entry) => isRecord(entry) ? entry["path"] : undefined))
+  };
 });
-var findReferencedOutputs = Effect2.fnUntraced(function* (tsconfigPath, outDirs) {
-  const raw = yield* readJsoncFile(tsconfigPath);
-  const references = isRecord(raw) ? raw["references"] : undefined;
+var findReferencedOutputs = Effect2.fnUntraced(function* (configDir, references, outDirs) {
+  const fsSvc = yield* DoctorFileSystem;
   const found = [];
-  for (const reference of Array.isArray(references) ? references : []) {
-    const given = isRecord(reference) ? reference["path"] : undefined;
-    if (!Predicate2.isString(given) || !given.endsWith(".json") || path2.basename(given) === "tsconfig.json") {
+  for (const given of references) {
+    const named = path2.resolve(configDir, given);
+    const file = given.endsWith(".json") ? named : path2.join(named, "tsconfig.json");
+    if (path2.basename(file) === "tsconfig.json" && (yield* fsSvc.exists(path2.join(path2.dirname(file), "package.json")))) {
       continue;
     }
-    const file = path2.resolve(path2.dirname(tsconfigPath), given);
     const options = yield* resolveTsconfig(file).pipe(Effect2.map(({ compilerOptions }) => compilerOptions), Effect2.orElseSucceed(() => ({})));
     if (options["noEmit"] === true)
       continue;
@@ -882,7 +889,7 @@ var findReferencedOutputs = Effect2.fnUntraced(function* (tsconfigPath, outDirs)
 });
 var resolveTsconfigPaths = Effect2.fn("resolveTsconfigPaths")(function* (tsconfigPath) {
   const configDir = path2.dirname(path2.resolve(tsconfigPath));
-  const { compilerOptions, pathsDir, unresolvedExtends } = yield* resolveTsconfig(tsconfigPath);
+  const { compilerOptions, pathsDir, unresolvedExtends, references } = yield* resolveTsconfig(tsconfigPath);
   const absolute = (folder, from) => path2.resolve(from, folder.replace(CONFIG_DIR, () => configDir));
   const folder = (key) => {
     const value = compilerOptions[key];
@@ -901,7 +908,7 @@ var resolveTsconfigPaths = Effect2.fn("resolveTsconfigPaths")(function* (tsconfi
     outDirs,
     rootDirs: rootDir === undefined ? [configDir, path2.join(configDir, "src")] : [rootDir],
     unresolvedExtends,
-    referencedOutputs: yield* findReferencedOutputs(tsconfigPath, outDirs)
+    referencedOutputs: yield* findReferencedOutputs(configDir, references, outDirs)
   };
   return result;
 });
@@ -940,13 +947,13 @@ var findWorkspaceFolders = Effect3.fn("findWorkspaceFolders")(function* (root, p
   const fits = (folder, pattern) => folder === pattern || path3.posix.matchesGlob(folder, pattern) || pattern.endsWith("/**") && path3.posix.matchesGlob(folder, pattern.slice(0, -3));
   const found = new Set;
   const walk = (folder, pattern, depth) => Effect3.gen(function* () {
-    if (folder !== "" && folder !== "." && fits(folder, pattern) && !unwanted.some((other) => fits(folder, other))) {
-      if (yield* fsSvc.exists(path3.join(root, folder, "package.json"))) {
-        found.add(folder);
-      } else if (depth === 0) {
-        onPassedOver(folder);
-      }
-    }
+    const isWanted = folder !== "" && folder !== "." && fits(folder, pattern) && !unwanted.some((other) => fits(folder, other));
+    const isPackage = isWanted && (yield* fsSvc.exists(path3.join(root, folder, "package.json")));
+    if (isPackage)
+      found.add(folder);
+    const isPassedOver = isWanted && !isPackage;
+    if (isPassedOver && depth === 0)
+      onPassedOver(folder);
     if (depth === 0)
       return;
     const isDeep = depth === Number.POSITIVE_INFINITY;
@@ -955,6 +962,9 @@ var findWorkspaceFolders = Effect3.fn("findWorkspaceFolders")(function* (root, p
       onPassedOver(folder);
       return noEntries;
     }));
+    if (isPassedOver && entries.some(({ name }) => name === "package.json")) {
+      onPassedOver(folder);
+    }
     for (const { name, isDirectory, isSymbolicLink } of entries) {
       if (name === "node_modules" || name.startsWith(".") && !pattern.includes("/.") || isDeep && OUTPUT_FOLDERS.has(name)) {
         continue;
@@ -1005,6 +1015,9 @@ var BaselineFileSchema = Schema2.Struct({
   sccs: Schema2.optional(Schema2.Array(Schema2.String)),
   imports: Schema2.optional(Schema2.Array(Schema2.String))
 });
+function byDepth(a, b) {
+  return b.prefix.length - a.prefix.length || compareCodepoints(a.prefix, b.prefix);
+}
 var decodeBoundaryConfig = Schema2.decodeUnknownResult(BoundaryConfigSchema, {
   onExcessProperty: "error"
 });
@@ -1090,6 +1103,35 @@ var realPathOf = (absPath) => Effect4.tryPromise({
 }).pipe(Effect4.orElseSucceed(() => {
   return;
 }));
+function diskSpelling(root) {
+  const fold = (name) => name.normalize("NFC").toLowerCase();
+  const listings = new Map;
+  const listingOf = Effect4.fnUntraced(function* (dir) {
+    const known = listings.get(dir);
+    if (known !== undefined)
+      return known;
+    const fsSvc = yield* DoctorFileSystem;
+    const names = yield* fsSvc.listDir(dir).pipe(Effect4.orElseSucceed(() => []));
+    const listing = {
+      names: new Set(names),
+      byFold: new Map(names.map((name) => [fold(name), name]))
+    };
+    listings.set(dir, listing);
+    return listing;
+  });
+  return Effect4.fnUntraced(function* (rel) {
+    const fsSvc = yield* DoctorFileSystem;
+    const names = [];
+    for (const name of rel.split("/")) {
+      const dir = path4.join(root, ...names);
+      const listing = yield* listingOf(dir);
+      const other = listing.names.has(name) ? undefined : listing.byFold.get(fold(name));
+      const isSame = other !== undefined && (yield* fsSvc.exists(path4.join(dir, name)));
+      names.push(isSame ? other : name);
+    }
+    return names.join("/");
+  });
+}
 var isReadableFolder = (absPath) => Effect4.tryPromise({
   try: () => fsp2.readdir(absPath),
   catch: () => {
@@ -1249,6 +1291,7 @@ var discoverWorkspaces = Effect4.fnUntraced(function* (root, pnpmPatterns, scope
     const { tsconfigs, warnings } = yield* scopeOf(path4.join(root, dirRel));
     const [tsconfig] = tsconfigs;
     const entryFilesRel = new Set;
+    let mainSource;
     const exportSubpaths = new Map;
     const wildcardExports = new Map;
     const addExportMapping = (subpath, relTargets) => {
@@ -1277,8 +1320,8 @@ var discoverWorkspaces = Effect4.fnUntraced(function* (root, pnpmPatterns, scope
     } else {
       const { main } = pkg;
       if (Predicate3.isString(main)) {
-        const source = sourceOfFolder(root, path4.join(root, dirRel, main), tsconfig);
-        addExportMapping(".", source === undefined ? [main] : [path4.posix.relative(dirRel, source), main]);
+        addExportMapping(".", [main]);
+        mainSource = sourceOfFolder(root, path4.join(root, dirRel, main), tsconfig);
       } else if (entry !== undefined) {
         addExportMapping(".", [path4.posix.relative(dirRel, entry)]);
       }
@@ -1301,6 +1344,7 @@ var discoverWorkspaces = Effect4.fnUntraced(function* (root, pnpmPatterns, scope
       exportSubpaths,
       wildcardExports,
       allowedWorkspaceDeps,
+      mainSource,
       tsconfig,
       warnings
     });
@@ -1652,7 +1696,12 @@ var checkModuleBoundaries = Effect4.fn("checkModuleBoundaries")(function* (rootI
   const exportSpecToRel = new Map;
   for (const ws of workspaces) {
     for (const [spec, fileRel] of ws.exportSubpaths) {
-      exportSpecToRel.set(spec, { ws, fileRel, isDeclared: true });
+      exportSpecToRel.set(spec, {
+        ws,
+        fileRel,
+        source: ws.mainSource,
+        isDeclared: true
+      });
     }
   }
   const scanRoots = config.scanRoots ?? (workspaces.length > 0 ? [
@@ -1670,21 +1719,25 @@ var checkModuleBoundaries = Effect4.fn("checkModuleBoundaries")(function* (rootI
       message: `"scanRoots" names what is missing or no readable folder in ${root}: ${quoted(unreadable)}`
     });
   }
+  const onDisk = diskSpelling(root);
   const isOutside = (rel) => path4.isAbsolute(rel) || inDir(rel, "..");
-  const zones = [];
+  const writtenZones = [];
+  const diskZones = [];
   const unknownZones = [];
   for (const [zone, given] of Object.entries(config.zones ?? {})) {
-    const absZone = path4.resolve(root, given);
-    const prefix = normPosix(path4.relative(root, absZone));
+    const absZone = path4.resolve(root, given.replaceAll("\\", "/"));
+    const zoneRel = normPosix(path4.relative(root, absZone));
     const real = yield* realPathOf(absZone);
     const realRel = real && normPosix(path4.relative(root, real));
-    if (realRel === undefined || isOutside(prefix) || isOutside(realRel)) {
+    if (realRel === undefined || isOutside(zoneRel) || isOutside(realRel)) {
       unknownZones.push(given);
       continue;
     }
-    const isSameName = realRel.toLowerCase() === prefix.toLowerCase();
-    zones.push({ zone, prefix: isSameName ? realRel : prefix });
+    writtenZones.push({ zone, prefix: normPosix(given) });
+    diskZones.push({ zone, prefix: (yield* onDisk(zoneRel)) || "." });
   }
+  writtenZones.sort(byDepth);
+  diskZones.sort(byDepth);
   if (unknownZones.length > 0) {
     return yield* new ModuleBoundaryError({
       message: `"zones" names what is missing or outside ${root}: ${quoted(unknownZones)}`
@@ -1723,13 +1776,10 @@ var checkModuleBoundaries = Effect4.fn("checkModuleBoundaries")(function* (rootI
   const workspaceOfFile = (rel) => workspaces.find((w) => inDir(rel, w.dirRel));
   const enter = (fileRel) => {
     const ws = workspaceOfFile(fileRel);
-    ws?.warnings.forEach(warn);
     const isDeclared = ws === undefined || ws.entryFilesRel.has(fileRel);
     return { fileRel, ws, isDeclared };
   };
   const resolvePackage = (specifier) => {
-    const named = workspaces.find((w) => `${specifier}/`.startsWith(`${w.name}/`));
-    named?.warnings.forEach(warn);
     const declared = exportSpecToRel.get(specifier);
     if (declared !== undefined)
       return declared;
@@ -1761,19 +1811,20 @@ var checkModuleBoundaries = Effect4.fn("checkModuleBoundaries")(function* (rootI
       return viaAlias(alias);
     const own = resolveOwnName(root, specifier, scope);
     const other = own.file === undefined ? own.bare === undefined ? viaPackage : resolveName(own.bare, scope) : enter(own.file);
-    return other ?? (alias === undefined ? undefined : viaAlias(alias));
-  };
-  const sortedZones = zones.toSorted((a, b) => b.prefix.length - a.prefix.length || compareCodepoints(a.prefix, b.prefix));
-  const zoneOfFile = (rel) => {
-    for (const { zone, prefix } of sortedZones) {
-      if (inDir(rel, prefix))
-        return zone;
+    const found = other ?? (alias === undefined ? undefined : viaAlias(alias));
+    if (found === undefined) {
+      workspaces.find((w) => `${specifier}/`.startsWith(`${w.name}/`))?.warnings.forEach(warn);
     }
-    const ws = workspaceOfFile(rel);
-    if (ws !== undefined)
-      return ws.name;
-    return OTHER_ZONE;
+    return found;
   };
+  const zoneIn = (zones, rel) => zones.find(({ prefix }) => inDir(rel, prefix))?.zone ?? workspaceOfFile(rel)?.name ?? OTHER_ZONE;
+  const zonesOfFile = Effect4.fnUntraced(function* (rel) {
+    if (forbiddenMap.size === 0)
+      return [];
+    const written = zoneIn(writtenZones, rel);
+    const listed = zoneIn(diskZones, yield* onDisk(rel));
+    return written === listed ? [written] : [written, listed];
+  });
   const violations = [];
   const seenViolationKeys = new Set;
   const cycleAdjacency = new Map;
@@ -1787,7 +1838,7 @@ var checkModuleBoundaries = Effect4.fn("checkModuleBoundaries")(function* (rootI
   for (const absPath of files) {
     const fromRel = normPosix(path4.relative(root, absPath));
     const fromWs = workspaceOfFile(fromRel);
-    const fromZone = zoneOfFile(fromRel);
+    const fromZones = yield* zonesOfFile(fromRel);
     const src = yield* Effect4.tryPromise({
       try: (signal) => fsp2.readFile(absPath, { encoding: "utf8", signal }),
       catch: (error) => new ModuleBoundaryError({
@@ -1815,9 +1866,12 @@ var checkModuleBoundaries = Effect4.fn("checkModuleBoundaries")(function* (rootI
       }
       if (target === undefined)
         continue;
-      const { fileRel: targetRel, ws: targetWs } = target;
+      const { fileRel: targetRel, ws: targetWs, source } = target;
+      targetWs?.warnings.forEach(warn);
       if (!runtimeOnly || isRuntimeKind(kind)) {
         cycleNeighbors.add(targetRel);
+        if (source !== undefined)
+          cycleNeighbors.add(source);
       }
       if (enforceEncap && targetWs !== undefined && fromWs?.name !== targetWs.name && !target.isDeclared) {
         pushViolation("no-deep-internal-import", fromRel, targetRel, specifier, kind);
@@ -1825,10 +1879,15 @@ var checkModuleBoundaries = Effect4.fn("checkModuleBoundaries")(function* (rootI
       if (enforceDag && fromWs !== undefined && targetWs !== undefined && fromWs.name !== targetWs.name && !fromWs.allowedWorkspaceDeps.has(targetWs.name)) {
         pushViolation("no-cross-seam-leak", fromRel, targetRel, specifier, kind);
       }
-      const toZone = zoneOfFile(targetRel);
-      const explicitRule = forbiddenMap.get(`${fromZone}->${toZone}`);
-      if (explicitRule !== undefined) {
-        pushViolation(explicitRule, fromRel, targetRel, specifier, kind);
+      const reported = new Set;
+      for (const toRel of source === undefined ? [targetRel] : [targetRel, source]) {
+        const toZones = yield* zonesOfFile(toRel);
+        for (const rule of fromZones.flatMap((from) => toZones.map((to) => forbiddenMap.get(`${from}->${to}`)))) {
+          if (rule === undefined || reported.has(rule))
+            continue;
+          reported.add(rule);
+          pushViolation(rule, fromRel, toRel, specifier, kind);
+        }
       }
     }
     cycleAdjacency.set(fromRel, [...cycleNeighbors].sort());

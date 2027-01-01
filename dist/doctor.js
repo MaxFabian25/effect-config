@@ -3770,7 +3770,8 @@ var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect6.gen(function*
     return {
       compilerOptions: {},
       pathsDir: undefined,
-      unresolvedExtends: []
+      unresolvedExtends: [],
+      references: []
     };
   }
   const nextVisited = new Set(visited);
@@ -3796,7 +3797,8 @@ var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect6.gen(function*
     const parentConfig = yield* resolveTsconfig(resolvedExt, nextVisited).pipe(Effect6.orElseSucceed(() => ({
       compilerOptions: {},
       pathsDir: undefined,
-      unresolvedExtends: [ext]
+      unresolvedExtends: [ext],
+      references: []
     })));
     Object.assign(mergedOptions, parentConfig.compilerOptions);
     pathsDir = parentConfig.pathsDir ?? pathsDir;
@@ -3809,18 +3811,23 @@ var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect6.gen(function*
     if (raw["compilerOptions"]["paths"] !== undefined)
       pathsDir = dir;
   }
-  return { compilerOptions: mergedOptions, pathsDir, unresolvedExtends };
+  const references = Array.isArray(raw["references"]) ? raw["references"] : [];
+  return {
+    compilerOptions: mergedOptions,
+    pathsDir,
+    unresolvedExtends,
+    references: getStringArray(references.map((entry) => isRecord(entry) ? entry["path"] : undefined))
+  };
 });
-var findReferencedOutputs = Effect6.fnUntraced(function* (tsconfigPath, outDirs) {
-  const raw = yield* readJsoncFile(tsconfigPath);
-  const references = isRecord(raw) ? raw["references"] : undefined;
+var findReferencedOutputs = Effect6.fnUntraced(function* (configDir, references, outDirs) {
+  const fsSvc = yield* DoctorFileSystem;
   const found = [];
-  for (const reference of Array.isArray(references) ? references : []) {
-    const given = isRecord(reference) ? reference["path"] : undefined;
-    if (!Predicate4.isString(given) || !given.endsWith(".json") || path7.basename(given) === "tsconfig.json") {
+  for (const given of references) {
+    const named = path7.resolve(configDir, given);
+    const file = given.endsWith(".json") ? named : path7.join(named, "tsconfig.json");
+    if (path7.basename(file) === "tsconfig.json" && (yield* fsSvc.exists(path7.join(path7.dirname(file), "package.json")))) {
       continue;
     }
-    const file = path7.resolve(path7.dirname(tsconfigPath), given);
     const options = yield* resolveTsconfig(file).pipe(Effect6.map(({ compilerOptions }) => compilerOptions), Effect6.orElseSucceed(() => ({})));
     if (options["noEmit"] === true)
       continue;
@@ -3832,7 +3839,7 @@ var findReferencedOutputs = Effect6.fnUntraced(function* (tsconfigPath, outDirs)
 });
 var resolveTsconfigPaths = Effect6.fn("resolveTsconfigPaths")(function* (tsconfigPath) {
   const configDir = path7.dirname(path7.resolve(tsconfigPath));
-  const { compilerOptions, pathsDir, unresolvedExtends } = yield* resolveTsconfig(tsconfigPath);
+  const { compilerOptions, pathsDir, unresolvedExtends, references } = yield* resolveTsconfig(tsconfigPath);
   const absolute = (folder, from) => path7.resolve(from, folder.replace(CONFIG_DIR, () => configDir));
   const folder = (key) => {
     const value = compilerOptions[key];
@@ -3851,7 +3858,7 @@ var resolveTsconfigPaths = Effect6.fn("resolveTsconfigPaths")(function* (tsconfi
     outDirs,
     rootDirs: rootDir === undefined ? [configDir, path7.join(configDir, "src")] : [rootDir],
     unresolvedExtends,
-    referencedOutputs: yield* findReferencedOutputs(tsconfigPath, outDirs)
+    referencedOutputs: yield* findReferencedOutputs(configDir, references, outDirs)
   };
   return result;
 });
@@ -4726,13 +4733,13 @@ var findWorkspaceFolders = Effect8.fn("findWorkspaceFolders")(function* (root, p
   const fits = (folder, pattern) => folder === pattern || path9.posix.matchesGlob(folder, pattern) || pattern.endsWith("/**") && path9.posix.matchesGlob(folder, pattern.slice(0, -3));
   const found = new Set;
   const walk = (folder, pattern, depth) => Effect8.gen(function* () {
-    if (folder !== "" && folder !== "." && fits(folder, pattern) && !unwanted.some((other) => fits(folder, other))) {
-      if (yield* fsSvc.exists(path9.join(root, folder, "package.json"))) {
-        found.add(folder);
-      } else if (depth === 0) {
-        onPassedOver(folder);
-      }
-    }
+    const isWanted = folder !== "" && folder !== "." && fits(folder, pattern) && !unwanted.some((other) => fits(folder, other));
+    const isPackage = isWanted && (yield* fsSvc.exists(path9.join(root, folder, "package.json")));
+    if (isPackage)
+      found.add(folder);
+    const isPassedOver = isWanted && !isPackage;
+    if (isPassedOver && depth === 0)
+      onPassedOver(folder);
     if (depth === 0)
       return;
     const isDeep = depth === Number.POSITIVE_INFINITY;
@@ -4741,6 +4748,9 @@ var findWorkspaceFolders = Effect8.fn("findWorkspaceFolders")(function* (root, p
       onPassedOver(folder);
       return noEntries;
     }));
+    if (isPassedOver && entries.some(({ name }) => name === "package.json")) {
+      onPassedOver(folder);
+    }
     for (const { name, isDirectory, isSymbolicLink } of entries) {
       if (name === "node_modules" || name.startsWith(".") && !pattern.includes("/.") || isDeep && OUTPUT_FOLDERS.has(name)) {
         continue;
