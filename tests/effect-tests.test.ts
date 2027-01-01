@@ -83,6 +83,8 @@ describe("what runs", () => {
 
   describe("with --part", () => {
     const parts = { first: [A, "plants"], second: [B] };
+    const failsOnce =
+      'if (readFileSync(".git/ran", "utf8").split("a\\n").length <= 2) throw new Error("not yet");';
     const of = (
       box: Sandbox,
       env: Readonly<Record<string, string>>,
@@ -139,6 +141,50 @@ describe("what runs", () => {
       expect(ran).toMatchObject({ exitCode: 2, files: [] });
       expect(ran.output).toContain("one --part");
     });
+
+    test("is an error under Vitest, which also runs files with a longer path", () => {
+      using box = repository({}, { parts, runner: "vitest" });
+      const ran = of(box, box.pullRequest({ "src/b.txt": "x" }), "rest");
+      expect(ran).toMatchObject({ exitCode: 2, files: [] });
+      expect(ran.output).toContain("only with Bun's runner");
+    });
+
+    test.each([
+      ["the whole repository", ""],
+      ["the folder of the tests", '[test]\nroot = "tests"\n'],
+    ])(
+      "runs no file whose path contains a chosen one, with %s as root",
+      (_, bunfig) => {
+        const odd = {
+          "tests/a.test.tsx": "longer",
+          "tests/tests/a.test.ts": "nested",
+          "tests/[id]/tests/A.test.ts": "odd",
+          "tests/i/tests/A.test.ts": "plain",
+        };
+        using box = repository(
+          { a: failsOnce },
+          {
+            files: ["tests/**/*.test.{ts,tsx}"],
+            parts: { first: [A, "tests/i/**"] },
+            also: {},
+          },
+        );
+        box.write({ "bunfig.toml": bunfig });
+        for (const [file, name] of Object.entries(odd)) {
+          box.write({ [file]: testFile(name), [`src/${name}.txt`]: "1" });
+        }
+        box.commit();
+        const runs = new Runs(box);
+        expect(runs.push("--part", "first")).toMatchObject({
+          exitCode: 0,
+          files: ["a", "a", "plain"],
+        });
+        expect(runs.push("--part", "rest")).toMatchObject({
+          exitCode: 0,
+          files: ["b", "c", "longer", "nested", "odd"],
+        });
+      },
+    );
   });
 
   test.each([
@@ -462,14 +508,13 @@ describe("a test file that fails", () => {
   });
 
   /** The same three files under the real Vitest, which takes half a minute to start on a busy computer. */
-  const underVitest = (a: string, b = "", config: object = {}) => {
+  const underVitest = (a: string, b = "") => {
     const box = repository(
       { a, b },
       {
         run: "node_modules/.bin/vp test run",
         runner: "vitest",
         also: {},
-        ...config,
       },
     );
     fs.symlinkSync(
@@ -481,7 +526,7 @@ describe("a test file that fails", () => {
       ".gitignore": "node_modules\n",
       "package.json": '{ "name": "sandbox", "private": true }\n',
       "vite.config.ts":
-        'export default { test: { include: ["**/*.test.{ts,tsx}"] } };\n',
+        'export default { test: { include: ["tests/*.test.ts"] } };\n',
       ...Object.fromEntries(
         [A, B, C].map((file) => [
           file,
@@ -499,35 +544,6 @@ describe("a test file that fails", () => {
       exitCode: 1,
       files: ["a", "a", "b", "c"],
       passed: [B, C],
-    });
-  }, 180_000);
-
-  test("under Vitest runs no other file whose path contains its path", () => {
-    const named = (name: string, body?: string) =>
-      testFile(name, body).replace("bun:test", "vite-plus/test");
-    using box = underVitest(flaky(1), "", {
-      files: ["**/*.test.{ts,tsx}"],
-      parts: { first: [A, "i/**"] },
-    });
-    box.write({
-      "src/longer.txt": "1",
-      "src/nested.txt": "1",
-      "src/odd.txt": "1",
-      "src/plain.txt": "1",
-      "tests/a.test.tsx": named("longer"),
-      "nested/tests/a.test.ts": named("nested"),
-      "[id]/tests/A.test.ts": named("odd"),
-      "i/tests/A.test.ts": named("plain"),
-    });
-    box.commit();
-    const runs = new Runs(box);
-    expect(runs.push("--part", "first")).toMatchObject({
-      exitCode: 0,
-      files: ["a", "a", "plain"],
-    });
-    expect(runs.push("--part", "rest")).toMatchObject({
-      exitCode: 0,
-      files: ["b", "c", "longer", "nested", "odd"],
     });
   }, 180_000);
 

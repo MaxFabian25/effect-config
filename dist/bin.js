@@ -4342,16 +4342,7 @@ var plan = Effect10.fnUntraced(function* (place, config, wanted, known, content)
   };
 });
 var maySkip = ({ skipped = [] }, file) => skipped.some(({ files, on }) => matches(files)(file) && (on === undefined || on.some((system) => system === process.platform)));
-function onlyThese(place, files, tests) {
-  const chosen = new Set(files);
-  const names = files.map((file) => file.toLocaleLowerCase());
-  const root = place.cwd.replaceAll("\\", "/");
-  return tests.filter((file) => !chosen.has(file)).filter((file) => {
-    const other = file.toLocaleLowerCase();
-    return names.some((name) => other.includes(name));
-  }).map((file) => `--exclude=${`${root}/${file}`.replaceAll(/[()[\]{}!*?@+|]/gu, "\\$&")}`);
-}
-var runFiles = Effect10.fnUntraced(function* (place, config, files, tests) {
+var runFiles = Effect10.fnUntraced(function* (place, config, files) {
   const folder = yield* Effect10.acquireRelease(Effect10.try({
     try: () => fs6.mkdtempSync(path11.join(os2.tmpdir(), "effect-tests-")),
     catch: (error) => failWith(String(error))
@@ -4367,7 +4358,6 @@ var runFiles = Effect10.fnUntraced(function* (place, config, files, tests) {
   }
   const exitCode = runShell(place, `${config.run} "$@"`, [
     ...REPORT[config.runner ?? "bun"](report, reporter),
-    ...config.runner === "vitest" ? onlyThese(place, files, tests) : [],
     ...files.map((file) => `./${file}`)
   ]);
   const results = yield* readText(report).pipe(Effect10.mapError(() => "the tests left no report"), Effect10.flatMap((text) => Effect10.fromResult(readJunit(text, place.cwd))), Effect10.result);
@@ -4440,6 +4430,9 @@ ${all.join(`
 });
 var runTests = Effect10.fn("runTests")(function* (place, options) {
   const config = yield* readText(path11.join(place.cwd, TESTS_FILE)).pipe(Effect10.flatMap((text) => Effect10.fromResult(Result13.mapError(parseTests(text), failWith))));
+  if (options.part !== undefined && config.runner === "vitest") {
+    return yield* failWith("--part works only with Bun's runner. Vitest also runs each file whose path contains a chosen one, so a test could run in two parts");
+  }
   const listed = yield* Effect10.fromResult(Result13.mapError(listFiles(place), failWith));
   const files = listed.filter(matches(config.files)).filter((file) => fs6.existsSync(path11.join(place.cwd, file))).sort();
   if (files.length === 0) {
@@ -4519,7 +4512,7 @@ effect-tests-record ${name} ${packed}
   const unexplained = new Set;
   if (now.length > 0) {
     const before = git(place, "status", "--porcelain");
-    const first = yield* runFiles(place, config, now, files);
+    const first = yield* runFiles(place, config, now);
     for (const file of first.passed)
       if (known.has(file))
         passed.add(file);
@@ -4535,7 +4528,7 @@ effect-tests-record ${name} ${packed}
         return first.exitCode;
       }
       yield* Console4.log(`::notice::${again.length} test file(s) failed and run once more: ${again.join(", ")}`);
-      const second = yield* runFiles(place, config, again, files);
+      const second = yield* runFiles(place, config, again);
       for (const file of second.passed)
         if (known.has(file))
           passed.add(file);
@@ -10324,16 +10317,7 @@ var plan2 = Effect17.fnUntraced(function* (place, config, wanted, known, content
   };
 });
 var maySkip2 = ({ skipped = [] }, file) => skipped.some(({ files, on }) => matches(files)(file) && (on === undefined || on.some((system) => system === process.platform)));
-function onlyThese2(place, files, tests) {
-  const chosen = new Set(files);
-  const names = files.map((file) => file.toLocaleLowerCase());
-  const root = place.cwd.replaceAll("\\", "/");
-  return tests.filter((file) => !chosen.has(file)).filter((file) => {
-    const other = file.toLocaleLowerCase();
-    return names.some((name) => other.includes(name));
-  }).map((file) => `--exclude=${`${root}/${file}`.replaceAll(/[()[\]{}!*?@+|]/gu, "\\$&")}`);
-}
-var runFiles2 = Effect17.fnUntraced(function* (place, config, files, tests) {
+var runFiles2 = Effect17.fnUntraced(function* (place, config, files) {
   const folder = yield* Effect17.acquireRelease(Effect17.try({
     try: () => fs11.mkdtempSync(path19.join(os4.tmpdir(), "effect-tests-")),
     catch: (error) => failWith2(String(error))
@@ -10349,7 +10333,6 @@ var runFiles2 = Effect17.fnUntraced(function* (place, config, files, tests) {
   }
   const exitCode = runShell(place, `${config.run} "$@"`, [
     ...REPORT2[config.runner ?? "bun"](report, reporter),
-    ...config.runner === "vitest" ? onlyThese2(place, files, tests) : [],
     ...files.map((file) => `./${file}`)
   ]);
   const results = yield* readText2(report).pipe(Effect17.mapError(() => "the tests left no report"), Effect17.flatMap((text) => Effect17.fromResult(readJunit(text, place.cwd))), Effect17.result);
@@ -10422,6 +10405,9 @@ ${all.join(`
 });
 var runTests2 = Effect17.fn("runTests")(function* (place, options) {
   const config = yield* readText2(path19.join(place.cwd, TESTS_FILE2)).pipe(Effect17.flatMap((text) => Effect17.fromResult(Result20.mapError(parseTests2(text), failWith2))));
+  if (options.part !== undefined && config.runner === "vitest") {
+    return yield* failWith2("--part works only with Bun's runner. Vitest also runs each file whose path contains a chosen one, so a test could run in two parts");
+  }
   const listed = yield* Effect17.fromResult(Result20.mapError(listFiles(place), failWith2));
   const files = listed.filter(matches(config.files)).filter((file) => fs11.existsSync(path19.join(place.cwd, file))).sort();
   if (files.length === 0) {
@@ -10501,7 +10487,7 @@ effect-tests-record ${name} ${packed}
   const unexplained = new Set;
   if (now.length > 0) {
     const before = git(place, "status", "--porcelain");
-    const first = yield* runFiles2(place, config, now, files);
+    const first = yield* runFiles2(place, config, now);
     for (const file of first.passed)
       if (known.has(file))
         passed.add(file);
@@ -10517,7 +10503,7 @@ effect-tests-record ${name} ${packed}
         return first.exitCode;
       }
       yield* Console7.log(`::notice::${again.length} test file(s) failed and run once more: ${again.join(", ")}`);
-      const second = yield* runFiles2(place, config, again, files);
+      const second = yield* runFiles2(place, config, again);
       for (const file of second.passed)
         if (known.has(file))
           passed.add(file);
