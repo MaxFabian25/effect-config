@@ -51,8 +51,9 @@ The next version also ends with exit code 2 when `effect-config`, `effect-config
 
 The next version also changes `effect-boundaries`:
 
-- It stops with exit code 2 when `scanRoots` in `boundaries.config.json` names a folder that is missing or can't be read, or when `forbidden` names neither a zone nor a package. Correct the name or take it out.
-- A name of another package now leads to its source in more cases, so it can find cycles that it missed before. A cycle can also disappear without a repair, because only one file counts for each name: with `node` and `default` in an entry of `exports`, that is now the file under `node`. An entry of `exports` can also lead to another file than before, mostly to the source instead of a file in `dist`. If you keep a baseline, look at what it newly reports, and then write the file again with `--write-baseline`.
+- It stops with exit code 2 when `scanRoots` in `boundaries.config.json` names a folder that is missing or can't be read, when `zones` names what is missing or outside the repository, or when `forbidden` names neither a zone nor a package. Correct the name or take it out.
+- A name of another package now leads to its source in more cases, so it can find cycles that it missed before. A cycle can also disappear without a repair, because only one file counts for each name: with `node` and `default` in an entry of `exports`, that is now the file under `node`. An entry of `exports` can also lead to another file than before, mostly to the source instead of a file in `dist`, and so can a `main` that names only a folder. If you keep a baseline, look at what it newly reports, and then write the file again with `--write-baseline`.
+- It warns, and still passes, when it can't read a `package.json`, a folder or the target of a linked `tsconfig.json`, and when only a config under `references` sets an `outDir`. It no longer warns about the `tsconfig.json` of a package that it doesn't check and that no checked file imports.
 
 The next version also finds more with `oxlint/strict-boundaries.json` and `effect-config boundaries`: a `throw` or a `JSON.parse` in a callback of every function of Effect, and a test that runs an Effect at the end of a pipe. Lint can therefore fail on code that passed before. In 32 repositories that use the preset, it newly reports 5 places. `effect-config boundaries` no longer reports a `throw` in a short method such as `{ read() { … } }`.
 
@@ -843,13 +844,15 @@ The checker looks up a name in this order, as TypeScript does:
 2. **A name of the package itself,** which is a `#name` from `imports` in the nearest `package.json`, or the package's own name with a path from its `exports`.
 3. **Another package** of the workspace. A name that a pattern in its `exports` matches is allowed, also before the package is built.
 
-Where a path from `imports`, `exports` or `main` names a file in the package's `outDir`, the import leads to the source in `rootDir`. A `main` that names only the folder, such as `dist`, doesn't lead there. For this, the `tsconfig.json` nearest to the package counts.
+Where a path from `imports`, `exports` or `main` names a file in the package's `outDir`, the import leads to the source in `rootDir`. A `main` that names only a folder, such as `dist`, leads to the `index` file there. For this, the `tsconfig.json` nearest to the package counts.
 
 Where an alias or an entry of `exports` names several files, the first source that exists counts. In `imports` and `exports`, the conditions `bun` and `source` come first, then `node`, `types`, `import` and `default` in the order of the entry, then all others. A declaration file or a file in a build output such as `dist` counts only without a source.
 
 An import of a folder leads to the file that the folder's `package.json` names in `main` or `module`, to its `index` file or to the file in `types`. When several of these exist, a TypeScript source comes before a script, a script before a declaration file, and a file in a build output such as `dist` comes last. The checker doesn't follow an import with a computed path, such as `import(file)`.
 
-The checker fails before it reads any code when `scanRoots` names a folder that is missing or can't be read, or when `forbidden` names something other than a zone, a package of the workspace or `other`, which is every file outside both. It warns on stderr, and under `warnings` with `--json`, but still passes in two cases:
+The checker fails before it reads any code when `scanRoots` names a folder that is missing or can't be read, when `zones` names what is missing or outside the repository, also through a link, or when `forbidden` names something other than a zone, a package of the workspace or `other`, which is every file outside both. It warns on stderr, and under `warnings` with `--json`, but still passes in these cases:
 
-- A `tsconfig.json`, or a config that it extends, can't be read. The aliases from there are then unknown, for example because the dependencies aren't installed yet.
+- A `tsconfig.json`, or a config that it extends, can't be read. The aliases from there are then unknown, for example because the dependencies aren't installed yet. For a package that isn't checked itself, such as one in a submodule, the warning comes only when a checked file imports it.
+- Only a config under `references` in a `tsconfig.json` sets an `outDir`, so the source of a file there is unknown.
+- A `package.json` or a folder can't be read. Folders under `excludeDirs` don't count.
 - No source file was found at all.

@@ -636,6 +636,25 @@ var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect2.gen(function*
   }
   return { compilerOptions: mergedOptions, pathsDir, unresolvedExtends };
 });
+var findReferencedOutputs = Effect2.fnUntraced(function* (tsconfigPath, outDirs) {
+  const raw = yield* readJsoncFile(tsconfigPath);
+  const references = isRecord(raw) ? raw["references"] : undefined;
+  const found = [];
+  for (const reference of Array.isArray(references) ? references : []) {
+    const given = isRecord(reference) ? reference["path"] : undefined;
+    if (!Predicate2.isString(given) || !given.endsWith(".json") || path2.basename(given) === "tsconfig.json") {
+      continue;
+    }
+    const file = path2.resolve(path2.dirname(tsconfigPath), given);
+    const options = yield* resolveTsconfig(file).pipe(Effect2.map(({ compilerOptions }) => compilerOptions), Effect2.orElseSucceed(() => ({})));
+    if (options["noEmit"] === true)
+      continue;
+    const isNew = [options["outDir"], options["declarationDir"]].filter(Predicate2.isString).map((folder) => path2.resolve(folder.replace(CONFIG_DIR, () => path2.dirname(file)))).some((folder) => !outDirs.includes(folder));
+    if (isNew)
+      found.push(given);
+  }
+  return found;
+});
 var resolveTsconfigPaths = Effect2.fn("resolveTsconfigPaths")(function* (tsconfigPath) {
   const configDir = path2.dirname(path2.resolve(tsconfigPath));
   const { compilerOptions, pathsDir, unresolvedExtends } = yield* resolveTsconfig(tsconfigPath);
@@ -651,11 +670,13 @@ var resolveTsconfigPaths = Effect2.fn("resolveTsconfigPaths")(function* (tsconfi
     aliases.set(alias, getStringArray(targets).map((target) => absolute(target, base)));
   }
   const rootDir = folder("rootDir");
+  const outDirs = [folder("outDir"), folder("declarationDir")].filter(Predicate2.isNotUndefined);
   const result = {
     aliases,
-    outDirs: [folder("outDir"), folder("declarationDir")].filter(Predicate2.isNotUndefined),
+    outDirs,
     rootDirs: rootDir === undefined ? [configDir, path2.join(configDir, "src")] : [rootDir],
-    unresolvedExtends
+    unresolvedExtends,
+    referencedOutputs: yield* findReferencedOutputs(tsconfigPath, outDirs)
   };
   return result;
 });

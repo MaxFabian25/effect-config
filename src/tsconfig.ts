@@ -234,7 +234,48 @@ export interface TsconfigPaths {
   readonly rootDirs: ReadonlyArray<string>;
   /** Each name under `extends`, also of an inherited config, whose file is missing or unreadable. */
   readonly unresolvedExtends: ReadonlyArray<string>;
+  /** Each config file under `references` that sets an output folder missing from `outDirs`. */
+  readonly referencedOutputs: ReadonlyArray<string>;
 }
+
+/**
+ * The configs under `references` that set an output folder of their own, which isn't in
+ * `outDirs`. A reference to a folder or its `tsconfig.json` is left out, because the files
+ * there find that config themselves.
+ */
+const findReferencedOutputs = Effect.fnUntraced(function* (
+  tsconfigPath: string,
+  outDirs: ReadonlyArray<string>,
+) {
+  const raw = yield* readJsoncFile(tsconfigPath);
+  const references = isRecord(raw) ? raw["references"] : undefined;
+  const found: Array<string> = [];
+  for (const reference of Array.isArray(references) ? references : []) {
+    const given: unknown = isRecord(reference) ? reference["path"] : undefined;
+    if (
+      !Predicate.isString(given) ||
+      !given.endsWith(".json") ||
+      path.basename(given) === "tsconfig.json"
+    ) {
+      continue;
+    }
+    const file = path.resolve(path.dirname(tsconfigPath), given);
+    const options = yield* resolveTsconfig(file).pipe(
+      Effect.map(({ compilerOptions }) => compilerOptions),
+      Effect.orElseSucceed((): Record<string, unknown> => ({})),
+    );
+    // Nothing is built there, whatever folder it inherits.
+    if (options["noEmit"] === true) continue;
+    const isNew = [options["outDir"], options["declarationDir"]]
+      .filter(Predicate.isString)
+      .map((folder) =>
+        path.resolve(folder.replace(CONFIG_DIR, () => path.dirname(file))),
+      )
+      .some((folder) => !outDirs.includes(folder));
+    if (isNew) found.push(given);
+  }
+  return found;
+});
 
 export const resolveTsconfigPaths = Effect.fn("resolveTsconfigPaths")(
   function* (tsconfigPath: string) {
@@ -264,17 +305,19 @@ export const resolveTsconfigPaths = Effect.fn("resolveTsconfigPaths")(
     }
 
     const rootDir = folder("rootDir");
+    const outDirs = [folder("outDir"), folder("declarationDir")].filter(
+      Predicate.isNotUndefined,
+    );
     const result: TsconfigPaths = {
       aliases,
-      outDirs: [folder("outDir"), folder("declarationDir")].filter(
-        Predicate.isNotUndefined,
-      ),
+      outDirs,
       // Without `rootDir`, older versions of TypeScript take the folder that holds all sources.
       rootDirs:
         rootDir === undefined
           ? [configDir, path.join(configDir, "src")]
           : [rootDir],
       unresolvedExtends,
+      referencedOutputs: yield* findReferencedOutputs(tsconfigPath, outDirs),
     };
     return result;
   },
