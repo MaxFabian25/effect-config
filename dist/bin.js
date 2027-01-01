@@ -6042,6 +6042,7 @@ var findSelfHosted = Effect11.fn("findSelfHosted")(function* (tool, root, workfl
     const scripts = [
       "setup-command",
       "check-command",
+      "pull-request-first-command",
       "pull-request-command",
       "test-command",
       "pull-request-test-command"

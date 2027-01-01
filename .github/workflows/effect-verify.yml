@@ -64,6 +64,10 @@ on:
         description: "Replaces the type check and the lint. It runs every time, because later steps may need what it sets"
         type: string
         default: ""
+      pull-request-first-command:
+        description: "Runs on a pull request as soon as the packages are installed, so that a mistake in its text ends the run before the checks and tests. It finds the same token and numbers as pull-request-command"
+        type: string
+        default: ""
       pull-request-command:
         description: "Runs last on a pull request, also after a failed test. It finds a token that can only read in $GITHUB_TOKEN"
         type: string
@@ -252,6 +256,16 @@ jobs:
       - name: Install locked dependencies
         timeout-minutes: 15
         run: bun install --frozen-lockfile
+
+      # The last command would find the same mistake only after all tests.
+      - name: Run the first command of a pull request
+        if: ${{ github.event_name == 'pull_request' && inputs.pull-request-first-command != '' }}
+        timeout-minutes: 15
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FIRST_CMD: ${{ inputs.pull-request-first-command }}
+          PULL_REQUESTS: ${{ github.event.pull_request.number }}
+        run: bash -euo pipefail -c "$FIRST_CMD"
 
       - name: Keep downloaded tools between runs
         if: ${{ inputs.tool-cache != '' }}
