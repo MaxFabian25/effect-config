@@ -150,7 +150,7 @@ const USAGE = [
   "  effect-config ratchet [--all]",
   "  effect-config audit [--audit-level=<level>]",
   "  effect-config checks [--base <revision>] [--all] [--list]",
-  "  effect-config tests [--base <revision>] [--all] [--list]",
+  "  effect-config tests [--base <revision>] [--all] [--list] [--part <name>]",
   "  effect-config tsgo <args...>",
   "",
   "Inspect one or more repositories for TypeScript/Effect 4 config drift, boundary hygiene, module boundaries, or Markdown doc hygiene.",
@@ -245,15 +245,18 @@ function checksCommand(
         base: { type: "string" },
         all: { type: "boolean", default: false },
         list: { type: "boolean", default: false },
+        part: { type: "string", multiple: true, default: [] },
       },
     }),
   );
-  return Result.isSuccess(parsed)
-    ? run(place, {
-        ...parsed.success.values,
-        base: parsed.success.values.base,
-      })
-    : usageError(String(parsed.failure));
+  if (Result.isFailure(parsed)) return usageError(String(parsed.failure));
+  const { all, base, list, part } = parsed.success.values;
+  if (part.length > 0 && name === "checks") {
+    return usageError("checks has no --part");
+  }
+  return part.length > 1
+    ? usageError("tests takes one --part")
+    : run(place, { all, base, list, part: part[0] });
 }
 
 /** `effect-config ratchet`, or undefined for another command. */

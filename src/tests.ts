@@ -47,6 +47,11 @@ const TestsConfig = Schema.Struct({
   ),
   /** Names of `also` that a push to main leaves to the daily run, unless they fail there. */
   daily: Schema.optional(Schema.Array(Schema.NonEmptyString)),
+  /**
+   * Patterns for the names that a job of its own runs with `--part`. What no
+   * part lists belongs to the part "rest".
+   */
+  parts: Schema.optional(Schema.Record(Schema.NonEmptyString, Globs)),
   /** Prints what the tests read outside the checkout, such as the commit of another repository. */
   inputs: Schema.optional(Schema.NonEmptyString),
   /**
@@ -259,6 +264,47 @@ function select(
   return missed === undefined
     ? names
     : { everything: `the selection leaves out ${missed}, which changed` };
+}
+
+/** The part that holds every name that no other part lists. */
+const REST = "rest";
+
+/**
+ * The names of one part. Each name has to be in exactly one, because a test
+ * that no job runs would go unnoticed, and so would a pattern for a file that
+ * is gone.
+ */
+function namesOf(
+  parts: Readonly<Record<string, ReadonlyArray<string>>>,
+  part: string,
+  known: ReadonlySet<string>,
+): Result.Result<ReadonlySet<string>, string> {
+  const fail = (message: string) => Result.fail(`${TESTS_FILE}: ${message}`);
+  if (Object.hasOwn(parts, REST)) {
+    return fail(`"parts" can't define "${REST}", which holds all other tests`);
+  }
+  const owners = new Map<string, string>();
+  for (const [owner, globs] of Object.entries(parts)) {
+    for (const glob of globs) {
+      const found = [...known].filter(matches([glob]));
+      if (found.length === 0) {
+        return fail(`the part "${owner}" lists ${glob}, which matches no test`);
+      }
+      for (const name of found) {
+        const other = owners.get(name) ?? owner;
+        if (other !== owner) {
+          return fail(`${name} is in the parts "${other}" and "${owner}"`);
+        }
+        owners.set(name, owner);
+      }
+    }
+  }
+  if (part !== REST && !Object.hasOwn(parts, part)) {
+    return fail(`"parts" has no "${part}"`);
+  }
+  return Result.succeed(
+    new Set([...known].filter((name) => (owners.get(name) ?? REST) === part)),
+  );
 }
 
 interface Content {
@@ -852,6 +898,11 @@ export const runTests = Effect.fn("runTests")(function* (
       Effect.fromResult(Result.mapError(parseTests(text), failWith)),
     ),
   );
+  if (options.part !== undefined && config.runner === "vitest") {
+    return yield* failWith(
+      "--part works only with Bun's runner. Vitest also runs each file whose path contains a chosen one, so a test could run in two parts",
+    );
+  }
   const listed = yield* Effect.fromResult(
     Result.mapError(listFiles(place), failWith),
   );
@@ -874,12 +925,23 @@ export const runTests = Effect.fn("runTests")(function* (
   const also = Object.entries(config.also ?? {});
   const known = new Set([...files, ...also.map(([name]) => name)]);
 
+  const own =
+    options.part === undefined
+      ? known
+      : yield* Effect.fromResult(
+          Result.mapError(
+            namesOf(config.parts ?? {}, options.part, known),
+            failWith,
+          ),
+        );
+
   const base = findBase(place, options);
   const selection: Selection = Result.isSuccess(base)
     ? select(place, config.select, base.success, known)
     : { everything: base.failure };
   const chosen = "everything" in selection ? known : new Set(selection);
-  const wanted = [...known].filter((name) => chosen.has(name));
+  // The selection has to name each changed test, also one of another part. So the part counts only now.
+  const wanted = [...own].filter((name) => chosen.has(name));
   if ("everything" in selection) {
     yield* Console.log(`Every test is selected: ${selection.everything}.`);
   }
@@ -906,9 +968,9 @@ export const runTests = Effect.fn("runTests")(function* (
   yield* listNames("Left to the daily run", leftToDaily);
   yield* listNames("To run", run);
   yield* Console.log(
-    `${run.length} of ${known.size} to run, ${wanted.length - run.length - leftToDaily.size} passed before, ${leftToDaily.size} left to the daily run, ${known.size - wanted.length} not affected.`,
+    `${run.length} of ${own.size} to run, ${wanted.length - run.length - leftToDaily.size} passed before, ${leftToDaily.size} left to the daily run, ${own.size - wanted.length} not affected.`,
   );
-  if (wanted.length === 0) {
+  if (chosen.size === 0) {
     const changed = Result.flatMap(base, (commit) =>
       changedFiles(place, commit),
     );

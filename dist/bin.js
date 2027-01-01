@@ -4004,6 +4004,7 @@ var TestsConfig = Schema11.Struct({
   select: Schema11.optional(Schema11.NonEmptyString),
   also: Schema11.optional(Schema11.Record(Schema11.NonEmptyString, Schema11.NonEmptyString)),
   daily: Schema11.optional(Schema11.Array(Schema11.NonEmptyString)),
+  parts: Schema11.optional(Schema11.Record(Schema11.NonEmptyString, Globs)),
   inputs: Schema11.optional(Schema11.NonEmptyString),
   selectInputs: Schema11.optional(Schema11.Boolean),
   sameMachines: Schema11.optional(Schema11.Boolean),
@@ -4120,6 +4121,33 @@ function select(place, command, base, known, baseInputs = "") {
     return { everything: changed.failure };
   const missed = changed.success.find((file) => known.has(file) && !names.includes(file));
   return missed === undefined ? names : { everything: `the selection leaves out ${missed}, which changed` };
+}
+var REST = "rest";
+function namesOf(parts, part, known) {
+  const fail = (message) => Result13.fail(`${TESTS_FILE}: ${message}`);
+  if (Object.hasOwn(parts, REST)) {
+    return fail(`"parts" can't define "${REST}", which holds all other tests`);
+  }
+  const owners = new Map;
+  for (const [owner, globs] of Object.entries(parts)) {
+    for (const glob of globs) {
+      const found = [...known].filter(matches([glob]));
+      if (found.length === 0) {
+        return fail(`the part "${owner}" lists ${glob}, which matches no test`);
+      }
+      for (const name of found) {
+        const other = owners.get(name) ?? owner;
+        if (other !== owner) {
+          return fail(`${name} is in the parts "${other}" and "${owner}"`);
+        }
+        owners.set(name, owner);
+      }
+    }
+  }
+  if (part !== REST && !Object.hasOwn(parts, part)) {
+    return fail(`"parts" has no "${part}"`);
+  }
+  return Result13.succeed(new Set([...known].filter((name) => (owners.get(name) ?? REST) === part)));
 }
 var comparable = ({ selectInputs = false }, { inputs, system }) => (record) => record.system === system && (record.inputs === inputs || selectInputs && !record.inputs.endsWith(`
 `) && record.inputs.split(`
@@ -4402,6 +4430,9 @@ ${all.join(`
 });
 var runTests = Effect10.fn("runTests")(function* (place, options) {
   const config = yield* readText(path11.join(place.cwd, TESTS_FILE)).pipe(Effect10.flatMap((text) => Effect10.fromResult(Result13.mapError(parseTests(text), failWith))));
+  if (options.part !== undefined && config.runner === "vitest") {
+    return yield* failWith("--part works only with Bun's runner. Vitest also runs each file whose path contains a chosen one, so a test could run in two parts");
+  }
   const listed = yield* Effect10.fromResult(Result13.mapError(listFiles(place), failWith));
   const files = listed.filter(matches(config.files)).filter((file) => fs6.existsSync(path11.join(place.cwd, file))).sort();
   if (files.length === 0) {
@@ -4413,10 +4444,11 @@ var runTests = Effect10.fn("runTests")(function* (place, options) {
   }
   const also = Object.entries(config.also ?? {});
   const known = new Set([...files, ...also.map(([name]) => name)]);
+  const own = options.part === undefined ? known : yield* Effect10.fromResult(Result13.mapError(namesOf(config.parts ?? {}, options.part, known), failWith));
   const base = findBase(place, options);
   const selection = Result13.isSuccess(base) ? select(place, config.select, base.success, known) : { everything: base.failure };
   const chosen = "everything" in selection ? known : new Set(selection);
-  const wanted = [...known].filter((name) => chosen.has(name));
+  const wanted = [...own].filter((name) => chosen.has(name));
   if ("everything" in selection) {
     yield* Console4.log(`Every test is selected: ${selection.everything}.`);
   }
@@ -4430,8 +4462,8 @@ var runTests = Effect10.fn("runTests")(function* (place, options) {
   yield* listNames("Failed on main, and not passed on a later commit", failed);
   yield* listNames("Left to the daily run", leftToDaily);
   yield* listNames("To run", run);
-  yield* Console4.log(`${run.length} of ${known.size} to run, ${wanted.length - run.length - leftToDaily.size} passed before, ${leftToDaily.size} left to the daily run, ${known.size - wanted.length} not affected.`);
-  if (wanted.length === 0) {
+  yield* Console4.log(`${run.length} of ${own.size} to run, ${wanted.length - run.length - leftToDaily.size} passed before, ${leftToDaily.size} left to the daily run, ${own.size - wanted.length} not affected.`);
+  if (chosen.size === 0) {
     const changed = Result13.flatMap(base, (commit) => changedFiles(place, commit));
     const names = Result13.getOrElse(changed, () => []);
     const said = `No test reads what changed: ${names.slice(0, 20).join(", ") || "no file"}${names.length > 20 ? ` and ${names.length - 20} more` : ""}.`;
@@ -9960,6 +9992,7 @@ var TestsConfig2 = Schema16.Struct({
   select: Schema16.optional(Schema16.NonEmptyString),
   also: Schema16.optional(Schema16.Record(Schema16.NonEmptyString, Schema16.NonEmptyString)),
   daily: Schema16.optional(Schema16.Array(Schema16.NonEmptyString)),
+  parts: Schema16.optional(Schema16.Record(Schema16.NonEmptyString, Globs)),
   inputs: Schema16.optional(Schema16.NonEmptyString),
   selectInputs: Schema16.optional(Schema16.Boolean),
   sameMachines: Schema16.optional(Schema16.Boolean),
@@ -10063,6 +10096,33 @@ function select2(place, command, base, known, baseInputs = "") {
     return { everything: changed.failure };
   const missed = changed.success.find((file) => known.has(file) && !names.includes(file));
   return missed === undefined ? names : { everything: `the selection leaves out ${missed}, which changed` };
+}
+var REST2 = "rest";
+function namesOf2(parts, part, known) {
+  const fail = (message) => Result20.fail(`${TESTS_FILE2}: ${message}`);
+  if (Object.hasOwn(parts, REST2)) {
+    return fail(`"parts" can't define "${REST2}", which holds all other tests`);
+  }
+  const owners = new Map;
+  for (const [owner, globs] of Object.entries(parts)) {
+    for (const glob of globs) {
+      const found = [...known].filter(matches([glob]));
+      if (found.length === 0) {
+        return fail(`the part "${owner}" lists ${glob}, which matches no test`);
+      }
+      for (const name of found) {
+        const other = owners.get(name) ?? owner;
+        if (other !== owner) {
+          return fail(`${name} is in the parts "${other}" and "${owner}"`);
+        }
+        owners.set(name, owner);
+      }
+    }
+  }
+  if (part !== REST2 && !Object.hasOwn(parts, part)) {
+    return fail(`"parts" has no "${part}"`);
+  }
+  return Result20.succeed(new Set([...known].filter((name) => (owners.get(name) ?? REST2) === part)));
 }
 var comparable2 = ({ selectInputs = false }, { inputs, system }) => (record) => record.system === system && (record.inputs === inputs || selectInputs && !record.inputs.endsWith(`
 `) && record.inputs.split(`
@@ -10345,6 +10405,9 @@ ${all.join(`
 });
 var runTests2 = Effect17.fn("runTests")(function* (place, options) {
   const config = yield* readText2(path19.join(place.cwd, TESTS_FILE2)).pipe(Effect17.flatMap((text) => Effect17.fromResult(Result20.mapError(parseTests2(text), failWith2))));
+  if (options.part !== undefined && config.runner === "vitest") {
+    return yield* failWith2("--part works only with Bun's runner. Vitest also runs each file whose path contains a chosen one, so a test could run in two parts");
+  }
   const listed = yield* Effect17.fromResult(Result20.mapError(listFiles(place), failWith2));
   const files = listed.filter(matches(config.files)).filter((file) => fs11.existsSync(path19.join(place.cwd, file))).sort();
   if (files.length === 0) {
@@ -10356,10 +10419,11 @@ var runTests2 = Effect17.fn("runTests")(function* (place, options) {
   }
   const also = Object.entries(config.also ?? {});
   const known = new Set([...files, ...also.map(([name]) => name)]);
+  const own = options.part === undefined ? known : yield* Effect17.fromResult(Result20.mapError(namesOf2(config.parts ?? {}, options.part, known), failWith2));
   const base = findBase(place, options);
   const selection = Result20.isSuccess(base) ? select2(place, config.select, base.success, known) : { everything: base.failure };
   const chosen = "everything" in selection ? known : new Set(selection);
-  const wanted = [...known].filter((name) => chosen.has(name));
+  const wanted = [...own].filter((name) => chosen.has(name));
   if ("everything" in selection) {
     yield* Console7.log(`Every test is selected: ${selection.everything}.`);
   }
@@ -10373,8 +10437,8 @@ var runTests2 = Effect17.fn("runTests")(function* (place, options) {
   yield* listNames2("Failed on main, and not passed on a later commit", failed);
   yield* listNames2("Left to the daily run", leftToDaily);
   yield* listNames2("To run", run);
-  yield* Console7.log(`${run.length} of ${known.size} to run, ${wanted.length - run.length - leftToDaily.size} passed before, ${leftToDaily.size} left to the daily run, ${known.size - wanted.length} not affected.`);
-  if (wanted.length === 0) {
+  yield* Console7.log(`${run.length} of ${own.size} to run, ${wanted.length - run.length - leftToDaily.size} passed before, ${leftToDaily.size} left to the daily run, ${own.size - wanted.length} not affected.`);
+  if (chosen.size === 0) {
     const changed = Result20.flatMap(base, (commit) => changedFiles(place, commit));
     const names = Result20.getOrElse(changed, () => []);
     const said = `No test reads what changed: ${names.slice(0, 20).join(", ") || "no file"}${names.length > 20 ? ` and ${names.length - 20} more` : ""}.`;
@@ -10573,7 +10637,7 @@ var USAGE = [
   "  effect-config ratchet [--all]",
   "  effect-config audit [--audit-level=<level>]",
   "  effect-config checks [--base <revision>] [--all] [--list]",
-  "  effect-config tests [--base <revision>] [--all] [--list]",
+  "  effect-config tests [--base <revision>] [--all] [--list] [--part <name>]",
   "  effect-config tsgo <args...>",
   "",
   "Inspect one or more repositories for TypeScript/Effect 4 config drift, boundary hygiene, module boundaries, or Markdown doc hygiene.",
@@ -10656,13 +10720,17 @@ function checksCommand(argv) {
     options: {
       base: { type: "string" },
       all: { type: "boolean", default: false },
-      list: { type: "boolean", default: false }
+      list: { type: "boolean", default: false },
+      part: { type: "string", multiple: true, default: [] }
     }
   }));
-  return Result21.isSuccess(parsed) ? run(place, {
-    ...parsed.success.values,
-    base: parsed.success.values.base
-  }) : usageError(String(parsed.failure));
+  if (Result21.isFailure(parsed))
+    return usageError(String(parsed.failure));
+  const { all, base, list, part } = parsed.success.values;
+  if (part.length > 0 && name === "checks") {
+    return usageError("checks has no --part");
+  }
+  return part.length > 1 ? usageError("tests takes one --part") : run(place, { all, base, list, part: part[0] });
 }
 function ratchetCommand(argv) {
   const [name, ...args] = argv;

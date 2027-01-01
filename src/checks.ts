@@ -131,6 +131,8 @@ export interface ChecksOptions {
   readonly all: boolean;
   /** Only prints the choice and writes it to GITHUB_OUTPUT. */
   readonly list: boolean;
+  /** Only for `tests`: runs the chosen names of this part, and another job runs the others. */
+  readonly part?: string | undefined;
 }
 
 /** The commit where HEAD left `revision`. */

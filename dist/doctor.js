@@ -2250,6 +2250,7 @@ var TestsConfig = Schema7.Struct({
   select: Schema7.optional(Schema7.NonEmptyString),
   also: Schema7.optional(Schema7.Record(Schema7.NonEmptyString, Schema7.NonEmptyString)),
   daily: Schema7.optional(Schema7.Array(Schema7.NonEmptyString)),
+  parts: Schema7.optional(Schema7.Record(Schema7.NonEmptyString, Globs)),
   inputs: Schema7.optional(Schema7.NonEmptyString),
   selectInputs: Schema7.optional(Schema7.Boolean),
   sameMachines: Schema7.optional(Schema7.Boolean),
@@ -2366,6 +2367,33 @@ function select(place, command, base, known, baseInputs = "") {
     return { everything: changed.failure };
   const missed = changed.success.find((file) => known.has(file) && !names.includes(file));
   return missed === undefined ? names : { everything: `the selection leaves out ${missed}, which changed` };
+}
+var REST = "rest";
+function namesOf(parts, part, known) {
+  const fail = (message) => Result8.fail(`${TESTS_FILE}: ${message}`);
+  if (Object.hasOwn(parts, REST)) {
+    return fail(`"parts" can't define "${REST}", which holds all other tests`);
+  }
+  const owners = new Map;
+  for (const [owner, globs] of Object.entries(parts)) {
+    for (const glob of globs) {
+      const found = [...known].filter(matches([glob]));
+      if (found.length === 0) {
+        return fail(`the part "${owner}" lists ${glob}, which matches no test`);
+      }
+      for (const name of found) {
+        const other = owners.get(name) ?? owner;
+        if (other !== owner) {
+          return fail(`${name} is in the parts "${other}" and "${owner}"`);
+        }
+        owners.set(name, owner);
+      }
+    }
+  }
+  if (part !== REST && !Object.hasOwn(parts, part)) {
+    return fail(`"parts" has no "${part}"`);
+  }
+  return Result8.succeed(new Set([...known].filter((name) => (owners.get(name) ?? REST) === part)));
 }
 var comparable = ({ selectInputs = false }, { inputs, system }) => (record) => record.system === system && (record.inputs === inputs || selectInputs && !record.inputs.endsWith(`
 `) && record.inputs.split(`
@@ -2648,6 +2676,9 @@ ${all.join(`
 });
 var runTests = Effect5.fn("runTests")(function* (place, options) {
   const config = yield* readText(path6.join(place.cwd, TESTS_FILE)).pipe(Effect5.flatMap((text) => Effect5.fromResult(Result8.mapError(parseTests(text), failWith))));
+  if (options.part !== undefined && config.runner === "vitest") {
+    return yield* failWith("--part works only with Bun's runner. Vitest also runs each file whose path contains a chosen one, so a test could run in two parts");
+  }
   const listed = yield* Effect5.fromResult(Result8.mapError(listFiles(place), failWith));
   const files = listed.filter(matches(config.files)).filter((file) => fs4.existsSync(path6.join(place.cwd, file))).sort();
   if (files.length === 0) {
@@ -2659,10 +2690,11 @@ var runTests = Effect5.fn("runTests")(function* (place, options) {
   }
   const also = Object.entries(config.also ?? {});
   const known = new Set([...files, ...also.map(([name]) => name)]);
+  const own = options.part === undefined ? known : yield* Effect5.fromResult(Result8.mapError(namesOf(config.parts ?? {}, options.part, known), failWith));
   const base = findBase(place, options);
   const selection = Result8.isSuccess(base) ? select(place, config.select, base.success, known) : { everything: base.failure };
   const chosen = "everything" in selection ? known : new Set(selection);
-  const wanted = [...known].filter((name) => chosen.has(name));
+  const wanted = [...own].filter((name) => chosen.has(name));
   if ("everything" in selection) {
     yield* Console2.log(`Every test is selected: ${selection.everything}.`);
   }
@@ -2676,8 +2708,8 @@ var runTests = Effect5.fn("runTests")(function* (place, options) {
   yield* listNames("Failed on main, and not passed on a later commit", failed);
   yield* listNames("Left to the daily run", leftToDaily);
   yield* listNames("To run", run);
-  yield* Console2.log(`${run.length} of ${known.size} to run, ${wanted.length - run.length - leftToDaily.size} passed before, ${leftToDaily.size} left to the daily run, ${known.size - wanted.length} not affected.`);
-  if (wanted.length === 0) {
+  yield* Console2.log(`${run.length} of ${own.size} to run, ${wanted.length - run.length - leftToDaily.size} passed before, ${leftToDaily.size} left to the daily run, ${own.size - wanted.length} not affected.`);
+  if (chosen.size === 0) {
     const changed = Result8.flatMap(base, (commit) => changedFiles(place, commit));
     const names = Result8.getOrElse(changed, () => []);
     const said = `No test reads what changed: ${names.slice(0, 20).join(", ") || "no file"}${names.length > 20 ? ` and ${names.length - 20} more` : ""}.`;

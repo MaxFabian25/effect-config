@@ -81,6 +81,112 @@ describe("what runs", () => {
     expect(ran.output).toContain(A);
   });
 
+  describe("with --part", () => {
+    const parts = { first: [A, "plants"], second: [B] };
+    const failsOnce =
+      'if (readFileSync(".git/ran", "utf8").split("a\\n").length <= 2) throw new Error("not yet");';
+    const of = (
+      box: Sandbox,
+      env: Readonly<Record<string, string>>,
+      part: string,
+    ) => new Runs(box).start(env, "--part", part);
+
+    test("is each test once over all parts, also one that the change edits", () => {
+      using box = repository({}, { parts });
+      const env = box.pullRequest({
+        "src/a.txt": "x",
+        [B]: testFile("b", "// edited"),
+      });
+      for (const [part, files] of [
+        ["first", ["a"]],
+        ["second", ["b"]],
+        ["rest", []],
+      ] as const) {
+        const ran = of(box, env, part);
+        expect(ran, part).toMatchObject({ exitCode: 0, files });
+        expect(ran.output).not.toContain("Every test is selected");
+        expect(ran.output).not.toContain("No test reads what changed");
+      }
+    });
+
+    test("is every test of the part when everything is selected", () => {
+      using box = repository({}, { parts, select: undefined });
+      const env = box.pullRequest({ "src/b.txt": "x" });
+      expect(of(box, env, "first").files).toEqual(["a", "plants"]);
+      expect(of(box, env, "second").files).toEqual(["b"]);
+      expect(of(box, env, "rest").files).toEqual(["c"]);
+    });
+
+    test.each([
+      ["a part that isn't there", parts, "third", '"parts" has no "third"'],
+      ["a pattern for no test", { first: ["x"] }, "rest", "lists x, which"],
+      [
+        "a test in two parts",
+        { first: [A], second: ["tests/*"] },
+        "first",
+        `${A} is in the parts "first" and "second"`,
+      ],
+      ["a part called rest", { rest: [A] }, "rest", "can't define"],
+    ])("is an error with %s", (_, parts, part, said) => {
+      using box = repository({}, { parts });
+      const ran = of(box, box.pullRequest({ "src/b.txt": "x" }), part);
+      expect(ran).toMatchObject({ exitCode: 2, files: [] });
+      expect(ran.output).toContain(said);
+    });
+
+    test("is an error when it is there twice", () => {
+      using box = repository({}, { parts });
+      const env = box.pullRequest({ "src/b.txt": "x" });
+      const ran = new Runs(box).start(env, "--part", "x", "--part", "rest");
+      expect(ran).toMatchObject({ exitCode: 2, files: [] });
+      expect(ran.output).toContain("one --part");
+    });
+
+    test("is an error under Vitest, which also runs files with a longer path", () => {
+      using box = repository({}, { parts, runner: "vitest" });
+      const ran = of(box, box.pullRequest({ "src/b.txt": "x" }), "rest");
+      expect(ran).toMatchObject({ exitCode: 2, files: [] });
+      expect(ran.output).toContain("only with Bun's runner");
+    });
+
+    test.each([
+      ["the whole repository", ""],
+      ["the folder of the tests", '[test]\nroot = "tests"\n'],
+    ])(
+      "runs no file whose path contains a chosen one, with %s as root",
+      (_, bunfig) => {
+        const odd = {
+          "tests/a.test.tsx": "longer",
+          "tests/tests/a.test.ts": "nested",
+          "tests/[id]/tests/A.test.ts": "odd",
+          "tests/i/tests/A.test.ts": "plain",
+        };
+        using box = repository(
+          { a: failsOnce },
+          {
+            files: ["tests/**/*.test.{ts,tsx}"],
+            parts: { first: [A, "tests/i/**"] },
+            also: {},
+          },
+        );
+        box.write({ "bunfig.toml": bunfig });
+        for (const [file, name] of Object.entries(odd)) {
+          box.write({ [file]: testFile(name), [`src/${name}.txt`]: "1" });
+        }
+        box.commit();
+        const runs = new Runs(box);
+        expect(runs.push("--part", "first")).toMatchObject({
+          exitCode: 0,
+          files: ["a", "a", "plain"],
+        });
+        expect(runs.push("--part", "rest")).toMatchObject({
+          exitCode: 0,
+          files: ["b", "c", "longer", "nested", "odd"],
+        });
+      },
+    );
+  });
+
   test.each([
     ["no configuration", undefined, "ENOENT"],
     ["an unknown key", JSON.stringify({ ...CONFIG, extra: 1 }), "extra"],
