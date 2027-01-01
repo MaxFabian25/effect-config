@@ -1,4 +1,5 @@
 import { describe, expect, test, vi } from "vite-plus/test";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
@@ -210,20 +211,49 @@ describe("the two jobs of effect-verify.yml", () => {
     ]);
   });
 
-  test("start the caller's own commands only when they are given, and the last one only for a pull request", () => {
-    const starts = (name: string, event_name: string, inputs: object) =>
-      evaluate(step(name).if ?? "", {
-        inputs,
-        github: { event_name },
-        cancelled: () => false,
-      });
-    const last = "Run the last command of a pull request";
-    const given = { "pull-request-command": "true" };
-    expect(starts(last, "pull_request", given)).toBe("true");
-    expect(starts(last, "push", given)).toBe("false");
-    expect(starts(last, "pull_request", { "pull-request-command": "" })).toBe(
-      "false",
-    );
+  test.each([
+    ["Run the first command of a pull request", "pull-request-first-command"],
+    ["Run the last command of a pull request", "pull-request-command"],
+  ])(
+    "%s: only when it is given, and only for a pull request",
+    (name, input) => {
+      const starts = (event_name: string, command: string) =>
+        evaluate(step(name).if ?? "", {
+          inputs: { [input]: command },
+          github: { event_name },
+          cancelled: () => false,
+        });
+      expect(starts("pull_request", "true")).toBe("true");
+      expect(starts("push", "true")).toBe("false");
+      expect(starts("pull_request", "")).toBe("false");
+    },
+  );
+
+  test("a first command that fails ends the run before anything is checked", () => {
+    const first = step("Run the first command of a pull request");
+    const ran = spawnSync("bash", ["-e", "-c", first.run ?? ""], {
+      encoding: "utf8",
+      env: { ...process.env, FIRST_CMD: "false | cat; echo went on" },
+    });
+    expect(ran.status).toBe(1);
+    expect(ran.stdout).toBe("");
+    const names = (pullRequest?.steps ?? []).map(({ name }) => name);
+    const at = names.indexOf(first.name);
+    const before = names.slice(0, at);
+    expect(before.at(-1)).toBe("Install locked dependencies");
+    // Only these start after a failure, and none of them checks or tests anything.
+    const later = (pullRequest?.steps ?? []).slice(at + 1);
+    expect(
+      later
+        .filter((one) =>
+          /always\(\)|cancelled\(\)|failure\(\)/u.test(one.if ?? ""),
+        )
+        .map((one) => one.name),
+    ).toEqual([
+      "Run the last command of a pull request",
+      "Check out the actions of this workflow",
+      "Open, update or close the issue",
+    ]);
   });
 
   test("nothing hides a failure", () => {

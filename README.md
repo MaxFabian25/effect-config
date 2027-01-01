@@ -284,6 +284,8 @@ The calling job grants four rights, because GitHub compares them with what the w
 
 `effect-verify.yml` reads Bun's version from `packageManager` in `<working-directory>/package.json` by default (failing closed if missing or mismatched; pass `bun-version` only to override), checks types, lint, format, dependencies, the repository's setup and its workflows, and then runs the tests. Set `combined-type-check: true` only after verifying that Oxlint covers every file included by `tsconfig.json`. Set `run-docs: true` to check the Markdown too. `run-doctor: false` leaves the setup check out. On a pull request it also runs [the ratchet](#move-existing-code-to-effect-with-a-count-that-only-falls-effect-config-ratchet), which `run-ratchet: false` leaves out.
 
+Two commands of your own can look at a pull request itself. `pull-request-first-command` runs as soon as the packages are installed, and a failure skips the checks and the tests. Use it for a mistake in the pull request's text, which no test would change. `pull-request-command` runs last, also after a failure. When the first command fails for a pair, each of the two is tested alone. Both find the pull request's number in `$PULL_REQUESTS` and a token in `$GITHUB_TOKEN`. Read the text from GitHub's API, because the run's event keeps the old text when somebody corrects it and starts the run again.
+
 #### Test two approved pull requests at once
 
 When approved pull requests wait for a runner, call `effect-verify-pairs.yml` instead. It takes the same inputs and does the same, and grants two more rights:
@@ -309,7 +311,7 @@ jobs:
 - **When both pass,** the first one merges by its own run. The other one gets the check that `required-check` names, merges by it, and its waiting run ends. This happens only while both are still approved at the commits that were tested. The run on `main` for either one finds the results of both.
 - **When the pair fails,** each of the two is tested alone, and neither joins another pair with this commit. So a change that fails holds the other one up for one test.
 - **A partner whose own run starts meanwhile** ends that run, so that the runner takes something else. The run starts again if the pair doesn't pass. If the pair's runner is lost, the next approved pull request that starts puts this right. Until then, somebody can restart the cancelled run by hand.
-- **Your own commands:** `pull-request-command` finds the numbers of both pull requests in `$PULL_REQUESTS`, with a space between them. `HEAD^1` is `main`, and `HEAD^2` holds both changes. The token in `$GITHUB_TOKEN` can write to the repository and end or restart runs here, so run only commands with it that you trust.
+- **Your own commands:** `pull-request-first-command` and `pull-request-command` find the numbers of both pull requests in `$PULL_REQUESTS`, with a space between them. `HEAD^1` is `main`, and `HEAD^2` holds both changes. The token in `$GITHUB_TOKEN` can write to the repository and end or restart runs here, so give both only commands that you trust.
 - **One partner, one run:** the run that takes a partner makes the reference `refs/pairs/<commit>`, which GitHub lets only one run do. It goes when the partner has merged by the pair, or when the run tests nothing with it after all. After a pair that didn't pass it stays, so that this commit isn't a partner again. It does no harm, and you can delete it once that commit's pull request is closed.
 - **The branch's rule** has to ask for a check that comes from GitHub Actions or from any source, and not for an up-to-date branch.
 

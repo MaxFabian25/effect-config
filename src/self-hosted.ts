@@ -890,8 +890,9 @@ export const findSelfHosted = Effect.fn("findSelfHosted")(function* (
     scope: Scope,
   ) {
     const own = passed["runs-on"] ?? "";
+    const pullRequestRunner = findOwnLabel(readLabels(own, scope));
     const runner =
-      findOwnLabel(readLabels(own, scope)) ??
+      pullRequestRunner ??
       findOwnLabel(readLabels(passed["main-runs-on"] ?? "", scope));
     const isOpen = evaluate(own, scope).some(
       (value) => isKnown(value) && toText(value.value) === "",
@@ -899,14 +900,20 @@ export const findSelfHosted = Effect.fn("findSelfHosted")(function* (
     if (runner === undefined && !isOpen) return undefined;
 
     const folder = readFolder(passed["working-directory"], scope);
+    // The runner of main alone never gets a pull request's commands.
+    const takesPullRequests = pullRequestRunner !== undefined || isOpen;
     const scripts = [
       "setup-command",
       "check-command",
+      "pull-request-first-command",
       "pull-request-command",
       "test-command",
       "pull-request-test-command",
     ].flatMap((input) =>
-      Predicate.isString(passed[input]) ? fillTexts(passed[input], scope) : [],
+      (takesPullRequests || !input.startsWith("pull-request-")) &&
+      Predicate.isString(passed[input])
+        ? fillTexts(passed[input], scope)
+        : [],
     );
     if (name === "run-tests") {
       for (const groups of evaluate(

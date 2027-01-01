@@ -99,10 +99,18 @@ export const makePairs = (
         "          HEAD_SHA: ${{ github.event.pull_request.head.sha }}\n          PARTNER: ${{ steps.pair.outputs.partner }}\n",
       ],
       [MERGE + "          " + HEAD, MERGE_BOTH + "          " + HEAD],
-      [
-        "          PULL_REQUESTS: ${{ github.event.pull_request.number }}\n",
-        "          PULL_REQUESTS: ${{ github.event.pull_request.number }} ${{ steps.pair.outputs.number }}\n",
-      ],
+      ...(
+        [
+          "          FIRST_CMD: ${{ inputs.pull-request-first-command }}\n",
+          "          LAST_CMD: ${{ inputs.pull-request-command }}\n",
+        ] as const
+      ).map(
+        (command) =>
+          [
+            `${command}          PULL_REQUESTS: \${{ github.event.pull_request.number }}\n`,
+            `${command}          PULL_REQUESTS: \${{ github.event.pull_request.number }} \${{ steps.pair.outputs.number }}\n`,
+          ] as const,
+      ),
     ] as const) {
       pair = yield* replace(pair, from, to);
     }

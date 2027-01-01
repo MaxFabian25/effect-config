@@ -788,12 +788,13 @@ describe("the jobs of effect-verify-pairs.yml", () => {
     });
   });
 
-  test("tell the caller's last command which pull requests they test", () => {
+  test.each([
+    "Run the first command of a pull request",
+    "Run the last command of a pull request",
+  ])("%s: it hears which pull requests they test", (step) => {
     const numbers = [pair, alone].map(
       (job) =>
-        job?.steps?.find(
-          ({ name }) => name === "Run the last command of a pull request",
-        )?.env?.["PULL_REQUESTS"],
+        job?.steps?.find(({ name }) => name === step)?.env?.["PULL_REQUESTS"],
     );
     const own = "${{ github.event.pull_request.number }}";
     expect(numbers).toEqual([`${own} \${{ steps.pair.outputs.number }}`, own]);
