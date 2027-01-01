@@ -4342,7 +4342,16 @@ var plan = Effect10.fnUntraced(function* (place, config, wanted, known, content)
   };
 });
 var maySkip = ({ skipped = [] }, file) => skipped.some(({ files, on }) => matches(files)(file) && (on === undefined || on.some((system) => system === process.platform)));
-var runFiles = Effect10.fnUntraced(function* (place, config, files) {
+function onlyThese(place, files, tests) {
+  const chosen = new Set(files);
+  const names = files.map((file) => file.toLocaleLowerCase());
+  const root = place.cwd.replaceAll("\\", "/");
+  return tests.filter((file) => !chosen.has(file)).filter((file) => {
+    const other = file.toLocaleLowerCase();
+    return names.some((name) => other.includes(name));
+  }).map((file) => `--exclude=${`${root}/${file}`.replaceAll(/[()[\]{}!*?@+|]/gu, "\\$&")}`);
+}
+var runFiles = Effect10.fnUntraced(function* (place, config, files, tests) {
   const folder = yield* Effect10.acquireRelease(Effect10.try({
     try: () => fs6.mkdtempSync(path11.join(os2.tmpdir(), "effect-tests-")),
     catch: (error) => failWith(String(error))
@@ -4358,6 +4367,7 @@ var runFiles = Effect10.fnUntraced(function* (place, config, files) {
   }
   const exitCode = runShell(place, `${config.run} "$@"`, [
     ...REPORT[config.runner ?? "bun"](report, reporter),
+    ...config.runner === "vitest" ? onlyThese(place, files, tests) : [],
     ...files.map((file) => `./${file}`)
   ]);
   const results = yield* readText(report).pipe(Effect10.mapError(() => "the tests left no report"), Effect10.flatMap((text) => Effect10.fromResult(readJunit(text, place.cwd))), Effect10.result);
@@ -4509,7 +4519,7 @@ effect-tests-record ${name} ${packed}
   const unexplained = new Set;
   if (now.length > 0) {
     const before = git(place, "status", "--porcelain");
-    const first = yield* runFiles(place, config, now);
+    const first = yield* runFiles(place, config, now, files);
     for (const file of first.passed)
       if (known.has(file))
         passed.add(file);
@@ -4525,7 +4535,7 @@ effect-tests-record ${name} ${packed}
         return first.exitCode;
       }
       yield* Console4.log(`::notice::${again.length} test file(s) failed and run once more: ${again.join(", ")}`);
-      const second = yield* runFiles(place, config, again);
+      const second = yield* runFiles(place, config, again, files);
       for (const file of second.passed)
         if (known.has(file))
           passed.add(file);
@@ -10314,7 +10324,16 @@ var plan2 = Effect17.fnUntraced(function* (place, config, wanted, known, content
   };
 });
 var maySkip2 = ({ skipped = [] }, file) => skipped.some(({ files, on }) => matches(files)(file) && (on === undefined || on.some((system) => system === process.platform)));
-var runFiles2 = Effect17.fnUntraced(function* (place, config, files) {
+function onlyThese2(place, files, tests) {
+  const chosen = new Set(files);
+  const names = files.map((file) => file.toLocaleLowerCase());
+  const root = place.cwd.replaceAll("\\", "/");
+  return tests.filter((file) => !chosen.has(file)).filter((file) => {
+    const other = file.toLocaleLowerCase();
+    return names.some((name) => other.includes(name));
+  }).map((file) => `--exclude=${`${root}/${file}`.replaceAll(/[()[\]{}!*?@+|]/gu, "\\$&")}`);
+}
+var runFiles2 = Effect17.fnUntraced(function* (place, config, files, tests) {
   const folder = yield* Effect17.acquireRelease(Effect17.try({
     try: () => fs11.mkdtempSync(path19.join(os4.tmpdir(), "effect-tests-")),
     catch: (error) => failWith2(String(error))
@@ -10330,6 +10349,7 @@ var runFiles2 = Effect17.fnUntraced(function* (place, config, files) {
   }
   const exitCode = runShell(place, `${config.run} "$@"`, [
     ...REPORT2[config.runner ?? "bun"](report, reporter),
+    ...config.runner === "vitest" ? onlyThese2(place, files, tests) : [],
     ...files.map((file) => `./${file}`)
   ]);
   const results = yield* readText2(report).pipe(Effect17.mapError(() => "the tests left no report"), Effect17.flatMap((text) => Effect17.fromResult(readJunit(text, place.cwd))), Effect17.result);
@@ -10481,7 +10501,7 @@ effect-tests-record ${name} ${packed}
   const unexplained = new Set;
   if (now.length > 0) {
     const before = git(place, "status", "--porcelain");
-    const first = yield* runFiles2(place, config, now);
+    const first = yield* runFiles2(place, config, now, files);
     for (const file of first.passed)
       if (known.has(file))
         passed.add(file);
@@ -10497,7 +10517,7 @@ effect-tests-record ${name} ${packed}
         return first.exitCode;
       }
       yield* Console7.log(`::notice::${again.length} test file(s) failed and run once more: ${again.join(", ")}`);
-      const second = yield* runFiles2(place, config, again);
+      const second = yield* runFiles2(place, config, again, files);
       for (const file of second.passed)
         if (known.has(file))
           passed.add(file);
@@ -10715,13 +10735,16 @@ function checksCommand(argv) {
       base: { type: "string" },
       all: { type: "boolean", default: false },
       list: { type: "boolean", default: false },
-      part: { type: "string" }
+      part: { type: "string", multiple: true, default: [] }
     }
   }));
   if (Result21.isFailure(parsed))
     return usageError(String(parsed.failure));
   const { all, base, list, part } = parsed.success.values;
-  return part !== undefined && name === "checks" ? usageError("checks has no --part") : run(place, { all, base, list, part });
+  if (part.length > 0 && name === "checks") {
+    return usageError("checks has no --part");
+  }
+  return part.length > 1 ? usageError("tests takes one --part") : run(place, { all, base, list, part: part[0] });
 }
 function ratchetCommand(argv) {
   const [name, ...args] = argv;

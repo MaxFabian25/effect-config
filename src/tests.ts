@@ -773,13 +773,40 @@ const maySkip = ({ skipped = [] }: TestsConfig, file: string): boolean =>
   );
 
 /**
- * Runs these files once. When the report doesn't explain how the command
- * ended, the failure may come from any file, so all of them count as failed.
+ * Vitest also runs each file whose path contains one of these, such as
+ * `a.test.tsx` for `a.test.ts`, and ignores case. These options leave out the
+ * other tests, which another part or an earlier pass answers for.
+ */
+function onlyThese(
+  place: Place,
+  files: ReadonlyArray<string>,
+  tests: ReadonlyArray<string>,
+): ReadonlyArray<string> {
+  const chosen = new Set(files);
+  const names = files.map((file) => file.toLocaleLowerCase());
+  const root = place.cwd.replaceAll("\\", "/");
+  return tests
+    .filter((file) => !chosen.has(file))
+    .filter((file) => {
+      const other = file.toLocaleLowerCase();
+      return names.some((name) => other.includes(name));
+    })
+    .map(
+      (file) =>
+        `--exclude=${`${root}/${file}`.replaceAll(/[()[\]{}!*?@+|]/gu, "\\$&")}`,
+    );
+}
+
+/**
+ * Runs these files of all `tests` once. When the report doesn't explain how
+ * the command ended, the failure may come from any file, so all of them count
+ * as failed.
  */
 const runFiles = Effect.fnUntraced(function* (
   place: Place,
   config: TestsConfig,
   files: ReadonlyArray<string>,
+  tests: ReadonlyArray<string>,
 ): Effect.fn.Return<Ran, CiError, Scope.Scope> {
   const folder = yield* Effect.acquireRelease(
     Effect.try({
@@ -800,6 +827,7 @@ const runFiles = Effect.fnUntraced(function* (
   }
   const exitCode = runShell(place, `${config.run} "$@"`, [
     ...REPORT[config.runner ?? "bun"](report, reporter),
+    ...(config.runner === "vitest" ? onlyThese(place, files, tests) : []),
     ...files.map((file) => `./${file}`),
   ]);
   const results = yield* readText(report).pipe(
@@ -1022,7 +1050,7 @@ export const runTests = Effect.fn("runTests")(function* (
   const unexplained = new Set<string>();
   if (now.length > 0) {
     const before = git(place, "status", "--porcelain");
-    const first = yield* runFiles(place, config, now);
+    const first = yield* runFiles(place, config, now, files);
     for (const file of first.passed) if (known.has(file)) passed.add(file);
     for (const file of first.unexplained) unexplained.add(file);
     yield* passesNow(
@@ -1041,7 +1069,7 @@ export const runTests = Effect.fn("runTests")(function* (
       yield* Console.log(
         `::notice::${again.length} test file(s) failed and run once more: ${again.join(", ")}`,
       );
-      const second = yield* runFiles(place, config, again);
+      const second = yield* runFiles(place, config, again, files);
       for (const file of second.passed) if (known.has(file)) passed.add(file);
       for (const file of second.unexplained) unexplained.add(file);
       yield* passesNow(

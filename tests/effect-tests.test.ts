@@ -131,6 +131,14 @@ describe("what runs", () => {
       expect(ran).toMatchObject({ exitCode: 2, files: [] });
       expect(ran.output).toContain(said);
     });
+
+    test("is an error when it is there twice", () => {
+      using box = repository({}, { parts });
+      const env = box.pullRequest({ "src/b.txt": "x" });
+      const ran = new Runs(box).start(env, "--part", "x", "--part", "rest");
+      expect(ran).toMatchObject({ exitCode: 2, files: [] });
+      expect(ran.output).toContain("one --part");
+    });
   });
 
   test.each([
@@ -454,13 +462,14 @@ describe("a test file that fails", () => {
   });
 
   /** The same three files under the real Vitest, which takes half a minute to start on a busy computer. */
-  const underVitest = (a: string, b = "") => {
+  const underVitest = (a: string, b = "", config: object = {}) => {
     const box = repository(
       { a, b },
       {
         run: "node_modules/.bin/vp test run",
         runner: "vitest",
         also: {},
+        ...config,
       },
     );
     fs.symlinkSync(
@@ -472,7 +481,7 @@ describe("a test file that fails", () => {
       ".gitignore": "node_modules\n",
       "package.json": '{ "name": "sandbox", "private": true }\n',
       "vite.config.ts":
-        'export default { test: { include: ["tests/*.test.ts"] } };\n',
+        'export default { test: { include: ["**/*.test.{ts,tsx}"] } };\n',
       ...Object.fromEntries(
         [A, B, C].map((file) => [
           file,
@@ -490,6 +499,35 @@ describe("a test file that fails", () => {
       exitCode: 1,
       files: ["a", "a", "b", "c"],
       passed: [B, C],
+    });
+  }, 180_000);
+
+  test("under Vitest runs no other file whose path contains its path", () => {
+    const named = (name: string, body?: string) =>
+      testFile(name, body).replace("bun:test", "vite-plus/test");
+    using box = underVitest(flaky(1), "", {
+      files: ["**/*.test.{ts,tsx}"],
+      parts: { first: [A, "i/**"] },
+    });
+    box.write({
+      "src/longer.txt": "1",
+      "src/nested.txt": "1",
+      "src/odd.txt": "1",
+      "src/plain.txt": "1",
+      "tests/a.test.tsx": named("longer"),
+      "nested/tests/a.test.ts": named("nested"),
+      "[id]/tests/A.test.ts": named("odd"),
+      "i/tests/A.test.ts": named("plain"),
+    });
+    box.commit();
+    const runs = new Runs(box);
+    expect(runs.push("--part", "first")).toMatchObject({
+      exitCode: 0,
+      files: ["a", "a", "plain"],
+    });
+    expect(runs.push("--part", "rest")).toMatchObject({
+      exitCode: 0,
+      files: ["b", "c", "longer", "nested", "odd"],
     });
   }, 180_000);
 

@@ -245,15 +245,18 @@ function checksCommand(
         base: { type: "string" },
         all: { type: "boolean", default: false },
         list: { type: "boolean", default: false },
-        part: { type: "string" },
+        part: { type: "string", multiple: true, default: [] },
       },
     }),
   );
   if (Result.isFailure(parsed)) return usageError(String(parsed.failure));
   const { all, base, list, part } = parsed.success.values;
-  return part !== undefined && name === "checks"
-    ? usageError("checks has no --part")
-    : run(place, { all, base, list, part });
+  if (part.length > 0 && name === "checks") {
+    return usageError("checks has no --part");
+  }
+  return part.length > 1
+    ? usageError("tests takes one --part")
+    : run(place, { all, base, list, part: part[0] });
 }
 
 /** `effect-config ratchet`, or undefined for another command. */

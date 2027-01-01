@@ -2588,7 +2588,16 @@ var plan = Effect5.fnUntraced(function* (place, config, wanted, known, content) 
   };
 });
 var maySkip = ({ skipped = [] }, file) => skipped.some(({ files, on }) => matches(files)(file) && (on === undefined || on.some((system) => system === process.platform)));
-var runFiles = Effect5.fnUntraced(function* (place, config, files) {
+function onlyThese(place, files, tests) {
+  const chosen = new Set(files);
+  const names = files.map((file) => file.toLocaleLowerCase());
+  const root = place.cwd.replaceAll("\\", "/");
+  return tests.filter((file) => !chosen.has(file)).filter((file) => {
+    const other = file.toLocaleLowerCase();
+    return names.some((name) => other.includes(name));
+  }).map((file) => `--exclude=${`${root}/${file}`.replaceAll(/[()[\]{}!*?@+|]/gu, "\\$&")}`);
+}
+var runFiles = Effect5.fnUntraced(function* (place, config, files, tests) {
   const folder = yield* Effect5.acquireRelease(Effect5.try({
     try: () => fs4.mkdtempSync(path6.join(os.tmpdir(), "effect-tests-")),
     catch: (error) => failWith(String(error))
@@ -2604,6 +2613,7 @@ var runFiles = Effect5.fnUntraced(function* (place, config, files) {
   }
   const exitCode = runShell(place, `${config.run} "$@"`, [
     ...REPORT[config.runner ?? "bun"](report, reporter),
+    ...config.runner === "vitest" ? onlyThese(place, files, tests) : [],
     ...files.map((file) => `./${file}`)
   ]);
   const results = yield* readText(report).pipe(Effect5.mapError(() => "the tests left no report"), Effect5.flatMap((text) => Effect5.fromResult(readJunit(text, place.cwd))), Effect5.result);
@@ -2755,7 +2765,7 @@ effect-tests-record ${name} ${packed}
   const unexplained = new Set;
   if (now.length > 0) {
     const before = git(place, "status", "--porcelain");
-    const first = yield* runFiles(place, config, now);
+    const first = yield* runFiles(place, config, now, files);
     for (const file of first.passed)
       if (known.has(file))
         passed.add(file);
@@ -2771,7 +2781,7 @@ effect-tests-record ${name} ${packed}
         return first.exitCode;
       }
       yield* Console2.log(`::notice::${again.length} test file(s) failed and run once more: ${again.join(", ")}`);
-      const second = yield* runFiles(place, config, again);
+      const second = yield* runFiles(place, config, again, files);
       for (const file of second.passed)
         if (known.has(file))
           passed.add(file);
