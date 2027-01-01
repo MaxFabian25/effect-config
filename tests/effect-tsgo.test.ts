@@ -492,6 +492,41 @@ describe("effect-tsgo bundled launcher", () => {
     }
   });
 
+  for (const args of [
+    ["tsc", "--noEmit"],
+    ["tsc@latest", "--version"],
+    ["tsrs", "--noEmit"],
+    ["oxlint", "--type-aware", "--threads=3"],
+    ["--tsrs-lint", "oxlint", "--type-aware", "--threads=3"],
+    ["vp", "lint", "src"],
+  ]) {
+    test(`direct start matches @effect/tsgo for ${args.join(" ")}`, () => {
+      // Supply both tuning options so our local defaults don't affect parity.
+      const options = {
+        entryUrl: pathToFileURL(DIST_BIN).href,
+        cwd: ROOT,
+        env: { OXLINT_TSGOLINT_CHECKER_SCHEDULING: "stealing" },
+      };
+      // No proxy arguments gives us the installed CLI and the guard environment
+      // before any tool has been selected.
+      const cli = bundledEffectTsgo({ ...options, args: [] });
+      const preload = path.join(import.meta.dirname, "capture-tsgo.ts");
+      const upstream = spawnSync(
+        cli.command,
+        ["--no-env-file", "--preload", preload, ...cli.args, ...args],
+        { cwd: cli.cwd, env: cli.env, encoding: "utf8", timeout: 30_000 },
+      );
+      expect(upstream.status, upstream.stderr).toBe(0);
+      const expected: unknown = JSON.parse(upstream.stdout);
+      const direct = bundledEffectTsgo({ ...options, args });
+      expect({
+        command: direct.command,
+        argv: [direct.command, ...direct.args],
+        env: direct.env,
+      }).toEqual(expected);
+    });
+  }
+
   test("a type-aware lint gets fewer threads and keeps each file with its checker, unless the caller chose", () => {
     const { OXLINT_TSGOLINT_CHECKER_SCHEDULING: _, ...env } = process.env;
     const start = (args: ReadonlyArray<string>, more: NodeJS.ProcessEnv = {}) =>
