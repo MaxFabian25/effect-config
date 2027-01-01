@@ -81,6 +81,58 @@ describe("what runs", () => {
     expect(ran.output).toContain(A);
   });
 
+  describe("with --part", () => {
+    const parts = { first: [A, "plants"], second: [B] };
+    const of = (
+      box: Sandbox,
+      env: Readonly<Record<string, string>>,
+      part: string,
+    ) => new Runs(box).start(env, "--part", part);
+
+    test("is each test once over all parts, also one that the change edits", () => {
+      using box = repository({}, { parts });
+      const env = box.pullRequest({
+        "src/a.txt": "x",
+        [B]: testFile("b", "// edited"),
+      });
+      for (const [part, files] of [
+        ["first", ["a"]],
+        ["second", ["b"]],
+        ["rest", []],
+      ] as const) {
+        const ran = of(box, env, part);
+        expect(ran, part).toMatchObject({ exitCode: 0, files });
+        expect(ran.output).not.toContain("Every test is selected");
+        expect(ran.output).not.toContain("No test reads what changed");
+      }
+    });
+
+    test("is every test of the part when everything is selected", () => {
+      using box = repository({}, { parts, select: undefined });
+      const env = box.pullRequest({ "src/b.txt": "x" });
+      expect(of(box, env, "first").files).toEqual(["a", "plants"]);
+      expect(of(box, env, "second").files).toEqual(["b"]);
+      expect(of(box, env, "rest").files).toEqual(["c"]);
+    });
+
+    test.each([
+      ["a part that isn't there", parts, "third", '"parts" has no "third"'],
+      ["a pattern for no test", { first: ["x"] }, "rest", "lists x, which"],
+      [
+        "a test in two parts",
+        { first: [A], second: ["tests/*"] },
+        "first",
+        `${A} is in the parts "first" and "second"`,
+      ],
+      ["a part called rest", { rest: [A] }, "rest", "can't define"],
+    ])("is an error with %s", (_, parts, part, said) => {
+      using box = repository({}, { parts });
+      const ran = of(box, box.pullRequest({ "src/b.txt": "x" }), part);
+      expect(ran).toMatchObject({ exitCode: 2, files: [] });
+      expect(ran.output).toContain(said);
+    });
+  });
+
   test.each([
     ["no configuration", undefined, "ENOENT"],
     ["an unknown key", JSON.stringify({ ...CONFIG, extra: 1 }), "extra"],
