@@ -46,10 +46,15 @@ export const readPnpmWorkspace = Effect.fn("readPnpmWorkspace")(function* (
 
 /**
  * The folders with a `package.json` that the patterns name, from `root`. A pattern
- * after `!` takes folders out.
+ * after `!` takes folders out. `onPassedOver` gets each folder where nothing was found
+ * because it has no `package.json`, is missing or can't be read.
  */
 export const findWorkspaceFolders = Effect.fn("findWorkspaceFolders")(
-  function* (root: string, patterns: ReadonlyArray<string>) {
+  function* (
+    root: string,
+    patterns: ReadonlyArray<string>,
+    onPassedOver: (folder: string) => void = () => undefined,
+  ) {
     const fsSvc = yield* DoctorFileSystem;
     const given = patterns.map((pattern) => pattern.trim());
     const wanted = given
@@ -78,17 +83,25 @@ export const findWorkspaceFolders = Effect.fn("findWorkspaceFolders")(
           folder !== "" &&
           folder !== "." &&
           fits(folder, pattern) &&
-          !unwanted.some((other) => fits(folder, other)) &&
-          (yield* fsSvc.exists(path.join(root, folder, "package.json")))
+          !unwanted.some((other) => fits(folder, other))
         ) {
-          found.add(folder);
+          if (yield* fsSvc.exists(path.join(root, folder, "package.json"))) {
+            found.add(folder);
+          } else if (depth === 0) {
+            onPassedOver(folder);
+          }
         }
         if (depth === 0) return;
         const isDeep = depth === Number.POSITIVE_INFINITY;
         const noEntries: ReadonlyArray<DirEntry> = [];
         const entries = yield* fsSvc
           .readDirEntries(path.join(root, folder))
-          .pipe(Effect.orElseSucceed(() => noEntries));
+          .pipe(
+            Effect.orElseSucceed(() => {
+              onPassedOver(folder);
+              return noEntries;
+            }),
+          );
         for (const { name, isDirectory, isSymbolicLink } of entries) {
           if (
             name === "node_modules" ||

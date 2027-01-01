@@ -2100,4 +2100,510 @@ describe("effect-boundaries / module-boundaries", () => {
       expect(typeof parsed).toBe("object");
     },
   );
+
+  /** Two packages `a` and `b` whose files import each other by name, as `files` of (own name, other name). */
+  const pair = (
+    member: (name: string, other: string) => Readonly<Record<string, string>>,
+    fields: Readonly<Record<string, unknown>>,
+  ): Record<string, string> => ({
+    "package.json": JSON.stringify({ workspaces: ["packages/*"] }),
+    ...Object.fromEntries(
+      [
+        ["a", "b"],
+        ["b", "a"],
+      ].flatMap(([name = "", other = ""]) =>
+        Object.entries({
+          "package.json": JSON.stringify({
+            name,
+            ...fields,
+            dependencies: { [other]: "workspace:*" },
+          }),
+          ...member(name, other),
+        }).map(([rel, text]) => [`packages/${name}/${rel}`, text]),
+      ),
+    ),
+  });
+  const cycleOf = (file: string) =>
+    `packages/a/${file} -> packages/b/${file} -> packages/a/${file}`;
+
+  it.effect("fails when zones names what is missing or outside the root", () =>
+    withFixture({ "src/ui/a.ts": "", "src/b.ts": "" }, (dir) =>
+      Effect.gen(function* () {
+        const root = yield* Effect.promise(() => fs.realpath(dir));
+        const check = (ui: string) =>
+          checkModuleBoundaries(dir, {
+            config: {
+              zones: { ui, b: "src/b.ts" },
+              forbidden: [{ from: "ui", to: "b", rule: "no-b" }],
+            },
+          });
+        for (const wrong of ["scr/ui", "..", "src/../../gone"]) {
+          const error = yield* Effect.flip(check(wrong));
+          expect(error.message).toBe(
+            `"zones" names what is missing or outside ${root}: "${wrong}"`,
+          );
+        }
+        yield* writeFiles(dir, { "src/ui/a.ts": 'import "../b.ts";\n' });
+        for (const right of ["src/ui", "./src/ui/", "src/../src/ui"]) {
+          expect(keysOf(yield* check(right)).violations).toEqual([
+            "[no-b] src/ui/a.ts -> src/b.ts (../b.ts)",
+          ]);
+        }
+      }),
+    ),
+  );
+
+  it.effect.each<[string, string, Record<string, string>]>([
+    [
+      "node and default",
+      "node.ts",
+      { node: "./src/node.ts", default: "./src/index.ts" },
+    ],
+    [
+      "import and types",
+      "js.js",
+      { import: "./src/js.js", types: "./src/index.ts" },
+    ],
+  ])(
+    "follows every source that an entry names under %s",
+    ([, first, conditions]) =>
+      withFixture(
+        pair(
+          (_, other) => ({
+            "src/index.ts": `import "${other}";\n`,
+            [`src/${first}`]: "",
+          }),
+          { exports: conditions },
+        ),
+        (dir) =>
+          Effect.gen(function* () {
+            expect(keysOf(yield* checkModuleBoundaries(dir))).toEqual({
+              violations: [],
+              cycles: [cycleOf("src/index.ts")],
+            });
+            yield* writeFiles(dir, {
+              [`packages/a/src/${first}`]: 'import "b";\n',
+              [`packages/b/src/${first}`]: 'import "a";\n',
+            });
+            const { cycles } = keysOf(yield* checkModuleBoundaries(dir));
+            expect(cycles).toEqual([
+              cycleOf("src/index.ts"),
+              cycleOf(`src/${first}`),
+            ]);
+          }),
+      ),
+  );
+
+  it.effect(
+    "combines the conditions of different packages, but never two platforms",
+    () => {
+      const exportsOf = (...names: ReadonlyArray<string>) => ({
+        exports: Object.fromEntries(
+          names.map((name) => [name, `./src/${name}.ts`]),
+        ),
+      });
+      const files = (
+        a: ReadonlyArray<string>,
+        b: ReadonlyArray<string>,
+        from: string,
+        to: string,
+      ) => {
+        const member = (
+          name: string,
+          other: string,
+          names: ReadonlyArray<string>,
+          importing: string,
+        ) => ({
+          [`packages/${name}/package.json`]: JSON.stringify({
+            name,
+            ...exportsOf(...names),
+            dependencies: { [other]: "workspace:*" },
+          }),
+          ...Object.fromEntries(
+            names.map((file) => [
+              `packages/${name}/src/${file}.ts`,
+              file === importing ? `import "${other}";\n` : "",
+            ]),
+          ),
+        });
+        return {
+          "package.json": JSON.stringify({ workspaces: ["packages/*"] }),
+          ...member("a", "b", a, from),
+          ...member("b", "a", b, to),
+        };
+      };
+      const platforms = ["node", "browser"];
+      return Effect.gen(function* () {
+        const cyclesOf = (given: Record<string, string>, runtimeOnly = false) =>
+          withFixture(given, (dir) =>
+            Effect.map(
+              checkModuleBoundaries(dir, { runtimeOnly }),
+              (report) => keysOf(report).cycles,
+            ),
+          );
+        // No runtime loads the file for Node and the one for a browser together.
+        expect(
+          yield* cyclesOf(files(platforms, platforms, "node", "browser")),
+        ).toEqual([]);
+        expect(
+          yield* cyclesOf(files(platforms, platforms, "browser", "browser")),
+        ).toEqual([cycleOf("src/browser.ts")]);
+        const mixed = [
+          "packages/a/src/browser.ts -> packages/b/src/require.ts -> packages/a/src/browser.ts",
+        ];
+        expect(
+          yield* cyclesOf(
+            files(platforms, ["import", "require"], "browser", "require"),
+          ),
+        ).toEqual(mixed);
+        // Only TypeScript reads `types`, so such a file is in no cycle while the program runs.
+        const typed = files(
+          ["import", "types"],
+          ["import", "types"],
+          "types",
+          "types",
+        );
+        expect(yield* cyclesOf(typed)).toEqual([cycleOf("src/types.ts")]);
+        expect(yield* cyclesOf(typed, true)).toEqual([]);
+      });
+    },
+  );
+
+  it.effect(
+    "follows a #name to the package and the file that it stands for, and no further",
+    () =>
+      withFixture(
+        {
+          "package.json": JSON.stringify({ workspaces: ["packages/*"] }),
+          "packages/a/package.json": JSON.stringify({
+            name: "a",
+            imports: {
+              "#b": { browser: "./src/b.ts", default: "b" },
+              "#far": { node: "far-away", default: "./src/far.ts" },
+            },
+            exports: "./src/index.ts",
+          }),
+          "packages/a/src/index.ts": 'import "#b";\nimport "#far";\n',
+          "packages/a/src/b.ts": "",
+          "packages/a/src/far.ts": 'import "./index.ts";\n',
+          "packages/b/package.json": JSON.stringify({
+            name: "b",
+            exports: "./src/index.ts",
+            dependencies: { a: "workspace:*" },
+          }),
+          "packages/b/src/index.ts": 'import "a";\n',
+        },
+        (dir) =>
+          Effect.gen(function* () {
+            expect(keysOf(yield* checkModuleBoundaries(dir))).toEqual({
+              violations: [
+                "[no-cross-seam-leak] packages/a/src/index.ts -> packages/b/src/index.ts (#b)",
+              ],
+              cycles: [
+                "packages/a/src/far.ts -> packages/a/src/index.ts -> packages/a/src/far.ts",
+                cycleOf("src/index.ts"),
+              ],
+            });
+          }),
+      ),
+  );
+
+  it.effect(
+    "follows a script by hand that has the name of a TypeScript source for another platform",
+    () =>
+      withFixture(
+        pair(
+          (_, other) => ({
+            "node/index.js": `import "${other}";\n`,
+            "browser/index.ts": `import "${other}";\n`,
+          }),
+          {
+            exports: { node: "./node/index.js", browser: "./browser/index.ts" },
+          },
+        ),
+        (dir) =>
+          Effect.gen(function* () {
+            expect(keysOf(yield* checkModuleBoundaries(dir)).cycles).toEqual([
+              cycleOf("browser/index.ts"),
+              cycleOf("node/index.js"),
+            ]);
+          }),
+      ),
+  );
+
+  it.effect("applies a forbidden zone to every source of an entry", () =>
+    withFixture(
+      {
+        "package.json": JSON.stringify({
+          name: "core",
+          exports: { node: "./src/node.ts", browser: "./src/web/index.ts" },
+        }),
+        "src/node.ts": "",
+        "src/web/index.ts": "",
+        "src/cli/a.ts": 'import "core";\n',
+      },
+      (dir) =>
+        Effect.gen(function* () {
+          const report = yield* checkModuleBoundaries(dir, {
+            config: {
+              zones: { web: "src/web", cli: "src/cli" },
+              forbidden: [{ from: "cli", to: "web", rule: "no-web" }],
+            },
+          });
+          expect(keysOf(report).violations).toEqual([
+            "[no-web] src/cli/a.ts -> src/web/index.ts (core)",
+          ]);
+        }),
+    ),
+  );
+
+  it.effect("compares the imports of a cut group under every condition", () => {
+    // Under `node` all files import each other. In a browser, each one imports only `web.ts`.
+    const byCondition = Object.entries(mesh(7)).map(
+      ([file, text]): [string, string] => [
+        file,
+        text.replaceAll(/"\.\/(f\d)\.ts"/gu, '"#$1"'),
+      ],
+    );
+    return ratchetMesh(
+      {
+        ...Object.fromEntries(byCondition),
+        "package.json": JSON.stringify({
+          name: "mesh",
+          imports: { "#*": { node: "./src/*.ts", browser: "./src/web.ts" } },
+        }),
+        "src/web.ts": "",
+      },
+      // This closes a cycle with each file, and none of them is long enough to cut the list.
+      { "src/web.ts": 'import "./f1.ts";\n' },
+      ({ status, output }) =>
+        Effect.sync(() => {
+          expect(status, output).toBe(1);
+          expect(output).toContain("src/web.ts -> src/f1.ts (this import");
+        }),
+    );
+  });
+
+  it.effect(
+    "finds the same cycle before and after a build outside dist without an outDir",
+    () =>
+      withFixture(
+        pair((_, other) => ({ "src/index.ts": `import "${other}";\n` }), {
+          exports: {
+            types: "./lib/index.d.ts",
+            development: "./src/index.ts",
+            default: "./lib/index.js",
+          },
+        }),
+        (dir) =>
+          Effect.gen(function* () {
+            const expected = {
+              violations: [],
+              cycles: [cycleOf("src/index.ts")],
+            };
+            expect(keysOf(yield* checkModuleBoundaries(dir))).toEqual(expected);
+            yield* Effect.promise(async () => {
+              for (const [name, other] of [
+                ["a", "b"],
+                ["b", "a"],
+              ]) {
+                const lib = path.join(dir, "packages", name ?? "", "lib");
+                await fs.mkdir(lib);
+                await fs.writeFile(
+                  path.join(lib, "index.js"),
+                  `import "${other ?? ""}";\n`,
+                );
+                await fs.writeFile(path.join(lib, "index.d.ts"), "");
+              }
+            });
+            expect(keysOf(yield* checkModuleBoundaries(dir))).toEqual(expected);
+          }),
+      ),
+  );
+
+  it.effect.each<[string, Record<string, string>]>([
+    ["rootDir", { outDir: "dist", rootDir: "src" }],
+    ["no rootDir", { outDir: "dist" }],
+  ])(
+    "follows a main that names only the output folder to the source, with %s",
+    ([, compilerOptions]) =>
+      withFixture(
+        pair(
+          (_, other) => ({
+            "src/index.ts": `import "${other}";\n`,
+            "tsconfig.json": JSON.stringify({ compilerOptions }),
+          }),
+          { main: "dist" },
+        ),
+        (dir) =>
+          Effect.gen(function* () {
+            const expected = {
+              violations: [],
+              cycles: [cycleOf("src/index.ts")],
+            };
+            expect(keysOf(yield* checkModuleBoundaries(dir))).toEqual(expected);
+            yield* Effect.promise(async () => {
+              for (const name of ["a", "b"]) {
+                const dist = path.join(dir, "packages", name, "dist");
+                await fs.mkdir(dist);
+                await fs.writeFile(path.join(dist, "index.js"), "");
+              }
+            });
+            expect(keysOf(yield* checkModuleBoundaries(dir))).toEqual(expected);
+          }),
+      ),
+  );
+
+  it.effect(
+    "warns about a broken package.json, a dangling tsconfig.json and an outDir under references, and still passes",
+    () =>
+      withFixture(
+        {
+          "package.json": JSON.stringify({ workspaces: ["packages/*"] }),
+          "packages/broken/package.json": "{ nope",
+          "packages/list/package.json": "[]",
+          "packages/dangling/package.json": JSON.stringify({
+            name: "dangling",
+          }),
+          "packages/dangling/a.ts": "",
+          "packages/referring/package.json": JSON.stringify({
+            name: "referring",
+          }),
+          "packages/referring/a.ts": "",
+          "packages/referring/tsconfig.json": JSON.stringify({
+            files: [],
+            references: [
+              { path: "./tsconfig.build.json" },
+              { path: "./tsconfig.test.json" },
+              { path: "./inner" },
+              { path: "./gone.json" },
+            ],
+          }),
+          "packages/referring/tsconfig.build.json": JSON.stringify({
+            extends: "./tsconfig.out.json",
+          }),
+          "packages/referring/tsconfig.out.json": JSON.stringify({
+            compilerOptions: { outDir: "lib" },
+          }),
+          "packages/referring/tsconfig.test.json": "{}",
+          // The files there read this config themselves.
+          "packages/referring/inner/tsconfig.json": JSON.stringify({
+            compilerOptions: { outDir: "lib" },
+          }),
+        },
+        (dir) =>
+          Effect.gen(function* () {
+            yield* Effect.promise(() =>
+              fs.symlink(
+                path.join(dir, "gone.json"),
+                path.join(dir, "packages", "dangling", "tsconfig.json"),
+              ),
+            );
+            const report = yield* checkModuleBoundaries(dir);
+            expect(report.exitCode).toBe(0);
+            expect(report.warnings).toEqual([
+              expect.stringMatching(
+                /^packages\/broken\/package\.json can't be read \(.+\)\. Its package, and every name or workspace that it declares, went unchecked\.$/u,
+              ),
+              "packages/list/package.json can't be read (it holds no object). Its package, and every name or workspace that it declares, went unchecked.",
+              expect.stringMatching(
+                /^packages\/dangling\/tsconfig\.json can't be read \(.*ENOENT.*\)\. Any import through "paths" or "outDir" from there went unchecked\.$/u,
+              ),
+              'packages/referring/tsconfig.json names "./tsconfig.build.json" under "references", and only there an "outDir" is set. Any import that leads only into that folder went unchecked.',
+            ]);
+          }),
+      ),
+  );
+
+  it.effect("warns about a folder that it can't read, and still passes", () =>
+    withFixture(
+      {
+        "package.json": JSON.stringify({
+          workspaces: ["packages/*", "apps/*", "none/*"],
+        }),
+        "packages/open/package.json": JSON.stringify({ name: "open" }),
+        "packages/open/a.ts": "",
+        "packages/open/shut/b.ts": "",
+        "packages/shut/package.json": JSON.stringify({ name: "shut" }),
+        "packages/no-package/a.ts": "",
+        "apps/web/package.json": JSON.stringify({ name: "web" }),
+      },
+      (dir) => {
+        const shut = ["apps", "packages/open/shut", "packages/shut"];
+        const setMode = (mode: number) =>
+          Effect.promise(async () => {
+            for (const rel of shut) await fs.chmod(path.join(dir, rel), mode);
+          });
+        // Root can read every folder, so the check runs as another user then.
+        const isRoot = process.getuid?.() === 0;
+        return Effect.acquireUseRelease(
+          Effect.andThen(
+            Effect.promise(() => fs.chmod(dir, 0o755)),
+            Effect.andThen(
+              setMode(0),
+              Effect.sync(() => {
+                if (isRoot) process.seteuid?.(65_534);
+              }),
+            ),
+          ),
+          () =>
+            Effect.gen(function* () {
+              const report = yield* checkModuleBoundaries(dir);
+              expect(report.exitCode).toBe(0);
+              const [first, ...others] = [...report.warnings].sort();
+              expect(first).toBe(
+                "apps can't be read, so what lies there went unchecked.",
+              );
+              expect(
+                others.map((warning) => warning.split(" can't be read")[0]),
+              ).toEqual([
+                "packages/open/shut",
+                // `access` still answers for root, so that the package is found there first.
+                `packages/shut${isRoot ? "/package.json" : ""}`,
+              ]);
+            }),
+          () =>
+            Effect.andThen(
+              Effect.sync(() => {
+                if (isRoot) process.seteuid?.(0);
+              }),
+              setMode(0o755),
+            ),
+        );
+      },
+    ),
+  );
+
+  it.effect(
+    "warns about the tsconfig.json of a submodule's package only when a checked file imports it",
+    () =>
+      withFixture(
+        {
+          "package.json": JSON.stringify({
+            workspaces: ["packages/*", "vendor/*"],
+          }),
+          "packages/app/package.json": JSON.stringify({
+            name: "app",
+            dependencies: { mono: "workspace:*" },
+          }),
+          "packages/app/a.ts": "",
+          "vendor/mono/.git": "gitdir: /elsewhere\n",
+          "vendor/mono/package.json": JSON.stringify({
+            name: "mono",
+            exports: "./lib/index.js",
+          }),
+          "vendor/mono/tsconfig.json": "{ nope",
+        },
+        (dir) =>
+          Effect.gen(function* () {
+            expect((yield* checkModuleBoundaries(dir)).warnings).toEqual([]);
+            yield* writeFiles(dir, { "packages/app/a.ts": 'import "mono";\n' });
+            expect((yield* checkModuleBoundaries(dir)).warnings).toEqual([
+              expect.stringMatching(
+                /^vendor\/mono\/tsconfig\.json can't be read/u,
+              ),
+            ]);
+          }),
+      ),
+  );
 });
