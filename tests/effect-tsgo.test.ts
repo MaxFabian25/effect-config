@@ -495,9 +495,13 @@ describe("effect-tsgo bundled launcher", () => {
   for (const args of [
     ["tsc", "--noEmit"],
     ["tsc@latest", "--version"],
+    ["tsc@next", "--version"],
     ["tsrs", "--noEmit"],
+    // tsrs has no next tag. Request a non-default build in both selectors.
+    ["tsrs@7.1.0-rc.5", "--version"],
     ["oxlint", "--type-aware", "--threads=3"],
     ["--tsrs-lint", "oxlint", "--type-aware", "--threads=3"],
+    ["--tsrs-lint=7.1.0-rc.5", "oxlint", "--type-aware", "--threads=3"],
     ["vp", "lint", "src"],
   ]) {
     test(`direct start matches @effect/tsgo for ${args.join(" ")}`, () => {
