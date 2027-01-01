@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from "vite-plus/test";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
+import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -8,6 +9,7 @@ import {
   appendNodePath,
   bundledEffectTsgo,
   extractEffectTsgoBin,
+  isRecord,
   resolveBundledNodeModules,
 } from "../src/effect-tsgo-env.ts";
 
@@ -83,6 +85,22 @@ function runLauncher(
     encoding: "utf8",
     timeout: 30_000,
   });
+}
+
+function bundledVersions(component: string): Array<string> {
+  const fromTsgo = createRequire(
+    import.meta.resolve("@effect/tsgo/package.json"),
+  );
+  const manifest: unknown = fromTsgo(
+    `@effect/tsgo-${process.platform}-${process.arch}/lib/upstream.json`,
+  );
+  const components = isRecord(manifest) ? manifest["components"] : undefined;
+  const builds = isRecord(components) ? components[component] : undefined;
+  const versions = isRecord(builds) ? Object.keys(builds) : [];
+  if (versions.length === 0) {
+    throw new Error(`No ${component} builds found in upstream.json`);
+  }
+  return versions;
 }
 
 describe("effect-tsgo bundled launcher", () => {
@@ -489,6 +507,94 @@ describe("effect-tsgo bundled launcher", () => {
       expect(fallback.command).toBe(process.execPath);
       expect(fallback.args[0]).toContain("effect-tsgo.cjs");
       expect(fallback.args.slice(1)).toEqual(fallbackArgs);
+    }
+  });
+
+  describe("direct start matches @effect/tsgo", () => {
+    // Supply both tuning options so our local defaults don't affect parity.
+    const options = {
+      entryUrl: pathToFileURL(DIST_BIN).href,
+      cwd: ROOT,
+      env: { OXLINT_TSGOLINT_CHECKER_SCHEDULING: "stealing" },
+    };
+    const lintArgs = ["oxlint", "--type-aware", "--threads=3"];
+
+    function upstreamStart(args: ReadonlyArray<string>): unknown {
+      // No proxy arguments gives us the installed CLI and the guard environment
+      // before any tool has been selected.
+      const cli = bundledEffectTsgo({ ...options, args: [] });
+      const preload = path.join(import.meta.dirname, "capture-tsgo.ts");
+      const upstream = spawnSync(
+        cli.command,
+        ["--no-env-file", "--preload", preload, ...cli.args, ...args],
+        { cwd: cli.cwd, env: cli.env, encoding: "utf8", timeout: 30_000 },
+      );
+      expect(upstream.status, upstream.stderr).toBe(0);
+      return JSON.parse(upstream.stdout);
+    }
+
+    function selectedBinary(start: unknown, lint: boolean): string {
+      if (!isRecord(start) || !isRecord(start["env"])) {
+        throw new Error("Missing CLI launch or environment");
+      }
+      const binary = lint
+        ? start["env"]["EFFECT_TSGO_TSGOLINT_PATH"]
+        : start["command"];
+      if (typeof binary !== "string") throw new Error("Missing CLI binary");
+      return binary;
+    }
+
+    function checkDirectStart(args: ReadonlyArray<string>, expected: unknown) {
+      const direct = bundledEffectTsgo({ ...options, args });
+      expect(
+        {
+          command: direct.command,
+          argv: [direct.command, ...direct.args],
+          env: direct.env,
+        },
+        args.join(" "),
+      ).toEqual(expected);
+    }
+
+    for (const args of [
+      ["tsc", "--noEmit"],
+      ["tsc@latest", "--version"],
+      ["tsrs", "--noEmit"],
+      lintArgs,
+      ["--tsrs-lint", ...lintArgs],
+      ["vp", "lint", "src"],
+    ]) {
+      test(args.join(" "), () => {
+        checkDirectStart(args, upstreamStart(args));
+      });
+    }
+
+    for (const tool of ["tsc", "tsrs", "--tsrs-lint"]) {
+      test(`${tool} with a non-default version`, ({ skip }) => {
+        const component = tool === "tsc" ? "typescript" : "tsrs";
+        const versions = bundledVersions(component);
+        if (versions.length === 1) {
+          skip(
+            `@effect/tsgo ships only one ${component} version (${versions[0]})`,
+          );
+        }
+
+        // Ask the CLI which build it uses by default, without assuming "latest".
+        const lint = tool === "--tsrs-lint";
+        const args = lint ? lintArgs : ["--version"];
+        const separator = lint ? "=" : "@";
+        const baseline = selectedBinary(upstreamStart([tool, ...args]), lint);
+        for (const version of versions) {
+          const request = [`${tool}${separator}${version}`, ...args];
+          const expected = upstreamStart(request);
+          if (selectedBinary(expected, lint) === baseline) continue;
+          checkDirectStart(request, expected);
+          return;
+        }
+        throw new Error(
+          `Every bundled ${component} version produced the same launch for ${tool}`,
+        );
+      });
     }
   });
 
