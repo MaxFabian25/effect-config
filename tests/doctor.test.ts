@@ -1432,6 +1432,11 @@ ${extra}
   const SELF_HOSTED = "${{ vars.CI_RUNNER || 'ubuntu-latest' }}";
   const run = (script: string) => job(SELF_HOSTED, `- run: ${script}`);
   const SHARED = "MaxFabian25/effect-config/.github/workflows";
+  const PULL_REQUEST_COMMANDS = [
+    "pull-request-first-command",
+    "pull-request-command",
+    "pull-request-test-command",
+  ];
   const setupAction = [
     "inputs:",
     "  rust:",
@@ -2079,6 +2084,15 @@ ${extra}
       },
       ["`vars.CI_RUNNER`", "`cargo test`"],
     ],
+    ...PULL_REQUEST_COMMANDS.map(
+      (input): [string, Record<string, string>, ReadonlyArray<string>] => [
+        `${input} on a runner of its own for pull requests`,
+        {
+          [RUST]: `on: pull_request\njobs:\n  build:\n    uses: ${SHARED}/effect-verify-pairs.yml@main\n    with: { runs-on: agent, main-runs-on: ubuntu-latest, ${input}: cargo test }`,
+        },
+        ["(`agent`)", "`cargo test`"],
+      ],
+    ),
     [
       "a runner of its own on main",
       {
@@ -2117,6 +2131,15 @@ ${extra}
               "- uses: Swatinem/rust-cache@v2",
               "- run: cargo build --release",
             ),
+          },
+        ] as const,
+    ),
+    ...PULL_REQUEST_COMMANDS.map(
+      (input) =>
+        [
+          `${input} on GitHub's runner, and a runner of its own on main`,
+          {
+            [RUST]: `on: [pull_request, push]\njobs:\n  build:\n    uses: ${SHARED}/effect-verify-pairs.yml@main\n    with: { runs-on: ubuntu-latest, main-runs-on: agent, ${input}: cargo test }`,
           },
         ] as const,
     ),

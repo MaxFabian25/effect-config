@@ -4449,11 +4449,13 @@ var findSelfHosted = Effect7.fn("findSelfHosted")(function* (tool, root, workflo
   const findOwnLabel = (labels) => labels.find((label) => label.startsWith("vars.") ? RUNNER_VARIABLE_RE.test(label.slice("vars.".length)) : label !== "" && !label.includes("?") && (OWN_LABEL_RE.test(label) || !(GITHUB_LABEL_RE.test(label) || CLOUD_LABEL_RE.test(label))));
   const findInSharedWorkflow = Effect7.fnUntraced(function* (name, passed, scope) {
     const own = passed["runs-on"] ?? "";
-    const runner = findOwnLabel(readLabels(own, scope)) ?? findOwnLabel(readLabels(passed["main-runs-on"] ?? "", scope));
+    const pullRequestRunner = findOwnLabel(readLabels(own, scope));
+    const runner = pullRequestRunner ?? findOwnLabel(readLabels(passed["main-runs-on"] ?? "", scope));
     const isOpen = evaluate(own, scope).some((value) => isKnown(value) && toText(value.value) === "");
     if (runner === undefined && !isOpen)
       return;
     const folder = readFolder(passed["working-directory"], scope);
+    const takesPullRequests = pullRequestRunner !== undefined || isOpen;
     const scripts = [
       "setup-command",
       "check-command",
@@ -4461,7 +4463,7 @@ var findSelfHosted = Effect7.fn("findSelfHosted")(function* (tool, root, workflo
       "pull-request-command",
       "test-command",
       "pull-request-test-command"
-    ].flatMap((input) => Predicate6.isString(passed[input]) ? fillTexts(passed[input], scope) : []);
+    ].flatMap((input) => (takesPullRequests || !input.startsWith("pull-request-")) && Predicate6.isString(passed[input]) ? fillTexts(passed[input], scope) : []);
     if (name === "run-tests") {
       for (const groups of evaluate(passed["pull-request-test-groups"], scope)) {
         const listed = isKnown(groups) ? parseJson(groups.value) : Option4.none();
