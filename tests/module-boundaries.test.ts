@@ -2486,6 +2486,93 @@ describe("effect-boundaries / module-boundaries", () => {
       ["node.ts", "browser.ts"],
     ],
     [
+      "node, where the other entry has the browser first",
+      { all: false, running: false },
+      [byName("node", "deno"), byName("browser", "node")],
+      ["node.ts", "browser.ts"],
+    ],
+    [
+      "a script that isn't the likeliest file",
+      { all: true, running: true },
+      [
+        { node: "./src/node.ts", browser: "./src/web.js" },
+        { node: "./src/node.ts", browser: "./src/web.js" },
+      ],
+      ["web.js", "web.js"],
+    ],
+    [
+      "default where the browser's file is missing",
+      { all: false, running: false },
+      [
+        { browser: "./gone.ts", default: "./src/default.ts" },
+        byName("browser", "default"),
+      ],
+      ["default.ts", "browser.ts"],
+    ],
+    [
+      "default where the browser's target is invalid",
+      { all: false, running: false },
+      [
+        { browser: "gone.ts", default: "./src/default.ts" },
+        byName("browser", "default"),
+      ],
+      ["default.ts", "browser.ts"],
+    ],
+    ...["./gone.d.ts", "gone.ts", []].map(
+      (
+        skipped,
+      ): [
+        string,
+        { all: boolean; running: boolean },
+        [unknown, unknown],
+        [string, string],
+      ] => [
+        `default where TypeScript skips ${JSON.stringify(skipped)}`,
+        { all: true, running: false },
+        [
+          { ...byName("node"), types: skipped, default: "./src/default.ts" },
+          byName("types", "default"),
+        ],
+        ["default.ts", "types.ts"],
+      ],
+    ),
+    [
+      "default where the browser's array is empty",
+      { all: false, running: false },
+      [
+        { browser: [], default: "./src/default.ts" },
+        byName("browser", "default"),
+      ],
+      ["default.ts", "browser.ts"],
+    ],
+    [
+      "default in a build to CommonJS, where only import has an empty array",
+      { all: true, running: true },
+      [
+        { ...byName("node"), import: [], default: "./src/default.ts" },
+        { ...byName("node"), import: [], default: "./src/default.ts" },
+      ],
+      ["default.ts", "default.ts"],
+    ],
+    [
+      "a condition inside an array of one",
+      { all: true, running: true },
+      [
+        { default: [byName("node", "browser")] },
+        { default: [byName("node", "browser")] },
+      ],
+      ["browser.ts", "browser.ts"],
+    ],
+    [
+      "an array where null stops TypeScript",
+      { all: false, running: false },
+      [
+        { node: "./src/node.ts", types: [null, "./src/second.ts"] },
+        byName("types", "default"),
+      ],
+      ["second.ts", "types.ts"],
+    ],
+    [
       "default and types, which only TypeScript reads",
       { all: true, running: false },
       [byName("node", "default"), byName("types", "import", "require")],
@@ -2625,6 +2712,53 @@ describe("effect-boundaries / module-boundaries", () => {
             );
           }),
       ),
+  );
+
+  it.effect.each(["./dist/types.d.ts", "./src/types.js"])(
+    "follows types to the source that TypeScript reads for %s",
+    (types) =>
+      withFixture(
+        pair(
+          (_, other) => ({
+            "src/node.ts": "",
+            "src/types.ts": `import "${other}";\n`,
+            "tsconfig.json": JSON.stringify({
+              compilerOptions: { outDir: "dist", rootDir: "src" },
+            }),
+          }),
+          { exports: { node: "./src/node.ts", types } },
+        ),
+        (dir) =>
+          Effect.gen(function* () {
+            expect(keysOf(yield* checkModuleBoundaries(dir)).cycles).toEqual([
+              cycleOf("src/types.ts"),
+            ]);
+          }),
+      ),
+  );
+
+  it.effect("knows the conditions of a package behind a #name", () =>
+    withFixture(
+      {
+        ...twoPackages(
+          ["./src/index.ts", byName("node", "browser")],
+          ["index.ts", "browser.ts"],
+        ),
+        "packages/a/package.json": JSON.stringify({
+          name: "a",
+          imports: { "#b": { default: "b" } },
+          exports: "./src/index.ts",
+          dependencies: { b: "workspace:*" },
+        }),
+        "packages/a/src/index.ts": 'import "#b";\n',
+      },
+      (dir) =>
+        Effect.gen(function* () {
+          expect(keysOf(yield* checkModuleBoundaries(dir)).cycles).toEqual([
+            "packages/a/src/index.ts -> packages/b/src/browser.ts -> packages/a/src/index.ts",
+          ]);
+        }),
+    ),
   );
 
   it.effect(
@@ -2923,6 +3057,47 @@ describe("effect-boundaries / module-boundaries", () => {
       ),
   );
 
+  it.effect(
+    "fails when an import that only a browser had cuts a list that the baseline holds whole",
+    () => {
+      const both = (i: number) =>
+        `import "./l${String(i)}a.ts";\nimport "./l${String(i)}b.ts";\n`;
+      return ratchetMesh(
+        {
+          "package.json": JSON.stringify({
+            name: "ladder",
+            imports: {
+              "#p": { browser: "./src/x.ts", default: "./src/n.ts" },
+              "#q": { browser: "./src/k.ts", default: "./src/y.ts" },
+            },
+          }),
+          "src/a.ts": 'import "#p";\n',
+          "src/k.ts": 'import "./a.ts";\n',
+          "src/n.ts": `${both(0)}import "./y.ts";\n`,
+          "src/x.ts": 'import "#q";\n',
+          "src/y.ts": 'import "./l0a.ts";\nimport "./x.ts";\n',
+          ...Object.fromEntries(
+            [0, 1, 2, 3, 4, 5, 6].flatMap((i) =>
+              ["a", "b"].map((side) => [
+                `src/l${String(i)}${side}.ts`,
+                i === 6 ? 'import "./a.ts";\n' : both(i + 1),
+              ]),
+            ),
+          ),
+        },
+        // 192 cycles start at `a.ts` under `default`, and this import adds 64.
+        { "src/a.ts": 'import "#p";\nimport "./x.ts";\n' },
+        ({ status, output }, dir) =>
+          Effect.gen(function* () {
+            expect(status, output).toBe(1);
+            expect(output).toContain("src/a.ts -> src/x.ts -> src/y.ts");
+            const baseline = decodeBaseline(yield* readBaseline(dir));
+            expect(baseline.imports).toBeUndefined();
+          }),
+      );
+    },
+  );
+
   it("knows the version of TypeScript that the package brings along", () => {
     expect(packageJson.dependencies.typescript).toMatch(
       new RegExp(`^${TYPESCRIPT_VERSION.join("\\.")}\\.`, "u"),
@@ -3130,11 +3305,21 @@ describe("effect-boundaries / module-boundaries", () => {
           Effect.gen(function* () {
             expect((yield* checkModuleBoundaries(dir)).warnings).toEqual([]);
             yield* writeFiles(dir, { "packages/app/a.ts": 'import "mono";\n' });
-            expect((yield* checkModuleBoundaries(dir)).warnings).toEqual([
+            const expected = [
               expect.stringMatching(
                 /^vendor\/mono\/tsconfig\.json can't be read/u,
               ),
-            ]);
+            ];
+            expect((yield* checkModuleBoundaries(dir)).warnings).toEqual(
+              expected,
+            );
+            // Without any entry, the name leads nowhere, perhaps because of that config.
+            yield* writeFiles(dir, {
+              "vendor/mono/package.json": JSON.stringify({ name: "mono" }),
+            });
+            expect((yield* checkModuleBoundaries(dir)).warnings).toEqual(
+              expected,
+            );
           }),
       ),
   );
