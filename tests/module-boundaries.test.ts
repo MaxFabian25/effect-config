@@ -2345,9 +2345,16 @@ describe("effect-boundaries / module-boundaries", () => {
       {
         scanRoots: ["src"],
         zones: { ui: "src/ui" },
-        forbidden: [{ from: "ui", to: "a", rule: "no-a" }],
+        forbidden: [
+          { from: "ui", to: "a", rule: "no-a" },
+          // By the path as it is written, the file lies in no package.
+          { from: "ui", to: "other", rule: "no-other" },
+        ],
       },
-      ["[no-a] src/ui/a.ts -> packages/A/index.ts (../../packages/A/index.ts)"],
+      [
+        "[no-a] src/ui/a.ts -> packages/A/index.ts (../../packages/A/index.ts)",
+        "[no-other] src/ui/a.ts -> packages/A/index.ts (../../packages/A/index.ts)",
+      ],
     ],
   ])(
     "finds a forbidden import on a disk that ignores letter case, with %s",
@@ -2414,7 +2421,10 @@ describe("effect-boundaries / module-boundaries", () => {
         for (const ui of ["s\\ui", ".\\s\\ui\\", "."]) {
           const { zones, forbidden } = noB(ui, "s/b.ts");
           // `s` is as short as `.`, and the order of the two is the one of their letters.
-          const config = { zones: { ...zones, s: "s" }, forbidden };
+          const config = {
+            zones: { ...zones, s: "s" },
+            forbidden: [...forbidden, { from: "s", to: "b", rule: "no-s" }],
+          };
           expect(keysOf(yield* check(config)).violations).toEqual(expected);
         }
         for (const wrong of ["..\\s", "s\\gone", "/", "\\"]) {
@@ -2646,6 +2656,15 @@ describe("effect-boundaries / module-boundaries", () => {
           // The package's own config sets the same folder, so its source is known.
           "packages/same/package.json": JSON.stringify({ name: "same" }),
           "packages/same/a.ts": "",
+          // References aren't inherited.
+          "packages/heir/package.json": JSON.stringify({ name: "heir" }),
+          "packages/heir/a.ts": "",
+          "packages/heir/tsconfig.json": JSON.stringify({
+            extends: "./tsconfig.base.json",
+          }),
+          "packages/heir/tsconfig.base.json": JSON.stringify({
+            references: [{ path: "../referring/tsconfig.out.json" }],
+          }),
           "packages/same/tsconfig.json": JSON.stringify({
             compilerOptions: { outDir: "lib" },
             references: [{ path: "./tsconfig.build.json" }],
