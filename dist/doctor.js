@@ -4695,7 +4695,9 @@ var readPnpmWorkspace = Effect8.fn("readPnpmWorkspace")(function* (root) {
   const settings = yield* Effect8.fromResult(Yaml2.parse(yield* fsSvc.readText(file))).pipe(Effect8.mapError(({ message }) => new DoctorFsError({ path: file, message: `Invalid YAML: ${message}` })));
   return isRecord(settings) ? settings : {};
 });
-var findWorkspaceFolders = Effect8.fn("findWorkspaceFolders")(function* (root, patterns) {
+var findWorkspaceFolders = Effect8.fn("findWorkspaceFolders")(function* (root, patterns, onPassedOver = () => {
+  return;
+}) {
   const fsSvc = yield* DoctorFileSystem;
   const given = patterns.map((pattern) => pattern.trim());
   const wanted = given.filter((pattern) => !pattern.startsWith("!")).map(normPosix);
@@ -4703,14 +4705,24 @@ var findWorkspaceFolders = Effect8.fn("findWorkspaceFolders")(function* (root, p
   const fits = (folder, pattern) => folder === pattern || path9.posix.matchesGlob(folder, pattern) || pattern.endsWith("/**") && path9.posix.matchesGlob(folder, pattern.slice(0, -3));
   const found = new Set;
   const walk = (folder, pattern, depth) => Effect8.gen(function* () {
-    if (folder !== "" && folder !== "." && fits(folder, pattern) && !unwanted.some((other) => fits(folder, other)) && (yield* fsSvc.exists(path9.join(root, folder, "package.json")))) {
+    const isWanted = folder !== "" && folder !== "." && fits(folder, pattern) && !unwanted.some((other) => fits(folder, other));
+    const isPackage = isWanted && (yield* fsSvc.exists(path9.join(root, folder, "package.json")));
+    if (isPackage)
       found.add(folder);
-    }
+    const isPassedOver = isWanted && !isPackage;
+    if (isPassedOver && depth === 0)
+      onPassedOver(folder);
     if (depth === 0)
       return;
     const isDeep = depth === Number.POSITIVE_INFINITY;
     const noEntries = [];
-    const entries = yield* fsSvc.readDirEntries(path9.join(root, folder)).pipe(Effect8.orElseSucceed(() => noEntries));
+    const entries = yield* fsSvc.readDirEntries(path9.join(root, folder)).pipe(Effect8.orElseSucceed(() => {
+      onPassedOver(folder);
+      return noEntries;
+    }));
+    if (isPassedOver && entries.some(({ name }) => name === "package.json")) {
+      onPassedOver(folder);
+    }
     for (const { name, isDirectory, isSymbolicLink } of entries) {
       if (name === "node_modules" || name.startsWith(".") && !pattern.includes("/.") || isDeep && OUTPUT_FOLDERS.has(name)) {
         continue;

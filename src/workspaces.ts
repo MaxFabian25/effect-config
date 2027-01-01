@@ -46,10 +46,15 @@ export const readPnpmWorkspace = Effect.fn("readPnpmWorkspace")(function* (
 
 /**
  * The folders with a `package.json` that the patterns name, from `root`. A pattern
- * after `!` takes folders out.
+ * after `!` takes folders out. `onPassedOver` gets each folder where nothing was found
+ * because it has no `package.json`, is missing or can't be read.
  */
 export const findWorkspaceFolders = Effect.fn("findWorkspaceFolders")(
-  function* (root: string, patterns: ReadonlyArray<string>) {
+  function* (
+    root: string,
+    patterns: ReadonlyArray<string>,
+    onPassedOver: (folder: string) => void = () => undefined,
+  ) {
     const fsSvc = yield* DoctorFileSystem;
     const given = patterns.map((pattern) => pattern.trim());
     const wanted = given
@@ -74,21 +79,35 @@ export const findWorkspaceFolders = Effect.fn("findWorkspaceFolders")(
     ): Effect.Effect<void> =>
       Effect.gen(function* () {
         // The root is no member of its own workspace.
-        if (
+        const isWanted =
           folder !== "" &&
           folder !== "." &&
           fits(folder, pattern) &&
-          !unwanted.some((other) => fits(folder, other)) &&
-          (yield* fsSvc.exists(path.join(root, folder, "package.json")))
-        ) {
-          found.add(folder);
-        }
+          !unwanted.some((other) => fits(folder, other));
+        const isPackage =
+          isWanted &&
+          (yield* fsSvc.exists(path.join(root, folder, "package.json")));
+        if (isPackage) found.add(folder);
+        const isPassedOver = isWanted && !isPackage;
+        if (isPassedOver && depth === 0) onPassedOver(folder);
         if (depth === 0) return;
         const isDeep = depth === Number.POSITIVE_INFINITY;
         const noEntries: ReadonlyArray<DirEntry> = [];
         const entries = yield* fsSvc
           .readDirEntries(path.join(root, folder))
-          .pipe(Effect.orElseSucceed(() => noEntries));
+          .pipe(
+            Effect.orElseSucceed(() => {
+              onPassedOver(folder);
+              return noEntries;
+            }),
+          );
+        // It can be a link that leads nowhere.
+        if (
+          isPassedOver &&
+          entries.some(({ name }) => name === "package.json")
+        ) {
+          onPassedOver(folder);
+        }
         for (const { name, isDirectory, isSymbolicLink } of entries) {
           if (
             name === "node_modules" ||

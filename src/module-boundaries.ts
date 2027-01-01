@@ -94,8 +94,12 @@ export interface WorkspacePackage {
   /** Each name with a `*` that the package exports, and each name that leads nowhere, such as to `null`. */
   readonly wildcardExports: ReadonlyMap<string, ReadonlyArray<string>>;
   readonly allowedWorkspaceDeps: ReadonlySet<string>;
+  /** The source of a `main` that names only an output folder, such as `dist`. */
+  readonly mainSource: string | undefined;
   /** The nearest `tsconfig.json`, which says what the package is built from. */
   readonly tsconfig: TsconfigPaths | undefined;
+  /** What can't be read in the config files that decide where its names lead. */
+  readonly warnings: ReadonlyArray<string>;
 }
 
 export interface ModuleBoundaryViolation {
@@ -159,6 +163,19 @@ export interface CheckModuleBoundariesOptions {
   readonly baselinePath?: string | undefined;
 }
 
+/** A zone of the config by one of its paths, from the root. */
+interface ZonePath {
+  readonly zone: string;
+  readonly prefix: string;
+}
+
+/** The deepest zone first. */
+function byDepth(a: ZonePath, b: ZonePath): number {
+  return (
+    b.prefix.length - a.prefix.length || compareCodepoints(a.prefix, b.prefix)
+  );
+}
+
 /** What decides, for the files of one folder, where a name leads. */
 interface ImportScope {
   /** The nearest `tsconfig.json`, then the one in the root. */
@@ -167,10 +184,17 @@ interface ImportScope {
   readonly manifest:
     | { readonly dir: string; readonly fields: Record<string, unknown> }
     | undefined;
+  /**
+   * What can't be read in the config files of this folder and of those above it. The user hears
+   * of it once a checked file lies here or imports something from here.
+   */
+  readonly warnings: ReadonlyArray<string>;
 }
 
 interface ImportTarget {
   readonly fileRel: string;
+  /** The source that `fileRel` is built from, where that is only an output folder. */
+  readonly source?: string | undefined;
   readonly ws: WorkspacePackage | undefined;
   /** Whether the import enters `ws` where that package lets others in. */
   readonly isDeclared: boolean;
@@ -244,6 +268,101 @@ function isFileSync(absPath: string): boolean {
   }
 }
 
+/** Whether the disk has nothing by this name, going by what reading it threw. */
+function isMissing(error: unknown): boolean {
+  const code = Predicate.hasProperty(error, "code") ? error.code : undefined;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+/**
+ * Whether the disk has a file by this path, a link that leads nowhere, or a shut folder that may
+ * hold one. The path itself is looked up, because a disk that ignores letter case can list the
+ * file under another name.
+ */
+const isNamed = (absPath: string): Effect.Effect<boolean> =>
+  Effect.tryPromise({
+    // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- fs.stat accepts no AbortSignal
+    try: () => fsp.stat(absPath),
+    catch: () => undefined,
+  }).pipe(
+    Effect.map((stats) => stats.isFile()),
+    Effect.catch(() =>
+      Effect.tryPromise({
+        // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- fs.lstat accepts no AbortSignal
+        try: () => fsp.lstat(absPath),
+        catch: isMissing,
+      }).pipe(
+        Effect.as(true),
+        Effect.catch((isGone) => Effect.succeed(!isGone)),
+      ),
+    ),
+  );
+
+/** Whether `absDir` is there, but can't be listed. */
+const isShutFolder = (absDir: string): Effect.Effect<boolean> =>
+  Effect.tryPromise({
+    // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- fs.readdir accepts no AbortSignal
+    try: () => fsp.readdir(absDir),
+    catch: isMissing,
+  }).pipe(
+    Effect.as(false),
+    Effect.catch((isGone) => Effect.succeed(!isGone)),
+  );
+
+/** The real path of `absPath` in the letter case of the disk, or undefined where nothing is there. */
+const realPathOf = (absPath: string): Effect.Effect<string | undefined> =>
+  Effect.tryPromise({
+    // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- fs.realpath accepts no AbortSignal
+    try: () => fsp.realpath(absPath),
+    catch: () => undefined,
+  }).pipe(Effect.orElseSucceed(() => undefined));
+
+/**
+ * Gives a path below `root` the names that the disk lists for it. They differ from the given ones
+ * only on a disk that finds a name in another letter case or Unicode form, because any other disk
+ * lists each name that it finds. A link stays a link, and what isn't there stays as given.
+ */
+function diskSpelling(root: string) {
+  const fold = (name: string) => name.normalize("NFC").toLowerCase();
+  const listings = new Map<
+    string,
+    {
+      readonly names: ReadonlySet<string>;
+      readonly byFold: Map<string, string>;
+    }
+  >();
+  const listingOf = Effect.fnUntraced(function* (dir: string) {
+    const known = listings.get(dir);
+    if (known !== undefined) return known;
+    const fsSvc = yield* DoctorFileSystem;
+    const names = yield* fsSvc
+      .listDir(dir)
+      .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+    const listing = {
+      names: new Set(names),
+      byFold: new Map(names.map((name) => [fold(name), name])),
+    };
+    listings.set(dir, listing);
+    return listing;
+  });
+  return Effect.fnUntraced(function* (rel: string) {
+    const fsSvc = yield* DoctorFileSystem;
+    const names: Array<string> = [];
+    for (const name of rel.split("/")) {
+      const dir = path.join(root, ...names);
+      const listing = yield* listingOf(dir);
+      const other = listing.names.has(name)
+        ? undefined
+        : listing.byFold.get(fold(name));
+      // Without this, an unbuilt `Src` would count as `src` on a disk that tells them apart.
+      const isSame =
+        other !== undefined && (yield* fsSvc.exists(path.join(dir, name)));
+      names.push(isSame ? other : name);
+    }
+    return names.join("/");
+  });
+}
+
 const isReadableFolder = (absPath: string): Effect.Effect<boolean> =>
   Effect.tryPromise({
     // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- fs.readdir accepts no AbortSignal
@@ -280,6 +399,25 @@ function readJsoncSync(filePath: string): Result.Result<unknown, string> {
     return Result.fail(error instanceof Error ? error.message : String(error));
   }
 }
+
+/** The fields of the `package.json` in `dir`, and a warning where there is one that can't be read. */
+const readManifest = Effect.fnUntraced(function* (root: string, dir: string) {
+  const file = path.join(dir, "package.json");
+  const parsed = readJsoncSync(file);
+  if (Result.isSuccess(parsed) && isRecord(parsed.success)) {
+    return { fields: parsed.success, warning: undefined };
+  }
+  if (!(yield* isNamed(file))) {
+    return { fields: undefined, warning: undefined };
+  }
+  const reason = Result.isFailure(parsed)
+    ? parsed.failure
+    : "it holds no object";
+  return {
+    fields: undefined,
+    warning: `${normPosix(path.relative(root, file))} can't be read (${reason}). Any package, name or workspace that it declares went unchecked.`,
+  };
+});
 
 function isBuildOutput(rel: string): boolean {
   return rel.split("/").some((name) => DEFAULT_EXCLUDED_DIRS.has(name));
@@ -388,23 +526,46 @@ const discoverWorkspaces = Effect.fnUntraced(function* (
   root: string,
   pnpmPatterns: ReadonlyArray<string>,
   scopeOf: (dir: string) => Effect.Effect<ImportScope, never, DoctorFileSystem>,
+  excludeDirs: ReadonlySet<string>,
+  warn: (warning: string) => void,
 ) {
-  const rootPkgRes = readJsoncSync(path.join(root, "package.json"));
+  const warnUnlessExcluded = (dirRel: string, warning: string) => {
+    if (!dirRel.split("/").some((name) => excludeDirs.has(name))) warn(warning);
+  };
+  const manifestOf = Effect.fnUntraced(function* (dirRel: string) {
+    const { fields, warning } = yield* readManifest(
+      root,
+      path.join(root, dirRel),
+    );
+    if (warning !== undefined) warnUnlessExcluded(dirRel, warning);
+    return fields;
+  });
   const patterns = [
-    ...(Result.isSuccess(rootPkgRes)
-      ? readWorkspacePatterns(rootPkgRes.success)
-      : []),
+    ...readWorkspacePatterns(yield* manifestOf("")),
     ...pnpmPatterns,
   ];
   if (patterns.length === 0) return [];
 
-  const folders = yield* findWorkspaceFolders(root, patterns);
-  const dirs = yield* Effect.filter(
-    folders.filter(
-      (dirRel) => !isBuildOutput(dirRel) && !dirRel.startsWith("../"),
-    ),
-    (dirRel) => Effect.map(isLinked(root, dirRel), (linked) => !linked),
-  );
+  const passedOver = new Set<string>();
+  const folders = yield* findWorkspaceFolders(root, patterns, (folder) => {
+    passedOver.add(folder);
+  });
+  const onlyOwn = (found: ReadonlyArray<string>) =>
+    Effect.filter(
+      found.filter(
+        (dirRel) => !isBuildOutput(dirRel) && !dirRel.startsWith("../"),
+      ),
+      (dirRel) => Effect.map(isLinked(root, dirRel), (linked) => !linked),
+    );
+  const dirs = yield* onlyOwn(folders);
+  for (const dirRel of yield* onlyOwn([...passedOver])) {
+    if (yield* isShutFolder(path.join(root, dirRel))) {
+      warnUnlessExcluded(dirRel, shutFolder(dirRel));
+    } else {
+      // The `package.json` can still be a link that leads nowhere.
+      yield* manifestOf(dirRel);
+    }
+  }
 
   const rawPackages: Array<{
     readonly dirRel: string;
@@ -412,20 +573,22 @@ const discoverWorkspaces = Effect.fnUntraced(function* (
     readonly pkg: Record<string, unknown>;
   }> = [];
   for (const dirRel of dirs) {
-    const parsed = readJsoncSync(path.join(root, dirRel, "package.json"));
-    if (Result.isFailure(parsed) || !isRecord(parsed.success)) continue;
-    const { name } = parsed.success;
-    if (!Predicate.isString(name) || name.length === 0) continue;
-    rawPackages.push({ dirRel, name, pkg: parsed.success });
+    const pkg = yield* manifestOf(dirRel);
+    const name = pkg?.["name"];
+    if (pkg === undefined || !Predicate.isString(name) || name.length === 0) {
+      continue;
+    }
+    rawPackages.push({ dirRel, name, pkg });
   }
 
   const wsNames = new Set(rawPackages.map(({ name }) => name));
 
   const workspaces: Array<WorkspacePackage> = [];
   for (const { dirRel, name, pkg } of rawPackages) {
-    const { tsconfigs } = yield* scopeOf(path.join(root, dirRel));
+    const { tsconfigs, warnings } = yield* scopeOf(path.join(root, dirRel));
     const [tsconfig] = tsconfigs;
     const entryFilesRel = new Set<string>();
+    let mainSource: string | undefined;
     const exportSubpaths = new Map<string, string>();
     const wildcardExports = new Map<string, ReadonlyArray<string>>();
 
@@ -459,8 +622,14 @@ const discoverWorkspaces = Effect.fnUntraced(function* (
         if (sub.startsWith(".")) addExportMapping(sub, allTargets(target));
       }
     } else {
-      if (Predicate.isString(pkg["main"])) {
-        addExportMapping(".", [pkg["main"]]);
+      const { main } = pkg;
+      if (Predicate.isString(main)) {
+        addExportMapping(".", [main]);
+        mainSource = sourceOfFolder(
+          root,
+          path.join(root, dirRel, main),
+          tsconfig,
+        );
       } else if (entry !== undefined) {
         addExportMapping(".", [path.posix.relative(dirRel, entry)]);
       }
@@ -484,7 +653,9 @@ const discoverWorkspaces = Effect.fnUntraced(function* (
       exportSubpaths,
       wildcardExports,
       allowedWorkspaceDeps,
+      mainSource,
       tsconfig,
+      warnings,
     });
   }
 
@@ -593,16 +764,42 @@ function sourceOfOutput(
   return undefined;
 }
 
+/** The `index` file that the output folder `abs` is built from, going by `outDir` and `rootDir`. */
+function sourceOfFolder(
+  root: string,
+  abs: string,
+  tsconfig: TsconfigPaths | undefined,
+): string | undefined {
+  // A path without an ending can also name a file, and that one comes first.
+  const file = resolveFile(root, abs) ?? sourceOfOutput(root, abs, tsconfig);
+  if (file !== undefined) return undefined;
+  for (const outDir of tsconfig?.outDirs ?? []) {
+    if (!inDir(normPosix(abs), normPosix(outDir))) continue;
+    for (const rootDir of tsconfig?.rootDirs ?? []) {
+      const source = path.join(rootDir, path.relative(outDir, abs));
+      const found = resolveFolderIndex(root, source);
+      if (found !== undefined) return found;
+    }
+  }
+  return undefined;
+}
+
+function shutFolder(dirRel: string): string {
+  return `${dirRel || "."} can't be read, so what lies there went unchecked.`;
+}
+
 function walkSources(
   dir: string,
   excludeDirs: ReadonlySet<string>,
   includeTests: boolean,
+  onShut: (dir: string) => void,
 ): Array<string> {
   const out: Array<string> = [];
   let entries: Array<fs.Dirent>;
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
+  } catch (error) {
+    if (!isMissing(error)) onShut(dir);
     return out;
   }
   entries.sort((a, b) => a.name.localeCompare(b.name));
@@ -619,7 +816,7 @@ function walkSources(
       ) {
         continue;
       }
-      out.push(...walkSources(full, excludeDirs, includeTests));
+      out.push(...walkSources(full, excludeDirs, includeTests, onShut));
     } else if (entry.isFile() && SOURCE_FILE_RE.test(entry.name)) {
       if (DECL_FILE_RE.test(entry.name)) continue;
       if (
@@ -913,7 +1110,10 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
 
     const config: ModuleBoundaryConfig = options.config ?? {};
     const runtimeOnly = options.runtimeOnly ?? config.runtimeOnly ?? false;
-    const warnings: Array<string> = [];
+    const warnings = new Set<string>();
+    const warn = (warning: string) => {
+      warnings.add(warning);
+    };
 
     const scopes = new Map<string, ImportScope>();
     const scopeOf = (
@@ -924,34 +1124,35 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
         if (known !== undefined) return known;
         const isTop = dir === root || path.dirname(dir) === dir;
         const outer: ImportScope = isTop
-          ? { tsconfigs: [], manifest: undefined }
+          ? { tsconfigs: [], manifest: undefined, warnings: [] }
           : yield* scopeOf(path.dirname(dir));
         const tsconfigPath = path.join(dir, "tsconfig.json");
-        const own = isFileSync(tsconfigPath)
+        const tsconfigRel = normPosix(path.relative(root, tsconfigPath));
+        const found: Array<string> = [];
+        const own = (yield* isNamed(tsconfigPath))
           ? yield* resolveTsconfigPaths(tsconfigPath).pipe(
               Effect.catch((error) => {
-                warnings.push(
-                  `${normPosix(path.relative(root, tsconfigPath))} can't be read (${error.message}). Any import through "paths" or "outDir" from there went unchecked.`,
+                found.push(
+                  `${tsconfigRel} can't be read (${error.message}). Any import through "paths" or "outDir" from there went unchecked.`,
                 );
                 return Effect.undefined;
               }),
             )
           : undefined;
         if (own !== undefined && own.unresolvedExtends.length > 0) {
-          warnings.push(
-            `${normPosix(path.relative(root, tsconfigPath))} extends ${quoted(new Set(own.unresolvedExtends))}, which can't be read. Any import through "paths" or "outDir" from there went unchecked.`,
+          found.push(
+            `${tsconfigRel} extends ${quoted(new Set(own.unresolvedExtends))}, which can't be read. Any import through "paths" or "outDir" from there went unchecked.`,
           );
         }
-        const manifest = readJsoncSync(path.join(dir, "package.json"));
+        const { fields, warning } = yield* readManifest(root, dir);
+        if (warning !== undefined) found.push(warning);
         const scope: ImportScope = {
           tsconfigs:
             own === undefined
               ? outer.tsconfigs
               : [own, ...(scopes.get(root)?.tsconfigs ?? [])],
-          manifest:
-            Result.isSuccess(manifest) && isRecord(manifest.success)
-              ? { dir, fields: manifest.success }
-              : outer.manifest,
+          manifest: fields === undefined ? outer.manifest : { dir, fields },
+          warnings: [...outer.warnings, ...found],
         };
         scopes.set(dir, scope);
         return scope;
@@ -966,13 +1167,28 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
       ),
     );
     const pnpmPatterns = getStringArray(pnpm["packages"]);
-    const workspaces = yield* discoverWorkspaces(root, pnpmPatterns, scopeOf);
+    const excludeDirs = new Set<string>([
+      ...DEFAULT_EXCLUDED_DIRS,
+      ...(config.excludeDirs ?? []),
+    ]);
+    const workspaces = yield* discoverWorkspaces(
+      root,
+      pnpmPatterns,
+      scopeOf,
+      excludeDirs,
+      warn,
+    );
     // For pnpm, the root is always a package too, and its code mostly lies in these folders.
     const ownRoots = pnpmPatterns.length > 0 ? ["src", "lib"] : [];
     const exportSpecToRel = new Map<string, ImportTarget>();
     for (const ws of workspaces) {
       for (const [spec, fileRel] of ws.exportSubpaths) {
-        exportSpecToRel.set(spec, { ws, fileRel, isDeclared: true });
+        exportSpecToRel.set(spec, {
+          ws,
+          fileRel,
+          source: ws.mainSource,
+          isDeclared: true,
+        });
       }
     }
 
@@ -998,10 +1214,31 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
         message: `"scanRoots" names what is missing or no readable folder in ${root}: ${quoted(unreadable)}`,
       });
     }
-    const excludeDirs = new Set<string>([
-      ...DEFAULT_EXCLUDED_DIRS,
-      ...(config.excludeDirs ?? []),
-    ]);
+    const onDisk = diskSpelling(root);
+    const isOutside = (rel: string) => path.isAbsolute(rel) || inDir(rel, "..");
+    // Each zone by the path that the config has, and by the one that the disk has for it.
+    const writtenZones: Array<ZonePath> = [];
+    const diskZones: Array<ZonePath> = [];
+    const unknownZones: Array<string> = [];
+    for (const [zone, given] of Object.entries(config.zones ?? {})) {
+      const absZone = path.resolve(root, given.replaceAll("\\", "/"));
+      const zoneRel = normPosix(path.relative(root, absZone));
+      const real = yield* realPathOf(absZone);
+      const realRel = real && normPosix(path.relative(root, real));
+      if (realRel === undefined || isOutside(zoneRel) || isOutside(realRel)) {
+        unknownZones.push(given);
+        continue;
+      }
+      writtenZones.push({ zone, prefix: normPosix(given) });
+      diskZones.push({ zone, prefix: (yield* onDisk(zoneRel)) || "." });
+    }
+    writtenZones.sort(byDepth);
+    diskZones.sort(byDepth);
+    if (unknownZones.length > 0) {
+      return yield* new ModuleBoundaryError({
+        message: `"zones" names what is missing or outside ${root}: ${quoted(unknownZones)}`,
+      });
+    }
     const includeTests = config.includeTests ?? false;
     const enforceDag = config.enforcePackageJsonDag ?? true;
     const enforceEncap = config.enforceEntrypointEncapsulation ?? true;
@@ -1030,13 +1267,14 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
     const fileSet = new Set<string>();
     for (const scanRoot of scanRoots) {
       const absRoot = path.join(root, scanRoot);
-      for (const file of walkSources(absRoot, excludeDirs, includeTests)) {
-        fileSet.add(file);
-      }
+      const found = walkSources(absRoot, excludeDirs, includeTests, (dir) => {
+        warn(shutFolder(normPosix(path.relative(root, dir))));
+      });
+      for (const file of found) fileSet.add(file);
     }
     const files = [...fileSet].sort();
     if (files.length === 0) {
-      warnings.push(
+      warn(
         `no source file found in ${scanRoots.join(", ") || "scanRoots"}, so nothing was checked.`,
       );
     }
@@ -1101,27 +1339,31 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
             : resolveName(own.bare, scope)
           : enter(own.file);
       // An alias into `dist` counts last, because the others can name the source.
-      return other ?? (alias === undefined ? undefined : viaAlias(alias));
-    };
-
-    const sortedZones =
-      config.zones === undefined
-        ? []
-        : Object.entries(config.zones)
-            .map(([zone, prefix]) => [zone, normPosix(prefix)] as const)
-            .sort(
-              (a, b) =>
-                b[1].length - a[1].length || compareCodepoints(a[1], b[1]),
-            );
-
-    const zoneOfFile = (rel: string): string => {
-      for (const [zone, prefix] of sortedZones) {
-        if (inDir(rel, prefix)) return zone;
+      const found =
+        other ?? (alias === undefined ? undefined : viaAlias(alias));
+      if (found === undefined) {
+        // Perhaps the name leads nowhere because a config of its package can't be read.
+        workspaces
+          .find((w) => `${specifier}/`.startsWith(`${w.name}/`))
+          ?.warnings.forEach(warn);
       }
-      const ws = workspaceOfFile(rel);
-      if (ws !== undefined) return ws.name;
-      return OTHER_ZONE;
+      return found;
     };
+
+    const zoneIn = (zones: ReadonlyArray<ZonePath>, rel: string): string =>
+      zones.find(({ prefix }) => inDir(rel, prefix))?.zone ??
+      workspaceOfFile(rel)?.name ??
+      OTHER_ZONE;
+    /**
+     * The zone of a file by the path as it is written, and by the one on the disk. They differ
+     * only where the disk finds a name in other letter case than it lists.
+     */
+    const zonesOfFile = Effect.fnUntraced(function* (rel: string) {
+      if (forbiddenMap.size === 0) return [];
+      const written = zoneIn(writtenZones, rel);
+      const listed = zoneIn(diskZones, yield* onDisk(rel));
+      return written === listed ? [written] : [written, listed];
+    });
 
     const violations: Array<ModuleBoundaryViolation> = [];
     const seenViolationKeys = new Set<string>();
@@ -1143,7 +1385,7 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
     for (const absPath of files) {
       const fromRel = normPosix(path.relative(root, absPath));
       const fromWs = workspaceOfFile(fromRel);
-      const fromZone = zoneOfFile(fromRel);
+      const fromZones = yield* zonesOfFile(fromRel);
       const src = yield* Effect.tryPromise({
         try: (signal) => fsp.readFile(absPath, { encoding: "utf8", signal }),
         catch: (error) =>
@@ -1153,6 +1395,7 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
       });
       const imports = extractModuleImports(src, fromRel);
       const scope = yield* scopeOf(path.dirname(absPath));
+      scope.warnings.forEach(warn);
       const cycleNeighbors = new Set<string>();
 
       for (const { specifier, kind } of imports) {
@@ -1189,10 +1432,12 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
           target = resolveName(specifier, scope);
         }
         if (target === undefined) continue;
-        const { fileRel: targetRel, ws: targetWs } = target;
+        const { fileRel: targetRel, ws: targetWs, source } = target;
+        targetWs?.warnings.forEach(warn);
 
         if (!runtimeOnly || isRuntimeKind(kind)) {
           cycleNeighbors.add(targetRel);
+          if (source !== undefined) cycleNeighbors.add(source);
         }
 
         // 1. Entry-point encapsulation check
@@ -1229,10 +1474,19 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
         }
 
         // 3. Explicit zone forbidden rules (if configured)
-        const toZone = zoneOfFile(targetRel);
-        const explicitRule = forbiddenMap.get(`${fromZone}->${toZone}`);
-        if (explicitRule !== undefined) {
-          pushViolation(explicitRule, fromRel, targetRel, specifier, kind);
+        const reported = new Set<string>();
+        for (const toRel of source === undefined
+          ? [targetRel]
+          : [targetRel, source]) {
+          const toZones = yield* zonesOfFile(toRel);
+          for (const rule of fromZones.flatMap((from) =>
+            toZones.map((to) => forbiddenMap.get(`${from}->${to}`)),
+          )) {
+            // The source gives no second message for a rule that the folder already broke.
+            if (rule === undefined || reported.has(rule)) continue;
+            reported.add(rule);
+            pushViolation(rule, fromRel, toRel, specifier, kind);
+          }
         }
       }
 
@@ -1311,7 +1565,7 @@ export const checkModuleBoundaries = Effect.fn("checkModuleBoundaries")(
       cycles,
       cutGroups,
       ratchet,
-      warnings,
+      warnings: [...warnings],
       exitCode: failed ? 1 : 0,
     };
     return report;
