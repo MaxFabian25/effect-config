@@ -553,10 +553,8 @@ describe("a wrong refusal", () => {
     const base = sandbox.commit();
     sandbox.write({ "guides/history.md": "No details.\n" });
     const head = sandbox.commit();
-    const { exitCode, output } = sandbox.cli([
-      ...["limits", "--base", base],
-      ...["--head", head],
-    ]);
+    const args = ["limits", "--base", base, "--head", head];
+    const { exitCode, output } = sandbox.cli(args);
     expect(output).toContain("guides/short.md:1 ");
     expect(exitCode).toBe(1);
   });
