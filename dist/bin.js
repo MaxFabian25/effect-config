@@ -4029,6 +4029,7 @@ var TestsConfig = Schema11.Struct({
   select: Schema11.optional(Schema11.NonEmptyString),
   also: Schema11.optional(Schema11.Record(Schema11.NonEmptyString, Schema11.NonEmptyString)),
   alsoAtOnce: Schema11.optional(Schema11.Int.check(Schema11.isGreaterThanOrEqualTo(1))),
+  alsoBesideFromGiB: Schema11.optional(Schema11.Finite.check(Schema11.isGreaterThan(0))),
   daily: Schema11.optional(Schema11.Array(Schema11.NonEmptyString)),
   parts: Schema11.optional(Schema11.Record(Schema11.NonEmptyString, Globs)),
   inputs: Schema11.optional(Schema11.NonEmptyString),
@@ -4044,6 +4045,11 @@ var TestsConfig = Schema11.Struct({
 });
 var decodeConfig3 = Schema11.decodeUnknownResult(TestsConfig, {
   onExcessProperty: "error"
+});
+var memoryInGiB = Effect11.sync(() => {
+  const all = os2.totalmem();
+  const limit = process.constrainedMemory();
+  return (limit > 0 ? Math.min(limit, all) : all) / 2 ** 30;
 });
 var Selection = Schema11.Union([
   Schema11.Array(Schema11.String),
@@ -4552,9 +4558,11 @@ ${ended.output}`);
       yield* Console4.error(`${name} failed.`);
     return ended.exitCode;
   });
-  const beside = config.alsoAtOnce === undefined ? undefined : yield* Effect11.forkChild(Effect11.forEach(checks, (check) => runCheck(check, "hold"), {
+  const together = config.alsoAtOnce === undefined ? undefined : Effect11.forEach(checks, (check) => runCheck(check, "hold"), {
     concurrency: config.alsoAtOnce
-  }));
+  });
+  const startsBeside = (yield* memoryInGiB) >= (config.alsoBesideFromGiB ?? 0);
+  const beside = together !== undefined && startsBeside ? yield* Effect11.forkChild(together) : undefined;
   const now = run.filter((name) => files.includes(name));
   const unexplained = new Set;
   const runAllFiles = Effect11.fnUntraced(function* () {
@@ -4594,8 +4602,8 @@ ${ended.output}`);
     return 0;
   });
   const ofFiles = yield* runAllFiles();
-  if (beside !== undefined) {
-    const ofChecks = yield* Fiber.join(beside);
+  if (together !== undefined) {
+    const ofChecks = yield* beside === undefined ? together : Fiber.join(beside);
     const failure = [ofFiles, ...ofChecks].find((exitCode) => exitCode !== 0);
     if (failure !== undefined)
       return failure;
@@ -10225,6 +10233,7 @@ var TestsConfig2 = Schema16.Struct({
   select: Schema16.optional(Schema16.NonEmptyString),
   also: Schema16.optional(Schema16.Record(Schema16.NonEmptyString, Schema16.NonEmptyString)),
   alsoAtOnce: Schema16.optional(Schema16.Int.check(Schema16.isGreaterThanOrEqualTo(1))),
+  alsoBesideFromGiB: Schema16.optional(Schema16.Finite.check(Schema16.isGreaterThan(0))),
   daily: Schema16.optional(Schema16.Array(Schema16.NonEmptyString)),
   parts: Schema16.optional(Schema16.Record(Schema16.NonEmptyString, Globs)),
   inputs: Schema16.optional(Schema16.NonEmptyString),
@@ -10240,6 +10249,11 @@ var TestsConfig2 = Schema16.Struct({
 });
 var decodeConfig4 = Schema16.decodeUnknownResult(TestsConfig2, {
   onExcessProperty: "error"
+});
+var memoryInGiB2 = Effect18.sync(() => {
+  const all = os4.totalmem();
+  const limit = process.constrainedMemory();
+  return (limit > 0 ? Math.min(limit, all) : all) / 2 ** 30;
 });
 var Selection2 = Schema16.Union([
   Schema16.Array(Schema16.String),
@@ -10735,9 +10749,11 @@ ${ended.output}`);
       yield* Console7.error(`${name} failed.`);
     return ended.exitCode;
   });
-  const beside = config.alsoAtOnce === undefined ? undefined : yield* Effect18.forkChild(Effect18.forEach(checks, (check) => runCheck(check, "hold"), {
+  const together = config.alsoAtOnce === undefined ? undefined : Effect18.forEach(checks, (check) => runCheck(check, "hold"), {
     concurrency: config.alsoAtOnce
-  }));
+  });
+  const startsBeside = (yield* memoryInGiB2) >= (config.alsoBesideFromGiB ?? 0);
+  const beside = together !== undefined && startsBeside ? yield* Effect18.forkChild(together) : undefined;
   const now = run.filter((name) => files.includes(name));
   const unexplained = new Set;
   const runAllFiles = Effect18.fnUntraced(function* () {
@@ -10777,8 +10793,8 @@ ${ended.output}`);
     return 0;
   });
   const ofFiles = yield* runAllFiles();
-  if (beside !== undefined) {
-    const ofChecks = yield* Fiber2.join(beside);
+  if (together !== undefined) {
+    const ofChecks = yield* beside === undefined ? together : Fiber2.join(beside);
     const failure = [ofFiles, ...ofChecks].find((exitCode) => exitCode !== 0);
     if (failure !== undefined)
       return failure;
