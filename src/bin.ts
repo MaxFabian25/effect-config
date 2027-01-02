@@ -18,6 +18,8 @@ import {
 import { runBundledEffectTsgo } from "./effect-tsgo-env.ts";
 import { DoctorGitHub } from "./github.ts";
 import { runModuleBoundariesCli } from "./module-boundaries.ts";
+import type { LimitsError } from "./limits-command.ts";
+import { runLimits } from "./limits-command.ts";
 import type { RatchetError } from "./ratchet.ts";
 import { runRatchet } from "./ratchet.ts";
 import { runTests } from "./tests.ts";
@@ -148,6 +150,7 @@ const USAGE = [
   "  effect-config boundaries [--json] [--strict] [dir...]",
   "  effect-config module-boundaries [options] [dir]",
   "  effect-config ratchet [--all]",
+  "  effect-config limits [--base <revision>] [--head <commit>] [--refusals]",
   "  effect-config audit [--audit-level=<level>]",
   "  effect-config checks [--base <revision>] [--all] [--list]",
   "  effect-config tests [--base <revision>] [--all] [--list] [--part <name>]",
@@ -160,6 +163,7 @@ const USAGE = [
   "  boundaries               Audit Effect boundary hygiene (raw JSON.parse, raw throws in Effect, manual Effect.run* in tests, Data.TaggedError, strict-boundaries preset)",
   "  module-boundaries        Check workspace entry-point encapsulation, package.json DAG seams, and circular dependencies with optional baseline ratchets",
   "  ratchet                  Fail when a change adds code that can fail without being an Effect (--all counts it in every file)",
+  "  limits                   Fail when a change adds a limit without its reason to the texts for agents that .effect-limits.json names (--refusals lists the earlier refusals)",
   "  audit                    Fail when a change brings in a package with a published security notice (--audit-level is low, moderate, high or critical, default high)",
   "  checks                   Run the commands in .effect-checks.json whose paths a change touches",
   "  tests                    Run the test files in .effect-tests.json that a change can affect and that have not passed yet",
@@ -277,6 +281,33 @@ function ratchetCommand(
     : usageError(String(parsed.failure));
 }
 
+/** `effect-config limits`, or undefined for another command. */
+function limitsCommand(
+  argv: ReadonlyArray<string>,
+): Effect.Effect<number, LimitsError | RatchetError> | undefined {
+  const [name, ...args] = argv;
+  if (args.includes("--help") || args.includes("-h")) return undefined;
+  if (name !== "limits") return undefined;
+  return Effect.suspend(() => {
+    const parsed = Result.try(() =>
+      parseArgs({
+        args,
+        options: {
+          base: { type: "string" },
+          head: { type: "string" },
+          refusals: { type: "boolean", default: false },
+        },
+      }),
+    );
+    if (Result.isFailure(parsed)) return usageError(String(parsed.failure));
+    const { base, head, refusals } = parsed.success.values;
+    return runLimits(
+      { cwd: process.cwd(), env: process.env },
+      { base, head, refusals },
+    );
+  });
+}
+
 /** `effect-config audit`, or undefined for another command. */
 function auditCommand(
   argv: ReadonlyArray<string>,
@@ -318,8 +349,12 @@ if (argv[0] === "tsgo") {
   );
 } else {
   const command:
-    Effect.Effect<number, AuditError | CiError | RatchetError> | undefined =
-    checksCommand(argv) ?? ratchetCommand(argv) ?? auditCommand(argv);
+    | Effect.Effect<number, AuditError | CiError | LimitsError | RatchetError>
+    | undefined =
+    checksCommand(argv) ??
+    ratchetCommand(argv) ??
+    limitsCommand(argv) ??
+    auditCommand(argv);
   const checks = command?.pipe(
     Effect.catch((error) =>
       Effect.as(Console.error(`Error: ${error.message}`), 2),
