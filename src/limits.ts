@@ -4,6 +4,8 @@
  */
 import { createHash } from "node:crypto";
 import * as path from "node:path";
+import { Predicate, Result } from "effect";
+import { Toml } from "effect/encoding";
 import { matches } from "./checks.ts";
 import { stripCodeFences } from "./docs.ts";
 import {
@@ -24,8 +26,10 @@ export interface LimitSettings {
   readonly texts: ReadonlyArray<string>;
   /** What `texts` also matches although it limits nobody, such as a log of incidents. */
   readonly ignore?: ReadonlyArray<string>;
-  /** Keys of a TOML file whose values quote somebody else. */
+  /** Keys of a TOML file whose values quote somebody else or describe the entry. */
   readonly quotes?: ReadonlyArray<string>;
+  /** Keys of a TOML file that hold pairs: the text as it was, and what stands there instead. */
+  readonly pairs?: ReadonlyArray<string>;
   /** Tests that can hold a limit on these texts as a constant. */
   readonly tests?: ReadonlyArray<string>;
   /** Names of files. A test that holds one of them measures these texts. */
@@ -86,6 +90,9 @@ const SEVERAL = String.raw`(?:(?:${PLAIN_NUMBER})${COUNTED}|(?:[$€£] ?|(?:USD
 /** Verbs that tell the reader to do something, when they open a clause. */
 const ORDER =
   "add|allow|answer|ask|be|check|cite|cut|do|end|fit|fix|give|hold|include|keep|leave|limit|list|look|make|name|open|pick|plan|propose|put|quote|raise|read|repeat|reply|report|retry|return|review|run|say|search|send|set|show|spend|start|stay|stop|take|try|use|write";
+/** Verbs for looking or trying. "Try once" limits by itself. "Write it once" and "check once" mostly don't. */
+const TRY = "look|retry|search|try";
+const LOOK = `${TRY}|ask|check|read|recheck|repair|review|run|test`;
 /** Verbs that make a size a limit. After others, as in "read files under 600 lines", it says which ones. */
 const KEEP = "cut|end|fit|hold|keep|limit|reduce|shorten|stay|stop|trim|write";
 /** Where a clause can begin. */
@@ -121,6 +128,30 @@ const LIMITS: ReadonlyArray<RegExp> = [
     "giu",
   ),
   new RegExp(
+    String.raw`(?<=${OPENS})(?:(?:${ORDER}) )?only the (?:first|top|last|newest|best|worst) (?:${LOOKS}|${FOUND})\b`,
+    "giu",
+  ),
+  new RegExp(
+    String.raw`(?<=${OPENS})(?:${ORDER}) the top (?:${PLAIN_NUMBER}) (?:[a-z-]+ ){0,2}(?:${AMOUNT})\b`,
+    "giu",
+  ),
+  new RegExp(
+    String.raw`(?<=${OPENS})(?:(?:${TRY}) (?:(?:it|them|again) )?|(?:${LOOK}) (?:[\w'’-]+ ){0,4}(?:only|just) )once(?=[.,;:)]|$)`,
+    "giu",
+  ),
+  new RegExp(
+    String.raw`(?<=${OPENS})(?:cut|fit|hold|keep|limit|shorten|trim)\b(?:(?!\b(?:if|when|that|which|files?)\b)[^.;:]){0,80}?\bto (?:one|a single) (?:${WRITING})\b`,
+    "giu",
+  ),
+  new RegExp(
+    String.raw`\b(?:stays?|keeps?) (?:under|below|within) (?:${PLAIN_NUMBER}) (?:${WRITING})\b`,
+    "giu",
+  ),
+  new RegExp(
+    String.raw`(?<=${OPENS})(?:monitor|observe|watch)(?: (?:it|them|this))? for (?:${NUMBER}|${SPELLED}) (?:${TIME})\b`,
+    "giu",
+  ),
+  new RegExp(
     String.raw`\b(?:an?|set the) (?:limit|cap|budget|ceiling|maximum) (?:of|at) ${SEVERAL}`,
     "giu",
   ),
@@ -145,7 +176,7 @@ const LIMITS: ReadonlyArray<RegExp> = [
 
 /** Before the limit in its clause: what happened, or when something applies. */
 const TELLS =
-  /\b(?:had|was|were|held|found|took|got|made|ran|gave|sent|used|needed|lasted|reached)\b[^.;:()]{0,40}$|\b(?:if|when|whenever|unless|while|until|once|whether|where)\b[^.;:,()]*$/iu;
+  /\b(?:had|was|were|held|found|took|got|made|ran|gave|sent|used|needed|lasted|reached|measured|counted|saw|observed|contained|returned|cost)\b[^.;:()]{0,40}$|\b(?:if|when|whenever|unless|while|until|once|whether|where)\b[^.;:,()]*$/iu;
 /** Before the limit in its clause: somebody or something does it. */
 const DOES =
   /\b(?:(?:has|have|is|are|can)\b(?: [\w'’-]+){0,4}|(?!(?:plus|this|always|thus|perhaps|besides|sometimes|its)\b)[a-z]{2,}[^s\W]s) ?$/iu;
@@ -166,11 +197,23 @@ const DAY = new RegExp(
 );
 /** A day on which somebody looked is no harm. */
 const LOOKED =
-  /\b(?:as of|checked|verified|updated|current|seen|read|valid|measured|documented|documentation|released?|version)\b[^.;]{0,30}$/iu;
+  /\b(?:as of|added|changed|checked|verified|updated|current|seen|read|valid|measured|documented|documentation|released?|version|written)\b[^.;]{0,30}$/iu;
 const HAPPENED =
-  /\b(?:was|were|had|did|didn['’]t|went|took|lost|broke|ran|cost|came|made|got|left|kept|sent|cut|hit|hid|gave|found|read|wrote|stood|saw|said|told|knew|grew|fell|held|paid|led|met|spent|built|bought|thought|brought|caught|began|forgot|chose|rose|threw|shut|[a-z]{2,}ed)\b/iu;
+  /\b(?:was|were|had|did|didn['’]t|went|took|lost|broke|ran|cost|came|made|got|left|kept|sent|cut|hit|hid|gave|found|read|wrote|stood|saw|said|told|knew|grew|fell|held|paid|led|met|spent|built|bought|thought|brought|caught|began|forgot|chose|rose|threw|shut|(?!(?:bleed|breed|embed|exceed|feed|indeed|need|proceed|seed|shed|speed|succeed)\b)[a-z]{2,}ed)\b/iu;
 const CAUSE = /\b(?:because|since|otherwise)\b([^.;]*)/giu;
-const QUOTED = /["“][^"“”]{8,}["”]/u;
+/** What can't be undone is a reason before it has happened. */
+const FOR_GOOD =
+  /\b(?:can['’]t|cannot) be undone\b|\b(?:can|could|may|might|will|would) (?:[\w'’-]+ ){0,2}(?:ban|block|charge|corrupt|delete|destroy|erase|leak|lock|lose|overwrite|publish|send)\b/iu;
+/**
+ * Something went wrong, told without a day or a "because". The subject has to
+ * stand there, so that an order such as "name whatever failed" tells nothing.
+ */
+const WENT_WRONG =
+  /\b(?:an?|the|one|two|three|several|some|many)\b(?: (?!(?:that|which|who|whatever|if|when)\b)[\w'’-]+){1,6} (?:(?:was|were|got|had been) (?:blocked|corrupted|cut off|deleted|hidden|lost|missed|overwritten|rejected|truncated|wasted)|broke|crashed|froze|hid|lost|missed|overflowed|overran|overwrote|ran out|timed out|wasted)\b/iu;
+/** Before such a harm in its clause: it says when something applies. */
+const CONDITION =
+  /\b(?:if|when|whenever|unless|while|until|once|whether|where|each|every|any|whatever|that|which)\b[^.;:,()]*$/iu;
+const QUOTED = /["“][^"“”]{2,}["”]/u;
 const ISSUE = /(?<![\w&])(?:[\w.-]+\/[\w.-]+)?#\d+\b|\/(?:issues|pull)\/\d+\b/u;
 const PAGE_LINK = /\]\((?![a-z][a-z0-9+.-]*:)([^)\s#]*)(?:#([^)\s]*))?\)/giu;
 
@@ -239,31 +282,51 @@ function markdownPassages(text: string, firstLine: number): Array<Passage> {
   return passages;
 }
 
+/** A comment, a key, the start of an array or a text. A parser would give neither the comments nor the lines. */
 const TOML_PART =
-  /^[ \t]*(?:#[ \t]?(.*)|([\w-]+)[ \t]*=[ \t]*(?:'''([\s\S]*?)'''|"""([\s\S]*?)"""|"((?:[^"\\\n]|\\.)*)"|'([^'\n]*)'))/gmu;
+  /#[ \t]?(.*)|([\w-]+)[ \t]*=|(\[)|('''[\s\S]*?'''|"""(?:[^\\]|\\[\s\S])*?"""|"(?:[^"\\\n]|\\.)*"|'[^'\n]*')/gu;
 
-/** The values that a TOML file puts into a text, and those that quote the text as it was. */
+/** What a text in a TOML file says. The parser reads what stands behind a backslash. */
+function tomlText(raw: string): string {
+  if (raw.startsWith("'") || !raw.includes("\\")) {
+    return raw.replace(/^('''|"""|'|")([\s\S]*)\1$/u, "$2");
+  }
+  const parsed = Result.getOrUndefined(Toml.parse(`text = ${raw}`))?.["text"];
+  return Predicate.isString(parsed) ? parsed : raw;
+}
+
+/** The texts that a TOML file puts somewhere, and those that quote what stood there. */
 function tomlPassages(
   text: string,
-  quotes: ReadonlyArray<string>,
+  { pairs = [], quotes = [] }: LimitSettings,
 ): { readonly own: Array<Passage>; readonly quoted: Array<Passage> } {
   const own: Array<Passage> = [];
   const quoted: Array<Passage> = [];
   let note = "";
   let isNoteOpen = false;
+  let key = "";
+  let place = 0;
   for (const match of text.matchAll(TOML_PART)) {
-    const [, comment, key = ""] = match;
+    const [, comment, nextKey, opens, raw] = match;
     if (comment !== undefined) {
       note = isNoteOpen ? `${note} ${comment}` : comment;
       isNoteOpen = true;
       continue;
     }
     isNoteOpen = false;
-    const value = match[3] ?? match[4] ?? match[5] ?? match[6] ?? "";
+    if (nextKey !== undefined) key = nextKey;
+    if (raw === undefined) {
+      if (nextKey !== undefined || opens !== undefined) place = 0;
+      continue;
+    }
     const line = text.slice(0, match.index).split("\n").length;
-    const found = markdownPassages(value, line);
-    if (quotes.includes(key)) quoted.push(...found);
-    else own.push(...found.map((passage) => ({ ...passage, note })));
+    const found = markdownPassages(tomlText(raw), line);
+    if (quotes.includes(key) || (pairs.includes(key) && place === 0)) {
+      quoted.push(...found);
+    } else {
+      own.push(...found.map((passage) => ({ ...passage, note })));
+    }
+    place += 1;
   }
   return { own, quoted };
 }
@@ -320,8 +383,16 @@ function limitsIn(passage: Passage, sentence: string): ReadonlyArray<string> {
       );
     }),
   );
+  // Two patterns can find the same limit. The one with fewer words around it stays.
+  const kept: Array<RegExpExecArray> = [];
+  for (const match of found.sort((a, b) => a[0].length - b[0].length)) {
+    const isApart = ({ 0: words, index }: RegExpExecArray) =>
+      match.index >= index + words.length ||
+      index >= match.index + match[0].length;
+    if (kept.every(isApart)) kept.push(match);
+  }
   return [
-    ...new Set(found.sort((a, b) => a.index - b.index).map(([hit]) => hit)),
+    ...new Set(kept.sort((a, b) => a.index - b.index).map(([hit]) => hit)),
   ];
 }
 
@@ -374,11 +445,34 @@ function givesReason(text: string, settings: LimitSettings): boolean {
   const told = text.split(SENTENCE_BREAK_RE);
   return told.some((sentence) => {
     const on = DAY.exec(sentence);
-    if (on !== null && !LOOKED.test(sentence.slice(0, on.index))) return true;
-    return [...sentence.matchAll(CAUSE)].some(([, cause = ""]) =>
-      HAPPENED.test(cause),
+    if (
+      on !== null &&
+      HAPPENED.test(sentence) &&
+      !LOOKED.test(sentence.slice(0, on.index))
+    ) {
+      return true;
+    }
+    const wrong = WENT_WRONG.exec(sentence);
+    if (wrong !== null && !CONDITION.test(sentence.slice(0, wrong.index))) {
+      return true;
+    }
+    return [...sentence.matchAll(CAUSE)].some(
+      ([, cause = ""]) => HAPPENED.test(cause) || FOR_GOOD.test(cause),
     );
   });
+}
+
+/** Whether the later page lacks a reason that the earlier one gave. */
+export function losesReason(
+  before: string,
+  after: string,
+  settings: LimitSettings,
+): boolean {
+  const kept = new Set(markdownPassages(after, 1).map(({ text }) => text));
+  return markdownPassages(before, 1).some(
+    ({ beside, text }) =>
+      !kept.has(text) && (givesReason(beside, settings) || ISSUE.test(beside)),
+  );
 }
 
 /** The part of a page below the heading that a link names, or the whole page. */
@@ -449,53 +543,135 @@ function hasReason(
   );
 }
 
-interface OldLimit {
+/** One limit at one place, before the change or after it. */
+interface PlacedLimit {
   readonly file: string;
+  readonly passage: Passage;
+  readonly sentence: string;
   readonly limit: string;
-  readonly words: ReadonlySet<string>;
-  readonly hadReason: boolean;
+  readonly hasReason: boolean;
 }
 
 const wordsOf = (text: string): ReadonlySet<string> =>
   new Set(visible(text).match(/\p{L}{3,}/gu));
 
-/**
- * Whether the limit stood in the text before and was at least as strict: in a
- * sentence like this one, or as the same number of the same thing on this page.
- */
-function stoodBefore(
-  file: string,
-  sentence: string,
-  limit: string,
-  old: ReadonlyArray<OldLimit>,
-  isConstant: boolean,
-): boolean {
-  const words = wordsOf(sentence);
-  const shape = (text: string) => visible(text).replace(ANY_NUMBER, "#");
-  const count = numberIn(limit);
-  const things = thingsIn(limit);
-  return old.some((earlier) => {
-    if (earlier.hadReason) return false;
-    const before = numberIn(earlier.limit);
-    if (isConstant) {
-      const was = CONSTANT.exec(earlier.limit)?.[1];
-      const is = CONSTANT.exec(limit)?.[1];
-      if (was === undefined || is === undefined) return false;
-      const isRenamed = was.endsWith(`_${is}`) || is.endsWith(`_${was}`);
-      return was === is ? count >= before : isRenamed && count === before;
-    }
-    if (
-      earlier.file === file &&
-      count === before &&
-      thingsIn(earlier.limit).some((thing) => things.includes(thing))
-    ) {
-      return true;
-    }
-    if (shape(earlier.limit) !== shape(limit) || count < before) return false;
-    const shared = [...words].filter((word) => earlier.words.has(word)).length;
-    return shared * 2 >= Math.min(words.size, earlier.words.size);
-  });
+/** What a limit counts, or its words when it counts nothing. */
+const kindOf = (limit: string): string =>
+  thingsIn(limit).join(" ") || visible(limit);
+
+/** How surely the later limit is the earlier one in other words or with another number. 0 when it isn't. */
+function likeness(was: PlacedLimit, is: PlacedLimit): number {
+  if (was.passage.isConstant !== is.passage.isConstant) return 0;
+  const before = numberIn(was.limit);
+  const count = numberIn(is.limit);
+  const isSameFile = was.file === is.file;
+  if (is.passage.isConstant) {
+    const old = CONSTANT.exec(was.limit)?.[1] ?? "";
+    const name = CONSTANT.exec(is.limit)?.[1] ?? "";
+    if (old === name) return isSameFile ? 3 : 2;
+    const isRenamed = old.endsWith(`_${name}`) || name.endsWith(`_${old}`);
+    return isRenamed && count === before ? 1 : 0;
+  }
+  const oldWords = wordsOf(was.sentence);
+  const words = wordsOf(is.sentence);
+  const shared = [...words].filter((word) => oldWords.has(word)).length;
+  const alike = shared / Math.max(words.size, oldWords.size, 1);
+  if (
+    kindOf(was.limit) === kindOf(is.limit) &&
+    shared * 2 >= Math.min(words.size, oldWords.size)
+  ) {
+    const step = Math.abs(count - before) / (count + before);
+    return (isSameFile ? 2 : 1) + alike - (Number.isNaN(step) ? 0 : step / 10);
+  }
+  const things = thingsIn(is.limit);
+  return isSameFile &&
+    count === before &&
+    thingsIn(was.limit).some((thing) => things.includes(thing))
+    ? (1 + alike) / 4
+    : 0;
 }
+
+/**
+ * Finds the earlier limit of each later one. Each earlier limit counts once, so
+ * that one old limit can't excuse two new ones. Sentences that stayed the same
+ * go first, in the same place before others.
+ */
+function earlierLimits(
+  was: ReadonlyArray<PlacedLimit>,
+  is: ReadonlyArray<PlacedLimit>,
+): ReadonlyMap<PlacedLimit, PlacedLimit> {
+  const pairs = new Map<PlacedLimit, PlacedLimit>();
+  const free = new Set(was);
+  const pair = (later: PlacedLimit, earlier: PlacedLimit) => {
+    pairs.set(later, earlier);
+    free.delete(earlier);
+  };
+  const sameWords = ({ limit, sentence }: PlacedLimit) =>
+    `${visible(sentence)}\n${visible(limit)}`;
+  const exact: ReadonlyArray<(placed: PlacedLimit) => string> = [
+    (placed) =>
+      [placed.file, placed.passage.beside, sameWords(placed)].join("\n"),
+    (placed) => [placed.file, sameWords(placed)].join("\n"),
+    sameWords,
+  ];
+  for (const key of exact) {
+    const byKey = Map.groupBy(free, key);
+    for (const later of is) {
+      if (pairs.has(later)) continue;
+      const same = (byKey.get(key(later)) ?? []).filter((one) => free.has(one));
+      const earlier =
+        same.find(({ hasReason }) => hasReason === later.hasReason) ?? same[0];
+      if (earlier !== undefined) pair(later, earlier);
+    }
+  }
+  const alike = is
+    .filter((later) => !pairs.has(later))
+    .flatMap((later) =>
+      [...free].map((earlier) => ({
+        earlier,
+        later,
+        score: likeness(earlier, later),
+      })),
+    )
+    .filter(({ score }) => score > 0)
+    .sort((a, b) => b.score - a.score);
+  for (const { earlier, later } of alike) {
+    if (!pairs.has(later) && free.has(earlier)) pair(later, earlier);
+  }
+  return pairs;
+}
+
+/**
+ * Whether a limit only repeats one that stays: the same number for the same
+ * things on the same page, or the same constant in another test.
+ */
+function repeats(added: PlacedLimit, standing: PlacedLimit): boolean {
+  if (numberIn(added.limit) !== numberIn(standing.limit)) return false;
+  if (added.passage.isConstant || standing.passage.isConstant) {
+    const name = CONSTANT.exec(added.limit)?.[1];
+    return name !== undefined && name === CONSTANT.exec(standing.limit)?.[1];
+  }
+  if (
+    added.file !== standing.file ||
+    kindOf(added.limit) !== kindOf(standing.limit)
+  ) {
+    return false;
+  }
+  const about = wordsOf(
+    visible(standing.sentence).replace(visible(standing.limit), " "),
+  );
+  const words = wordsOf(added.sentence);
+  const shared = [...about].filter((word) => words.has(word)).length;
+  // "Write a title of at most 40 words" shares half of these with the same rule for an abstract.
+  return about.size > 1 && shared * 4 >= about.size * 3;
+}
+
+/** The names of the constants in a test that can limit the texts. */
+export const constantNames = (text: string): ReadonlyArray<string> =>
+  constantPassages(text).flatMap((passage) => {
+    const name = CONSTANT.exec(passage.text)?.[1];
+    return name === undefined ? [] : [name];
+  });
 
 /** The limits that a change brings in without a reason beside them. */
 export function findNewLimits(
@@ -508,11 +684,10 @@ export function findNewLimits(
   const isText = matches(settings.texts);
   const isTest = matches(settings.tests ?? []);
   const measured = settings.measured ?? [];
-  const quotes = settings.quotes ?? [];
   const passagesOf = (file: string, text: string) => {
     if (isText(file) && !isIgnored(file)) {
       return path.extname(file) === ".toml"
-        ? tomlPassages(text, quotes)
+        ? tomlPassages(text, settings)
         : { own: markdownPassages(text, 1), quoted: [] };
     }
     const isMeasure =
@@ -523,64 +698,75 @@ export function findNewLimits(
   const isOwnMeasure = (file: string, text: string) =>
     /\.(?:py|[cm]?[jt]s)$/u.test(file) &&
     measured.some((name) => text.includes(name));
-  const was = files.map(({ file, before }) => {
-    const { own, quoted } = passagesOf(file, before);
+  const limitsOf = (
+    file: string,
+    passages: ReadonlyArray<Passage>,
+    linked: Pages,
+  ) =>
+    passages.flatMap((passage) =>
+      sentencesOf(passage).flatMap((sentence) =>
+        limitsIn(passage, sentence).map((limit): PlacedLimit => ({
+          file,
+          passage,
+          sentence,
+          limit,
+          hasReason: hasReason(file, passage, limit, settings, linked),
+        })),
+      ),
+    );
+
+  const was = files.flatMap(({ file, before, after }) => {
+    const { own } = passagesOf(file, before);
     // A sentence can come from a page that isn't checked, and a constant from a test in another place or language.
     const moved = file.endsWith(".md")
       ? markdownPassages(before, 1)
       : isOwnMeasure(file, before)
         ? constantPassages(before)
         : [];
-    return { file, passages: [...(own.length > 0 ? own : moved), ...quoted] };
-  });
-  const key = ({ beside, note, text }: Passage) =>
-    [text, beside, note].join("\n");
-  const unchanged = new Set(was.flatMap(({ passages }) => passages.map(key)));
-
-  const added = files.flatMap(({ file, after }) => {
-    const { own, quoted } = passagesOf(file, after);
-    was.push({ file, passages: quoted });
-    return own
-      .filter((passage) => !unchanged.has(key(passage)))
-      .flatMap((passage) =>
-        sentencesOf(passage).flatMap((sentence) => {
-          const limits = limitsIn(passage, sentence).filter(
-            (limit) => !hasReason(file, passage, limit, settings, pages),
-          );
-          return limits.length === 0
-            ? []
-            : [{ file, passage, sentence, limits }];
-        }),
-      );
-  });
-  if (added.length === 0) return [];
-
-  const old = was.flatMap(({ file, passages }) =>
-    passages.flatMap((passage) =>
-      sentencesOf(passage).flatMap((sentence) =>
-        limitsIn(passage, sentence).map((limit): OldLimit => ({
-          file,
-          limit,
-          words: wordsOf(sentence),
-          hadReason: hasReason(file, passage, limit, settings, oldPages),
-        })),
-      ),
-    ),
-  );
-  return added.flatMap(({ file, passage, sentence, limits }) => {
-    const limit = limits.find(
-      (one) => !stoodBefore(file, sentence, one, old, passage.isConstant),
+    // What a setup file quotes stood in the other author's text already.
+    const { quoted } = passagesOf(file, after);
+    return limitsOf(
+      file,
+      [...(own.length > 0 ? own : moved), ...quoted],
+      oldPages,
     );
-    return limit === undefined
+  });
+  const is = files.flatMap(({ file, after }) =>
+    limitsOf(file, passagesOf(file, after).own, pages),
+  );
+  const earlier = earlierLimits(was, is);
+  const isNew = (placed: PlacedLimit) => {
+    const old = earlier.get(placed);
+    return (
+      old === undefined ||
+      old.hasReason ||
+      numberIn(placed.limit) < numberIn(old.limit)
+    );
+  };
+  const standing = is.filter((placed) => !isNew(placed));
+  return [
+    ...Map.groupBy(
+      is.filter(
+        (placed) =>
+          !placed.hasReason &&
+          isNew(placed) &&
+          (earlier.has(placed) ||
+            !standing.some((other) => repeats(placed, other))),
+      ),
+      ({ file, passage, sentence }) =>
+        `${file}:${String(passage.line)}:${sentence}`,
+    ).values(),
+  ].flatMap(([placed]) =>
+    placed === undefined
       ? []
       : [
           {
-            file,
-            line: passage.line,
-            sentence,
-            limit,
-            id: sentenceId(sentence),
+            file: placed.file,
+            line: placed.passage.line,
+            sentence: placed.sentence,
+            limit: placed.limit,
+            id: sentenceId(placed.sentence),
           },
-        ];
-  });
+        ],
+  );
 }

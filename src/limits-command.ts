@@ -6,7 +6,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Console, DateTime, Effect, Option, Result, Schema } from "effect";
-import { findDeadGlobs, Globs } from "./checks.ts";
+import { findDeadGlobs, Globs, matches } from "./checks.ts";
 import {
   changedFiles,
   git,
@@ -16,7 +16,13 @@ import {
 } from "./ci.ts";
 import type { Place } from "./ci.ts";
 import { parseJsonc } from "./jsonc.ts";
-import { findNewLimits, linkedPages, normalWords } from "./limits.ts";
+import {
+  constantNames,
+  findNewLimits,
+  linkedPages,
+  losesReason,
+  normalWords,
+} from "./limits.ts";
 import type { LimitSettings, NewLimit } from "./limits.ts";
 import { readBefore, readNow } from "./ratchet.ts";
 import type { RatchetError } from "./ratchet.ts";
@@ -24,7 +30,8 @@ import type { RatchetError } from "./ratchet.ts";
 export const LIMITS_FILE = ".effect-limits.json";
 /** In the folder that all worktrees of a clone share, so that the record outlives each of them. */
 const RECORD = "effect-limits.jsonl";
-const PASS_LINE = /^[ \t*-]*Not a limit:[ \t]*"([^"\n]+)"[ \t,:-]*(.*)$/gimu;
+const PASS_LINE =
+  /^[ \t*-]*Not a limit:[^[\n]*\[([0-9a-f]{8})\][ \t,:-]*(.*)$/gimu;
 const WHY = "<why it limits nothing>";
 
 export class LimitsError extends Schema.TaggedError<
@@ -39,6 +46,7 @@ const decodeSettings = Schema.decodeUnknownResult(
     texts: Globs,
     ignore: Schema.optionalKey(Globs),
     quotes: Schema.optionalKey(Names),
+    pairs: Schema.optionalKey(Names),
     tests: Schema.optionalKey(Globs),
     measured: Schema.optionalKey(Names),
     deciders: Schema.NonEmptyArray(Schema.NonEmptyString),
@@ -85,30 +93,21 @@ const attempt = <A>(what: string, run: () => A) =>
       new LimitsError({ message: `Cannot ${what}: ${String(cause)}` }),
   });
 
-interface PassLine {
-  readonly words: string;
-  readonly why: string;
-}
+/** What commit messages say about why a sentence limits nothing, by the sentence's name in brackets. */
+const passLines = (messages: string): ReadonlyMap<string, string> =>
+  new Map(
+    [...messages.matchAll(PASS_LINE)]
+      .map(([, id = "", why = ""]) => [id.toLowerCase(), why.trim()] as const)
+      .filter(([, why]) => /\p{L}{3}/u.test(why) && why !== WHY),
+  );
 
-/** The lines of commit messages that say why a sentence limits nothing. */
-function passLines(messages: string): ReadonlyArray<PassLine> {
-  return [...messages.matchAll(PASS_LINE)]
-    .map(([, words = "", why = ""]) => ({
-      words: normalWords(words),
-      why: why.trim(),
-    }))
-    .filter(
-      ({ words, why }) =>
-        words.split(" ").length >= 2 && /\p{L}{3}/u.test(why) && why !== WHY,
-    );
-}
-
-const isPassed = (limit: NewLimit, lines: ReadonlyArray<PassLine>): boolean =>
-  lines.some(({ words }) => normalWords(limit.sentence).startsWith(words));
-
-/** How a commit's message names the sentence: its first words, without quotation marks. */
+/** The first words of a sentence, for the reader of a commit's message. The name in brackets decides. */
 const opening = (sentence: string): string =>
-  normalWords(sentence).split(" ").slice(0, 10).join(" ");
+  normalWords(sentence)
+    .replace(/[[\]]/gu, "")
+    .split(" ")
+    .slice(0, 10)
+    .join(" ");
 
 function refusalText(limit: NewLimit, settings: LimitSettings): string {
   const [decider = ""] = settings.deciders;
@@ -121,7 +120,7 @@ function refusalText(limit: NewLimit, settings: LimitSettings): string {
     `    - A choice, with its day: "${decider} chose this on 3 March 2026".${settings.answer === undefined ? "" : " The day and the name of the earlier answer are enough."}`,
     '    - A harm that has happened: "On 3 March 2026 a report of nine pages hid the question on its last one."',
     "  - When the check is wrong, because the sentence limits nothing or its reason does stand there, put this line into the message of a commit on this branch. An empty commit will do.",
-    `    Not a limit: "${opening(limit.sentence)}" ${WHY}`,
+    `    Not a limit: "${opening(limit.sentence)}" [${limit.id}] ${WHY}`,
   ].join("\n");
 }
 
@@ -151,17 +150,19 @@ const readRecord = Effect.fn("readRecord")(function* (file: string) {
     .flatMap((line) => Option.toArray(decodeRefusal(line)));
 });
 
-/** Adds the refusals that the record lacks, so that a second run of the same change counts once. */
+/** Adds the refusals that the record lacks, so that a second run of the same change counts once. The same sentence in another file counts again. */
 const record = Effect.fn("record")(function* (
   place: Place,
   commit: string,
   limits: ReadonlyArray<NewLimit>,
 ) {
   const file = yield* recordFile(place);
-  const known = new Set((yield* readRecord(file)).map(({ id }) => id));
+  const nameOf = (one: { readonly file: string; readonly id: string }) =>
+    `${one.id} ${one.file}`;
+  const known = new Set((yield* readRecord(file)).map(nameOf));
   const day = DateTime.formatIso(yield* DateTime.now).slice(0, 10);
   const lines = yield* Effect.forEach(
-    limits.filter(({ id }) => !known.has(id)),
+    limits.filter((limit) => !known.has(nameOf(limit))),
     (limit) =>
       encodeRefusal({
         day,
@@ -188,13 +189,11 @@ const showRefusals = Effect.fn("showRefusals")(function* (place: Place) {
     "Cannot read the commits",
   );
   const lines = passLines(messages);
-  const wrong = (sentence: string) =>
-    lines.find(({ words }) => normalWords(sentence).startsWith(words));
   yield* Console.log(
     [
-      `${String(refused.length)} sentence(s) refused in this clone, ${String(refused.filter(({ sentence }) => wrong(sentence) !== undefined).length)} of them wrongly, as a commit's message says.`,
-      ...refused.map(({ commit, day, file, sentence }) => {
-        const why = wrong(sentence)?.why;
+      `${String(refused.length)} sentence(s) refused in this clone, ${String(refused.filter(({ id }) => lines.has(id)).length)} of them wrongly, as a commit's message says.`,
+      ...refused.map(({ commit, day, file, id, sentence }) => {
+        const why = lines.get(id);
         return `${day} ${commit.slice(0, 9)} ${file}: ${sentence}${why === undefined ? "" : `\n  Not a limit: ${why}`}`;
       }),
     ].join("\n"),
@@ -202,12 +201,10 @@ const showRefusals = Effect.fn("showRefusals")(function* (place: Place) {
   return 0;
 });
 
-const readSettings = Effect.fn("readSettings")(function* (root: string) {
-  const target = path.join(root, LIMITS_FILE);
-  const text = yield* attempt(`read ${target}`, () =>
-    fs.existsSync(target) ? fs.readFileSync(target, "utf8") : undefined,
-  );
-  if (text === undefined) return undefined;
+const readSettings = Effect.fn("readSettings")(function* (
+  target: string,
+  text: string,
+) {
   const { answer, ...settings } = yield* orFail(
     Result.flatMap(Result.mapError(parseJsonc(text), String), (value) =>
       Result.mapError(decodeSettings(value), String),
@@ -225,6 +222,29 @@ const readSettings = Effect.fn("readSettings")(function* (root: string) {
 /** Files that can hold a limit, or from which a sentence or a constant can have come. */
 const CAN_HOLD = /\.(?:md|toml|py|[cm]?[jt]s)$/u;
 
+const splitNames = (names: string): ReadonlyArray<string> =>
+  names.split("\0").filter((name) => name !== "");
+
+/** The files that hold one of these names, such as a page that they link to. */
+function filesWith(
+  place: Place,
+  tip: string | undefined,
+  names: ReadonlyArray<string>,
+): ReadonlyArray<string> {
+  if (names.length === 0) return [];
+  const found = git(
+    place,
+    "grep",
+    "-lzF",
+    ...names.flatMap((name) => ["-e", name]),
+    ...(tip === undefined ? [] : [tip]),
+  );
+  // `git grep` fails when no file has one.
+  return splitNames(Result.getOrElse(found, () => "")).map((name) =>
+    tip === undefined ? name : name.slice(tip.length + 1),
+  );
+}
+
 /** Returns the exit status: 1 when a new limit stands without its reason. */
 export const runLimits = Effect.fn("runLimits")(function* (
   { cwd, env }: Place,
@@ -236,12 +256,39 @@ export const runLimits = Effect.fn("runLimits")(function* (
   )).trim();
   const place: Place = { cwd: root, env };
   if (options.refusals) return yield* showRefusals(place);
-  const settings = yield* readSettings(root);
-  if (settings === undefined) {
+  const head = yield* orFail(
+    git(place, "rev-parse", "--verify", `${options.head ?? "HEAD"}^{commit}`),
+    "There is no commit to check",
+  ).pipe(Effect.map((commit) => commit.trim()));
+  /** What is checked: the named commit, or else the files in the folder. */
+  const tip = options.head === undefined ? undefined : head;
+  const readAt = (
+    revision: string | undefined,
+    names: ReadonlyArray<string>,
+  ) =>
+    revision === undefined
+      ? readNow(root, names)
+      : readBefore(place, revision, names);
+  const written = (yield* readAt(tip, [LIMITS_FILE])).get(LIMITS_FILE);
+  if (written === undefined) {
     yield* Console.log(`No ${LIMITS_FILE}, so there is nothing to check here.`);
     return 0;
   }
-  const listed = yield* orFail(listFiles(place), "Cannot list the files");
+  const settings = yield* readSettings(
+    tip === undefined
+      ? path.join(root, LIMITS_FILE)
+      : `${tip.slice(0, 9)}:${LIMITS_FILE}`,
+    written,
+  );
+  const listed = yield* orFail(
+    tip === undefined
+      ? listFiles(place)
+      : Result.map(
+          git(place, "ls-tree", "-r", "--name-only", "-z", tip),
+          splitNames,
+        ),
+    "Cannot list the files",
+  );
   const dead = findDeadGlobs(
     {
       checks: [
@@ -257,10 +304,6 @@ export const runLimits = Effect.fn("runLimits")(function* (
     });
   }
 
-  const head = yield* orFail(
-    git(place, "rev-parse", "--verify", `${options.head ?? "HEAD"}^{commit}`),
-    "There is no commit to check",
-  ).pipe(Effect.map((commit) => commit.trim()));
   const from = (revision: string) => git(place, "merge-base", revision, head);
   const branchStart = Result.orElse(from("origin/HEAD"), () =>
     from("origin/main"),
@@ -268,32 +311,56 @@ export const runLimits = Effect.fn("runLimits")(function* (
   const base = (yield* orFail(
     options.base !== undefined
       ? from(options.base)
-      : options.head === undefined && isPullRequest(place)
+      : tip === undefined && isPullRequest(place)
         ? pullRequestBase(place)
         : branchStart,
     "There is no commit to compare with",
   )).trim();
   const changed = yield* orFail(
-    options.head === undefined
+    tip === undefined
       ? changedFiles(place, base)
       : Result.map(
-          git(place, "diff", "--name-only", "--no-renames", "-z", base, head),
-          (names) => names.split("\0").filter((name) => name !== ""),
+          git(place, "diff", "--name-only", "--no-renames", "-z", base, tip),
+          splitNames,
         ),
     "Cannot list the changed files",
   );
-  const files = changed
+  const edited = changed
     .map((file) => file.replaceAll("\\", "/"))
     .filter((file) => CAN_HOLD.test(file));
-  const readAt = (
-    revision: string | undefined,
-    names: ReadonlyArray<string>,
-  ) =>
-    revision === undefined
-      ? readNow(root, names)
-      : readBefore(place, revision, names);
+  const editedBefore = yield* readAt(base, edited);
+  const editedAfter = yield* readAt(tip, edited);
+  // A limit loses its reason too when the page that it links to for that changes.
+  const poorer = edited.filter(
+    (file) =>
+      file.endsWith(".md") &&
+      losesReason(
+        editedBefore.get(file) ?? "",
+        editedAfter.get(file) ?? "",
+        settings,
+      ),
+  );
+  const isTest = matches(settings.tests ?? []);
+  const constants = edited.filter(isTest).flatMap((file) => {
+    const old = new Set(constantNames(editedBefore.get(file) ?? ""));
+    return constantNames(editedAfter.get(file) ?? "").filter(
+      (name) => !old.has(name),
+    );
+  });
+  const files = [
+    ...new Set([
+      ...edited,
+      ...filesWith(
+        place,
+        tip,
+        poorer.map((page) => path.posix.basename(page)),
+      ).filter(matches(settings.texts)),
+      // A test can repeat the constant of another test.
+      ...filesWith(place, tip, constants).filter(isTest),
+    ]),
+  ];
   const before = yield* readAt(base, files);
-  const after = yield* readAt(options.head && head, files);
+  const after = yield* readAt(tip, files);
   const found = findNewLimits(
     files.map((file) => ({
       file,
@@ -301,7 +368,7 @@ export const runLimits = Effect.fn("runLimits")(function* (
       after: after.get(file) ?? "",
     })),
     settings,
-    yield* readAt(options.head && head, linkedPages(after)),
+    yield* readAt(tip, linkedPages(after)),
     yield* readAt(base, linkedPages(before)),
   );
   const lines = passLines(
@@ -310,7 +377,7 @@ export const runLimits = Effect.fn("runLimits")(function* (
       "Cannot read the commits",
     ),
   );
-  const refused = found.filter((limit) => !isPassed(limit, lines));
+  const refused = found.filter(({ id }) => !lines.has(id));
   const passed = found.length - refused.length;
   const note =
     passed === 0

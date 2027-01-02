@@ -8,6 +8,7 @@ const SETTINGS = {
   texts: ["guides/**/*.md", "setup/*.toml"],
   ignore: ["**/history.md"],
   quotes: ["find"],
+  pairs: ["swaps"],
   tests: ["tests/*"],
   measured: ["guides/"],
   deciders: ["the maintainer"],
@@ -63,6 +64,37 @@ describe("a limit without its reason is refused", () => {
       "Send the maintainer at most two questions.",
       "at most two questions",
     ],
+    ["a day alone", "Write at most 41 words. 2026-05-04", "at most 41 words"],
+    [
+      "a day that only belongs to the text",
+      "Write at most 42 words. Put 4 May 2026 as the date.",
+      "at most 42 words",
+    ],
+    [
+      "an order about harm",
+      "Write at most 43 words. Name whatever part was lost.",
+      "at most 43 words",
+    ],
+    [
+      "a link to something else",
+      "Write at most 44 words about [the product](rules.md).",
+      "at most 44 words",
+    ],
+    ["one try", "Try once.", "Try once"],
+    ["one try for a command", "Run the whole suite only once.", "only once"],
+    [
+      "the first one",
+      "Report only the first finding.",
+      "Report only the first finding",
+    ],
+    [
+      "the best ones",
+      "Report the top 5 findings.",
+      "Report the top 5 findings",
+    ],
+    ["one page", "Keep the report to one page.", "to one page"],
+    ["a size", "Headlines stay under 12 words.", "stay under 12 words"],
+    ["a watch", "Watch for 14 days.", "Watch for 14 days"],
     [
       "no number",
       "After the second refusal the author fixes nothing more.",
@@ -105,6 +137,22 @@ describe("a limit without its reason is refused", () => {
     expect(entry(limit, "Write bullets.").exitCode).toBe(0);
     expect(entry(limit, `${limit} Then stop.`).exitCode).toBe(0);
     expect(check({ "setup/a.toml": `put = '${limit}'\n` }).exitCode).toBe(1);
+    expect(
+      check({ "setup/a.toml": String.raw`put = "Write at\nmost six bullets."` })
+        .exitCode,
+    ).toBe(1);
+  });
+
+  test("in the second half of a pair in a setup file", () => {
+    const limit = "Write at most six bullets.";
+    const pair = (found: string, put: string) =>
+      check({
+        "setup/a.toml": `swaps = [\n  ['Old', 'New'],\n  ['${found}', '${put}'],\n]\n`,
+      });
+    const { exitCode, output } = pair("Write bullets.", limit);
+    expect(output).toContain("setup/a.toml:3 ");
+    expect(exitCode).toBe(1);
+    expect(pair(limit, "Write bullets.").exitCode).toBe(0);
   });
 
   test("in a constant of a test that measures the texts", () => {
@@ -115,6 +163,14 @@ describe("a limit without its reason is refused", () => {
     expect(output).toContain("tests/size.py:2");
     expect(exitCode).toBe(1);
     expect(check({ "tests/other.py": constant }).exitCode).toBe(0);
+    // The same limit in a second test is no new one, and another number is.
+    const copy = (limit: string) =>
+      check(
+        { "tests/copy.ts": `// guides/\nconst RULES_LIMIT = ${limit};\n` },
+        { "tests/size.py": `# guides/\n${constant}` },
+      ).exitCode;
+    expect(copy("9_000")).toBe(0);
+    expect(copy("9_001")).toBe(1);
     const raise = (limit: string) =>
       check(
         { "tests/size.py": `# guides/\nRULES_LIMIT = ${limit}\n` },
@@ -137,6 +193,41 @@ describe("a limit without its reason is refused", () => {
     expect(from(old, "Write at most 30 words about each part.")).toBe(1);
     expect(from(old, "Write at most 50 words about each part.")).toBe(0);
     expect(from(`${old} The maintainer chose it on 4 May 2026.`, old)).toBe(1);
+    // The title's limit excuses the title alone.
+    const page = (words: string) =>
+      `Write a title of at most 40 words.\n\nWrite an abstract of at most ${words} words.`;
+    expect(from(page("60"), page("40"))).toBe(1);
+  });
+
+  test("when a copy of it goes into a second page", () => {
+    const limit = "Write at most 40 words about each part.\n";
+    const { exitCode, output } = check(
+      { "guides/rules.md": `${limit}\nMore.\n`, "guides/other.md": limit },
+      { "guides/rules.md": limit },
+    );
+    expect(output).toContain("guides/other.md:1 ");
+    expect(output).toContain("1 new limit(s)");
+    expect(exitCode).toBe(1);
+  });
+
+  test("when the page that it links to loses the reason", () => {
+    const start = {
+      "guides/short.md": "Write at most 40 words ([why](history.md)).\n",
+      "guides/history.md":
+        "On 4 May 2026 a part of more than 40 words hid the question.\n",
+    };
+    const { exitCode, output } = check(
+      { "guides/history.md": "No details.\n" },
+      start,
+    );
+    expect(output).toContain("guides/short.md:1 ");
+    expect(exitCode).toBe(1);
+    expect(
+      check(
+        { "guides/history.md": `Moved down.\n\n${start["guides/history.md"]}` },
+        start,
+      ).exitCode,
+    ).toBe(0);
   });
 });
 
@@ -160,6 +251,17 @@ describe("these pass", () => {
       "a harm without a day",
       `${limit}, because three readers missed the question in longer ones.`,
     ],
+    [
+      "a harm in a sentence of its own",
+      `${limit}. The last report was truncated.`,
+    ],
+    [
+      "a harm that can't be undone",
+      "Try once, because more tries can lock the account.",
+    ],
+    ["a short answer", `${limit}. The maintainer said: "Use 40."`],
+    ["what somebody measured", "We measured at most 10 cases."],
+    ["a step that happens once", "Run the build once, then open the page."],
     ["a link to an issue", `${limit} ([#12](https://example.com/issues/12)).`],
     [
       "a reason that introduces the list",
@@ -221,17 +323,49 @@ describe("these pass", () => {
     expect(check({ "guides/history.md": `${limit}.\n` }).exitCode).toBe(0);
   });
 
-  test("a limit that the page had already, said in other words", () => {
+  test("a limit that the page had already, said in other words, once", () => {
     const added = "Keep a summary clear and warm, normally within 40 words.\n";
     const start = { "guides/rules.md": `${limit} about each part.\n` };
-    const page = `${start["guides/rules.md"]}\n${added}`;
-    expect(check({ "guides/rules.md": page }, start).exitCode).toBe(0);
+    expect(check({ "guides/rules.md": added }, start).exitCode).toBe(0);
     const { exitCode, output } = check(
-      { "guides/rules.md": "Empty.\n", "guides/other.md": page },
+      { "guides/rules.md": `${start["guides/rules.md"]}\n${added}` },
       start,
     );
     expect(output).toContain("FAIL effect-limits: 1 new limit(s)");
+    expect(output).toContain(added.trim());
     expect(exitCode).toBe(1);
+  });
+
+  test("a sentence that repeats a limit of its page about the same thing", () => {
+    const title = "Write a title of at most 40 words.\n";
+    const add = (text: string) =>
+      check(
+        { "guides/rules.md": `${title}\n${text}\n` },
+        { "guides/rules.md": title },
+      ).exitCode;
+    expect(
+      add("You can stop when you write a title of at most 40 words."),
+    ).toBe(0);
+    expect(add("Write an abstract of at most 40 words.")).toBe(1);
+  });
+
+  test("limits that swap places, and a looser one in words", () => {
+    const from = (before: string, after: string) =>
+      check({ "guides/rules.md": after }, { "guides/rules.md": before })
+        .exitCode;
+    const [title, text] = ["at most 10 words", "at most 20 words"];
+    expect(
+      from(
+        `Write ${title}.\n\nWrite ${text}.`,
+        `Write ${text}.\n\nWrite ${title}.`,
+      ),
+    ).toBe(0);
+    expect(
+      from("Ask at most two questions.", "Ask at most three questions."),
+    ).toBe(0);
+    expect(
+      from("Ask at most three questions.", "Ask at most two questions."),
+    ).toBe(1);
   });
 
   test("a repository without settings", () => {
@@ -251,7 +385,7 @@ describe("the message", () => {
       "the maintainer chose this on",
       "The day and the name of the earlier answer are enough.",
       "A harm that has happened",
-      'Not a limit: "write at most 40 words."',
+      'Not a limit: "write at most 40 words." [',
       SETTINGS.rule,
     ].map((part) => output.indexOf(part));
     expect(parts).not.toContain(-1);
@@ -308,8 +442,9 @@ describe("a wrong refusal", () => {
 
     for (const line of [
       printed,
-      'Not a limit: "write at most 40 words."',
-      'Not a limit: "ask at most two questions" it is a measured result',
+      printed.replace(/ <.*>/u, ""),
+      'Not a limit: "write at most 40 words." it is a measured result',
+      'Not a limit: "write at most 40 words." [00000000] it is a measured result',
     ]) {
       say(line);
       expect(run().exitCode, line).toBe(1);
@@ -328,6 +463,47 @@ describe("a wrong refusal", () => {
     );
     expect(shown).toContain("Write at most 40 words.");
     expect(shown).toContain("it is a measured result");
+  });
+
+  test("covers one sentence, also after it moved, and no other that begins like it", () => {
+    const start = "For every draft in the weekly letter, write at most";
+    const [first, second] = [`${start} 30 words.`, `${start} 90 lines.`];
+    using sandbox = new Sandbox(START);
+    const base = sandbox.commit();
+    sandbox.write({ "guides/rules.md": `${first}\n\n${second}\n` });
+    sandbox.commit();
+    const run = () => sandbox.cli(["limits", "--base", base]);
+    const line = /Not a limit: .*/u.exec(run().output)?.[0] ?? "";
+    sandbox.write({
+      "guides/rules.md": "A\n",
+      "guides/other.md": `${first}\n\n${second}\n`,
+    });
+    sandbox.commit();
+    const why = line.replace(/<.*>/u, "an example");
+    sandbox.git("commit", "-q", "--allow-empty", "-m", why);
+    const { exitCode, output } = run();
+    expect(exitCode).toBe(1);
+    expect(output).toContain("1 new limit(s)");
+    expect(output).toContain(second);
+    expect(output).not.toContain(first);
+    // Both sentences on both pages, of which the line covers the first.
+    expect(sandbox.cli(["limits", "--refusals"]).output).toMatch(
+      /^3 sentence\(s\) refused in this clone, 1 of them wrongly/u,
+    );
+  });
+
+  test("of a commit that --head names follows the settings in that commit", () => {
+    using sandbox = new Sandbox(START);
+    const base = sandbox.commit();
+    sandbox.write(text);
+    const head = sandbox.commit();
+    sandbox.write({ ".effect-limits.json": "{}" });
+    const check = ["limits", "--base", base, "--head", head];
+    expect(sandbox.cli(check).exitCode).toBe(1);
+    sandbox.git("rm", "-qf", ".effect-limits.json");
+    sandbox.commit();
+    expect(sandbox.cli(check).exitCode).toBe(1);
+    expect(sandbox.cli(["limits", "--base", base]).exitCode).toBe(0);
   });
 
   test("says nothing about a commit that --head names when only the folder has the limit", () => {

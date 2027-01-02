@@ -863,7 +863,8 @@ It does nothing until `.effect-limits.json` in the top folder names the texts:
 {
   "texts": ["rules/**/*.md", "skills/**/*.md", "setup/*.toml"],
   "ignore": ["**/incidents.md"],
-  "quotes": ["find"],
+  "quotes": ["find", "note"],
+  "pairs": ["replacements"],
   "tests": ["tests/**"],
   "measured": ["rules/", "SKILL.md"],
   "deciders": ["the maintainer"],
@@ -874,24 +875,27 @@ It does nothing until `.effect-limits.json` in the top folder names the texts:
 
 - `texts` lists Markdown that agents follow, and TOML files whose values end up in such texts. A pattern here or in `tests` that matches no file is an error.
 - `ignore` lists pages that `texts` also matches although they limit nobody, such as a log of incidents.
-- `quotes` names the keys of a TOML file whose values quote another author. A limit that stands there isn't yours.
+- `quotes` names the keys of a TOML file whose values quote another author or describe the entry. A limit that stands there isn't yours.
+- `pairs` names the keys of a TOML file that hold pairs, such as `[["old words", "new words"]]`. The first half counts as a quote.
 - `tests` and `measured` find a limit on the size of these texts that stands in a test, such as `RULES_LIMIT = 9_000`. A test counts when it holds one of the names in `measured`.
 - `deciders` says whose choice is a reason. The message shows the first one.
 - `answer` is a pattern for the name of an earlier answer, and `rule` ends the message. You can leave out both, and everything else except `texts` and `deciders`.
 
-**What it looks for:** a number with "at most", "no more than", "up to", "under" and the like, on the length of a text, rounds, looks, findings, cases or money. Also a trial or a watch of some days, and "fixes nothing more". It compares with the point where the branch left `origin/HEAD` or `origin/main`, or with the base of a pull request in GitHub Actions (`fetch-depth: 0`). A sentence that moved or was wrapped anew isn't new. Neither is a limit that became looser, or one that the page already had in other words. One that became stricter or lost its reason is.
+**What it looks for:** a number with "at most", "no more than", "up to", "under" and the like, on the length of a text, rounds, looks, findings, cases or money. Also a trial or a watch of some days, "fixes nothing more", "try once" and "only the first finding". It compares with the point where the branch left `origin/HEAD` or `origin/main`, or with the base of a pull request in GitHub Actions (`fetch-depth: 0`).
 
-**What counts as a reason:** a choice of a decider with its day or words, the day and the name of an earlier answer, a harm with its day, "because" with something that happened, or a link to an issue. It stands in the same sentence, paragraph, list item or table row, in the line that introduces the list, or on a page of the repository that the place links to. That page has to name the same limit. In a test, the reason is the comment above the constant. The command can't tell whether a reason is true, so a reviewer judges that.
+**What counts as new:** each limit of the earlier text excuses one in the later text. So a sentence that moved, was wrapped anew or became looser passes. A limit that became stricter, lost its reason or went into a second page is refused, also when the reason stood on a page that it links to. A sentence that only repeats a limit of its own page passes, and so does a constant that another test has with the same number.
+
+**What counts as a reason:** a choice of a decider with its day or words, the day and the name of an earlier answer, a harm that happened ("The last report was truncated"), "because" with something that happened or can't be undone, or a link to an issue. A day alone is none. The reason stands in the same sentence, paragraph, list item or table row, in the line that introduces the list, or on a page of the repository that the place links to. That page has to name the same limit. In a test, the reason is the comment above the constant. The command can't tell whether a reason is true, so a reviewer judges that.
 
 **When it is wrong,** a line in the message of any commit on the branch lets the sentence through. The refusal prints the line, and you fill in the end:
 
 ```text
-Not a limit: "the report took at most 40 lines" a measured result
+Not a limit: "the report took at most 40 lines" [5d41402a] a measured result
 ```
 
-The line stays in the history. `--refusals` lists the sentences that were refused in this clone, from `effect-limits.jsonl` in the folder of Git, and how many of them such a line called wrong. In GitHub Actions each refusal is also an annotation of the run.
+The name in brackets stands for the whole sentence, so the line covers no other one that begins with the same words, and it still holds after the sentence moved. The line stays in the history. `--refusals` lists the sentences that were refused in this clone, from `effect-limits.jsonl` in the folder of Git, and how many of them such a line called wrong. In GitHub Actions each refusal is also an annotation of the run.
 
-**What it doesn't see:** a limit without these words, such as "be brief" or "one line for each part", a limit on hours or on how many agents work, and a limit that a program enforces. It leaves out sentences that describe a program, so it can miss a rule that is written like one, such as "a page has at most 40 lines".
+**What it doesn't see:** a limit without these words, such as "be brief", "check once" or "one line for each part", a limit on hours or on how many agents work, and a limit that a program enforces. It leaves out sentences that describe a program, so it can miss a rule that is written like one, such as "a page has at most 40 lines".
 
 **Before you let it refuse anything,** run it over your own history and read what it finds. Word patterns fit the texts that they were written on, so count the wrong ones on changes that nobody looked at while choosing your settings.
 
