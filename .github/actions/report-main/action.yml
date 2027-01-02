@@ -84,6 +84,9 @@ runs:
             }
           }
 
+          // A passing run can close the issue after a failure wrote to it but lost the reply.
+          // Retry that update on the same issue, since the passing run can reopen it too.
+          let pendingUpdate;
           async function report() {
             // Only the newest run says what the branch holds now. Comparing runs
             // instead of commits also works when the newest commit starts no run,
@@ -133,13 +136,17 @@ runs:
               "",
               `${meaning} Repair \`${BRANCH}\` before other work. Also add the check that would have caught this before the merge, where one could, in the same pull request. If the code is not at fault, run the failed jobs again. The next run that passes closes this issue.`,
             ].join("\n");
-            if (issues.length === 0) {
+            if (issues.length === 0 && !pendingUpdate) {
               await github.rest.issues.create({ ...repo, title: `${context.workflow} fails on ${BRANCH}`, body, labels });
               // Another run can have opened one in the same moment.
               issues = await findIssues();
             }
-            const [first, ...extra] = issues;
-            if (first && first.body !== body) await github.rest.issues.update({ ...repo, issue_number: first.number, body, state: "open" });
+            const [first = pendingUpdate, ...extra] = issues.sort((a, b) => b.number - a.number);
+            if (first && first.body !== body) {
+              pendingUpdate = first;
+              await github.rest.issues.update({ ...repo, issue_number: first.number, body, state: "open" });
+              pendingUpdate = undefined;
+            }
             for (const issue of extra) await close(issue, `#${first.number} tracks this.`);
           }
 

@@ -115,6 +115,7 @@ type Script = (
 class GitHub {
   readonly runs: Array<Run> = [];
   readonly issues: Array<Issue> = [];
+  afterIssueUpdate?: (issue: Issue) => void;
   tested: number | undefined;
   /** Why GitHub refuses to make or move the branch, if it does. */
   refuses: string | undefined;
@@ -309,6 +310,7 @@ class GitHub {
               const found = issue(change.issue_number);
               if (change.body !== undefined) found.body = change.body;
               if (change.state !== undefined) found.state = change.state;
+              this.afterIssueUpdate?.(found);
             }),
         },
         git: {
@@ -566,6 +568,25 @@ describe("the issue about a failing main", () => {
     expect(await rounds("one waits")).not.toEqual([]);
     expect(await rounds("none")).not.toEqual([]);
   }, 60_000);
+
+  test("a daily retry reuses the issue that a passing push just closed", async () => {
+    const github = new GitHub();
+    const first = github.addRun();
+    first.verdict = "failure";
+    await github.settle(github.execute("issue", first));
+
+    const daily = github.addRun("schedule");
+    daily.verdict = "failure";
+    github.afterIssueUpdate = (issue) => {
+      delete github.afterIssueUpdate;
+      // The push had already read the old body. It closes the issue before the daily run retries.
+      issue.state = "closed";
+      throw httpError(502, "Lost the answer to the daily update");
+    };
+    await github.settle(github.execute("issue", daily));
+    expect(github.issues).toHaveLength(1);
+    expect(github.open()[0]?.body).toContain(`commit${daily.number}:`);
+  });
 
   // effect-verify.yml reports inside the job that tests, so nothing makes two reports wait for each other.
   test.each<[string, boolean, "older" | "newer", Verdict, Verdict, number]>([
