@@ -66,6 +66,27 @@ runs:
               job.steps?.some(step => step.name === "Open, update or close the issue" && step.conclusion === "success"));
           }
 
+          // Two runs on the branch can report at the same time, such as a push and the daily run. GitHub can't change an
+          // issue only if nobody else has, so who closes one looks again afterwards, and who writes a failure opens it.
+          const closed = new Map();
+          async function close(issue, comment) {
+            const { body, state } = (await github.rest.issues.get({ ...repo, issue_number: issue.number })).data;
+            if (state !== "open" || body !== issue.body) return core.info(`#${issue.number} has changed meanwhile, so it stays as it is.`);
+            closed.set(issue.number, body);
+            await github.rest.issues.createComment({ ...repo, issue_number: issue.number, body: comment });
+            await github.rest.issues.update({ ...repo, issue_number: issue.number, state: "closed" });
+          }
+          async function reopenChanged() {
+            for (const [issue_number, before] of closed) {
+              const { body } = (await github.rest.issues.get({ ...repo, issue_number })).data;
+              if (body !== before) await github.rest.issues.update({ ...repo, issue_number, state: "open" });
+              closed.delete(issue_number);
+            }
+          }
+
+          // A passing run can close the issue after a failure wrote to it but lost the reply.
+          // Retry that update on the same issue, since the passing run can reopen it too.
+          let pendingUpdate;
           async function report() {
             // Only the newest run says what the branch holds now. Comparing runs
             // instead of commits also works when the newest commit starts no run,
@@ -87,15 +108,12 @@ runs:
             }
 
             const marker = `<!-- main-status: ${context.workflow} -->`;
-            const issues = (await github.paginate(github.rest.issues.listForRepo, {
+            const findIssues = async () => (await github.paginate(github.rest.issues.listForRepo, {
               ...repo, state: "open", per_page: 100,
             })).filter((issue) =>
               // Anyone can copy the marker into an issue of their own.
               !issue.pull_request && issue.user?.login === "github-actions[bot]" && issue.body?.includes(marker));
-            const close = async (issue, body) => {
-              await github.rest.issues.createComment({ ...repo, issue_number: issue.number, body });
-              await github.rest.issues.update({ ...repo, issue_number: issue.number, state: "closed" });
-            };
+            let issues = await findIssues();
 
             if (bad.length === 0) {
               for (const issue of issues) {
@@ -118,16 +136,25 @@ runs:
               "",
               `${meaning} Repair \`${BRANCH}\` before other work. Also add the check that would have caught this before the merge, where one could, in the same pull request. If the code is not at fault, run the failed jobs again. The next run that passes closes this issue.`,
             ].join("\n");
-            const [first, ...extra] = issues;
-            if (first) await github.rest.issues.update({ ...repo, issue_number: first.number, body });
-            else await github.rest.issues.create({ ...repo, title: `${context.workflow} fails on ${BRANCH}`, body, labels });
+            if (issues.length === 0 && !pendingUpdate) {
+              await github.rest.issues.create({ ...repo, title: `${context.workflow} fails on ${BRANCH}`, body, labels });
+              // Another run can have opened one in the same moment.
+              issues = await findIssues();
+            }
+            const [first = pendingUpdate, ...extra] = issues.sort((a, b) => b.number - a.number);
+            if (first && first.body !== body) {
+              pendingUpdate = first;
+              await github.rest.issues.update({ ...repo, issue_number: first.number, body, state: "open" });
+              pendingUpdate = undefined;
+            }
             for (const issue of extra) await close(issue, `#${first.number} tracks this.`);
           }
 
           // Each try lists the issues again, so a write whose answer got lost is not repeated.
           for (let attempt = 1; ; attempt += 1) {
             try {
-              return await report();
+              await report();
+              return await reopenChanged();
             } catch (error) {
               if (attempt === 4) throw error;
               core.info(`Try ${attempt} failed: ${error.message}`);

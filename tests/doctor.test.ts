@@ -2100,6 +2100,16 @@ ${extra}
       },
       ["(`agent`)", "`cargo check`"],
     ],
+    ...[
+      "after-tests-command: cargo test",
+      "after-tests-command: bun run check, after-tests-setup-command: cargo test",
+    ].map((given): [string, Record<string, string>, ReadonlyArray<string>] => [
+      `${given} on a runner of its own on main`,
+      {
+        [RUST]: `on: push\njobs:\n  build:\n    uses: ${SHARED}/effect-verify.yml@main\n    with: { runs-on: ubuntu-latest, main-runs-on: agent, ${given} }`,
+      },
+      ["(`agent`)", "`cargo test`"],
+    ]),
     [
       "one row of a matrix",
       {
@@ -2233,6 +2243,12 @@ ${extra}
       "a shared workflow on GitHub's runners",
       {
         [RUST]: `on: push\njobs:\n  build:\n    uses: ${SHARED}/run-tests.yml@main\n    with: { runs-on: ubuntu-latest, test-command: cargo test }`,
+      },
+    ],
+    [
+      "a setup after the tests in the row of a matrix that leaves its check out",
+      {
+        [RUST]: `on: push\njobs:\n  build:\n    strategy:\n      matrix:\n        include:\n          - { os: ubuntu-latest, check: bun run check }\n          - { os: agent, check: "" }\n    uses: ${SHARED}/effect-verify.yml@main\n    with:\n      runs-on: \${{ matrix.os }}\n      after-tests-setup-command: cargo test\n      after-tests-command: \${{ matrix.check }}`,
       },
     ],
     [

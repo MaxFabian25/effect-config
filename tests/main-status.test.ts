@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vite-plus/test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Predicate } from "effect";
+import { Predicate, Schema } from "effect";
 import { evaluate, readAction, readStep, readWorkflow } from "./workflow.ts";
 
 /**
@@ -115,6 +115,7 @@ type Script = (
 class GitHub {
   readonly runs: Array<Run> = [];
   readonly issues: Array<Issue> = [];
+  afterIssueUpdate?: (issue: Issue) => void;
   tested: number | undefined;
   /** Why GitHub refuses to make or move the branch, if it does. */
   refuses: string | undefined;
@@ -278,6 +279,8 @@ class GitHub {
             call(() =>
               this.issues
                 .filter(({ state }) => state === "open")
+                // GitHub lists the newest first.
+                .reverse()
                 .map((item) => ({ ...item })),
             ),
           create: ({
@@ -296,15 +299,18 @@ class GitHub {
               this.issues.push({ number, title, user, body, state: "open" });
             }),
           createComment: () => call(() => undefined),
+          get: ({ issue_number }: { issue_number: number }) =>
+            call(() => ({ ...issue(issue_number) })),
           update: (change: {
             issue_number: number;
             body?: string;
-            state?: "closed";
+            state?: Issue["state"];
           }) =>
             call(() => {
               const found = issue(change.issue_number);
               if (change.body !== undefined) found.body = change.body;
               if (change.state !== undefined) found.state = change.state;
+              this.afterIssueUpdate?.(found);
             }),
         },
         git: {
@@ -416,15 +422,18 @@ class GitHub {
     if (job === "issue") run.reports.push(true);
   }
 
-  /** Answers every call in the order it came. */
-  async settle(work: Promise<void>): Promise<void> {
+  /** Answers the calls in the order they came, or in the one that `pick` chooses. */
+  async settle(
+    work: Promise<unknown>,
+    pick: (waiting: number) => number = () => 0,
+  ): Promise<void> {
     let finished = false;
     const end = work.finally(() => {
       finished = true;
     });
     end.catch(() => undefined);
     while (!finished) {
-      this.waiting.shift()?.();
+      this.waiting.splice(pick(this.waiting.length), 1)[0]?.();
       await nextTurn();
     }
     await end;
@@ -559,6 +568,99 @@ describe("the issue about a failing main", () => {
     expect(await rounds("one waits")).not.toEqual([]);
     expect(await rounds("none")).not.toEqual([]);
   }, 60_000);
+
+  test("a daily retry reuses the issue that a passing push just closed", async () => {
+    const github = new GitHub();
+    const first = github.addRun();
+    first.verdict = "failure";
+    await github.settle(github.execute("issue", first));
+
+    const daily = github.addRun("schedule");
+    daily.verdict = "failure";
+    github.afterIssueUpdate = (issue) => {
+      delete github.afterIssueUpdate;
+      // The push had already read the old body. It closes the issue before the daily run retries.
+      issue.state = "closed";
+      throw httpError(502, "Lost the answer to the daily update");
+    };
+    await github.settle(github.execute("issue", daily));
+    expect(github.issues).toHaveLength(1);
+    expect(github.open()[0]?.body).toContain(`commit${daily.number}:`);
+  });
+
+  // effect-verify.yml reports inside the job that tests, so nothing makes two reports wait for each other.
+  test.each<[string, boolean, "older" | "newer", Verdict, Verdict, number]>([
+    [
+      "a push passes and the daily run fails",
+      true,
+      "older",
+      "success",
+      "failure",
+      1,
+    ],
+    [
+      "a push passes and a newer full run fails",
+      true,
+      "newer",
+      "success",
+      "failure",
+      1,
+    ],
+    [
+      "a push passes and the daily run finds the first failure",
+      false,
+      "older",
+      "success",
+      "failure",
+      1,
+    ],
+    ["both fail, and an issue is open", true, "older", "failure", "failure", 1],
+    [
+      "both fail, and no issue is open",
+      false,
+      "older",
+      "failure",
+      "failure",
+      1,
+    ],
+    ["both pass", true, "older", "success", "success", 0],
+  ])(
+    "when two runs report at once, every order of their calls ends right: %s",
+    async (_, known, daily, push, full, open) => {
+      for (let seed = 1; seed <= 400; seed += 1) {
+        const random = seeded(seed * 7919);
+        const github = new GitHub(random, seed % 2 === 0);
+        if (known) {
+          github.now = "2026-01-01T10:00:00Z";
+          const first = github.addRun();
+          first.verdict = "failure";
+          await github.settle(github.execute("issue", first));
+        }
+        github.now = "2026-01-01T12:00:00Z";
+        github.chosenAt = "2026-01-01T11:00:00Z";
+        const events = ["schedule", "push"];
+        if (daily === "newer") events.reverse();
+        const runs = events.map((event) => github.addRun(event));
+        for (const run of runs) {
+          run.verdict = run.event === "push" ? push : full;
+        }
+        await github.settle(
+          Promise.all(runs.map((run) => github.execute("issue", run))),
+          (waiting) => Math.floor(random() * waiting),
+        );
+        const left = github.open();
+        expect(left, `seed ${seed}`).toHaveLength(open);
+        for (const { body } of left) {
+          const failed = runs.filter(({ verdict }) => verdict === "failure");
+          expect(
+            failed.some(({ number }) => body.includes(`commit${number}:`)),
+            `seed ${seed}: ${body}`,
+          ).toBe(true);
+        }
+      }
+    },
+    60_000,
+  );
 
   test("names every job that did not pass, and counts a skipped one", async () => {
     const github = new GitHub();
@@ -893,6 +995,154 @@ describe("the issue about a failing main", () => {
       ];
       await github.settle(github.execute("issue", run));
       expect(github.open()).toHaveLength(open);
+    },
+  );
+
+  const report = own["main"]?.steps?.find(({ id }) => id === "report");
+  const ownReport = Schema.decodeUnknownSync(Schema.String, {
+    onExcessProperty: "error",
+  })(report?.with?.["results"]);
+  const decodeResults = Schema.decodeUnknownSync(
+    Schema.fromJsonString(
+      Schema.Record(Schema.String, Schema.Struct({ result: Schema.String })),
+    ),
+    { onExcessProperty: "error" },
+  );
+  interface AfterTests {
+    readonly setup: Verdict;
+    readonly check: Verdict;
+    readonly before?: Verdict;
+    readonly needed?: string;
+  }
+  /** What GitHub makes of the results when the job stands like this. */
+  const readResults = (
+    status: Verdict,
+    { before, check, needed, setup }: AfterTests,
+    command = "check",
+    name = 'Check "Blood"',
+  ) =>
+    decodeResults(
+      ownReport.replaceAll(/\$\{\{.*?\}\}/gu, (expression) =>
+        evaluate(expression, {
+          inputs: {
+            "after-tests-command": command,
+            "after-tests-name": name,
+          },
+          job: { status },
+          steps: {
+            "after-tests-setup": {
+              outcome: setup,
+              outputs: { before: before ?? "", needed: needed ?? "" },
+            },
+            "after-tests": { outcome: check },
+          },
+        }),
+      ),
+    );
+  const TESTS = "- verify: failure";
+  const CHECK = '- Check "Blood": failure';
+  const [passed, failed, left, stopped] = [
+    "success",
+    "failure",
+    "skipped",
+    "cancelled",
+  ] as const;
+  test.each<[string, Verdict, AfterTests, ReadonlyArray<string>]>([
+    [
+      "only the tests",
+      failed,
+      { setup: passed, check: passed, before: failed },
+      [TESTS],
+    ],
+    [
+      "the tests, and the check had nothing to do",
+      failed,
+      { setup: passed, check: left, before: failed, needed: "false" },
+      [TESTS],
+    ],
+    [
+      "only the check",
+      failed,
+      { setup: passed, check: failed, before: passed },
+      [CHECK],
+    ],
+    [
+      "only the setup of the check",
+      failed,
+      { setup: failed, check: left, before: passed },
+      [CHECK],
+    ],
+    [
+      "both",
+      failed,
+      { setup: passed, check: failed, before: failed },
+      [TESTS, CHECK],
+    ],
+    [
+      "the packages before both",
+      failed,
+      { setup: left, check: left },
+      [TESTS, '- Check "Blood": skipped'],
+    ],
+    [
+      "the setup of the check before it wrote a word",
+      failed,
+      { setup: failed, check: left },
+      [TESTS, CHECK],
+    ],
+    [
+      "nothing, and somebody stopped the check",
+      stopped,
+      { setup: passed, check: stopped, before: passed },
+      ["- verify: cancelled", '- Check "Blood": cancelled'],
+    ],
+    [
+      "a step after a check that passed",
+      failed,
+      { setup: passed, check: passed, before: passed },
+      [TESTS],
+    ],
+    ["nothing", passed, { setup: passed, check: passed, before: passed }, []],
+    [
+      "nothing, and the check had nothing to do",
+      passed,
+      { setup: passed, check: left, before: passed, needed: "false" },
+      [],
+    ],
+  ])(
+    "the issue names what failed when it was %s",
+    async (_, status, afterTests, expected) => {
+      const github = new GitHub();
+      const results = readResults(status, afterTests);
+      await github.settle(github.execute("issue", github.addRun(), results));
+      const lines = github
+        .open()
+        .flatMap(({ body }) => body.split("\n"))
+        .filter((line) => line.startsWith("- "));
+      expect(lines).toEqual(expected);
+    },
+  );
+
+  test("a check with the name of the tests hides no failure of theirs", () => {
+    const both = { setup: passed, check: passed, before: failed };
+    expect(readResults(failed, both, "check", "verify")).toEqual({
+      verify: { result: "failure" },
+      "verify (after tests)": { result: "success" },
+    });
+    expect(
+      readResults(failed, { setup: left, check: left }, "", "verify"),
+    ).toMatchObject({ verify: { result: "failure" } });
+  });
+
+  test.each(["success", "failure"] as const)(
+    "without a check after the tests, %s is the only result that counts",
+    async (status) => {
+      const github = new GitHub();
+      const results = readResults(status, { setup: left, check: left }, "");
+      await github.settle(github.execute("issue", github.addRun(), results));
+      const open = github.open();
+      expect(open).toHaveLength(status === "success" ? 0 : 1);
+      for (const { body } of open) expect(body).not.toContain("Blood");
     },
   );
 

@@ -6073,14 +6073,18 @@ var findSelfHosted = Effect11.fn("findSelfHosted")(function* (tool, root, workfl
       return;
     const folder = readFolder(passed["working-directory"], scope);
     const takesPullRequests = pullRequestRunner !== undefined || isOpen;
+    const fill = (input) => Predicate8.isString(passed[input]) ? fillTexts(passed[input], scope) : [];
+    const checksAfterTests = fill("after-tests-command").some((command) => command !== "");
     const scripts = [
       "setup-command",
       "check-command",
       "pull-request-first-command",
       "pull-request-command",
       "test-command",
-      "pull-request-test-command"
-    ].flatMap((input) => (takesPullRequests || !input.startsWith("pull-request-")) && Predicate8.isString(passed[input]) ? fillTexts(passed[input], scope) : []);
+      "pull-request-test-command",
+      "after-tests-setup-command",
+      "after-tests-command"
+    ].flatMap((input) => (takesPullRequests || !input.startsWith("pull-request-")) && (checksAfterTests || input !== "after-tests-setup-command") ? fill(input) : []);
     if (name === "run-tests") {
       for (const groups of evaluate(passed["pull-request-test-groups"], scope)) {
         const listed = isKnown(groups) ? parseJson(groups.value) : Option4.none();

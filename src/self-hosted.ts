@@ -902,6 +902,12 @@ export const findSelfHosted = Effect.fn("findSelfHosted")(function* (
     const folder = readFolder(passed["working-directory"], scope);
     // The runner of main alone never gets a pull request's commands.
     const takesPullRequests = pullRequestRunner !== undefined || isOpen;
+    const fill = (input: string) =>
+      Predicate.isString(passed[input]) ? fillTexts(passed[input], scope) : [];
+    // Without a check after the tests, the workflow skips its setup too.
+    const checksAfterTests = fill("after-tests-command").some(
+      (command) => command !== "",
+    );
     const scripts = [
       "setup-command",
       "check-command",
@@ -909,10 +915,12 @@ export const findSelfHosted = Effect.fn("findSelfHosted")(function* (
       "pull-request-command",
       "test-command",
       "pull-request-test-command",
+      "after-tests-setup-command",
+      "after-tests-command",
     ].flatMap((input) =>
       (takesPullRequests || !input.startsWith("pull-request-")) &&
-      Predicate.isString(passed[input])
-        ? fillTexts(passed[input], scope)
+      (checksAfterTests || input !== "after-tests-setup-command")
+        ? fill(input)
         : [],
     );
     if (name === "run-tests") {
