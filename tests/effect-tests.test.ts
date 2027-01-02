@@ -9,6 +9,68 @@ import { A, B, C, CONFIG, repository, Runs, testFile } from "./test-runs.ts";
 // These start processes, which a busy computer slows down.
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 
+describe("commands beside the test files", () => {
+  /** Ends only once the others have started, and gives up after 20 seconds. */
+  const meets = (own: string, ...others: ReadonlyArray<string>) =>
+    [
+      `touch .git/${own}`,
+      `for i in $(seq 200); do ${others.map((one) => `[ -e .git/${one} ]`).join(" && ")} && break; sleep 0.1; done`,
+      ...others.map((one) => `test -e .git/${one}`),
+      `echo ${own} >> .git/ran`,
+    ].join("; ");
+  const waiting = `const { existsSync, writeFileSync } = require("node:fs");
+  writeFileSync(".git/file", "");
+  while (!existsSync(".git/one")) Bun.sleepSync(50);`;
+
+  test("run at the same time, and start with the files", () => {
+    using box = repository(
+      { a: waiting },
+      {
+        also: { one: meets("one", "two", "file"), two: meets("two", "one") },
+        alsoAtOnce: 2,
+      },
+    );
+    expect(new Runs(box).push()).toMatchObject({
+      exitCode: 0,
+      files: ["a", "b", "c", "one", "two"],
+      passed: ["one", A, B, C, "two"],
+    });
+  });
+
+  test("all end after a failure, and only the failed one runs again", () => {
+    using box = repository(
+      {},
+      {
+        also: {
+          one: "echo one >> .git/ran; echo 1st; echo 2nd >&2; exit 3",
+          two: "sleep 1; echo two >> .git/ran",
+        },
+        alsoAtOnce: 1,
+      },
+    );
+    const runs = new Runs(box);
+    const ran = runs.push();
+    expect(ran).toMatchObject({
+      exitCode: 3,
+      files: ["a", "b", "c", "one", "two"],
+      passed: [A, B, C, "two"],
+    });
+    expect(ran.output).toMatch(/\none: echo one .*\n1st\n2nd\n/u);
+    expect(ran.output).toContain("one failed.");
+    expect(runs.push()).toMatchObject({ exitCode: 3, files: ["one"] });
+  });
+
+  test("end with their results when a file fails", () => {
+    using box = repository(
+      { a: 'throw new Error("no");' },
+      { also: { one: "sleep 4; echo one >> .git/ran" }, alsoAtOnce: 2 },
+    );
+    const ran = new Runs(box).push();
+    expect(ran.exitCode).not.toBe(0);
+    expect(ran.passed).toEqual(["one", B, C]);
+  });
+});
+
 describe("what runs", () => {
   test("is everything on a push, and what the change affects on a pull request", () => {
     using box = repository();

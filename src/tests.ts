@@ -12,7 +12,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { gzipSync } from "node:zlib";
-import { Clock, Console, Effect, Option, Result, Schema } from "effect";
+import { Clock, Console, Effect, Fiber, Option, Result, Schema } from "effect";
 import type { Scope } from "effect";
 import type { ChecksOptions } from "./checks.ts";
 import { findBase, Globs, matches } from "./checks.ts";
@@ -23,7 +23,7 @@ import {
   isPullRequest,
   listFiles,
   readShell,
-  runShell,
+  runShellBeside,
   PAIR,
 } from "./ci.ts";
 import type { Place } from "./ci.ts";
@@ -44,6 +44,10 @@ const TestsConfig = Schema.Struct({
   /** Commands that run after the test files, such as a check of the built pages. `select` can name them too. */
   also: Schema.optional(
     Schema.Record(Schema.NonEmptyString, Schema.NonEmptyString),
+  ),
+  /** So many commands of `also` run at the same time, and they start together with the test files. */
+  alsoAtOnce: Schema.optional(
+    Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
   ),
   /** Names of `also` that a push to main leaves to the daily run, unless they fail there. */
   daily: Schema.optional(Schema.Array(Schema.NonEmptyString)),
@@ -798,10 +802,15 @@ const runFiles = Effect.fnUntraced(function* (
       catch: (error) => failWith(String(error)),
     });
   }
-  const exitCode = runShell(place, `${config.run} "$@"`, [
-    ...REPORT[config.runner ?? "bun"](report, reporter),
-    ...files.map((file) => `./${file}`),
-  ]);
+  const { exitCode } = yield* runShellBeside(
+    place,
+    `${config.run} "$@"`,
+    [
+      ...REPORT[config.runner ?? "bun"](report, reporter),
+      ...files.map((file) => `./${file}`),
+    ],
+    "show",
+  );
   const results = yield* readText(report).pipe(
     Effect.mapError(() => "the tests left no report"),
     Effect.flatMap((text) => Effect.fromResult(readJunit(text, place.cwd))),
@@ -1023,9 +1032,35 @@ export const runTests = Effect.fn("runTests")(function* (
 
   // When something stops this run, the next push to main still learns what it had to run.
   yield* keep();
+  const checks = also.filter(([name]) => run.includes(name));
+  const runCheck = Effect.fnUntraced(function* (
+    [name, command]: readonly [string, string],
+    output: "show" | "hold",
+  ) {
+    const title = `\n${name}: ${command}`;
+    if (output === "show") yield* Console.log(title);
+    const ended = yield* runShellBeside(place, command, [], output);
+    if (output === "hold") yield* Console.log(`${title}\n${ended.output}`);
+    if (ended.exitCode === 0) {
+      passed.add(name);
+      yield* passesNow([name]);
+      yield* keep();
+    } else yield* Console.error(`${name} failed.`);
+    return ended.exitCode;
+  });
+  // Each one runs to its end, also after a failure, so that the next run repeats only what failed.
+  const beside =
+    config.alsoAtOnce === undefined
+      ? undefined
+      : yield* Effect.forkChild(
+          Effect.forEach(checks, (check) => runCheck(check, "hold"), {
+            concurrency: config.alsoAtOnce,
+          }),
+        );
   const now = run.filter((name) => files.includes(name));
   const unexplained = new Set<string>();
-  if (now.length > 0) {
+  const runAllFiles = Effect.fnUntraced(function* () {
+    if (now.length === 0) return 0;
     const before = git(place, "status", "--porcelain");
     const first = yield* runFiles(place, config, now);
     for (const file of first.passed) if (known.has(file)) passed.add(file);
@@ -1062,18 +1097,19 @@ export const runTests = Effect.fn("runTests")(function* (
       );
       yield* appendSummary(place, `**Unreliable:** ${said}`);
     }
-  }
-  for (const [name, command] of also) {
-    if (!run.includes(name)) continue;
-    yield* Console.log(`\n${name}: ${command}`);
-    const exitCode = runShell(place, command);
-    if (exitCode !== 0) {
-      yield* Console.error(`${name} failed.`);
-      return exitCode;
+    return 0;
+  });
+  const ofFiles = yield* runAllFiles();
+  if (beside !== undefined) {
+    const ofChecks = yield* Fiber.join(beside);
+    const failure = [ofFiles, ...ofChecks].find((exitCode) => exitCode !== 0);
+    if (failure !== undefined) return failure;
+  } else {
+    if (ofFiles !== 0) return ofFiles;
+    for (const check of checks) {
+      const exitCode = yield* runCheck(check, "show");
+      if (exitCode !== 0) return exitCode;
     }
-    passed.add(name);
-    yield* passesNow([name]);
-    yield* keep();
   }
   return unexplained.size > 0 ? 1 : 0;
 });

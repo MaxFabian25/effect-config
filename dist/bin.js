@@ -2,25 +2,25 @@
 
 // src/bin.ts
 import { parseArgs } from "util";
-import { Console as Console8, Effect as Effect18, Layer as Layer4, Result as Result21 } from "effect";
+import { Console as Console8, Effect as Effect19, Layer as Layer4, Result as Result21 } from "effect";
 
 // src/audit.ts
-import { spawn } from "node:child_process";
+import { spawn as spawn2 } from "node:child_process";
 import * as fs3 from "node:fs";
 import * as os from "node:os";
 import * as path3 from "node:path";
-import { Console as Console2, Effect as Effect2, Result as Result4, Schedule, Schema as Schema3 } from "effect";
+import { Console as Console2, Effect as Effect3, Result as Result4, Schedule, Schema as Schema3 } from "effect";
 
 // src/checks.ts
 import * as fs2 from "node:fs";
 import * as path2 from "node:path";
-import { Console, Effect, Result as Result3, Schema as Schema2 } from "effect";
+import { Console, Effect as Effect2, Result as Result3, Schema as Schema2 } from "effect";
 
 // src/ci.ts
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Option, Result as Result2, Schema } from "effect";
+import { Effect, Option, Result as Result2, Schema } from "effect";
 
 // src/git-env.ts
 var GIT_LOCATION_VARIABLES = new Set([
@@ -51,6 +51,31 @@ var bash = (place, command, args, output) => spawnSync("bash", ["-euo", "pipefai
   maxBuffer: 256 * 1024 * 1024
 });
 var runShell = (place, command, args = []) => bash(place, command, args, "inherit").status ?? 1;
+var runShellBeside = (place, command, args, output) => Effect.callback((resume) => {
+  const isHeld = output === "hold";
+  const child = spawn("bash", [
+    "-euo",
+    "pipefail",
+    "-c",
+    isHeld ? `exec 2>&1
+${command}` : command,
+    "bash",
+    ...args
+  ], {
+    cwd: place.cwd,
+    env: place.env,
+    stdio: isHeld ? ["ignore", "pipe", "inherit"] : "inherit"
+  });
+  const chunks = [];
+  child.stdout?.on("data", (chunk) => chunks.push(chunk));
+  const end = (exitCode) => resume(Effect.succeed({
+    exitCode,
+    output: Buffer.concat(chunks).toString("utf8")
+  }));
+  child.on("close", (code) => end(code ?? 1));
+  child.on("error", () => end(1));
+  return Effect.sync(() => child.kill());
+});
 function readShell(place, command) {
   const ran = bash(place, command, [], "pipe");
   return ran.status === 0 ? Result2.succeed(ran.stdout) : Result2.fail(`${command}: ${ran.error?.message ?? `exit code ${ran.status ?? ran.signal}`}`);
@@ -179,14 +204,14 @@ function findBase(place, { all, base }) {
   }
   return base === undefined ? branchBase(place) : forkPoint(place, base);
 }
-var runChecks = Effect.fn("runChecks")(function* (place, options) {
+var runChecks = Effect2.fn("runChecks")(function* (place, options) {
   const file = path2.join(place.cwd, CHECKS_FILE);
   if (!fs2.existsSync(file)) {
     yield* Console.log(`No ${CHECKS_FILE}, so there is nothing to run here.`);
     return 0;
   }
-  const config = yield* Effect.fromResult(Result3.mapError(parseChecks(fs2.readFileSync(file, "utf8")), (message) => new CiError({ message })));
-  const listed = yield* Effect.fromResult(Result3.mapError(listFiles(place), (message) => new CiError({ message })));
+  const config = yield* Effect2.fromResult(Result3.mapError(parseChecks(fs2.readFileSync(file, "utf8")), (message) => new CiError({ message })));
+  const listed = yield* Effect2.fromResult(Result3.mapError(listFiles(place), (message) => new CiError({ message })));
   const present = listed.filter((name) => fs2.existsSync(path2.join(place.cwd, name)));
   const dead = findDeadGlobs(config, present);
   if (dead.length > 0) {
@@ -244,8 +269,8 @@ var reaches = (severity, level) => {
   const rank = LEVELS.findIndex((one) => one === severity);
   return rank === -1 || rank >= LEVELS.indexOf(level);
 };
-var readNotices = (place, cwd, { level, retryAfter = 5000 }) => Effect2.callback((resume) => {
-  const child = spawn("bun", ["audit", "--json"], {
+var readNotices = (place, cwd, { level, retryAfter = 5000 }) => Effect3.callback((resume) => {
+  const child = spawn2("bun", ["audit", "--json"], {
     cwd,
     env: place.env,
     stdio: ["ignore", "pipe", "pipe"]
@@ -254,23 +279,23 @@ var readNotices = (place, cwd, { level, retryAfter = 5000 }) => Effect2.callback
   let stderr = "";
   child.stdout.setEncoding("utf8").on("data", (text) => stdout += text);
   child.stderr.setEncoding("utf8").on("data", (text) => stderr += text);
-  child.on("error", (error) => resume(Effect2.fail(failed(error.message))));
-  child.on("close", () => resume(Effect2.succeed({ stdout, stderr })));
-  return Effect2.sync(() => child.kill());
-}).pipe(Effect2.flatMap(({ stderr, stdout }) => Effect2.fromResult(Result4.mapError(Result4.flatMap(parseJsonc(stdout), decodeNotices), () => failed(stderr.trim() || "bun audit gave no list")))), Effect2.retry({ schedule: Schedule.exponential(retryAfter, 3), times: 2 }), Effect2.map((found) => Object.entries(found).flatMap(([name, notices]) => notices.filter(({ severity }) => reaches(severity, level)).map((notice) => ({ package: name, ...notice })))));
+  child.on("error", (error) => resume(Effect3.fail(failed(error.message))));
+  child.on("close", () => resume(Effect3.succeed({ stdout, stderr })));
+  return Effect3.sync(() => child.kill());
+}).pipe(Effect3.flatMap(({ stderr, stdout }) => Effect3.fromResult(Result4.mapError(Result4.flatMap(parseJsonc(stdout), decodeNotices), () => failed(stderr.trim() || "bun audit gave no list")))), Effect3.retry({ schedule: Schedule.exponential(retryAfter, 3), times: 2 }), Effect3.map((found) => Object.entries(found).flatMap(([name, notices]) => notices.filter(({ severity }) => reaches(severity, level)).map((notice) => ({ package: name, ...notice })))));
 var decodePush = Schema3.decodeUnknownResult(Schema3.Struct({ before: Schema3.String }), { onExcessProperty: "ignore" });
-var findBase2 = Effect2.fnUntraced(function* (place) {
+var findBase2 = Effect3.fnUntraced(function* (place) {
   if (isPullRequest(place)) {
-    return yield* Effect2.fromResult(Result4.mapError(pullRequestBase(place), (reason) => failed(`There is no commit to compare with: ${reason}`)));
+    return yield* Effect3.fromResult(Result4.mapError(pullRequestBase(place), (reason) => failed(`There is no commit to compare with: ${reason}`)));
   }
   if (place.env["GITHUB_EVENT_NAME"] !== "push") {
     return Result4.getOrUndefined(branchBase(place));
   }
   const commit = (revision) => Result4.map(git(place, "rev-parse", "--verify", "--quiet", `${revision}^{commit}`), (text) => text.trim());
-  const before = yield* Effect2.try({
+  const before = yield* Effect3.try({
     try: () => fs3.readFileSync(place.env["GITHUB_EVENT_PATH"] ?? "", "utf8"),
     catch: () => failed("GITHUB_EVENT_PATH holds no event")
-  }).pipe(Effect2.map((text) => Result4.flatMap(Result4.flatMap(parseJsonc(text), decodePush), ({ before: sha }) => commit(sha))));
+  }).pipe(Effect3.map((text) => Result4.flatMap(Result4.flatMap(parseJsonc(text), decodePush), ({ before: sha }) => commit(sha))));
   return Result4.getOrUndefined(Result4.orElse(before, () => commit("HEAD^1")));
 });
 var lockAt = (place, base) => Result4.gen(function* () {
@@ -279,7 +304,7 @@ var lockAt = (place, base) => Result4.gen(function* () {
     return;
   return yield* git(place, "show", `${base}:./${LOCK}`);
 }).pipe(Result4.mapError(failed));
-var readNoticesOf = (place, lock, options) => Effect2.acquireUseRelease(Effect2.sync(() => fs3.mkdtempSync(path3.join(os.tmpdir(), "effect-config-audit-"))), (folder) => Effect2.sync(() => {
+var readNoticesOf = (place, lock, options) => Effect3.acquireUseRelease(Effect3.sync(() => fs3.mkdtempSync(path3.join(os.tmpdir(), "effect-config-audit-"))), (folder) => Effect3.sync(() => {
   fs3.writeFileSync(path3.join(folder, LOCK), lock);
   fs3.writeFileSync(path3.join(folder, "package.json"), "{}");
   for (const name of REGISTRY_SETTINGS) {
@@ -288,10 +313,10 @@ var readNoticesOf = (place, lock, options) => Effect2.acquireUseRelease(Effect2.
       fs3.copyFileSync(file, path3.join(folder, name));
     }
   }
-}).pipe(Effect2.andThen(readNotices(place, folder, options))), (folder) => Effect2.sync(() => fs3.rmSync(folder, { recursive: true, force: true })));
+}).pipe(Effect3.andThen(readNotices(place, folder, options))), (folder) => Effect3.sync(() => fs3.rmSync(folder, { recursive: true, force: true })));
 var keyOf = (notice) => `${notice.package} ${notice.url}`;
 var lineOf = (notice) => `  ${notice.package}: ${notice.title} (${notice.severity}) ${notice.url}`;
-var runAudit = Effect2.fn("runAudit")(function* (place, options) {
+var runAudit = Effect3.fn("runAudit")(function* (place, options) {
   for (const name of ["package.json", LOCK]) {
     if (!fs3.existsSync(path3.join(place.cwd, name))) {
       return yield* failed(`This folder has no ${name}, so nothing is locked`);
@@ -299,9 +324,9 @@ var runAudit = Effect2.fn("runAudit")(function* (place, options) {
   }
   const lock = fs3.readFileSync(path3.join(place.cwd, LOCK), "utf8");
   const base = yield* findBase2(place);
-  const before = base === undefined ? lock : yield* Effect2.fromResult(lockAt(place, base));
+  const before = base === undefined ? lock : yield* Effect3.fromResult(lockAt(place, base));
   if (before === lock) {
-    const found = yield* Effect2.result(readNotices(place, place.cwd, options));
+    const found = yield* Effect3.result(readNotices(place, place.cwd, options));
     const why = base === undefined ? "There is no commit to compare with, so this fails for no notice" : `This change leaves ${LOCK} as it is, so it brings in no notice`;
     if (Result4.isFailure(found)) {
       yield* Console2.log(`${why}. The list can't be read now: ${found.failure.message}`);
@@ -314,10 +339,10 @@ var runAudit = Effect2.fn("runAudit")(function* (place, options) {
 `));
     return 0;
   }
-  const [now, old] = yield* Effect2.all([
+  const [now, old] = yield* Effect3.all([
     readNotices(place, place.cwd, options),
-    before === undefined ? Effect2.succeed([]) : readNoticesOf(place, before, options)
-  ], { concurrency: 2 }).pipe(Effect2.mapError(({ message }) => failed(`This change moves ${LOCK}, and the list of notices can't be read: ${message}`)));
+    before === undefined ? Effect3.succeed([]) : readNoticesOf(place, before, options)
+  ], { concurrency: 2 }).pipe(Effect3.mapError(({ message }) => failed(`This change moves ${LOCK}, and the list of notices can't be read: ${message}`)));
   const known = new Set(old.map(keyOf));
   const added = now.filter((notice) => !known.has(keyOf(notice)));
   const shared = now.filter((notice) => known.has(keyOf(notice)));
@@ -340,7 +365,7 @@ var runAudit = Effect2.fn("runAudit")(function* (place, options) {
 
 // src/boundaries.ts
 import * as path6 from "node:path";
-import { Effect as Effect5, Predicate as Predicate3, Result as Result6, Schema as Schema5 } from "effect";
+import { Effect as Effect6, Predicate as Predicate3, Result as Result6, Schema as Schema5 } from "effect";
 
 // oxlint/anti-slop/effect/shared/effect-callbacks.ts
 var EFFECT_MODULES = new Set([
@@ -362,10 +387,10 @@ function effectCallKind(module, method) {
 }
 
 // src/fs.ts
-import { spawn as spawn2 } from "node:child_process";
+import { spawn as spawn3 } from "node:child_process";
 import * as fs4 from "node:fs/promises";
 import * as path4 from "node:path";
-import { Context, Effect as Effect3, Layer, Match, Schema as Schema4 } from "effect";
+import { Context, Effect as Effect4, Layer, Match, Schema as Schema4 } from "effect";
 function countFindings(findings) {
   const errorCount = findings.filter(({ severity }) => severity === "error").length;
   return { errorCount, warnCount: findings.length - errorCount };
@@ -382,7 +407,7 @@ var fsError = (filePath) => (error) => new DoctorFsError({
 });
 function listGitFiles(dirPath, signal) {
   const { promise, resolve, reject } = Promise.withResolvers();
-  const proc = spawn2("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+  const proc = spawn3("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
     cwd: dirPath,
     env: gitEnvironment(process.env),
     signal,
@@ -401,22 +426,22 @@ function listGitFiles(dirPath, signal) {
 
 class DoctorFileSystem extends Context.Service()("effect-config/fs/DoctorFileSystem") {
   static live = Layer.succeed(DoctorFileSystem, DoctorFileSystem.of({
-    exists: (filePath) => Effect3.tryPromise({
+    exists: (filePath) => Effect4.tryPromise({
       try: async () => {
         await fs4.access(filePath);
         return true;
       },
       catch: () => false
-    }).pipe(Effect3.orElseSucceed(() => false)),
-    readText: (filePath) => Effect3.tryPromise({
+    }).pipe(Effect4.orElseSucceed(() => false)),
+    readText: (filePath) => Effect4.tryPromise({
       try: (signal) => fs4.readFile(filePath, { encoding: "utf8", signal }),
       catch: fsError(filePath)
     }),
-    listDir: (dirPath) => Effect3.tryPromise({
+    listDir: (dirPath) => Effect4.tryPromise({
       try: () => fs4.readdir(dirPath),
       catch: fsError(dirPath)
     }),
-    readDirEntries: (dirPath) => Effect3.tryPromise({
+    readDirEntries: (dirPath) => Effect4.tryPromise({
       try: async () => {
         const entries = await fs4.readdir(dirPath, { withFileTypes: true });
         return entries.map((entry) => ({
@@ -427,12 +452,12 @@ class DoctorFileSystem extends Context.Service()("effect-config/fs/DoctorFileSys
       },
       catch: fsError(dirPath)
     }),
-    gitFiles: (dirPath) => Effect3.tryPromise({
+    gitFiles: (dirPath) => Effect4.tryPromise({
       try: (signal) => listGitFiles(dirPath, signal),
       catch: () => {
         return;
       }
-    }).pipe(Effect3.orElseSucceed(() => {
+    }).pipe(Effect4.orElseSucceed(() => {
       return;
     })),
     resolve: (...segments) => path4.resolve(...segments)
@@ -853,11 +878,11 @@ var opensBracket = (t) => isPunct(t, "(") || isPunct(t, "${");
 // src/tsconfig.ts
 import * as fsp from "node:fs/promises";
 import * as path5 from "node:path";
-import { Effect as Effect4, Predicate as Predicate2, Result as Result5 } from "effect";
+import { Effect as Effect5, Predicate as Predicate2, Result as Result5 } from "effect";
 function getStringArray(value) {
   return Array.isArray(value) ? value.filter(Predicate2.isString) : [];
 }
-var readJsoncFile = Effect4.fn("readJsoncFile")(function* (filePath) {
+var readJsoncFile = Effect5.fn("readJsoncFile")(function* (filePath) {
   const fsSvc = yield* DoctorFileSystem;
   const text = yield* fsSvc.readText(filePath);
   const parsed = parseJsonc(text);
@@ -869,13 +894,13 @@ var readJsoncFile = Effect4.fn("readJsoncFile")(function* (filePath) {
   }
   return parsed.success;
 });
-var followLink = (filePath) => Effect4.tryPromise({
+var followLink = (filePath) => Effect5.tryPromise({
   try: () => fsp.realpath(filePath),
   catch: () => {
     return;
   }
-}).pipe(Effect4.orElseSucceed(() => filePath));
-var followInstalled = Effect4.fnUntraced(function* (fromDir, dir, config) {
+}).pipe(Effect5.orElseSucceed(() => filePath));
+var followInstalled = Effect5.fnUntraced(function* (fromDir, dir, config) {
   const fsSvc = yield* DoctorFileSystem;
   const real = yield* followLink(config);
   let checkout = fromDir;
@@ -893,9 +918,9 @@ var followInstalled = Effect4.fnUntraced(function* (fromDir, dir, config) {
   const own = path5.join(here, path5.relative(there, real));
   return (yield* fsSvc.exists(own)) ? own : real;
 });
-var resolveTsconfigExtendsPath = Effect4.fn("resolveTsconfigExtendsPath")(function* (fromDir, specifier) {
+var resolveTsconfigExtendsPath = Effect5.fn("resolveTsconfigExtendsPath")(function* (fromDir, specifier) {
   const fsSvc = yield* DoctorFileSystem;
-  const tryCandidates = Effect4.fn("tryCandidates")(function* (basePath) {
+  const tryCandidates = Effect5.fn("tryCandidates")(function* (basePath) {
     const candidates = basePath.endsWith(".json") ? [basePath] : [`${basePath}.json`, path5.join(basePath, "tsconfig.json"), basePath];
     for (const candidate of candidates) {
       if (yield* fsSvc.exists(candidate)) {
@@ -904,7 +929,7 @@ var resolveTsconfigExtendsPath = Effect4.fn("resolveTsconfigExtendsPath")(functi
     }
     return;
   });
-  const firstConfig = Effect4.fnUntraced(function* (paths) {
+  const firstConfig = Effect5.fnUntraced(function* (paths) {
     for (const candidate of paths) {
       const config = yield* tryCandidates(candidate);
       if (config !== undefined)
@@ -921,7 +946,7 @@ var resolveTsconfigExtendsPath = Effect4.fn("resolveTsconfigExtendsPath")(functi
   let searchDir = fromDir;
   for (;; ) {
     const pkgDir = path5.join(searchDir, "node_modules", ...parts.slice(0, nameLength));
-    const pkgRaw = yield* readJsoncFile(path5.join(pkgDir, "package.json")).pipe(Effect4.orElseSucceed(() => {
+    const pkgRaw = yield* readJsoncFile(path5.join(pkgDir, "package.json")).pipe(Effect5.orElseSucceed(() => {
       return;
     }));
     const fields = isRecord(pkgRaw) ? pkgRaw : {};
@@ -948,7 +973,7 @@ function withAbsoluteFolders(options, dir) {
   }
   return result;
 }
-var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect4.gen(function* () {
+var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect5.gen(function* () {
   const normalizedPath = path5.resolve(tsconfigPath);
   if (visited.has(normalizedPath)) {
     return {
@@ -977,7 +1002,7 @@ var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect4.gen(function*
       unresolvedExtends.push(ext);
       continue;
     }
-    const parentConfig = yield* resolveTsconfig(resolvedExt, nextVisited).pipe(Effect4.orElseSucceed(() => ({
+    const parentConfig = yield* resolveTsconfig(resolvedExt, nextVisited).pipe(Effect5.orElseSucceed(() => ({
       compilerOptions: {},
       pathsDir: undefined,
       unresolvedExtends: [ext]
@@ -995,7 +1020,7 @@ var resolveTsconfig = (tsconfigPath, visited = new Set) => Effect4.gen(function*
   }
   return { compilerOptions: mergedOptions, pathsDir, unresolvedExtends };
 });
-var resolveTsconfigPaths = Effect4.fn("resolveTsconfigPaths")(function* (tsconfigPath) {
+var resolveTsconfigPaths = Effect5.fn("resolveTsconfigPaths")(function* (tsconfigPath) {
   const configDir = path5.dirname(path5.resolve(tsconfigPath));
   const { compilerOptions, pathsDir, unresolvedExtends } = yield* resolveTsconfig(tsconfigPath);
   const absolute = (folder, from) => path5.resolve(from, folder.replace(CONFIG_DIR, () => configDir));
@@ -1507,9 +1532,9 @@ function scanFileBoundaries(relPosix, source) {
   }
   return sites;
 }
-var walkSourceFiles = Effect5.fn("walkBoundarySourceFiles")(function* (repoDir, currentDir) {
+var walkSourceFiles = Effect6.fn("walkBoundarySourceFiles")(function* (repoDir, currentDir) {
   const fsSvc = yield* DoctorFileSystem;
-  const entries = yield* fsSvc.readDirEntries(currentDir).pipe(Effect5.orElseSucceed(() => []));
+  const entries = yield* fsSvc.readDirEntries(currentDir).pipe(Effect6.orElseSucceed(() => []));
   const sorted = [...entries].sort((a, b) => a.name.localeCompare(b.name));
   const files = [];
   if (currentDir !== repoDir && entries.some((e) => e.name === ".git")) {
@@ -1537,10 +1562,10 @@ function hasStrictBoundariesExtend(oxlintConfig) {
   const entries = Predicate3.isString(ext) ? [ext] : getStringArray(ext);
   return entries.some((entry) => entry.replaceAll("\\", "/").endsWith("strict-boundaries.json"));
 }
-var loadRepoName = Effect5.fn("loadBoundaryRepoName")(function* (repoDir) {
+var loadRepoName = Effect6.fn("loadBoundaryRepoName")(function* (repoDir) {
   const fsSvc = yield* DoctorFileSystem;
   const pkgPath = path6.join(repoDir, "package.json");
-  const textResult = yield* Effect5.result(fsSvc.readText(pkgPath));
+  const textResult = yield* Effect6.result(fsSvc.readText(pkgPath));
   if (Result6.isSuccess(textResult)) {
     const parsed = parseJsonc(textResult.success);
     if (Result6.isSuccess(parsed) && isRecord(parsed.success) && Predicate3.isString(parsed.success["name"]) && parsed.success["name"].length > 0) {
@@ -1549,7 +1574,7 @@ var loadRepoName = Effect5.fn("loadBoundaryRepoName")(function* (repoDir) {
   }
   return path6.basename(repoDir);
 });
-var inspectRepoBoundaries = Effect5.fn("inspectRepoBoundaries")(function* (repoPath) {
+var inspectRepoBoundaries = Effect6.fn("inspectRepoBoundaries")(function* (repoPath) {
   const fsSvc = yield* DoctorFileSystem;
   const resolvedDir = fsSvc.resolve(repoPath);
   const repoName = yield* loadRepoName(resolvedDir);
@@ -1561,7 +1586,7 @@ var inspectRepoBoundaries = Effect5.fn("inspectRepoBoundaries")(function* (repoP
     });
   }
   const oxlintPath = path6.join(resolvedDir, ".oxlintrc.json");
-  const oxlintConfig = (yield* fsSvc.exists(oxlintPath)) ? parseJsonc(yield* fsSvc.readText(oxlintPath).pipe(Effect5.orElseSucceed(() => ""))) : undefined;
+  const oxlintConfig = (yield* fsSvc.exists(oxlintPath)) ? parseJsonc(yield* fsSvc.readText(oxlintPath).pipe(Effect6.orElseSucceed(() => ""))) : undefined;
   if (oxlintConfig === undefined || Result6.isFailure(oxlintConfig) || !hasStrictBoundariesExtend(oxlintConfig.success)) {
     sites.push({
       category: "strict-boundaries-preset",
@@ -1577,7 +1602,7 @@ var inspectRepoBoundaries = Effect5.fn("inspectRepoBoundaries")(function* (repoP
     const relPosix = toPosix(path6.relative(resolvedDir, fullPath));
     if (relPosix.startsWith("oxlint/anti-slop/"))
       continue;
-    const textResult = yield* Effect5.result(fsSvc.readText(fullPath));
+    const textResult = yield* Effect6.result(fsSvc.readText(fullPath));
     if (Result6.isFailure(textResult))
       continue;
     filesScanned += 1;
@@ -1604,7 +1629,7 @@ var inspectRepoBoundaries = Effect5.fn("inspectRepoBoundaries")(function* (repoP
   };
   return audit;
 });
-var inspectBoundaryRepositories = Effect5.fn("inspectBoundaryRepositories")(function* (dirs, options = {}) {
+var inspectBoundaryRepositories = Effect6.fn("inspectBoundaryRepositories")(function* (dirs, options = {}) {
   const targets = dirs.length > 0 ? dirs : ["."];
   const repos = [];
   for (const dir of targets) {
@@ -1643,7 +1668,7 @@ function formatBoundaryAuditReport(report) {
 // src/checks.ts
 import * as fs5 from "node:fs";
 import * as path7 from "node:path";
-import { Console as Console3, Effect as Effect6, Result as Result7, Schema as Schema6 } from "effect";
+import { Console as Console3, Effect as Effect7, Result as Result7, Schema as Schema6 } from "effect";
 var CHECKS_FILE2 = ".effect-checks.json";
 var Globs2 = Schema6.Array(Schema6.NonEmptyString.check(Schema6.makeFilter((glob) => /^!(?!\()/u.test(glob) ? "a pattern can't start with !" : undefined)));
 var ChecksConfig2 = Schema6.Struct({
@@ -1713,14 +1738,14 @@ function findBase3(place, { all, base }) {
   }
   return base === undefined ? branchBase2(place) : forkPoint2(place, base);
 }
-var runChecks2 = Effect6.fn("runChecks")(function* (place, options) {
+var runChecks2 = Effect7.fn("runChecks")(function* (place, options) {
   const file = path7.join(place.cwd, CHECKS_FILE2);
   if (!fs5.existsSync(file)) {
     yield* Console3.log(`No ${CHECKS_FILE2}, so there is nothing to run here.`);
     return 0;
   }
-  const config = yield* Effect6.fromResult(Result7.mapError(parseChecks2(fs5.readFileSync(file, "utf8")), (message) => new CiError({ message })));
-  const listed = yield* Effect6.fromResult(Result7.mapError(listFiles(place), (message) => new CiError({ message })));
+  const config = yield* Effect7.fromResult(Result7.mapError(parseChecks2(fs5.readFileSync(file, "utf8")), (message) => new CiError({ message })));
+  const listed = yield* Effect7.fromResult(Result7.mapError(listFiles(place), (message) => new CiError({ message })));
   const present = listed.filter((name) => fs5.existsSync(path7.join(place.cwd, name)));
   const dead = findDeadGlobs2(config, present);
   if (dead.length > 0) {
@@ -1763,7 +1788,7 @@ ${name}: ${run}`);
 
 // src/docs.ts
 import * as path8 from "node:path";
-import { Effect as Effect7, Predicate as Predicate4, Result as Result8, Schema as Schema7 } from "effect";
+import { Effect as Effect8, Predicate as Predicate4, Result as Result8, Schema as Schema7 } from "effect";
 
 // src/repeated-sentences.ts
 var MIN_REPEATED_SENTENCE_WORDS = 14;
@@ -2054,7 +2079,7 @@ function isIgnoredRelPath(relPosix, ignorePrefixes) {
   }
   return false;
 }
-var loadGitPaths = Effect7.fn("loadGitPaths")(function* (repoDir) {
+var loadGitPaths = Effect8.fn("loadGitPaths")(function* (repoDir) {
   const fsSvc = yield* DoctorFileSystem;
   const gitFiles = yield* fsSvc.gitFiles(repoDir);
   if (gitFiles === undefined)
@@ -2069,7 +2094,7 @@ var loadGitPaths = Effect7.fn("loadGitPaths")(function* (repoDir) {
   }
   return paths;
 });
-var walkRepo = Effect7.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
+var walkRepo = Effect8.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
   const fsSvc = yield* DoctorFileSystem;
   const files = [];
   const dirs = new Set([""]);
@@ -2080,7 +2105,7 @@ var walkRepo = Effect7.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
     if (relDir === undefined)
       break;
     const absDir = relDir.length === 0 ? repoDir : path8.join(repoDir, relDir);
-    const entriesResult = yield* Effect7.result(fsSvc.readDirEntries(absDir));
+    const entriesResult = yield* Effect8.result(fsSvc.readDirEntries(absDir));
     if (Result8.isFailure(entriesResult))
       continue;
     if (relDir.length > 0 && entriesResult.success.some((entry) => entry.name === ".git")) {
@@ -2132,9 +2157,9 @@ function decodeURIComponentSafe(value) {
   }
 }
 var decodeJsonUnknown = Schema7.decodeUnknownResult(Schema7.fromJsonString(Schema7.Unknown), { onExcessProperty: "error" });
-var loadPackageScripts = Effect7.fn("loadPackageScripts")(function* (pkgJsonPath) {
+var loadPackageScripts = Effect8.fn("loadPackageScripts")(function* (pkgJsonPath) {
   const fsSvc = yield* DoctorFileSystem;
-  const textResult = yield* Effect7.result(fsSvc.readText(pkgJsonPath));
+  const textResult = yield* Effect8.result(fsSvc.readText(pkgJsonPath));
   if (Result8.isFailure(textResult))
     return;
   const parsed = parseJsonc(textResult.success);
@@ -2145,10 +2170,10 @@ var loadPackageScripts = Effect7.fn("loadPackageScripts")(function* (pkgJsonPath
   }
   return new Set(Object.keys(parsed.success["scripts"]));
 });
-var loadRepoName2 = Effect7.fn("loadRepoName")(function* (repoDir) {
+var loadRepoName2 = Effect8.fn("loadRepoName")(function* (repoDir) {
   const fsSvc = yield* DoctorFileSystem;
   const pkgPath = path8.join(repoDir, "package.json");
-  const textResult = yield* Effect7.result(fsSvc.readText(pkgPath));
+  const textResult = yield* Effect8.result(fsSvc.readText(pkgPath));
   if (Result8.isSuccess(textResult)) {
     const parsed = decodeJsonUnknown(textResult.success);
     if (Result8.isSuccess(parsed) && isRecord(parsed.success) && Predicate4.isString(parsed.success["name"]) && parsed.success["name"].length > 0) {
@@ -2157,14 +2182,14 @@ var loadRepoName2 = Effect7.fn("loadRepoName")(function* (repoDir) {
   }
   return path8.basename(repoDir);
 });
-var inspectRepoDocs = Effect7.fn("inspectRepoDocs")(function* (rawDir, options) {
+var inspectRepoDocs = Effect8.fn("inspectRepoDocs")(function* (rawDir, options) {
   const fsSvc = yield* DoctorFileSystem;
   const repoDir = fsSvc.resolve(rawDir);
   const findings = [];
   const pushFinding = (code, severity, message, file) => {
     findings.push({ code, severity, message, file });
   };
-  const rootCheck = yield* Effect7.result(fsSvc.readDirEntries(repoDir));
+  const rootCheck = yield* Effect8.result(fsSvc.readDirEntries(repoDir));
   if (Result8.isFailure(rootCheck)) {
     pushFinding("docs-dir-missing", "error", `Target directory ${repoDir} does not exist or cannot be read: ${rootCheck.failure.message}`);
     return findings;
@@ -2172,7 +2197,7 @@ var inspectRepoDocs = Effect7.fn("inspectRepoDocs")(function* (rawDir, options) 
   let config = {};
   const configPath = path8.join(repoDir, DOCS_CONFIG_FILENAME);
   if (yield* fsSvc.exists(configPath)) {
-    const configText = yield* Effect7.result(fsSvc.readText(configPath));
+    const configText = yield* Effect8.result(fsSvc.readText(configPath));
     if (Result8.isFailure(configText)) {
       pushFinding("docs-config-invalid", "error", `Failed to read ${DOCS_CONFIG_FILENAME}: ${configText.failure.message}`, DOCS_CONFIG_FILENAME);
     } else {
@@ -2213,11 +2238,11 @@ var inspectRepoDocs = Effect7.fn("inspectRepoDocs")(function* (rawDir, options) 
   const skillMdFiles = files.filter((rel) => /^\.agents\/skills\/[^/]+\/SKILL\.md$/u.test(rel));
   const verifyFeatureFiles = files.filter((rel) => /^\.agents\/skills\/verify-[^/]+\/features\/[^/]+\.md$/u.test(rel));
   const textCache = new Map;
-  const readCached = Effect7.fn("readCached")(function* (rel) {
+  const readCached = Effect8.fn("readCached")(function* (rel) {
     const existing = textCache.get(rel);
     if (existing !== undefined)
       return existing;
-    const res = yield* Effect7.result(fsSvc.readText(path8.join(repoDir, rel)));
+    const res = yield* Effect8.result(fsSvc.readText(path8.join(repoDir, rel)));
     if (Result8.isFailure(res))
       return;
     textCache.set(rel, res.success);
@@ -2460,7 +2485,7 @@ var inspectRepoDocs = Effect7.fn("inspectRepoDocs")(function* (rawDir, options) 
   }
   if (requireReferenceMetadata) {
     const referenceFiles = docsFiles.filter((rel) => rel.startsWith("docs/reference/"));
-    const checkDirProvenance = Effect7.fn("checkDirProvenance")(function* (dirRel) {
+    const checkDirProvenance = Effect8.fn("checkDirProvenance")(function* (dirRel) {
       const readmeRel = `${dirRel}/README.md`;
       if (!fileSet.has(readmeRel))
         return false;
@@ -2528,7 +2553,7 @@ var inspectRepoDocs = Effect7.fn("inspectRepoDocs")(function* (rawDir, options) 
   }
   return findings;
 });
-var inspectDocsRepositories = Effect7.fn("inspectDocsRepositories")(function* (dirs, options) {
+var inspectDocsRepositories = Effect8.fn("inspectDocsRepositories")(function* (dirs, options) {
   const fsSvc = yield* DoctorFileSystem;
   const targets = dirs.length > 0 ? dirs : ["."];
   const repos = [];
@@ -2562,11 +2587,11 @@ var inspectDocsRepositories = Effect7.fn("inspectDocsRepositories")(function* (d
 
 // src/doctor.ts
 import * as path14 from "node:path";
-import { Effect as Effect13, Option as Option5, Predicate as Predicate10, Result as Result16 } from "effect";
+import { Effect as Effect14, Option as Option5, Predicate as Predicate10, Result as Result16 } from "effect";
 
 // src/docs.ts
 import * as path9 from "node:path";
-import { Effect as Effect8, Predicate as Predicate5, Result as Result9, Schema as Schema8 } from "effect";
+import { Effect as Effect9, Predicate as Predicate5, Result as Result9, Schema as Schema8 } from "effect";
 var DEFAULT_MAX_AGENTS_BYTES2 = 6144;
 var DEFAULT_MAX_SKILL_BYTES2 = 15000;
 var DOCS_CONFIG_FILENAME2 = ".effect-docs.json";
@@ -2754,7 +2779,7 @@ function isIgnoredRelPath2(relPosix, ignorePrefixes) {
   }
   return false;
 }
-var loadGitPaths2 = Effect8.fn("loadGitPaths")(function* (repoDir) {
+var loadGitPaths2 = Effect9.fn("loadGitPaths")(function* (repoDir) {
   const fsSvc = yield* DoctorFileSystem;
   const gitFiles = yield* fsSvc.gitFiles(repoDir);
   if (gitFiles === undefined)
@@ -2769,7 +2794,7 @@ var loadGitPaths2 = Effect8.fn("loadGitPaths")(function* (repoDir) {
   }
   return paths;
 });
-var walkRepo2 = Effect8.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
+var walkRepo2 = Effect9.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
   const fsSvc = yield* DoctorFileSystem;
   const files = [];
   const dirs = new Set([""]);
@@ -2780,7 +2805,7 @@ var walkRepo2 = Effect8.fn("walkRepo")(function* (repoDir, ignorePrefixes) {
     if (relDir === undefined)
       break;
     const absDir = relDir.length === 0 ? repoDir : path9.join(repoDir, relDir);
-    const entriesResult = yield* Effect8.result(fsSvc.readDirEntries(absDir));
+    const entriesResult = yield* Effect9.result(fsSvc.readDirEntries(absDir));
     if (Result9.isFailure(entriesResult))
       continue;
     if (relDir.length > 0 && entriesResult.success.some((entry) => entry.name === ".git")) {
@@ -2832,9 +2857,9 @@ function decodeURIComponentSafe2(value) {
   }
 }
 var decodeJsonUnknown2 = Schema8.decodeUnknownResult(Schema8.fromJsonString(Schema8.Unknown), { onExcessProperty: "error" });
-var loadPackageScripts2 = Effect8.fn("loadPackageScripts")(function* (pkgJsonPath) {
+var loadPackageScripts2 = Effect9.fn("loadPackageScripts")(function* (pkgJsonPath) {
   const fsSvc = yield* DoctorFileSystem;
-  const textResult = yield* Effect8.result(fsSvc.readText(pkgJsonPath));
+  const textResult = yield* Effect9.result(fsSvc.readText(pkgJsonPath));
   if (Result9.isFailure(textResult))
     return;
   const parsed = parseJsonc(textResult.success);
@@ -2845,10 +2870,10 @@ var loadPackageScripts2 = Effect8.fn("loadPackageScripts")(function* (pkgJsonPat
   }
   return new Set(Object.keys(parsed.success["scripts"]));
 });
-var loadRepoName3 = Effect8.fn("loadRepoName")(function* (repoDir) {
+var loadRepoName3 = Effect9.fn("loadRepoName")(function* (repoDir) {
   const fsSvc = yield* DoctorFileSystem;
   const pkgPath = path9.join(repoDir, "package.json");
-  const textResult = yield* Effect8.result(fsSvc.readText(pkgPath));
+  const textResult = yield* Effect9.result(fsSvc.readText(pkgPath));
   if (Result9.isSuccess(textResult)) {
     const parsed = decodeJsonUnknown2(textResult.success);
     if (Result9.isSuccess(parsed) && isRecord(parsed.success) && Predicate5.isString(parsed.success["name"]) && parsed.success["name"].length > 0) {
@@ -2857,14 +2882,14 @@ var loadRepoName3 = Effect8.fn("loadRepoName")(function* (repoDir) {
   }
   return path9.basename(repoDir);
 });
-var inspectRepoDocs2 = Effect8.fn("inspectRepoDocs")(function* (rawDir, options) {
+var inspectRepoDocs2 = Effect9.fn("inspectRepoDocs")(function* (rawDir, options) {
   const fsSvc = yield* DoctorFileSystem;
   const repoDir = fsSvc.resolve(rawDir);
   const findings = [];
   const pushFinding = (code, severity, message, file) => {
     findings.push({ code, severity, message, file });
   };
-  const rootCheck = yield* Effect8.result(fsSvc.readDirEntries(repoDir));
+  const rootCheck = yield* Effect9.result(fsSvc.readDirEntries(repoDir));
   if (Result9.isFailure(rootCheck)) {
     pushFinding("docs-dir-missing", "error", `Target directory ${repoDir} does not exist or cannot be read: ${rootCheck.failure.message}`);
     return findings;
@@ -2872,7 +2897,7 @@ var inspectRepoDocs2 = Effect8.fn("inspectRepoDocs")(function* (rawDir, options)
   let config = {};
   const configPath = path9.join(repoDir, DOCS_CONFIG_FILENAME2);
   if (yield* fsSvc.exists(configPath)) {
-    const configText = yield* Effect8.result(fsSvc.readText(configPath));
+    const configText = yield* Effect9.result(fsSvc.readText(configPath));
     if (Result9.isFailure(configText)) {
       pushFinding("docs-config-invalid", "error", `Failed to read ${DOCS_CONFIG_FILENAME2}: ${configText.failure.message}`, DOCS_CONFIG_FILENAME2);
     } else {
@@ -2913,11 +2938,11 @@ var inspectRepoDocs2 = Effect8.fn("inspectRepoDocs")(function* (rawDir, options)
   const skillMdFiles = files.filter((rel) => /^\.agents\/skills\/[^/]+\/SKILL\.md$/u.test(rel));
   const verifyFeatureFiles = files.filter((rel) => /^\.agents\/skills\/verify-[^/]+\/features\/[^/]+\.md$/u.test(rel));
   const textCache = new Map;
-  const readCached = Effect8.fn("readCached")(function* (rel) {
+  const readCached = Effect9.fn("readCached")(function* (rel) {
     const existing = textCache.get(rel);
     if (existing !== undefined)
       return existing;
-    const res = yield* Effect8.result(fsSvc.readText(path9.join(repoDir, rel)));
+    const res = yield* Effect9.result(fsSvc.readText(path9.join(repoDir, rel)));
     if (Result9.isFailure(res))
       return;
     textCache.set(rel, res.success);
@@ -3160,7 +3185,7 @@ var inspectRepoDocs2 = Effect8.fn("inspectRepoDocs")(function* (rawDir, options)
   }
   if (requireReferenceMetadata) {
     const referenceFiles = docsFiles.filter((rel) => rel.startsWith("docs/reference/"));
-    const checkDirProvenance = Effect8.fn("checkDirProvenance")(function* (dirRel) {
+    const checkDirProvenance = Effect9.fn("checkDirProvenance")(function* (dirRel) {
       const readmeRel = `${dirRel}/README.md`;
       if (!fileSet.has(readmeRel))
         return false;
@@ -3228,7 +3253,7 @@ var inspectRepoDocs2 = Effect8.fn("inspectRepoDocs")(function* (rawDir, options)
   }
   return findings;
 });
-var inspectDocsRepositories2 = Effect8.fn("inspectDocsRepositories")(function* (dirs, options) {
+var inspectDocsRepositories2 = Effect9.fn("inspectDocsRepositories")(function* (dirs, options) {
   const fsSvc = yield* DoctorFileSystem;
   const targets = dirs.length > 0 ? dirs : ["."];
   const repos = [];
@@ -3261,8 +3286,8 @@ var inspectDocsRepositories2 = Effect8.fn("inspectDocsRepositories")(function* (
 });
 
 // src/github.ts
-import { spawn as spawn3 } from "node:child_process";
-import { Context as Context2, Effect as Effect9, Layer as Layer2, Result as Result10, Schema as Schema9 } from "effect";
+import { spawn as spawn4 } from "node:child_process";
+import { Context as Context2, Effect as Effect10, Layer as Layer2, Result as Result10, Schema as Schema9 } from "effect";
 
 class DoctorGitHubError extends Schema9.TaggedError()("DoctorGitHubError", {
   repo: Schema9.String,
@@ -3292,12 +3317,12 @@ function parseGitHubRepositoryUrl(rawUrl) {
   }
   return;
 }
-var runGhApi = Effect9.fn("runGhApi")(function* (host, endpoint) {
-  return yield* Effect9.tryPromise({
+var runGhApi = Effect10.fn("runGhApi")(function* (host, endpoint) {
+  return yield* Effect10.tryPromise({
     try: (signal) => {
       const { promise, resolve, reject } = Promise.withResolvers();
       const args = host === "github.com" ? ["api", endpoint] : ["api", "--hostname", host, endpoint];
-      const proc = spawn3("gh", args, {
+      const proc = spawn4("gh", args, {
         stdio: ["ignore", "pipe", "pipe"],
         signal
       });
@@ -3322,7 +3347,7 @@ var runGhApi = Effect9.fn("runGhApi")(function* (host, endpoint) {
   });
 });
 var HTTP_STATUS_RE = /\(HTTP (\d{3})\)/u;
-var request = Effect9.fn("request")(function* (host, endpoint, schema) {
+var request = Effect10.fn("request")(function* (host, endpoint, schema) {
   const { exitCode, stdout, stderr } = yield* runGhApi(host, endpoint);
   if (exitCode !== 0) {
     const status = HTTP_STATUS_RE.exec(stderr)?.[1];
@@ -3332,7 +3357,7 @@ var request = Effect9.fn("request")(function* (host, endpoint, schema) {
       status: status === undefined ? undefined : Number(status)
     });
   }
-  return yield* Schema9.decodeEffect(Schema9.fromJsonString(schema))(stdout).pipe(Effect9.mapError((error) => new DoctorGitHubError({
+  return yield* Schema9.decodeEffect(Schema9.fromJsonString(schema))(stdout).pipe(Effect10.mapError((error) => new DoctorGitHubError({
     repo: endpoint,
     message: `unexpected answer from ${endpoint}: ${error.message}`
   })));
@@ -3367,8 +3392,8 @@ var NO_CLASSIC = {
   requiresPullRequest: false,
   checks: []
 };
-var readClassicProtection = Effect9.fn("readClassicProtection")(function* (host, branchPath) {
-  const read = yield* Effect9.result(request(host, `${branchPath}/protection`, Protection));
+var readClassicProtection = Effect10.fn("readClassicProtection")(function* (host, branchPath) {
+  const read = yield* Effect10.result(request(host, `${branchPath}/protection`, Protection));
   if (Result10.isSuccess(read)) {
     const protection = read.success;
     return {
@@ -3393,10 +3418,10 @@ var readClassicProtection = Effect9.fn("readClassicProtection")(function* (host,
   } : NO_CLASSIC;
 });
 var RULES_PER_PAGE = 100;
-var readRules = Effect9.fn("readRules")(function* (host, rulesPath) {
+var readRules = Effect10.fn("readRules")(function* (host, rulesPath) {
   const rules = [];
   for (let page = 1;; page += 1) {
-    const read = yield* Effect9.result(request(host, `${rulesPath}?per_page=${String(RULES_PER_PAGE)}&page=${String(page)}`, Rules));
+    const read = yield* Effect10.result(request(host, `${rulesPath}?per_page=${String(RULES_PER_PAGE)}&page=${String(page)}`, Rules));
     if (Result10.isFailure(read)) {
       if (isPlanLimit(read.failure))
         return;
@@ -3407,11 +3432,11 @@ var readRules = Effect9.fn("readRules")(function* (host, rulesPath) {
       return rules;
   }
 });
-var inspectGitHubViaGh = Effect9.fn("inspectGitHubViaGh")(function* (target) {
+var inspectGitHubViaGh = Effect10.fn("inspectGitHubViaGh")(function* (target) {
   const repoPath = `repos/${target.owner}/${target.repo}`;
   const { default_branch: defaultBranch } = yield* request(target.host, repoPath, Repository);
   const branch = encodeURIComponent(defaultBranch);
-  const [classic, found] = yield* Effect9.all([
+  const [classic, found] = yield* Effect10.all([
     readClassicProtection(target.host, `${repoPath}/branches/${branch}`),
     readRules(target.host, `${repoPath}/rules/branches/${branch}`)
   ], { concurrency: 2 });
@@ -3920,14 +3945,14 @@ var PLAYWRIGHT = {
 
 // src/self-hosted.ts
 import * as path12 from "node:path";
-import { Effect as Effect11, Option as Option4, Predicate as Predicate8, Result as Result15 } from "effect";
+import { Effect as Effect12, Option as Option4, Predicate as Predicate8, Result as Result15 } from "effect";
 
 // src/tests.ts
 import * as fs6 from "node:fs";
 import * as os2 from "node:os";
 import * as path11 from "node:path";
 import { gzipSync } from "node:zlib";
-import { Clock, Console as Console4, Effect as Effect10, Option as Option2, Result as Result13, Schema as Schema11 } from "effect";
+import { Clock, Console as Console4, Effect as Effect11, Fiber, Option as Option2, Result as Result13, Schema as Schema11 } from "effect";
 
 // src/junit.ts
 import * as path10 from "node:path";
@@ -4003,6 +4028,7 @@ var TestsConfig = Schema11.Struct({
   runner: Schema11.optional(Schema11.Literals(["bun", "vitest"])),
   select: Schema11.optional(Schema11.NonEmptyString),
   also: Schema11.optional(Schema11.Record(Schema11.NonEmptyString, Schema11.NonEmptyString)),
+  alsoAtOnce: Schema11.optional(Schema11.Int.check(Schema11.isGreaterThanOrEqualTo(1))),
   daily: Schema11.optional(Schema11.Array(Schema11.NonEmptyString)),
   parts: Schema11.optional(Schema11.Record(Schema11.NonEmptyString, Globs)),
   inputs: Schema11.optional(Schema11.NonEmptyString),
@@ -4068,7 +4094,7 @@ export default class {
 }
 `;
 var failWith = (message) => new CiError({ message });
-var readText = (file) => Effect10.try({
+var readText = (file) => Effect11.try({
   try: () => fs6.readFileSync(file, "utf8"),
   catch: (error) => failWith(String(error))
 });
@@ -4200,12 +4226,12 @@ ${inputs}`
     };
   });
 }
-var readRecords = Effect10.fnUntraced(function* (folder) {
-  const names = yield* Effect10.try({
+var readRecords = Effect11.fnUntraced(function* (folder) {
+  const names = yield* Effect11.try({
     try: () => fs6.readdirSync(folder),
     catch: (error) => failWith(String(error))
-  }).pipe(Effect10.orElseSucceed(() => []));
-  return yield* Effect10.forEach(names.filter((name) => name.endsWith(".json")).sort((a, b) => a.localeCompare(b, "en", { numeric: true })), (name) => readText(path11.join(folder, name)).pipe(Effect10.flatMap((text) => Effect10.fromResult(Result13.flatMap(parseJsonc(text), decodePassed))), Effect10.option), { concurrency: 1 });
+  }).pipe(Effect11.orElseSucceed(() => []));
+  return yield* Effect11.forEach(names.filter((name) => name.endsWith(".json")).sort((a, b) => a.localeCompare(b, "en", { numeric: true })), (name) => readText(path11.join(folder, name)).pipe(Effect11.flatMap((text) => Effect11.fromResult(Result13.flatMap(parseJsonc(text), decodePassed))), Effect11.option), { concurrency: 1 });
 });
 function rebuild(place, { base, head, pair, tree }) {
   const merge = (one, other) => Result13.map(git(place, "merge-tree", "--write-tree", one, other), (merged) => merged.trim());
@@ -4246,10 +4272,10 @@ function carry(place, config, wanted, known, { inputs }, sources) {
   }
   return carried;
 }
-var readMain = Effect10.fnUntraced(function* (place, config, folder, content, wanted, across) {
+var readMain = Effect11.fnUntraced(function* (place, config, folder, content, wanted, across) {
   const failed = new Set;
   const failures = [];
-  const lost = yield* readText(path11.join(folder, "lost")).pipe(Effect10.option);
+  const lost = yield* readText(path11.join(folder, "lost")).pipe(Effect11.option);
   const records = (yield* readRecords(folder)).map(Option2.filter((record) => record.failed !== undefined));
   if (Option2.isNone(lost) || records.some(Option2.isNone)) {
     return {
@@ -4292,7 +4318,7 @@ var readMain = Effect10.fnUntraced(function* (place, config, folder, content, wa
     ran: new Map(passes.filter(({ head, name }) => failures.every(({ later, names }) => !names.has(name) || later.has(head))).map(({ head, name }) => [name, head]).reverse())
   };
 });
-var plan = Effect10.fnUntraced(function* (place, config, wanted, known, content) {
+var plan = Effect11.fnUntraced(function* (place, config, wanted, known, content) {
   const reuses = ["pull_request", "push"].includes(place.env["GITHUB_EVENT_NAME"] ?? "");
   const folder = place.env[EARLIER] ?? "";
   if (!reuses || folder === "" || Result13.isFailure(content)) {
@@ -4342,25 +4368,25 @@ var plan = Effect10.fnUntraced(function* (place, config, wanted, known, content)
   };
 });
 var maySkip = ({ skipped = [] }, file) => skipped.some(({ files, on }) => matches(files)(file) && (on === undefined || on.some((system) => system === process.platform)));
-var runFiles = Effect10.fnUntraced(function* (place, config, files) {
-  const folder = yield* Effect10.acquireRelease(Effect10.try({
+var runFiles = Effect11.fnUntraced(function* (place, config, files) {
+  const folder = yield* Effect11.acquireRelease(Effect11.try({
     try: () => fs6.mkdtempSync(path11.join(os2.tmpdir(), "effect-tests-")),
     catch: (error) => failWith(String(error))
-  }), (made) => Effect10.sync(() => fs6.rmSync(made, { recursive: true, force: true })));
+  }), (made) => Effect11.sync(() => fs6.rmSync(made, { recursive: true, force: true })));
   const report = path11.join(folder, "report.xml");
   const reporter = path11.join(folder, "reporter.mjs");
   const noUncaught = path11.join(folder, NO_UNCAUGHT);
   if (config.runner === "vitest") {
-    yield* Effect10.try({
+    yield* Effect11.try({
       try: () => fs6.writeFileSync(reporter, REPORTER),
       catch: (error) => failWith(String(error))
     });
   }
-  const exitCode = runShell(place, `${config.run} "$@"`, [
+  const { exitCode } = yield* runShellBeside(place, `${config.run} "$@"`, [
     ...REPORT[config.runner ?? "bun"](report, reporter),
     ...files.map((file) => `./${file}`)
-  ]);
-  const results = yield* readText(report).pipe(Effect10.mapError(() => "the tests left no report"), Effect10.flatMap((text) => Effect10.fromResult(readJunit(text, place.cwd))), Effect10.result);
+  ], "show");
+  const results = yield* readText(report).pipe(Effect11.mapError(() => "the tests left no report"), Effect11.flatMap((text) => Effect11.fromResult(readJunit(text, place.cwd))), Effect11.result);
   const unclear = {
     unexplained: [],
     passed: new Set,
@@ -4392,7 +4418,7 @@ var runFiles = Effect10.fnUntraced(function* (place, config, files) {
     failed,
     exitCode
   };
-}, Effect10.scoped);
+}, Effect11.scoped);
 function whyNoSecondTry(place, base, failed, before) {
   const after = git(place, "status", "--porcelain");
   if (Result13.isFailure(before) || Result13.isFailure(after)) {
@@ -4409,17 +4435,17 @@ function whyNoSecondTry(place, base, failed, before) {
   const own = changed.success.find((file) => failed.includes(file));
   return own === undefined ? undefined : `this pull request changes ${own}`;
 }
-var appendSummary = Effect10.fnUntraced(function* (place, text) {
+var appendSummary = Effect11.fnUntraced(function* (place, text) {
   const file = place.env["GITHUB_STEP_SUMMARY"] ?? "";
   if (file === "")
     return;
-  yield* Effect10.try({
+  yield* Effect11.try({
     try: () => fs6.appendFileSync(file, `${text}
 `),
     catch: (error) => failWith(String(error))
   });
 });
-var listNames = Effect10.fnUntraced(function* (title, names) {
+var listNames = Effect11.fnUntraced(function* (title, names) {
   const all = [...names].sort();
   if (all.length === 0)
     return;
@@ -4428,12 +4454,12 @@ ${all.join(`
 `)}`);
   yield* Console4.log("::endgroup::");
 });
-var runTests = Effect10.fn("runTests")(function* (place, options) {
-  const config = yield* readText(path11.join(place.cwd, TESTS_FILE)).pipe(Effect10.flatMap((text) => Effect10.fromResult(Result13.mapError(parseTests(text), failWith))));
+var runTests = Effect11.fn("runTests")(function* (place, options) {
+  const config = yield* readText(path11.join(place.cwd, TESTS_FILE)).pipe(Effect11.flatMap((text) => Effect11.fromResult(Result13.mapError(parseTests(text), failWith))));
   if (options.part !== undefined && config.runner === "vitest") {
     return yield* failWith("--part works only with Bun's runner. Vitest also runs each file whose path contains a chosen one, so a test could run in two parts");
   }
-  const listed = yield* Effect10.fromResult(Result13.mapError(listFiles(place), failWith));
+  const listed = yield* Effect11.fromResult(Result13.mapError(listFiles(place), failWith));
   const files = listed.filter(matches(config.files)).filter((file) => fs6.existsSync(path11.join(place.cwd, file))).sort();
   if (files.length === 0) {
     return yield* failWith(`${TESTS_FILE}: "files" matches no file`);
@@ -4444,7 +4470,7 @@ var runTests = Effect10.fn("runTests")(function* (place, options) {
   }
   const also = Object.entries(config.also ?? {});
   const known = new Set([...files, ...also.map(([name]) => name)]);
-  const own = options.part === undefined ? known : yield* Effect10.fromResult(Result13.mapError(namesOf(config.parts ?? {}, options.part, known), failWith));
+  const own = options.part === undefined ? known : yield* Effect11.fromResult(Result13.mapError(namesOf(config.parts ?? {}, options.part, known), failWith));
   const base = findBase(place, options);
   const selection = Result13.isSuccess(base) ? select(place, config.select, base.success, known) : { everything: base.failure };
   const chosen = "everything" in selection ? known : new Set(selection);
@@ -4478,7 +4504,7 @@ var runTests = Effect10.fn("runTests")(function* (place, options) {
     return pass === undefined ? [] : [[name, pass]];
   }));
   const inPulls = [...carried.keys()].filter((name) => !kept.has(name));
-  const passesNow = Effect10.fnUntraced(function* (names, reused) {
+  const passesNow = Effect11.fnUntraced(function* (names, reused) {
     if (Result13.isFailure(content))
       return;
     const { head } = content.success;
@@ -4490,7 +4516,7 @@ var runTests = Effect10.fn("runTests")(function* (place, options) {
   yield* passesNow(same, ran);
   if (!isPullRequest(place))
     yield* passesNow(inPulls, ran);
-  const keep = Effect10.fnUntraced(function* () {
+  const keep = Effect11.fnUntraced(function* () {
     const name = place.env[RECORD] ?? "";
     if (name === "" || Result13.isFailure(content))
       return;
@@ -4501,16 +4527,39 @@ var runTests = Effect10.fn("runTests")(function* (place, options) {
         kept: Object.fromEntries(kept),
         failed: run.filter((name) => !kept.has(name))
       }
-    }).pipe(Effect10.mapError((error) => failWith(error.message)));
+    }).pipe(Effect11.mapError((error) => failWith(error.message)));
     const packed = gzipSync(record).toString("base64");
     yield* Console4.log(`::group::Results for later runs
 effect-tests-record ${name} ${packed}
 ::endgroup::`);
   });
   yield* keep();
+  const checks = also.filter(([name]) => run.includes(name));
+  const runCheck = Effect11.fnUntraced(function* ([name, command], output) {
+    const title = `
+${name}: ${command}`;
+    if (output === "show")
+      yield* Console4.log(title);
+    const ended = yield* runShellBeside(place, command, [], output);
+    if (output === "hold")
+      yield* Console4.log(`${title}
+${ended.output}`);
+    if (ended.exitCode === 0) {
+      passed.add(name);
+      yield* passesNow([name]);
+      yield* keep();
+    } else
+      yield* Console4.error(`${name} failed.`);
+    return ended.exitCode;
+  });
+  const beside = config.alsoAtOnce === undefined ? undefined : yield* Effect11.forkChild(Effect11.forEach(checks, (check) => runCheck(check, "hold"), {
+    concurrency: config.alsoAtOnce
+  }));
   const now = run.filter((name) => files.includes(name));
   const unexplained = new Set;
-  if (now.length > 0) {
+  const runAllFiles = Effect11.fnUntraced(function* () {
+    if (now.length === 0)
+      return 0;
     const before = git(place, "status", "--porcelain");
     const first = yield* runFiles(place, config, now);
     for (const file of first.passed)
@@ -4542,20 +4591,22 @@ effect-tests-record ${name} ${packed}
       yield* Console4.log(`::warning title=Unreliable test::These files ${said}. The log of the first try names the failure.`);
       yield* appendSummary(place, `**Unreliable:** ${said}`);
     }
-  }
-  for (const [name, command] of also) {
-    if (!run.includes(name))
-      continue;
-    yield* Console4.log(`
-${name}: ${command}`);
-    const exitCode = runShell(place, command);
-    if (exitCode !== 0) {
-      yield* Console4.error(`${name} failed.`);
-      return exitCode;
+    return 0;
+  });
+  const ofFiles = yield* runAllFiles();
+  if (beside !== undefined) {
+    const ofChecks = yield* Fiber.join(beside);
+    const failure = [ofFiles, ...ofChecks].find((exitCode) => exitCode !== 0);
+    if (failure !== undefined)
+      return failure;
+  } else {
+    if (ofFiles !== 0)
+      return ofFiles;
+    for (const check of checks) {
+      const exitCode = yield* runCheck(check, "show");
+      if (exitCode !== 0)
+        return exitCode;
     }
-    passed.add(name);
-    yield* passesNow([name]);
-    yield* keep();
   }
   return unexplained.size > 0 ? 1 : 0;
 });
@@ -5628,7 +5679,7 @@ var INSTALL_SCRIPTS = [
 var ELSEWHERE_RE = /^(?:--filter|--workspaces?|--recursive|--global|-[Frwg])(?:=|$)/u;
 var isElsewhereFlag = (flag, runner) => ELSEWHERE_RE.test(flag) && !(flag === "-w" && runner === "pnpm");
 function firstFound(items, find) {
-  return Effect11.gen(function* () {
+  return Effect12.gen(function* () {
     for (const item of items) {
       const found = yield* find(item);
       if (found !== undefined)
@@ -5843,11 +5894,11 @@ function readShell2(settings, scope) {
   }
   return "posix";
 }
-var findSelfHosted = Effect11.fn("findSelfHosted")(function* (tool, root, workflowTexts) {
+var findSelfHosted = Effect12.fn("findSelfHosted")(function* (tool, root, workflowTexts) {
   const fsSvc = yield* DoctorFileSystem;
   const workflows = readWorkflows(workflowTexts);
   const packages = new Map;
-  const readScripts = Effect11.fnUntraced(function* (folder) {
+  const readScripts = Effect12.fnUntraced(function* (folder) {
     let current = folder;
     for (;; ) {
       const read = packages.get(current);
@@ -5855,7 +5906,7 @@ var findSelfHosted = Effect11.fn("findSelfHosted")(function* (tool, root, workfl
         return { folder: current, scripts: read };
       const file = path12.join(root, current, "package.json");
       if (yield* fsSvc.exists(file)) {
-        const pkg = yield* readJsoncFile(file).pipe(Effect11.orElseSucceed(() => {
+        const pkg = yield* readJsoncFile(file).pipe(Effect12.orElseSucceed(() => {
           return;
         }));
         const scripts = asFields(asFields(pkg)["scripts"]);
@@ -5879,11 +5930,11 @@ var findSelfHosted = Effect11.fn("findSelfHosted")(function* (tool, root, workfl
       }
       const { words, isElsewhere } = unwrap(command.words);
       if (!isElsewhere && PRINT_RE.test(words[0] ?? "")) {
-        return Effect11.undefined;
+        return Effect12.undefined;
       }
       const image = findPulledImage(command.words);
       if (image !== undefined)
-        return Effect11.succeed(image);
+        return Effect12.succeed(image);
       if (CHANGE_FOLDER_RE.test(words[0] ?? "")) {
         const isFlag = /^-(?:literal)?path$/iu.test(words[1] ?? "");
         folder = enter(folder, words[isFlag ? 2 : 1] ?? "?");
@@ -5901,7 +5952,7 @@ var findSelfHosted = Effect11.fn("findSelfHosted")(function* (tool, root, workfl
     const verb = args.findIndex((arg) => /^(?:pull|run|create|build)$/u.test(arg));
     return verb === -1 ? undefined : args.slice(verb + 1).map((arg) => describeImage(arg.replace(/^[\w-]+=/u, ""))).find((use) => use !== undefined);
   };
-  const findInWords = Effect11.fnUntraced(function* (words, folder, seen) {
+  const findInWords = Effect12.fnUntraced(function* (words, folder, seen) {
     const use = tool.describe(words);
     if (use !== undefined)
       return { use, through: [] };
@@ -5946,45 +5997,45 @@ var findSelfHosted = Effect11.fn("findSelfHosted")(function* (tool, root, workfl
       const body = pkg.scripts[script];
       const key = `${pkg.folder}#${script}`;
       if (!Predicate8.isString(body) || seen.has(key))
-        return Effect11.undefined;
+        return Effect12.undefined;
       seen.add(key);
       const file = path12.posix.join(pkg.folder, "package.json");
       return through(`script \`${script}\` in ${file}`, findInScript(body, pkg.folder, seen));
     });
   });
-  const findInChecks = Effect11.fnUntraced(function* (folder, seen) {
+  const findInChecks = Effect12.fnUntraced(function* (folder, seen) {
     const file = path12.posix.join(folder, CHECKS_FILE);
     if (seen.has(file))
       return;
     seen.add(file);
-    const text = yield* fsSvc.readText(path12.join(root, file)).pipe(Effect11.orElseSucceed(() => ""));
+    const text = yield* fsSvc.readText(path12.join(root, file)).pipe(Effect12.orElseSucceed(() => ""));
     const config = parseChecks(text);
     if (Result15.isFailure(config))
       return;
     return yield* firstFound(config.success.checks, ({ name, run }) => through(`check \`${name}\` in ${file}`, findInScript(run ?? "", folder, seen)));
   });
-  const findInTests = Effect11.fnUntraced(function* (folder, seen) {
+  const findInTests = Effect12.fnUntraced(function* (folder, seen) {
     const file = path12.posix.join(folder, TESTS_FILE);
     if (seen.has(file))
       return;
     seen.add(file);
-    const text = yield* fsSvc.readText(path12.join(root, file)).pipe(Effect11.orElseSucceed(() => ""));
+    const text = yield* fsSvc.readText(path12.join(root, file)).pipe(Effect12.orElseSucceed(() => ""));
     const config = parseTests(text);
     if (Result15.isFailure(config))
       return;
     return yield* firstFound(listCommands(config.success), (command) => through(file, findInScript(command, folder, seen)));
   });
   const searched = new Map;
-  const search = Effect11.fnUntraced(function* (script, folder, shell) {
+  const search = Effect12.fnUntraced(function* (script, folder, shell) {
     const key = [shell, folder, script].join("\x00");
     if (!searched.has(key)) {
       searched.set(key, yield* findInScript(script, folder, new Set, shell));
     }
     return searched.get(key);
   });
-  const through = (step, found) => Effect11.map(found, (result) => result === undefined ? undefined : { use: result.use, through: [...result.through, step] });
+  const through = (step, found) => Effect12.map(found, (result) => result === undefined ? undefined : { use: result.use, through: [...result.through, step] });
   const actions = new Map;
-  const readAction = Effect11.fnUntraced(function* (folder) {
+  const readAction = Effect12.fnUntraced(function* (folder) {
     if (actions.has(folder))
       return actions.get(folder);
     let action;
@@ -5992,13 +6043,13 @@ var findSelfHosted = Effect11.fn("findSelfHosted")(function* (tool, root, workfl
       const file = path12.join(root, folder, name);
       if (!(yield* fsSvc.exists(file)))
         continue;
-      const text = yield* fsSvc.readText(file).pipe(Effect11.orElseSucceed(() => ""));
+      const text = yield* fsSvc.readText(file).pipe(Effect12.orElseSucceed(() => ""));
       action = asFields(readYaml(text));
     }
     actions.set(folder, action);
     return action;
   });
-  const findInAction = Effect11.fnUntraced(function* (uses, passed, scope, trail) {
+  const findInAction = Effect12.fnUntraced(function* (uses, passed, scope, trail) {
     const folder = enter(".", uses);
     if (folder === undefined || trail.includes(folder))
       return;
@@ -6015,41 +6066,41 @@ var findSelfHosted = Effect11.fn("findSelfHosted")(function* (tool, root, workfl
     const found = image === undefined ? findInSteps(runs["steps"], [], { ...scope, inputs: texts }, [
       ...trail,
       folder
-    ]) : Effect11.succeed(image);
+    ]) : Effect12.succeed(image);
     return yield* through(`the action ${uses}`, found);
   });
   const findInSteps = (steps, defaults, scope, trail) => firstFound(asList(steps).map(asFields), (step) => {
     if (!canRun(step["if"], scope))
-      return Effect11.undefined;
+      return Effect12.undefined;
     const { uses, run } = step;
     if (Predicate8.isString(uses)) {
       const image = uses.startsWith("docker://") ? describeImage(uses) : undefined;
       if (image !== undefined)
-        return Effect11.succeed(image);
+        return Effect12.succeed(image);
       const action = tool.action.exec(uses)?.[0];
       if (action !== undefined) {
-        return Effect11.succeed({ use: `\`${action}\``, through: [] });
+        return Effect12.succeed({ use: `\`${action}\``, through: [] });
       }
       if (uses.startsWith("./")) {
         return findInAction(uses, step["with"], scope, trail);
       }
       if (!COMMAND_ACTION_RE.test(uses))
-        return Effect11.undefined;
+        return Effect12.undefined;
       const passed = asFields(step["with"]);
       const command = passed["command"] ?? passed["run"];
       const own = asFields(defaults.at(-1));
       const shell = readShell2([passed["shell"], own["shell"]], scope);
       if (shell === undefined)
-        return Effect11.undefined;
+        return Effect12.undefined;
       const folder = passed["working-directory"] ?? passed["current_path"];
       return firstFound(fillTexts(toText(command), scope), (script) => search(script, readFolder(folder, scope), shell));
     }
     if (!Predicate8.isString(run))
-      return Effect11.undefined;
+      return Effect12.undefined;
     const settings = (key) => [step, ...defaults.map(asFields)].map((place) => place[key]);
     const shell = readShell2(settings("shell"), scope);
     if (shell === undefined)
-      return Effect11.undefined;
+      return Effect12.undefined;
     const start = readFolder(settings("working-directory").find(Predicate8.isNotNullish), scope);
     return firstFound(fillTexts(run, scope), (script) => search(script, start, shell));
   });
@@ -6064,7 +6115,7 @@ var findSelfHosted = Effect11.fn("findSelfHosted")(function* (tool, root, workfl
     return labels.flatMap((label) => readLabels(label, scope));
   });
   const findOwnLabel = (labels) => labels.find((label) => label.startsWith("vars.") ? RUNNER_VARIABLE_RE.test(label.slice("vars.".length)) : label !== "" && !label.includes("?") && (OWN_LABEL_RE.test(label) || !(GITHUB_LABEL_RE.test(label) || CLOUD_LABEL_RE.test(label))));
-  const findInSharedWorkflow = Effect11.fnUntraced(function* (name, passed, scope) {
+  const findInSharedWorkflow = Effect12.fnUntraced(function* (name, passed, scope) {
     const own = passed["runs-on"] ?? "";
     const pullRequestRunner = findOwnLabel(readLabels(own, scope));
     const runner = pullRequestRunner ?? findOwnLabel(readLabels(passed["main-runs-on"] ?? "", scope));
@@ -6102,7 +6153,7 @@ var findSelfHosted = Effect11.fn("findSelfHosted")(function* (tool, root, workfl
   const findInJob = (workflow, job, inputs, trail) => {
     const outer = { inputs, matrix: undefined };
     if (!canRun(job["if"], outer))
-      return Effect11.undefined;
+      return Effect12.undefined;
     return firstFound(matrixRows(job["strategy"], outer), (matrix) => {
       const scope = { inputs, matrix };
       const { uses } = job;
@@ -6114,10 +6165,10 @@ var findSelfHosted = Effect11.fn("findSelfHosted")(function* (tool, root, workfl
         const file = LOCAL_WORKFLOW_RE.exec(uses)?.[1] ?? "";
         const called = workflows.get(file);
         if (called === undefined || trail.includes(file)) {
-          return Effect11.undefined;
+          return Effect12.undefined;
         }
         const passed = readInputs(asFields(readEvents(called["on"])["workflow_call"])["inputs"], job["with"], scope, (input) => [known(defaultOf(input))]);
-        return firstFound(Object.entries(asFields(called["jobs"])), ([id, inner]) => Effect11.map(findInJob(called, asFields(inner), passed, [...trail, file]), (found) => found && {
+        return firstFound(Object.entries(asFields(called["jobs"])), ([id, inner]) => Effect12.map(findInJob(called, asFields(inner), passed, [...trail, file]), (found) => found && {
           ...found,
           through: [...found.through, `job \`${id}\` of ${file}`]
         }));
@@ -6125,7 +6176,7 @@ var findSelfHosted = Effect11.fn("findSelfHosted")(function* (tool, root, workfl
       const labels = readLabels(job["runs-on"], scope);
       const runner = findOwnLabel(labels);
       if (runner === undefined)
-        return Effect11.undefined;
+        return Effect12.undefined;
       const isWindows = WINDOWS_LABEL_RE.test(runner) || labels.some((label) => WINDOWS_LABEL_RE.test(label)) && !labels.some((label) => UNIX_LABEL_RE.test(label));
       const defaults = [
         ...[job, workflow].map((place) => asFields(place["defaults"])["run"]),
@@ -6138,7 +6189,7 @@ var findSelfHosted = Effect11.fn("findSelfHosted")(function* (tool, root, workfl
         place,
         ...evaluate(place, scope).map((value) => isKnown(value) ? value.value : "")
       ]).map((place) => isRecord(place) ? place["image"] : place).flatMap((name) => fillTexts(toText(name), scope)).map(describeImage).find((use) => use !== undefined);
-      return image === undefined ? Effect11.map(findInSteps(job["steps"], defaults, scope, []), (found) => found && { ...found, runner }) : Effect11.succeed({ ...image, runner });
+      return image === undefined ? Effect12.map(findInSteps(job["steps"], defaults, scope, []), (found) => found && { ...found, runner }) : Effect12.succeed({ ...image, runner });
     });
   };
   const calledFiles = new Set([...workflows.values()].flatMap((workflow) => Object.values(asFields(workflow["jobs"])).flatMap((job) => {
@@ -6262,7 +6313,7 @@ function pullRequestChecks(workflowTexts) {
 
 // src/workspaces.ts
 import * as path13 from "node:path";
-import { Effect as Effect12 } from "effect";
+import { Effect as Effect13 } from "effect";
 import * as Yaml2 from "effect/encoding/Yaml";
 var GLOB_RE = /[*?[{(]/u;
 var DEEP_GLOB_RE = /\*\*|[{(]/u;
@@ -6276,15 +6327,15 @@ function readWorkspacePatterns(manifest) {
   const raw = manifest["workspaces"];
   return getStringArray(isRecord(raw) ? raw["packages"] : raw);
 }
-var readPnpmWorkspace = Effect12.fn("readPnpmWorkspace")(function* (root) {
+var readPnpmWorkspace = Effect13.fn("readPnpmWorkspace")(function* (root) {
   const fsSvc = yield* DoctorFileSystem;
   const file = path13.join(root, "pnpm-workspace.yaml");
   if (!(yield* fsSvc.exists(file)))
     return {};
-  const settings = yield* Effect12.fromResult(Yaml2.parse(yield* fsSvc.readText(file))).pipe(Effect12.mapError(({ message }) => new DoctorFsError({ path: file, message: `Invalid YAML: ${message}` })));
+  const settings = yield* Effect13.fromResult(Yaml2.parse(yield* fsSvc.readText(file))).pipe(Effect13.mapError(({ message }) => new DoctorFsError({ path: file, message: `Invalid YAML: ${message}` })));
   return isRecord(settings) ? settings : {};
 });
-var findWorkspaceFolders = Effect12.fn("findWorkspaceFolders")(function* (root, patterns, onPassedOver = () => {
+var findWorkspaceFolders = Effect13.fn("findWorkspaceFolders")(function* (root, patterns, onPassedOver = () => {
   return;
 }) {
   const fsSvc = yield* DoctorFileSystem;
@@ -6293,7 +6344,7 @@ var findWorkspaceFolders = Effect12.fn("findWorkspaceFolders")(function* (root, 
   const unwanted = given.filter((pattern) => pattern.startsWith("!")).map((pattern) => normPosix(pattern.slice(1)));
   const fits = (folder, pattern) => folder === pattern || path13.posix.matchesGlob(folder, pattern) || pattern.endsWith("/**") && path13.posix.matchesGlob(folder, pattern.slice(0, -3));
   const found = new Set;
-  const walk = (folder, pattern, depth) => Effect12.gen(function* () {
+  const walk = (folder, pattern, depth) => Effect13.gen(function* () {
     const isWanted = folder !== "" && folder !== "." && fits(folder, pattern) && !unwanted.some((other) => fits(folder, other));
     const isPackage = isWanted && (yield* fsSvc.exists(path13.join(root, folder, "package.json")));
     if (isPackage)
@@ -6305,7 +6356,7 @@ var findWorkspaceFolders = Effect12.fn("findWorkspaceFolders")(function* (root, 
       return;
     const isDeep = depth === Number.POSITIVE_INFINITY;
     const noEntries = [];
-    const entries = yield* fsSvc.readDirEntries(path13.join(root, folder)).pipe(Effect12.orElseSucceed(() => {
+    const entries = yield* fsSvc.readDirEntries(path13.join(root, folder)).pipe(Effect13.orElseSucceed(() => {
       onPassedOver(folder);
       return noEntries;
     }));
@@ -6497,7 +6548,7 @@ var readCatalogs = (holders) => new Map(holders.filter(isRecord).flatMap(({ cata
   ...isRecord(catalog) ? [["catalog:", getStringMap(catalog)]] : [],
   ...Object.entries(isRecord(catalogs) ? catalogs : {}).map(([name, versions]) => [`catalog:${name}`, getStringMap(versions)])
 ]));
-var readPackageJson = Effect13.fn("readPackageJson")(function* (filePath) {
+var readPackageJson = Effect14.fn("readPackageJson")(function* (filePath) {
   const raw = yield* readJsoncFile(filePath);
   if (!isRecord(raw)) {
     return yield* new DoctorFsError({
@@ -6562,13 +6613,13 @@ function gitignoreHasPattern(content, kind) {
   }
   return false;
 }
-var findSupportedTsgolintVersions = Effect13.fn("findSupportedTsgolintVersions")(function* (repoDir, declaredTsgoVersion) {
+var findSupportedTsgolintVersions = Effect14.fn("findSupportedTsgolintVersions")(function* (repoDir, declaredTsgoVersion) {
   const fsSvc = yield* DoctorFileSystem;
   let searchDir = repoDir;
   for (let depth = 0;depth < 6; depth += 1) {
     const pkgPath = path14.join(searchDir, "node_modules", "@effect", "tsgo", "package.json");
     if (yield* fsSvc.exists(pkgPath)) {
-      const pkgRaw = yield* readJsoncFile(pkgPath).pipe(Effect13.orElseSucceed(() => {
+      const pkgRaw = yield* readJsoncFile(pkgPath).pipe(Effect14.orElseSucceed(() => {
         return;
       }));
       if (isRecord(pkgRaw) && pkgRaw.version === declaredTsgoVersion) {
@@ -6576,11 +6627,11 @@ var findSupportedTsgolintVersions = Effect13.fn("findSupportedTsgolintVersions")
         const platformPkgPath = path14.join(platformDir, "package.json");
         const upstreamPath = path14.join(platformDir, "lib", "upstream.json");
         if ((yield* fsSvc.exists(platformPkgPath)) && (yield* fsSvc.exists(upstreamPath))) {
-          const platformPkgRaw = yield* readJsoncFile(platformPkgPath).pipe(Effect13.orElseSucceed(() => {
+          const platformPkgRaw = yield* readJsoncFile(platformPkgPath).pipe(Effect14.orElseSucceed(() => {
             return;
           }));
           if (isRecord(platformPkgRaw) && platformPkgRaw.version === declaredTsgoVersion) {
-            const upstreamRaw = yield* readJsoncFile(upstreamPath).pipe(Effect13.orElseSucceed(() => {
+            const upstreamRaw = yield* readJsoncFile(upstreamPath).pipe(Effect14.orElseSucceed(() => {
               return;
             }));
             const fromUpstream = extractUpstreamTsgolintVersions(upstreamRaw);
@@ -6591,7 +6642,7 @@ var findSupportedTsgolintVersions = Effect13.fn("findSupportedTsgolintVersions")
         }
         const bundlePath = path14.join(searchDir, "node_modules", "@effect", "tsgo", "dist", "effect-tsgo.cjs");
         if (yield* fsSvc.exists(bundlePath)) {
-          const bundleText = yield* fsSvc.readText(bundlePath).pipe(Effect13.orElseSucceed(() => ""));
+          const bundleText = yield* fsSvc.readText(bundlePath).pipe(Effect14.orElseSucceed(() => ""));
           const extracted = extractTsgoSupportedTsgolintVersions(bundleText);
           if (extracted !== undefined) {
             return extracted;
@@ -6668,14 +6719,14 @@ function mayContainRelevantImport(sourceText) {
 function extractImportedSpecifiers(source, file = "source.ts") {
   return extractModuleImports(source, file).map(({ specifier }) => specifier);
 }
-var findFiles = Effect13.fn("findFiles")(function* (roots, options) {
+var findFiles = Effect14.fn("findFiles")(function* (roots, options) {
   const fsSvc = yield* DoctorFileSystem;
   const found = [];
-  const walk = (currentDir, depth) => Effect13.gen(function* () {
+  const walk = (currentDir, depth) => Effect14.gen(function* () {
     if (depth > options.maxDepth)
       return;
     const emptyEntries = [];
-    const entries = yield* fsSvc.readDirEntries(currentDir).pipe(Effect13.orElseSucceed(() => emptyEntries));
+    const entries = yield* fsSvc.readDirEntries(currentDir).pipe(Effect14.orElseSucceed(() => emptyEntries));
     if (options.skipNestedCheckouts === true && depth > 0 && entries.some(({ name }) => name === ".git")) {
       return;
     }
@@ -6707,7 +6758,7 @@ var findSourceFilesForViteBoundary = (pkgDir) => findFiles(["src", "server", "ui
   maxDepth: 6,
   skip: (name) => NON_SOURCE_FOLDERS.has(name) || name.startsWith("dist-"),
   matches: (name) => SOURCE_FILE_EXT_RE.test(name)
-}).pipe(Effect13.map((files) => files.filter((file) => !TEST_OR_DTS_FILE_RE.test(file))));
+}).pipe(Effect14.map((files) => files.filter((file) => !TEST_OR_DTS_FILE_RE.test(file))));
 function removeCommentLines(text) {
   return text.replace(/^[ \t]*#.*\n?/gmu, "");
 }
@@ -6730,7 +6781,7 @@ var findUntypedJsTests = (repoDir) => findFiles(["tests", "test"].map((name) => 
   maxDepth: 4,
   skip: (name) => name === "node_modules",
   matches: (name) => UNTYPED_JS_TEST_RE.test(name)
-}).pipe(Effect13.map((files) => files.map((file) => path14.relative(repoDir, file))));
+}).pipe(Effect14.map((files) => files.map((file) => path14.relative(repoDir, file))));
 var SCRIPT_CALL_RE = /(?<![\w.@-])(?=((?:bun|npm|pnpm|yarn)[ \t]+[^\n;&|<>()\]},"'`#]+))/gu;
 function expandScriptCommands(text, scripts, home) {
   const seen = new Set;
@@ -6761,9 +6812,9 @@ function expandScriptCommands(text, scripts, home) {
 `);
 }
 var GIT_ORIGIN_URL_RE = /\[remote\s+"origin"\][\s\S]*?^\s*url\s*=\s*(\S+)\s*$/mu;
-var readGitOriginUrl = Effect13.fn("readGitOriginUrl")(function* (repoDir) {
+var readGitOriginUrl = Effect14.fn("readGitOriginUrl")(function* (repoDir) {
   const fsSvc = yield* DoctorFileSystem;
-  const read = (...segments) => fsSvc.readText(path14.resolve(...segments)).pipe(Effect13.orElseSucceed(() => ""));
+  const read = (...segments) => fsSvc.readText(path14.resolve(...segments)).pipe(Effect14.orElseSucceed(() => ""));
   for (const dir of [repoDir, path14.dirname(repoDir)]) {
     const link = /^gitdir:\s*(.+)/u.exec(yield* read(dir, ".git"));
     const gitDir = path14.resolve(dir, link?.[1]?.trim() ?? ".git");
@@ -6774,7 +6825,7 @@ var readGitOriginUrl = Effect13.fn("readGitOriginUrl")(function* (repoDir) {
   }
   return;
 });
-var inspectRepository = Effect13.fn("inspectRepository")(function* (rawDir, options) {
+var inspectRepository = Effect14.fn("inspectRepository")(function* (rawDir, options) {
   const fsSvc = yield* DoctorFileSystem;
   const repoDir = fsSvc.resolve(rawDir);
   const findings = [];
@@ -6792,7 +6843,7 @@ var inspectRepository = Effect13.fn("inspectRepository")(function* (rawDir, opti
       warnCount: 0
     };
   }
-  const rootPkgResult = yield* Effect13.result(readPackageJson(pkgPath));
+  const rootPkgResult = yield* Effect14.result(readPackageJson(pkgPath));
   if (Result16.isFailure(rootPkgResult)) {
     pushFinding("package-json-invalid", "error", rootPkgResult.failure.message, "package.json");
     return {
@@ -6803,7 +6854,7 @@ var inspectRepository = Effect13.fn("inspectRepository")(function* (rawDir, opti
       warnCount: 0
     };
   }
-  const pnpmResult = yield* Effect13.result(readPnpmWorkspace(repoDir));
+  const pnpmResult = yield* Effect14.result(readPnpmWorkspace(repoDir));
   if (Result16.isFailure(pnpmResult)) {
     pushFinding("pnpm-workspace-invalid", "error", pnpmResult.failure.message, "pnpm-workspace.yaml");
   }
@@ -6823,7 +6874,7 @@ var inspectRepository = Effect13.fn("inspectRepository")(function* (rawDir, opti
     ...getStringArray(pnpm["packages"])
   ])) {
     const file = path14.join(folder, "package.json");
-    const result = yield* Effect13.result(readPackageJson(path14.join(repoDir, file)));
+    const result = yield* Effect14.result(readPackageJson(path14.join(repoDir, file)));
     if (Result16.isSuccess(result)) {
       workspacePkgs.push(resolveCatalogs(result.success, catalogs));
     } else {
@@ -6899,7 +6950,7 @@ var inspectRepository = Effect13.fn("inspectRepository")(function* (rawDir, opti
     if (!(yield* fsSvc.exists(bunfigPath))) {
       pushFinding("bunfig-missing", "error", "Bun project is missing bunfig.toml with [run] bun = true, [install] minimumReleaseAge = 86400, and [fmt] printWidth = 80.", "bunfig.toml");
     } else {
-      const bunfigText = yield* fsSvc.readText(bunfigPath).pipe(Effect13.orElseSucceed(() => ""));
+      const bunfigText = yield* fsSvc.readText(bunfigPath).pipe(Effect14.orElseSucceed(() => ""));
       bunfigLinker = extractBunfigLinker(bunfigText);
       findings.push(...inspectBunfig(bunfigText));
     }
@@ -6917,7 +6968,7 @@ var inspectRepository = Effect13.fn("inspectRepository")(function* (rawDir, opti
         }
       }
       for (const dockerfilePath of repoDockerfiles) {
-        const dfText = yield* fsSvc.readText(dockerfilePath).pipe(Effect13.orElseSucceed(() => ""));
+        const dfText = yield* fsSvc.readText(dockerfilePath).pipe(Effect14.orElseSucceed(() => ""));
         const relFile = path14.relative(repoDir, dockerfilePath);
         for (const ref of extractDockerfileBunVersions(dfText)) {
           if (ref.version === undefined) {
@@ -6940,11 +6991,11 @@ var inspectRepository = Effect13.fn("inspectRepository")(function* (rawDir, opti
         break;
       }
     }
-    const viteConfigSpecifiers = viteConfigPath !== undefined ? extractImportedSpecifiers(yield* fsSvc.readText(viteConfigPath).pipe(Effect13.orElseSucceed(() => "")), viteConfigPath) : [];
+    const viteConfigSpecifiers = viteConfigPath !== undefined ? extractImportedSpecifiers(yield* fsSvc.readText(viteConfigPath).pipe(Effect14.orElseSucceed(() => "")), viteConfigPath) : [];
     const sourceFilePaths = yield* findSourceFilesForViteBoundary(pkgDir);
     const sourceFiles = [];
     for (const fullPath of sourceFilePaths) {
-      const sourceText = yield* fsSvc.readText(fullPath).pipe(Effect13.orElseSucceed(() => ""));
+      const sourceText = yield* fsSvc.readText(fullPath).pipe(Effect14.orElseSucceed(() => ""));
       if (!mayContainRelevantImport(sourceText)) {
         continue;
       }
@@ -6972,7 +7023,7 @@ var inspectRepository = Effect13.fn("inspectRepository")(function* (rawDir, opti
   }
   const tsconfigPath = path14.join(repoDir, "tsconfig.json");
   if (yield* fsSvc.exists(tsconfigPath)) {
-    const resolvedResult = yield* Effect13.result(resolveTsconfig(tsconfigPath));
+    const resolvedResult = yield* Effect14.result(resolveTsconfig(tsconfigPath));
     if (Result16.isFailure(resolvedResult)) {
       pushFinding("tsconfig-invalid", "error", resolvedResult.failure.message, "tsconfig.json");
     } else {
@@ -7025,7 +7076,7 @@ var inspectRepository = Effect13.fn("inspectRepository")(function* (rawDir, opti
   }
   const oxlintPath = path14.join(repoDir, ".oxlintrc.json");
   if (yield* fsSvc.exists(oxlintPath)) {
-    const oxlintResult = yield* Effect13.result(readJsoncFile(oxlintPath));
+    const oxlintResult = yield* Effect14.result(readJsoncFile(oxlintPath));
     if (Result16.isFailure(oxlintResult)) {
       pushFinding("oxlint-config-invalid", "error", oxlintResult.failure.message, ".oxlintrc.json");
     } else if (isRecord(oxlintResult.success)) {
@@ -7124,7 +7175,7 @@ var inspectRepository = Effect13.fn("inspectRepository")(function* (rawDir, opti
     if (vscodeSettingsPath === undefined) {
       pushFinding("vscode-ts7-settings-missing", "warn", 'Missing `.vscode/settings.json` configuring TypeScript 7 (`"js/ts.experimental.useTsgo": true` and `"js/ts.tsdk.path": "./node_modules/typescript/bin"`). Copy from `effect-config/vscode/settings.json`.', ".vscode/settings.json");
     } else {
-      const vscodeResult = yield* Effect13.result(readJsoncFile(vscodeSettingsPath));
+      const vscodeResult = yield* Effect14.result(readJsoncFile(vscodeSettingsPath));
       if (Result16.isFailure(vscodeResult) || !isRecord(vscodeResult.success)) {
         pushFinding("vscode-ts7-settings-invalid", "warn", Result16.isFailure(vscodeResult) ? vscodeResult.failure.message : ".vscode/settings.json root must be a JSON object.", ".vscode/settings.json");
       } else {
@@ -7152,7 +7203,7 @@ var inspectRepository = Effect13.fn("inspectRepository")(function* (rawDir, opti
     let combinedGitignore = "";
     for (const candidate of gitignoreCandidates) {
       if (yield* fsSvc.exists(candidate)) {
-        const text = yield* fsSvc.readText(candidate).pipe(Effect13.orElseSucceed(() => ""));
+        const text = yield* fsSvc.readText(candidate).pipe(Effect14.orElseSucceed(() => ""));
         combinedGitignore += `
 ${text}`;
       }
@@ -7171,10 +7222,10 @@ ${text}`;
     let hasAgents = false;
     if (yield* fsSvc.exists(agentsPath)) {
       hasAgents = true;
-      agentsText = yield* fsSvc.readText(agentsPath).pipe(Effect13.orElseSucceed(() => ""));
+      agentsText = yield* fsSvc.readText(agentsPath).pipe(Effect14.orElseSucceed(() => ""));
     } else if (parentHasGit && (yield* fsSvc.exists(parentAgentsPath))) {
       hasAgents = true;
-      agentsText = yield* fsSvc.readText(parentAgentsPath).pipe(Effect13.orElseSucceed(() => ""));
+      agentsText = yield* fsSvc.readText(parentAgentsPath).pipe(Effect14.orElseSucceed(() => ""));
     }
     if (!hasAgents || !agentsText.includes("node_modules/effect/AGENTS.md")) {
       pushFinding("agents-md-missing-effect-pointer", "warn", "AGENTS.md is missing or does not point agents to `node_modules/effect/AGENTS.md`.", "AGENTS.md");
@@ -7191,12 +7242,12 @@ ${text}`;
   }
   const workflowsRoot = (yield* fsSvc.exists(path14.join(repoDir, ".github", "workflows"))) ? path14.join(repoDir, ".github", "workflows") : parentHasGit ? path14.join(parentDir, ".github", "workflows") : path14.join(repoDir, ".github", "workflows");
   const emptyWfEntries = [];
-  const workflowFiles = (yield* fsSvc.listDir(workflowsRoot).pipe(Effect13.orElseSucceed(() => emptyWfEntries))).filter((name) => /\.(?:ya?ml)$/u.test(name));
+  const workflowFiles = (yield* fsSvc.listDir(workflowsRoot).pipe(Effect14.orElseSucceed(() => emptyWfEntries))).filter((name) => /\.(?:ya?ml)$/u.test(name));
   const workflowTexts = new Map;
   if (workflowFiles.length > 0) {
     let combinedWorkflowText = "";
     for (const wfName of workflowFiles) {
-      const wfText = yield* fsSvc.readText(path14.join(workflowsRoot, wfName)).pipe(Effect13.orElseSucceed(() => ""));
+      const wfText = yield* fsSvc.readText(path14.join(workflowsRoot, wfName)).pipe(Effect14.orElseSucceed(() => ""));
       combinedWorkflowText += `
 ${removeCommentLines(wfText)}`;
       workflowTexts.set(wfName, wfText);
@@ -7254,14 +7305,14 @@ ${removeCommentLines(wfText)}`;
       ...repoDockerfiles,
       ...workflowFiles.map((name) => path14.join(workflowsRoot, name))
     ]) {
-      const text = yield* fsSvc.readText(filePath).pipe(Effect13.orElseSucceed(() => ""));
+      const text = yield* fsSvc.readText(filePath).pipe(Effect14.orElseSucceed(() => ""));
       if (findProductionBunInstallsWithoutIgnoreScripts(text)) {
         const relFile = path14.relative(repoDir, filePath);
         pushFinding("production-install-missing-ignore-scripts", "error", `Production \`bun install\` in ${relFile} omits \`--ignore-scripts\`, so package.json \`prepare\` will fail when devDependencies are excluded.`, relFile);
       }
     }
   }
-  const hasViteWebAppInDir = Effect13.fn("hasViteWebAppInDir")(function* (pkg) {
+  const hasViteWebAppInDir = Effect14.fn("hasViteWebAppInDir")(function* (pkg) {
     const pkgDir = path14.dirname(pkg.filePath);
     const scan = pkgImportScans.get(pkg.filePath);
     if (scan?.viteConfigPath === undefined) {
@@ -7318,13 +7369,13 @@ ${removeCommentLines(wfText)}`;
     }
   }
   if (options?.github === true) {
-    const githubSvcOption = yield* Effect13.serviceOption(DoctorGitHub);
+    const githubSvcOption = yield* Effect14.serviceOption(DoctorGitHub);
     if (Option5.isSome(githubSvcOption)) {
       const repoRef = parseGitHubRepositoryUrl(rootPkg.repositoryUrl ?? "") ?? parseGitHubRepositoryUrl((yield* readGitOriginUrl(repoDir)) ?? "");
       if (repoRef === undefined) {
         pushFinding("github-repository-url-missing", "warn", "Cannot audit GitHub rulesets because neither package.json `repository.url` nor `.git/config` origin URL could be parsed.", "package.json");
       } else {
-        const ghResult = yield* Effect13.result(githubSvcOption.value.inspectDefaultBranchProtection(repoRef));
+        const ghResult = yield* Effect14.result(githubSvcOption.value.inspectDefaultBranchProtection(repoRef));
         if (Result16.isFailure(ghResult)) {
           pushFinding("github-audit-failed", "warn", `GitHub ruleset check failed for ${repoRef.owner}/${repoRef.repo}: ${ghResult.failure.message}`);
         } else {
@@ -7366,7 +7417,7 @@ ${removeCommentLines(wfText)}`;
     ...countFindings(findings)
   };
 });
-var inspectRepositories = Effect13.fn("inspectRepositories")(function* (dirs, options) {
+var inspectRepositories = Effect14.fn("inspectRepositories")(function* (dirs, options) {
   const targets = dirs.length > 0 ? dirs : ["."];
   const repos = [];
   for (const dir of targets) {
@@ -7979,8 +8030,8 @@ function runBundledEffectTsgo(options) {
 }
 
 // src/github.ts
-import { spawn as spawn4 } from "node:child_process";
-import { Context as Context3, Effect as Effect14, Layer as Layer3, Result as Result17, Schema as Schema13 } from "effect";
+import { spawn as spawn5 } from "node:child_process";
+import { Context as Context3, Effect as Effect15, Layer as Layer3, Result as Result17, Schema as Schema13 } from "effect";
 
 class DoctorGitHubError2 extends Schema13.TaggedError()("DoctorGitHubError", {
   repo: Schema13.String,
@@ -7994,12 +8045,12 @@ class DoctorGitHub2 extends Context3.Service()("effect-config/github/DoctorGitHu
     inspectDefaultBranchProtection: (target) => inspectGitHubViaGh2(target)
   }));
 }
-var runGhApi2 = Effect14.fn("runGhApi")(function* (host, endpoint) {
-  return yield* Effect14.tryPromise({
+var runGhApi2 = Effect15.fn("runGhApi")(function* (host, endpoint) {
+  return yield* Effect15.tryPromise({
     try: (signal) => {
       const { promise, resolve, reject } = Promise.withResolvers();
       const args = host === "github.com" ? ["api", endpoint] : ["api", "--hostname", host, endpoint];
-      const proc = spawn4("gh", args, {
+      const proc = spawn5("gh", args, {
         stdio: ["ignore", "pipe", "pipe"],
         signal
       });
@@ -8024,7 +8075,7 @@ var runGhApi2 = Effect14.fn("runGhApi")(function* (host, endpoint) {
   });
 });
 var HTTP_STATUS_RE2 = /\(HTTP (\d{3})\)/u;
-var request2 = Effect14.fn("request")(function* (host, endpoint, schema) {
+var request2 = Effect15.fn("request")(function* (host, endpoint, schema) {
   const { exitCode, stdout, stderr } = yield* runGhApi2(host, endpoint);
   if (exitCode !== 0) {
     const status = HTTP_STATUS_RE2.exec(stderr)?.[1];
@@ -8034,7 +8085,7 @@ var request2 = Effect14.fn("request")(function* (host, endpoint, schema) {
       status: status === undefined ? undefined : Number(status)
     });
   }
-  return yield* Schema13.decodeEffect(Schema13.fromJsonString(schema))(stdout).pipe(Effect14.mapError((error) => new DoctorGitHubError2({
+  return yield* Schema13.decodeEffect(Schema13.fromJsonString(schema))(stdout).pipe(Effect15.mapError((error) => new DoctorGitHubError2({
     repo: endpoint,
     message: `unexpected answer from ${endpoint}: ${error.message}`
   })));
@@ -8069,8 +8120,8 @@ var NO_CLASSIC2 = {
   requiresPullRequest: false,
   checks: []
 };
-var readClassicProtection2 = Effect14.fn("readClassicProtection")(function* (host, branchPath) {
-  const read = yield* Effect14.result(request2(host, `${branchPath}/protection`, Protection2));
+var readClassicProtection2 = Effect15.fn("readClassicProtection")(function* (host, branchPath) {
+  const read = yield* Effect15.result(request2(host, `${branchPath}/protection`, Protection2));
   if (Result17.isSuccess(read)) {
     const protection = read.success;
     return {
@@ -8095,10 +8146,10 @@ var readClassicProtection2 = Effect14.fn("readClassicProtection")(function* (hos
   } : NO_CLASSIC2;
 });
 var RULES_PER_PAGE2 = 100;
-var readRules2 = Effect14.fn("readRules")(function* (host, rulesPath) {
+var readRules2 = Effect15.fn("readRules")(function* (host, rulesPath) {
   const rules = [];
   for (let page = 1;; page += 1) {
-    const read = yield* Effect14.result(request2(host, `${rulesPath}?per_page=${String(RULES_PER_PAGE2)}&page=${String(page)}`, Rules2));
+    const read = yield* Effect15.result(request2(host, `${rulesPath}?per_page=${String(RULES_PER_PAGE2)}&page=${String(page)}`, Rules2));
     if (Result17.isFailure(read)) {
       if (isPlanLimit2(read.failure))
         return;
@@ -8109,11 +8160,11 @@ var readRules2 = Effect14.fn("readRules")(function* (host, rulesPath) {
       return rules;
   }
 });
-var inspectGitHubViaGh2 = Effect14.fn("inspectGitHubViaGh")(function* (target) {
+var inspectGitHubViaGh2 = Effect15.fn("inspectGitHubViaGh")(function* (target) {
   const repoPath = `repos/${target.owner}/${target.repo}`;
   const { default_branch: defaultBranch } = yield* request2(target.host, repoPath, Repository2);
   const branch = encodeURIComponent(defaultBranch);
-  const [classic, found] = yield* Effect14.all([
+  const [classic, found] = yield* Effect15.all([
     readClassicProtection2(target.host, `${repoPath}/branches/${branch}`),
     readRules2(target.host, `${repoPath}/rules/branches/${branch}`)
   ], { concurrency: 2 });
@@ -8144,7 +8195,7 @@ import * as fs8 from "node:fs";
 import * as fsp2 from "node:fs/promises";
 import { builtinModules } from "node:module";
 import * as path16 from "node:path";
-import { Console as Console5, Effect as Effect15, Predicate as Predicate11, Result as Result18, Schema as Schema14 } from "effect";
+import { Console as Console5, Effect as Effect16, Predicate as Predicate11, Result as Result18, Schema as Schema14 } from "effect";
 class ModuleBoundaryError extends Schema14.TaggedError()("ModuleBoundaryError", {
   message: Schema14.String
 }) {
@@ -8239,36 +8290,36 @@ function isMissing(error) {
   const code = Predicate11.hasProperty(error, "code") ? error.code : undefined;
   return code === "ENOENT" || code === "ENOTDIR";
 }
-var isNamed = (absPath) => Effect15.tryPromise({
+var isNamed = (absPath) => Effect16.tryPromise({
   try: () => fsp2.stat(absPath),
   catch: () => {
     return;
   }
-}).pipe(Effect15.map((stats) => stats.isFile()), Effect15.catch(() => Effect15.tryPromise({
+}).pipe(Effect16.map((stats) => stats.isFile()), Effect16.catch(() => Effect16.tryPromise({
   try: () => fsp2.lstat(absPath),
   catch: isMissing
-}).pipe(Effect15.as(true), Effect15.catch((isGone) => Effect15.succeed(!isGone)))));
-var isShutFolder = (absDir) => Effect15.tryPromise({
+}).pipe(Effect16.as(true), Effect16.catch((isGone) => Effect16.succeed(!isGone)))));
+var isShutFolder = (absDir) => Effect16.tryPromise({
   try: () => fsp2.readdir(absDir),
   catch: isMissing
-}).pipe(Effect15.as(false), Effect15.catch((isGone) => Effect15.succeed(!isGone)));
-var realPathOf = (absPath) => Effect15.tryPromise({
+}).pipe(Effect16.as(false), Effect16.catch((isGone) => Effect16.succeed(!isGone)));
+var realPathOf = (absPath) => Effect16.tryPromise({
   try: () => fsp2.realpath(absPath),
   catch: () => {
     return;
   }
-}).pipe(Effect15.orElseSucceed(() => {
+}).pipe(Effect16.orElseSucceed(() => {
   return;
 }));
 function diskSpelling(root) {
   const fold = (name) => name.normalize("NFC").toLowerCase();
   const listings = new Map;
-  const listingOf = Effect15.fnUntraced(function* (dir) {
+  const listingOf = Effect16.fnUntraced(function* (dir) {
     const known = listings.get(dir);
     if (known !== undefined)
       return known;
     const fsSvc = yield* DoctorFileSystem;
-    const names = yield* fsSvc.listDir(dir).pipe(Effect15.orElseSucceed(() => []));
+    const names = yield* fsSvc.listDir(dir).pipe(Effect16.orElseSucceed(() => []));
     const listing = {
       names: new Set(names),
       byFold: new Map(names.map((name) => [fold(name), name]))
@@ -8276,7 +8327,7 @@ function diskSpelling(root) {
     listings.set(dir, listing);
     return listing;
   });
-  return Effect15.fnUntraced(function* (rel) {
+  return Effect16.fnUntraced(function* (rel) {
     const fsSvc = yield* DoctorFileSystem;
     const names = [];
     for (const name of rel.split("/")) {
@@ -8289,12 +8340,12 @@ function diskSpelling(root) {
     return names.join("/");
   });
 }
-var isReadableFolder = (absPath) => Effect15.tryPromise({
+var isReadableFolder = (absPath) => Effect16.tryPromise({
   try: () => fsp2.readdir(absPath),
   catch: () => {
     return;
   }
-}).pipe(Effect15.as(true), Effect15.orElseSucceed(() => false));
+}).pipe(Effect16.as(true), Effect16.orElseSucceed(() => false));
 function quoted(names) {
   return [...names].map((name) => `"${name}"`).join(", ");
 }
@@ -8313,7 +8364,7 @@ function readJsoncSync(filePath) {
     return Result18.fail(error instanceof Error ? error.message : String(error));
   }
 }
-var readManifest = Effect15.fnUntraced(function* (root, dir) {
+var readManifest = Effect16.fnUntraced(function* (root, dir) {
   const file = path16.join(dir, "package.json");
   const parsed = readJsoncSync(file);
   if (Result18.isSuccess(parsed) && isRecord(parsed.success)) {
@@ -8391,11 +8442,11 @@ function resolveFile(root, rawAbs) {
   }
   return;
 }
-var isLinked = Effect15.fnUntraced(function* (root, dirRel) {
+var isLinked = Effect16.fnUntraced(function* (root, dirRel) {
   const fsSvc = yield* DoctorFileSystem;
   let parent = root;
   for (const part of dirRel.split("/")) {
-    const entries = yield* fsSvc.readDirEntries(parent).pipe(Effect15.orElseSucceed(() => []));
+    const entries = yield* fsSvc.readDirEntries(parent).pipe(Effect16.orElseSucceed(() => []));
     if (entries.some((entry) => entry.name === part && entry.isSymbolicLink)) {
       return true;
     }
@@ -8403,12 +8454,12 @@ var isLinked = Effect15.fnUntraced(function* (root, dirRel) {
   }
   return false;
 });
-var discoverWorkspaces = Effect15.fnUntraced(function* (root, pnpmPatterns, scopeOf, excludeDirs, warn) {
+var discoverWorkspaces = Effect16.fnUntraced(function* (root, pnpmPatterns, scopeOf, excludeDirs, warn) {
   const warnUnlessExcluded = (dirRel, warning) => {
     if (!dirRel.split("/").some((name) => excludeDirs.has(name)))
       warn(warning);
   };
-  const manifestOf = Effect15.fnUntraced(function* (dirRel) {
+  const manifestOf = Effect16.fnUntraced(function* (dirRel) {
     const { fields, warning } = yield* readManifest(root, path16.join(root, dirRel));
     if (warning !== undefined)
       warnUnlessExcluded(dirRel, warning);
@@ -8424,7 +8475,7 @@ var discoverWorkspaces = Effect15.fnUntraced(function* (root, pnpmPatterns, scop
   const folders = yield* findWorkspaceFolders(root, patterns, (folder) => {
     passedOver.add(folder);
   });
-  const onlyOwn = (found) => Effect15.filter(found.filter((dirRel) => !isBuildOutput(dirRel) && !dirRel.startsWith("../")), (dirRel) => Effect15.map(isLinked(root, dirRel), (linked) => !linked));
+  const onlyOwn = (found) => Effect16.filter(found.filter((dirRel) => !isBuildOutput(dirRel) && !dirRel.startsWith("../")), (dirRel) => Effect16.map(isLinked(root, dirRel), (linked) => !linked));
   const dirs = yield* onlyOwn(folders);
   for (const dirRel of yield* onlyOwn([...passedOver])) {
     if (yield* isShutFolder(path16.join(root, dirRel))) {
@@ -8795,7 +8846,7 @@ function compareCycles(baseline, cycles, cutGroups, currentImports) {
     uncheckedImports: [...currentImports].filter((key) => !known.has(key) && mayBeOld(key))
   };
 }
-var checkModuleBoundaries = Effect15.fn("checkModuleBoundaries")(function* (rootInput, options = {}) {
+var checkModuleBoundaries = Effect16.fn("checkModuleBoundaries")(function* (rootInput, options = {}) {
   const givenRoot = path16.resolve(rootInput);
   if (!fs8.existsSync(givenRoot)) {
     return yield* new ModuleBoundaryError({
@@ -8810,7 +8861,7 @@ var checkModuleBoundaries = Effect15.fn("checkModuleBoundaries")(function* (root
     warnings.add(warning);
   };
   const scopes = new Map;
-  const scopeOf = (dir) => Effect15.gen(function* () {
+  const scopeOf = (dir) => Effect16.gen(function* () {
     const known = scopes.get(dir);
     if (known !== undefined)
       return known;
@@ -8819,9 +8870,9 @@ var checkModuleBoundaries = Effect15.fn("checkModuleBoundaries")(function* (root
     const tsconfigPath = path16.join(dir, "tsconfig.json");
     const tsconfigRel = normPosix(path16.relative(root, tsconfigPath));
     const found = [];
-    const own = (yield* isNamed(tsconfigPath)) ? yield* resolveTsconfigPaths(tsconfigPath).pipe(Effect15.catch((error) => {
+    const own = (yield* isNamed(tsconfigPath)) ? yield* resolveTsconfigPaths(tsconfigPath).pipe(Effect16.catch((error) => {
       found.push(`${tsconfigRel} can't be read (${error.message}). Any import through "paths" or "outDir" from there went unchecked.`);
-      return Effect15.undefined;
+      return Effect16.undefined;
     })) : undefined;
     if (own !== undefined && own.unresolvedExtends.length > 0) {
       found.push(`${tsconfigRel} extends ${quoted(new Set(own.unresolvedExtends))}, which can't be read. Any import through "paths" or "outDir" from there went unchecked.`);
@@ -8837,7 +8888,7 @@ var checkModuleBoundaries = Effect15.fn("checkModuleBoundaries")(function* (root
     scopes.set(dir, scope);
     return scope;
   });
-  const pnpm = yield* readPnpmWorkspace(root).pipe(Effect15.mapError((error) => new ModuleBoundaryError({
+  const pnpm = yield* readPnpmWorkspace(root).pipe(Effect16.mapError((error) => new ModuleBoundaryError({
     message: `Failed to read ${error.path}: ${error.message}`
   })));
   const pnpmPatterns = getStringArray(pnpm["packages"]);
@@ -8972,7 +9023,7 @@ var checkModuleBoundaries = Effect15.fn("checkModuleBoundaries")(function* (root
     return found;
   };
   const zoneIn = (zones, rel) => zones.find(({ prefix }) => inDir(rel, prefix))?.zone ?? workspaceOfFile(rel)?.name ?? OTHER_ZONE;
-  const zonesOfFile = Effect15.fnUntraced(function* (rel) {
+  const zonesOfFile = Effect16.fnUntraced(function* (rel) {
     if (forbiddenMap.size === 0)
       return [];
     const written = zoneIn(writtenZones, rel);
@@ -8993,7 +9044,7 @@ var checkModuleBoundaries = Effect15.fn("checkModuleBoundaries")(function* (root
     const fromRel = normPosix(path16.relative(root, absPath));
     const fromWs = workspaceOfFile(fromRel);
     const fromZones = yield* zonesOfFile(fromRel);
-    const src = yield* Effect15.tryPromise({
+    const src = yield* Effect16.tryPromise({
       try: (signal) => fsp2.readFile(absPath, { encoding: "utf8", signal }),
       catch: (error) => new ModuleBoundaryError({
         message: error instanceof Error ? error.message : String(error)
@@ -9095,7 +9146,7 @@ var checkModuleBoundaries = Effect15.fn("checkModuleBoundaries")(function* (root
     exitCode: failed ? 1 : 0
   };
   return report;
-}, Effect15.provide(DoctorFileSystem.live));
+}, Effect16.provide(DoctorFileSystem.live));
 function cutNotes(report) {
   const notes = report.cutGroups.map(({ files, imports }) => `INFO the list of cycles stops at ${String(MAX_CYCLES_PER_SCC)} for a group of ${String(files.length)} files, the first of which is ${files[0] ?? ""}. A baseline compares the group's ${String(imports.length)} imports instead.`);
   const unchecked = report.ratchet?.uncheckedImports.length ?? 0;
@@ -9148,7 +9199,7 @@ function formatModuleBoundaryReport(report) {
   return lines.join(`
 `);
 }
-var writeBaseline = Effect15.fnUntraced(function* (target, report) {
+var writeBaseline = Effect16.fnUntraced(function* (target, report) {
   const snapshot = {
     version: 1,
     violations: report.violations.map((v) => v.key),
@@ -9161,11 +9212,11 @@ var writeBaseline = Effect15.fnUntraced(function* (target, report) {
   const failed = (error) => new ModuleBoundaryError({
     message: error instanceof Error ? error.message : String(error)
   });
-  yield* Effect15.tryPromise({
+  yield* Effect16.tryPromise({
     try: () => fsp2.mkdir(path16.dirname(target), { recursive: true }),
     catch: failed
   });
-  yield* Effect15.tryPromise({
+  yield* Effect16.tryPromise({
     try: (signal) => fsp2.writeFile(target, `${JSON.stringify(snapshot, null, 2)}
 `, {
       encoding: "utf8",
@@ -9252,7 +9303,7 @@ function parseModuleBoundariesArgs(argv) {
     error
   };
 }
-var runModuleBoundariesCli = Effect15.fn("runModuleBoundariesCli")(function* (argv) {
+var runModuleBoundariesCli = Effect16.fn("runModuleBoundariesCli")(function* (argv) {
   const parsed = parseModuleBoundariesArgs(argv);
   if (parsed.help) {
     yield* Console5.log(MODULE_BOUNDARIES_USAGE);
@@ -9337,12 +9388,12 @@ ${MODULE_BOUNDARIES_USAGE}`);
 });
 
 // src/ratchet.ts
-import { spawn as spawn5, spawnSync as spawnSync3 } from "node:child_process";
+import { spawn as spawn6, spawnSync as spawnSync3 } from "node:child_process";
 import * as fs10 from "node:fs";
 import * as os3 from "node:os";
 import * as path18 from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
-import { Console as Console6, Effect as Effect16, Result as Result19, Schema as Schema15 } from "effect";
+import { Console as Console6, Effect as Effect17, Result as Result19, Schema as Schema15 } from "effect";
 
 // src/effect-tsgo-env.ts
 import * as fs9 from "node:fs";
@@ -9927,17 +9978,17 @@ var decodeReport = Schema15.decodeUnknownResult(Schema15.Struct({
   }))
 }), { onExcessProperty: "ignore" });
 var ownText = (cause) => cause instanceof Error ? cause.message : String(cause);
-var attempt = (what, run) => Effect16.try({
+var attempt = (what, run) => Effect17.try({
   try: run,
   catch: (cause) => new RatchetError({ message: `Cannot ${what}: ${ownText(cause)}` })
 });
-var orFail = (result, what) => Effect16.fromResult(Result19.mapError(result, (reason) => new RatchetError({ message: `${what}: ${reason}` })));
+var orFail = (result, what) => Effect17.fromResult(Result19.mapError(result, (reason) => new RatchetError({ message: `${what}: ${reason}` })));
 var packageRoot = path18.resolve(path18.dirname(fileURLToPath3(import.meta.url)), "..");
 var readReport = (stdout) => Result19.flatMap(Result19.mapError(parseJsonc(stdout.slice(Math.max(0, stdout.search(/\{\s*"diagnostics"/u)))), String), (value) => Result19.mapError(decodeReport(value), String));
-var lint = Effect16.fn("lint")(function* (files, settings, env) {
+var lint = Effect17.fn("lint")(function* (files, settings, env) {
   if (files.size === 0)
     return { found: [], unreadable: [] };
-  const run = yield* Effect16.acquireUseRelease(attempt("make a folder for copies", () => fs10.mkdtempSync(path18.join(os3.tmpdir(), "effect-ratchet-"))), (copies) => Effect16.gen(function* () {
+  const run = yield* Effect17.acquireUseRelease(attempt("make a folder for copies", () => fs10.mkdtempSync(path18.join(os3.tmpdir(), "effect-ratchet-"))), (copies) => Effect17.gen(function* () {
     const command = yield* attempt("prepare Oxlint copies", () => {
       for (const [file, text] of [...files, ...OWN_FILES]) {
         const target = path18.join(copies, file);
@@ -9960,10 +10011,10 @@ var lint = Effect16.fn("lint")(function* (files, settings, env) {
         cwd: copies
       });
     });
-    return yield* Effect16.tryPromise({
+    return yield* Effect17.tryPromise({
       try: (signal) => {
         const { promise, resolve } = Promise.withResolvers();
-        const proc = spawn5(command.command, [...command.args], {
+        const proc = spawn6(command.command, [...command.args], {
           cwd: command.cwd,
           env: command.env,
           signal,
@@ -9993,7 +10044,7 @@ var lint = Effect16.fn("lint")(function* (files, settings, env) {
         message: `Cannot run Oxlint: ${ownText(cause)}`
       })
     });
-  }), (copies) => Effect16.sync(() => fs10.rmSync(copies, { recursive: true, force: true })));
+  }), (copies) => Effect17.sync(() => fs10.rmSync(copies, { recursive: true, force: true })));
   const report = yield* orFail(Result19.mapError(readReport(run.stdout), (reason) => run.error?.message ?? (run.stderr.trim() || run.stdout.trim().slice(0, 2000) || reason)), "Oxlint gave no report");
   const all = report.diagnostics.map(({ code, message, filename, labels }) => {
     const file = filename.replaceAll("\\", "/");
@@ -10011,7 +10062,7 @@ var lint = Effect16.fn("lint")(function* (files, settings, env) {
   const places = (isPlace) => all.filter(({ code, found }) => found.file !== PROBE && (code?.startsWith("anti-slop(") ?? false) === isPlace).map(({ found }) => found);
   return { found: places(true), unreadable: places(false) };
 });
-var readSettings = Effect16.fn("readSettings")(function* (root) {
+var readSettings = Effect17.fn("readSettings")(function* (root) {
   const target = path18.join(root, RATCHET_FILE);
   const text = yield* attempt(`read ${target}`, () => fs10.existsSync(target) ? fs10.readFileSync(target, "utf8") : "{}");
   const settings = yield* orFail(Result19.flatMap(Result19.mapError(parseJsonc(text), String), (value) => Result19.mapError(decodeSettings(value), String)), `${target} isn't valid`);
@@ -10054,7 +10105,7 @@ function parseCatFileBatch(files, output) {
   }
   return result;
 }
-var readBefore = (project, base, files) => Effect16.try({
+var readBefore = (project, base, files) => Effect17.try({
   try: () => {
     if (files.length === 0)
       return new Map;
@@ -10086,7 +10137,7 @@ var readBefore = (project, base, files) => Effect16.try({
     return out;
   },
   catch: () => new Map
-}).pipe(Effect16.orElseSucceed(() => new Map));
+}).pipe(Effect17.orElseSucceed(() => new Map));
 function unpaired(before, now, key) {
   const left = new Map;
   for (const place of before) {
@@ -10102,7 +10153,7 @@ ${text}`;
 ${code(place)}`);
   return unpaired(inFile.before, inFile.now, code).now;
 }
-var showAll = Effect16.fn("showAll")(function* (found) {
+var showAll = Effect17.fn("showAll")(function* (found) {
   const files = new Map;
   for (const { file } of found)
     files.set(file, (files.get(file) ?? 0) + 1);
@@ -10113,7 +10164,7 @@ var showAll = Effect16.fn("showAll")(function* (found) {
 `));
   return 0;
 });
-var runRatchet = Effect16.fn("runRatchet")(function* ({ cwd, env }, { all }) {
+var runRatchet = Effect17.fn("runRatchet")(function* ({ cwd, env }, { all }) {
   const root = (yield* orFail(git({ cwd, env }, "rev-parse", "--show-toplevel"), "This isn't a Git repository")).trim();
   const project = { cwd: root, env };
   const settings = yield* readSettings(root);
@@ -10132,7 +10183,7 @@ var runRatchet = Effect16.fn("runRatchet")(function* ({ cwd, env }, { all }) {
   const files = changed.map((file) => file.replaceAll("\\", "/")).filter(counts);
   const beforeFiles = yield* readBefore(project, base, files);
   const nowFiles = yield* readNow(root, files);
-  const [before, now] = yield* Effect16.all([lint(beforeFiles, settings, env), lint(nowFiles, settings, env)], { concurrency: 2 });
+  const [before, now] = yield* Effect17.all([lint(beforeFiles, settings, env), lint(nowFiles, settings, env)], { concurrency: 2 });
   const broken = now.unreadable[0];
   if (broken !== undefined) {
     return yield* new RatchetError({
@@ -10164,7 +10215,7 @@ import * as fs11 from "node:fs";
 import * as os4 from "node:os";
 import * as path19 from "node:path";
 import { gzipSync as gzipSync2 } from "node:zlib";
-import { Clock as Clock2, Console as Console7, Effect as Effect17, Option as Option6, Result as Result20, Schema as Schema16 } from "effect";
+import { Clock as Clock2, Console as Console7, Effect as Effect18, Fiber as Fiber2, Option as Option6, Result as Result20, Schema as Schema16 } from "effect";
 var TESTS_FILE2 = ".effect-tests.json";
 var TestsConfig2 = Schema16.Struct({
   $schema: Schema16.optional(Schema16.String),
@@ -10173,6 +10224,7 @@ var TestsConfig2 = Schema16.Struct({
   runner: Schema16.optional(Schema16.Literals(["bun", "vitest"])),
   select: Schema16.optional(Schema16.NonEmptyString),
   also: Schema16.optional(Schema16.Record(Schema16.NonEmptyString, Schema16.NonEmptyString)),
+  alsoAtOnce: Schema16.optional(Schema16.Int.check(Schema16.isGreaterThanOrEqualTo(1))),
   daily: Schema16.optional(Schema16.Array(Schema16.NonEmptyString)),
   parts: Schema16.optional(Schema16.Record(Schema16.NonEmptyString, Globs)),
   inputs: Schema16.optional(Schema16.NonEmptyString),
@@ -10238,7 +10290,7 @@ export default class {
 }
 `;
 var failWith2 = (message) => new CiError({ message });
-var readText2 = (file) => Effect17.try({
+var readText2 = (file) => Effect18.try({
   try: () => fs11.readFileSync(file, "utf8"),
   catch: (error) => failWith2(String(error))
 });
@@ -10357,12 +10409,12 @@ ${inputs}`
     };
   });
 }
-var readRecords3 = Effect17.fnUntraced(function* (folder) {
-  const names = yield* Effect17.try({
+var readRecords3 = Effect18.fnUntraced(function* (folder) {
+  const names = yield* Effect18.try({
     try: () => fs11.readdirSync(folder),
     catch: (error) => failWith2(String(error))
-  }).pipe(Effect17.orElseSucceed(() => []));
-  return yield* Effect17.forEach(names.filter((name) => name.endsWith(".json")).sort((a, b) => a.localeCompare(b, "en", { numeric: true })), (name) => readText2(path19.join(folder, name)).pipe(Effect17.flatMap((text) => Effect17.fromResult(Result20.flatMap(parseJsonc(text), decodePassed2))), Effect17.option), { concurrency: 1 });
+  }).pipe(Effect18.orElseSucceed(() => []));
+  return yield* Effect18.forEach(names.filter((name) => name.endsWith(".json")).sort((a, b) => a.localeCompare(b, "en", { numeric: true })), (name) => readText2(path19.join(folder, name)).pipe(Effect18.flatMap((text) => Effect18.fromResult(Result20.flatMap(parseJsonc(text), decodePassed2))), Effect18.option), { concurrency: 1 });
 });
 function rebuild2(place, { base, head, pair, tree }) {
   const merge = (one, other) => Result20.map(git(place, "merge-tree", "--write-tree", one, other), (merged) => merged.trim());
@@ -10403,10 +10455,10 @@ function carry2(place, config, wanted, known, { inputs }, sources) {
   }
   return carried;
 }
-var readMain2 = Effect17.fnUntraced(function* (place, config, folder, content, wanted, across) {
+var readMain2 = Effect18.fnUntraced(function* (place, config, folder, content, wanted, across) {
   const failed = new Set;
   const failures = [];
-  const lost = yield* readText2(path19.join(folder, "lost")).pipe(Effect17.option);
+  const lost = yield* readText2(path19.join(folder, "lost")).pipe(Effect18.option);
   const records = (yield* readRecords3(folder)).map(Option6.filter((record) => record.failed !== undefined));
   if (Option6.isNone(lost) || records.some(Option6.isNone)) {
     return {
@@ -10449,7 +10501,7 @@ var readMain2 = Effect17.fnUntraced(function* (place, config, folder, content, w
     ran: new Map(passes.filter(({ head, name }) => failures.every(({ later, names }) => !names.has(name) || later.has(head))).map(({ head, name }) => [name, head]).reverse())
   };
 });
-var plan2 = Effect17.fnUntraced(function* (place, config, wanted, known, content) {
+var plan2 = Effect18.fnUntraced(function* (place, config, wanted, known, content) {
   const reuses = ["pull_request", "push"].includes(place.env["GITHUB_EVENT_NAME"] ?? "");
   const folder = place.env[EARLIER2] ?? "";
   if (!reuses || folder === "" || Result20.isFailure(content)) {
@@ -10499,25 +10551,25 @@ var plan2 = Effect17.fnUntraced(function* (place, config, wanted, known, content
   };
 });
 var maySkip2 = ({ skipped = [] }, file) => skipped.some(({ files, on }) => matches(files)(file) && (on === undefined || on.some((system) => system === process.platform)));
-var runFiles2 = Effect17.fnUntraced(function* (place, config, files) {
-  const folder = yield* Effect17.acquireRelease(Effect17.try({
+var runFiles2 = Effect18.fnUntraced(function* (place, config, files) {
+  const folder = yield* Effect18.acquireRelease(Effect18.try({
     try: () => fs11.mkdtempSync(path19.join(os4.tmpdir(), "effect-tests-")),
     catch: (error) => failWith2(String(error))
-  }), (made) => Effect17.sync(() => fs11.rmSync(made, { recursive: true, force: true })));
+  }), (made) => Effect18.sync(() => fs11.rmSync(made, { recursive: true, force: true })));
   const report = path19.join(folder, "report.xml");
   const reporter = path19.join(folder, "reporter.mjs");
   const noUncaught = path19.join(folder, NO_UNCAUGHT2);
   if (config.runner === "vitest") {
-    yield* Effect17.try({
+    yield* Effect18.try({
       try: () => fs11.writeFileSync(reporter, REPORTER2),
       catch: (error) => failWith2(String(error))
     });
   }
-  const exitCode = runShell(place, `${config.run} "$@"`, [
+  const { exitCode } = yield* runShellBeside(place, `${config.run} "$@"`, [
     ...REPORT2[config.runner ?? "bun"](report, reporter),
     ...files.map((file) => `./${file}`)
-  ]);
-  const results = yield* readText2(report).pipe(Effect17.mapError(() => "the tests left no report"), Effect17.flatMap((text) => Effect17.fromResult(readJunit(text, place.cwd))), Effect17.result);
+  ], "show");
+  const results = yield* readText2(report).pipe(Effect18.mapError(() => "the tests left no report"), Effect18.flatMap((text) => Effect18.fromResult(readJunit(text, place.cwd))), Effect18.result);
   const unclear = {
     unexplained: [],
     passed: new Set,
@@ -10549,7 +10601,7 @@ var runFiles2 = Effect17.fnUntraced(function* (place, config, files) {
     failed,
     exitCode
   };
-}, Effect17.scoped);
+}, Effect18.scoped);
 function whyNoSecondTry2(place, base, failed, before) {
   const after = git(place, "status", "--porcelain");
   if (Result20.isFailure(before) || Result20.isFailure(after)) {
@@ -10566,17 +10618,17 @@ function whyNoSecondTry2(place, base, failed, before) {
   const own = changed.success.find((file) => failed.includes(file));
   return own === undefined ? undefined : `this pull request changes ${own}`;
 }
-var appendSummary2 = Effect17.fnUntraced(function* (place, text) {
+var appendSummary2 = Effect18.fnUntraced(function* (place, text) {
   const file = place.env["GITHUB_STEP_SUMMARY"] ?? "";
   if (file === "")
     return;
-  yield* Effect17.try({
+  yield* Effect18.try({
     try: () => fs11.appendFileSync(file, `${text}
 `),
     catch: (error) => failWith2(String(error))
   });
 });
-var listNames2 = Effect17.fnUntraced(function* (title, names) {
+var listNames2 = Effect18.fnUntraced(function* (title, names) {
   const all = [...names].sort();
   if (all.length === 0)
     return;
@@ -10585,12 +10637,12 @@ ${all.join(`
 `)}`);
   yield* Console7.log("::endgroup::");
 });
-var runTests2 = Effect17.fn("runTests")(function* (place, options) {
-  const config = yield* readText2(path19.join(place.cwd, TESTS_FILE2)).pipe(Effect17.flatMap((text) => Effect17.fromResult(Result20.mapError(parseTests2(text), failWith2))));
+var runTests2 = Effect18.fn("runTests")(function* (place, options) {
+  const config = yield* readText2(path19.join(place.cwd, TESTS_FILE2)).pipe(Effect18.flatMap((text) => Effect18.fromResult(Result20.mapError(parseTests2(text), failWith2))));
   if (options.part !== undefined && config.runner === "vitest") {
     return yield* failWith2("--part works only with Bun's runner. Vitest also runs each file whose path contains a chosen one, so a test could run in two parts");
   }
-  const listed = yield* Effect17.fromResult(Result20.mapError(listFiles(place), failWith2));
+  const listed = yield* Effect18.fromResult(Result20.mapError(listFiles(place), failWith2));
   const files = listed.filter(matches(config.files)).filter((file) => fs11.existsSync(path19.join(place.cwd, file))).sort();
   if (files.length === 0) {
     return yield* failWith2(`${TESTS_FILE2}: "files" matches no file`);
@@ -10601,7 +10653,7 @@ var runTests2 = Effect17.fn("runTests")(function* (place, options) {
   }
   const also = Object.entries(config.also ?? {});
   const known = new Set([...files, ...also.map(([name]) => name)]);
-  const own = options.part === undefined ? known : yield* Effect17.fromResult(Result20.mapError(namesOf2(config.parts ?? {}, options.part, known), failWith2));
+  const own = options.part === undefined ? known : yield* Effect18.fromResult(Result20.mapError(namesOf2(config.parts ?? {}, options.part, known), failWith2));
   const base = findBase(place, options);
   const selection = Result20.isSuccess(base) ? select2(place, config.select, base.success, known) : { everything: base.failure };
   const chosen = "everything" in selection ? known : new Set(selection);
@@ -10635,7 +10687,7 @@ var runTests2 = Effect17.fn("runTests")(function* (place, options) {
     return pass === undefined ? [] : [[name, pass]];
   }));
   const inPulls = [...carried.keys()].filter((name) => !kept.has(name));
-  const passesNow = Effect17.fnUntraced(function* (names, reused) {
+  const passesNow = Effect18.fnUntraced(function* (names, reused) {
     if (Result20.isFailure(content))
       return;
     const { head } = content.success;
@@ -10647,7 +10699,7 @@ var runTests2 = Effect17.fn("runTests")(function* (place, options) {
   yield* passesNow(same, ran);
   if (!isPullRequest(place))
     yield* passesNow(inPulls, ran);
-  const keep = Effect17.fnUntraced(function* () {
+  const keep = Effect18.fnUntraced(function* () {
     const name = place.env[RECORD2] ?? "";
     if (name === "" || Result20.isFailure(content))
       return;
@@ -10658,16 +10710,39 @@ var runTests2 = Effect17.fn("runTests")(function* (place, options) {
         kept: Object.fromEntries(kept),
         failed: run.filter((name) => !kept.has(name))
       }
-    }).pipe(Effect17.mapError((error) => failWith2(error.message)));
+    }).pipe(Effect18.mapError((error) => failWith2(error.message)));
     const packed = gzipSync2(record).toString("base64");
     yield* Console7.log(`::group::Results for later runs
 effect-tests-record ${name} ${packed}
 ::endgroup::`);
   });
   yield* keep();
+  const checks = also.filter(([name]) => run.includes(name));
+  const runCheck = Effect18.fnUntraced(function* ([name, command], output) {
+    const title = `
+${name}: ${command}`;
+    if (output === "show")
+      yield* Console7.log(title);
+    const ended = yield* runShellBeside(place, command, [], output);
+    if (output === "hold")
+      yield* Console7.log(`${title}
+${ended.output}`);
+    if (ended.exitCode === 0) {
+      passed.add(name);
+      yield* passesNow([name]);
+      yield* keep();
+    } else
+      yield* Console7.error(`${name} failed.`);
+    return ended.exitCode;
+  });
+  const beside = config.alsoAtOnce === undefined ? undefined : yield* Effect18.forkChild(Effect18.forEach(checks, (check) => runCheck(check, "hold"), {
+    concurrency: config.alsoAtOnce
+  }));
   const now = run.filter((name) => files.includes(name));
   const unexplained = new Set;
-  if (now.length > 0) {
+  const runAllFiles = Effect18.fnUntraced(function* () {
+    if (now.length === 0)
+      return 0;
     const before = git(place, "status", "--porcelain");
     const first = yield* runFiles2(place, config, now);
     for (const file of first.passed)
@@ -10699,20 +10774,22 @@ effect-tests-record ${name} ${packed}
       yield* Console7.log(`::warning title=Unreliable test::These files ${said}. The log of the first try names the failure.`);
       yield* appendSummary2(place, `**Unreliable:** ${said}`);
     }
-  }
-  for (const [name, command] of also) {
-    if (!run.includes(name))
-      continue;
-    yield* Console7.log(`
-${name}: ${command}`);
-    const exitCode = runShell(place, command);
-    if (exitCode !== 0) {
-      yield* Console7.error(`${name} failed.`);
-      return exitCode;
+    return 0;
+  });
+  const ofFiles = yield* runAllFiles();
+  if (beside !== undefined) {
+    const ofChecks = yield* Fiber2.join(beside);
+    const failure = [ofFiles, ...ofChecks].find((exitCode) => exitCode !== 0);
+    if (failure !== undefined)
+      return failure;
+  } else {
+    if (ofFiles !== 0)
+      return ofFiles;
+    for (const check of checks) {
+      const exitCode = yield* runCheck(check, "show");
+      if (exitCode !== 0)
+        return exitCode;
     }
-    passed.add(name);
-    yield* passesNow([name]);
-    yield* keep();
   }
   return unexplained.size > 0 ? 1 : 0;
 });
@@ -10844,7 +10921,7 @@ var USAGE = [
   "  -h, --help               Show this help message"
 ].join(`
 `);
-var runCli = Effect18.fn("effect-doctor")(function* (args) {
+var runCli = Effect19.fn("effect-doctor")(function* (args) {
   if (args.help) {
     yield* Console8.log(USAGE);
     return 0;
@@ -10858,7 +10935,7 @@ ${USAGE}`);
   if (args.command === "boundaries") {
     const boundaryReport = yield* inspectBoundaryRepositories(args.dirs, {
       strict: args.strict
-    }).pipe(Effect18.catchTag("BoundaryAuditError", (error) => Effect18.as(Console8.error(`Error: ${error.message}`), undefined)));
+    }).pipe(Effect19.catchTag("BoundaryAuditError", (error) => Effect19.as(Console8.error(`Error: ${error.message}`), undefined)));
     if (boundaryReport === undefined)
       return 2;
     if (args.json) {
@@ -10886,7 +10963,7 @@ ${USAGE}`);
   }
   return report.exitCode;
 });
-var usageError = (message) => Effect18.as(Console8.error(`Error: ${message}
+var usageError = (message) => Effect19.as(Console8.error(`Error: ${message}
 
 ${USAGE}`), 2);
 function checksCommand(argv) {
@@ -10929,7 +11006,7 @@ function auditCommand(argv) {
     return;
   if (name !== "audit")
     return;
-  return Effect18.suspend(() => {
+  return Effect19.suspend(() => {
     const parsed = Result21.try(() => parseArgs({
       args,
       options: { "audit-level": { type: "string", default: "high" } }
@@ -10950,10 +11027,10 @@ if (argv[0] === "tsgo") {
     env: currentEnv
   });
 } else if (argv[0] === "module-boundaries") {
-  process.exitCode = await Effect18.runPromise(runModuleBoundariesCli(argv.slice(1)).pipe(Effect18.catch((error) => Effect18.as(Console8.error(`Error: ${error.message}`), 2))));
+  process.exitCode = await Effect19.runPromise(runModuleBoundariesCli(argv.slice(1)).pipe(Effect19.catch((error) => Effect19.as(Console8.error(`Error: ${error.message}`), 2))));
 } else {
   const command = checksCommand(argv) ?? ratchetCommand(argv) ?? auditCommand(argv);
-  const checks = command?.pipe(Effect18.catch((error) => Effect18.as(Console8.error(`Error: ${error.message}`), 2)));
+  const checks = command?.pipe(Effect19.catch((error) => Effect19.as(Console8.error(`Error: ${error.message}`), 2)));
   const runtimeLayer = Layer4.merge(DoctorFileSystem.live, DoctorGitHub2.live);
-  process.exitCode = checks === undefined ? await Effect18.runPromise(runCli(parseCliArgs(argv)).pipe(Effect18.provide(runtimeLayer))) : await Effect18.runPromise(checks);
+  process.exitCode = checks === undefined ? await Effect19.runPromise(runCli(parseCliArgs(argv)).pipe(Effect19.provide(runtimeLayer))) : await Effect19.runPromise(checks);
 }

@@ -1,8 +1,8 @@
 /** What `effect-config checks` needs from the shell, Git and GitHub Actions. */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Option, Result, Schema } from "effect";
+import { Effect, Option, Result, Schema } from "effect";
 import { gitEnvironment } from "./git-env.ts";
 import { parseJsonc } from "./jsonc.ts";
 
@@ -40,6 +40,56 @@ export const runShell = (
 ): number =>
   // Without a status, a signal ended the command or Bash did not start.
   bash(place, command, args, "inherit").status ?? 1;
+
+export interface Ended {
+  readonly exitCode: number;
+  /** What it printed, with the errors where they came. Empty when it was shown at once. */
+  readonly output: string;
+}
+
+/**
+ * Runs a Bash command while other work goes on. It shows its output at once, or
+ * with `hold` hands it back in one piece, so that commands side by side don't
+ * mix their lines.
+ */
+export const runShellBeside = (
+  place: Place,
+  command: string,
+  args: ReadonlyArray<string>,
+  output: "show" | "hold",
+): Effect.Effect<Ended> =>
+  Effect.callback((resume) => {
+    const isHeld = output === "hold";
+    const child = spawn(
+      "bash",
+      [
+        "-euo",
+        "pipefail",
+        "-c",
+        isHeld ? `exec 2>&1\n${command}` : command,
+        "bash",
+        ...args,
+      ],
+      {
+        cwd: place.cwd,
+        env: place.env,
+        stdio: isHeld ? ["ignore", "pipe", "inherit"] : "inherit",
+      },
+    );
+    const chunks: Array<Buffer> = [];
+    child.stdout?.on("data", (chunk: Buffer) => chunks.push(chunk));
+    const end = (exitCode: number) =>
+      resume(
+        Effect.succeed({
+          exitCode,
+          output: Buffer.concat(chunks).toString("utf8"),
+        }),
+      );
+    // Without a code, a signal ended the command.
+    child.on("close", (code) => end(code ?? 1));
+    child.on("error", () => end(1));
+    return Effect.sync(() => child.kill());
+  });
 
 /** What a Bash command prints. */
 export function readShell(
