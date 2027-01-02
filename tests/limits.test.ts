@@ -64,6 +64,11 @@ describe("a limit without its reason is refused", () => {
       "Send the maintainer at most two questions.",
       "at most two questions",
     ],
+    [
+      "a taste",
+      "Write at most 45 words, because it is better.",
+      "at most 45 words",
+    ],
     ["a day alone", "Write at most 41 words. 2026-05-04", "at most 41 words"],
     [
       "a day that only belongs to the text",
@@ -258,6 +263,14 @@ describe("these pass", () => {
     [
       "a harm that can't be undone",
       "Try once, because more tries can lock the account.",
+    ],
+    [
+      "a harm that comes each time",
+      "Read only three pages for each task, because the site shows a bot check after more.",
+    ],
+    [
+      "what a source asks for",
+      "The style guidance (`STYLE-1`) asks for the main message in ten words or fewer.",
     ],
     ["a short answer", `${limit}. The maintainer said: "Use 40."`],
     ["what somebody measured", "We measured at most 10 cases."],

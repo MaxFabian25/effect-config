@@ -183,6 +183,9 @@ const DOES =
 /** Who a rule speaks to, and what they write. For any other subject, such as a program, the sentence describes it. */
 const LIMITED =
   /\b(?:agent|author|brief|builder|gist|helper|answer|headline|reply|report|reviewer|summary|title|worker|you)s?\b(?!-)[^.;:,()]*$/iu;
+/** Before the limit in its sentence: a source asks for it, so somebody else's rule is retold. */
+const RETELLS =
+  /\b(?:article|author|book|documentation|docs|guidance|guideline|paper|source|spec|specification|standard|study)s?\b[^.;]* (?:advises?|allows?|asks?|calls?|finds?|recommends?|requires?|says?|sets?|suggests?) /iu;
 /** The sentence is about a program: it starts with "It" or a name in code, or names a call, which "§" stands for, before the limit. */
 const ABOUT_A_PROGRAM =
   /^(?:It|This (?:command|tool|script|program|check|file)|`[^`]+`) |§(?!.*[.;]\s)/u;
@@ -201,9 +204,9 @@ const LOOKED =
 const HAPPENED =
   /\b(?:was|were|had|did|didn['’]t|went|took|lost|broke|ran|cost|came|made|got|left|kept|sent|cut|hit|hid|gave|found|read|wrote|stood|saw|said|told|knew|grew|fell|held|paid|led|met|spent|built|bought|thought|brought|caught|began|forgot|chose|rose|threw|shut|(?!(?:bleed|breed|embed|exceed|feed|indeed|need|proceed|seed|shed|speed|succeed)\b)[a-z]{2,}ed)\b/iu;
 const CAUSE = /\b(?:because|since|otherwise)\b([^.;]*)/giu;
-/** What can't be undone is a reason before it has happened. */
-const FOR_GOOD =
-  /\b(?:can['’]t|cannot) be undone\b|\b(?:can|could|may|might|will|would) (?:[\w'’-]+ ){0,2}(?:ban|block|charge|corrupt|delete|destroy|erase|leak|lock|lose|overwrite|publish|send)\b/iu;
+/** What goes wrong each time, or what can't be undone. "Because it is shorter" is neither. */
+const HARMS =
+  /\b(?:bans|blocks|breaks|charges|corrupts|costs|crashes|deletes|drops|fails|freezes|hangs|hides|loses|misses|overflows|overwrites|refuses|rejects|stops working|times out|truncates|wastes)\b|\b(?:shows|gets|triggers|hits) (?:an?|the) (?:[\w'’-]+ ){0,2}(?:ban|block|bot check|captcha|error|rate limit|warning)\b|\b(?:can['’]t|cannot) be undone\b|\b(?:can|could|may|might|will|would) (?:[\w'’-]+ ){0,2}(?:ban|block|charge|corrupt|delete|destroy|erase|leak|lock|lose|overwrite|publish|send)\b/iu;
 /**
  * Something went wrong, told without a day or a "because". The subject has to
  * stand there, so that an order such as "name whatever failed" tells nothing.
@@ -378,6 +381,7 @@ function limitsIn(passage: Passage, sentence: string): ReadonlyArray<string> {
       const earlier = told.slice(0, match.index);
       return !(
         TELLS.test(earlier) ||
+        RETELLS.test(earlier) ||
         ABOUT_A_PROGRAM.test(earlier) ||
         (DOES.test(earlier) && !LIMITED.test(earlier))
       );
@@ -457,7 +461,7 @@ function givesReason(text: string, settings: LimitSettings): boolean {
       return true;
     }
     return [...sentence.matchAll(CAUSE)].some(
-      ([, cause = ""]) => HAPPENED.test(cause) || FOR_GOOD.test(cause),
+      ([, cause = ""]) => HAPPENED.test(cause) || HARMS.test(cause),
     );
   });
 }
