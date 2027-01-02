@@ -204,6 +204,21 @@ describe("a limit without its reason is refused", () => {
     expect(from(page("60"), page("40"))).toBe(1);
   });
 
+  test("when it is stricter than the old one with the nearest number", () => {
+    const { output } = check(
+      {
+        "guides/rules.md":
+          "In a draft, write at most 19 words.\n\nIn a memo, write at most 10 words.\n",
+      },
+      {
+        "guides/rules.md":
+          "In a note, write at most 10 words.\n\nIn a page, write at most 20 words.\n",
+      },
+    );
+    expect(output).toContain("1 new limit(s)");
+    expect(output).toContain("In a draft, write at most 19 words.");
+  });
+
   test("when a copy of it goes into a second page", () => {
     const limit = "Write at most 40 words about each part.\n";
     const { exitCode, output } = check(
