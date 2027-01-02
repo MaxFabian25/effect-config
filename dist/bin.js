@@ -9673,6 +9673,8 @@ function hasReason(file, passage, limit, settings, pages) {
   return linksOf(file, passage.beside).some(({ anchor, page }) => markdownPassages(linkedPart(pages.get(page) ?? "", anchor), 1).some((part) => names(part.text, limit) && givesReason(part.beside, settings)));
 }
 var wordsOf = (text) => new Set(visible(text).match(/\p{L}{3,}/gu));
+var IS_ORDER = new RegExp(String.raw`^(?:${ORDER})$`, "u");
+var singular = (word) => word.replace(/s$/u, "");
 var kindOf = (limit) => thingsIn(limit).join(" ") || visible(limit);
 function likeness(was, is) {
   if (was.passage.isConstant !== is.passage.isConstant)
@@ -9747,10 +9749,12 @@ function repeats(added, standing) {
   if (added.file !== standing.file || kindOf(added.limit) !== kindOf(standing.limit)) {
     return false;
   }
-  const about = wordsOf(visible(standing.sentence).replace(visible(standing.limit), " "));
-  const words = wordsOf(added.sentence);
-  const shared = [...about].filter((word) => words.has(word)).length;
-  return about.size > 1 && shared * 4 >= about.size * 3;
+  const about = [
+    ...wordsOf(visible(standing.sentence).replace(visible(standing.limit), " "))
+  ].filter((word) => !IS_ORDER.test(word));
+  const words = [...wordsOf(added.sentence)];
+  const shared = about.filter((word) => words.some((other) => singular(other) === singular(word))).length;
+  return about.length > 0 && shared * 4 >= about.length * 3;
 }
 var constantNames = (text) => constantPassages(text).flatMap((passage) => {
   const name = CONSTANT.exec(passage.text)?.[1];
@@ -10674,7 +10678,7 @@ function refusalText(limit, settings) {
     "  The limit can also just go. Take it out unless you know what goes wrong without it. Otherwise:",
     "  - Put the reason into the same sentence, bullet, paragraph or table row, or link from there to the place that has it. In a test it is the comment above the constant. One of these is a reason:",
     `    - A choice, with its day: "${decider} chose this on 3 March 2026".${settings.answer === undefined ? "" : " The day and the name of the earlier answer are enough."}`,
-    '    - A harm that has happened: "On 3 March 2026 a report of nine pages hid the question on its last one."',
+    `    - A harm that has happened: "On 3 March 2026 a report of nine pages hid the question on its last one." One that can't be undone counts before it happens: "because more tries can lock the account".`,
     "  - When the check is wrong, because the sentence limits nothing or its reason does stand there, put this line into the message of a commit on this branch. An empty commit will do.",
     `    Not a limit: "${opening(limit.sentence)}" [${limit.id}] ${WHY}`
   ].join(`

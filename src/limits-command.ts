@@ -118,7 +118,7 @@ function refusalText(limit: NewLimit, settings: LimitSettings): string {
     "  The limit can also just go. Take it out unless you know what goes wrong without it. Otherwise:",
     "  - Put the reason into the same sentence, bullet, paragraph or table row, or link from there to the place that has it. In a test it is the comment above the constant. One of these is a reason:",
     `    - A choice, with its day: "${decider} chose this on 3 March 2026".${settings.answer === undefined ? "" : " The day and the name of the earlier answer are enough."}`,
-    '    - A harm that has happened: "On 3 March 2026 a report of nine pages hid the question on its last one."',
+    '    - A harm that has happened: "On 3 March 2026 a report of nine pages hid the question on its last one." One that can\'t be undone counts before it happens: "because more tries can lock the account".',
     "  - When the check is wrong, because the sentence limits nothing or its reason does stand there, put this line into the message of a commit on this branch. An empty commit will do.",
     `    Not a limit: "${opening(limit.sentence)}" [${limit.id}] ${WHY}`,
   ].join("\n");

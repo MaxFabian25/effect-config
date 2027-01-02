@@ -555,6 +555,9 @@ interface PlacedLimit {
 const wordsOf = (text: string): ReadonlySet<string> =>
   new Set(visible(text).match(/\p{L}{3,}/gu));
 
+const IS_ORDER = new RegExp(String.raw`^(?:${ORDER})$`, "u");
+const singular = (word: string): string => word.replace(/s$/u, "");
+
 /** What a limit counts, or its words when it counts nothing. */
 const kindOf = (limit: string): string =>
   thingsIn(limit).join(" ") || visible(limit);
@@ -657,13 +660,17 @@ function repeats(added: PlacedLimit, standing: PlacedLimit): boolean {
   ) {
     return false;
   }
-  const about = wordsOf(
-    visible(standing.sentence).replace(visible(standing.limit), " "),
-  );
-  const words = wordsOf(added.sentence);
-  const shared = [...about].filter((word) => words.has(word)).length;
-  // "Write a title of at most 40 words" shares half of these with the same rule for an abstract.
-  return about.size > 1 && shared * 4 >= about.size * 3;
+  // What the rule is about, such as "title" in "Write a title of at most 40 words".
+  const about = [
+    ...wordsOf(
+      visible(standing.sentence).replace(visible(standing.limit), " "),
+    ),
+  ].filter((word) => !IS_ORDER.test(word));
+  const words = [...wordsOf(added.sentence)];
+  const shared = about.filter((word) =>
+    words.some((other) => singular(other) === singular(word)),
+  ).length;
+  return about.length > 0 && shared * 4 >= about.length * 3;
 }
 
 /** The names of the constants in a test that can limit the texts. */
