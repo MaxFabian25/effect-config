@@ -37,6 +37,40 @@ describe("commands beside the test files", () => {
     });
   });
 
+  test("start after the files where there is too little memory for both", () => {
+    const files = `const { existsSync, writeFileSync } = require("node:fs");
+  Bun.sleepSync(2000);
+  if (existsSync(".git/one")) throw new Error("beside");
+  writeFileSync(".git/file", "");`;
+    const also = {
+      one: `test -e .git/file && ${meets("one", "two")}`,
+      two: meets("two", "one"),
+    };
+    using box = repository(
+      { a: files },
+      { also, alsoAtOnce: 2, alsoBesideFromGiB: 1_000_000 },
+    );
+    expect(new Runs(box).push()).toMatchObject({
+      exitCode: 0,
+      files: ["a", "b", "c", "one", "two"],
+    });
+  });
+
+  test("start with the files where there is enough memory for both", () => {
+    using box = repository(
+      { a: waiting },
+      {
+        also: { one: meets("one", "file") },
+        alsoAtOnce: 1,
+        alsoBesideFromGiB: 0.001,
+      },
+    );
+    expect(new Runs(box).push()).toMatchObject({
+      exitCode: 0,
+      files: ["a", "b", "c", "one"],
+    });
+  });
+
   test("all end after a failure, and only the failed one runs again", () => {
     using box = repository(
       {},

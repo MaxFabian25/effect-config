@@ -2275,6 +2275,7 @@ var TestsConfig = Schema7.Struct({
   select: Schema7.optional(Schema7.NonEmptyString),
   also: Schema7.optional(Schema7.Record(Schema7.NonEmptyString, Schema7.NonEmptyString)),
   alsoAtOnce: Schema7.optional(Schema7.Int.check(Schema7.isGreaterThanOrEqualTo(1))),
+  alsoBesideFromGiB: Schema7.optional(Schema7.Finite.check(Schema7.isGreaterThan(0))),
   daily: Schema7.optional(Schema7.Array(Schema7.NonEmptyString)),
   parts: Schema7.optional(Schema7.Record(Schema7.NonEmptyString, Globs)),
   inputs: Schema7.optional(Schema7.NonEmptyString),
@@ -2290,6 +2291,11 @@ var TestsConfig = Schema7.Struct({
 });
 var decodeConfig2 = Schema7.decodeUnknownResult(TestsConfig, {
   onExcessProperty: "error"
+});
+var memoryInGiB = Effect6.sync(() => {
+  const all = os.totalmem();
+  const limit = process.constrainedMemory();
+  return (limit > 0 ? Math.min(limit, all) : all) / 2 ** 30;
 });
 var Selection = Schema7.Union([
   Schema7.Array(Schema7.String),
@@ -2798,9 +2804,11 @@ ${ended.output}`);
       yield* Console2.error(`${name} failed.`);
     return ended.exitCode;
   });
-  const beside = config.alsoAtOnce === undefined ? undefined : yield* Effect6.forkChild(Effect6.forEach(checks, (check) => runCheck(check, "hold"), {
+  const together = config.alsoAtOnce === undefined ? undefined : Effect6.forEach(checks, (check) => runCheck(check, "hold"), {
     concurrency: config.alsoAtOnce
-  }));
+  });
+  const startsBeside = (yield* memoryInGiB) >= (config.alsoBesideFromGiB ?? 0);
+  const beside = together !== undefined && startsBeside ? yield* Effect6.forkChild(together) : undefined;
   const now = run.filter((name) => files.includes(name));
   const unexplained = new Set;
   const runAllFiles = Effect6.fnUntraced(function* () {
@@ -2840,8 +2848,8 @@ ${ended.output}`);
     return 0;
   });
   const ofFiles = yield* runAllFiles();
-  if (beside !== undefined) {
-    const ofChecks = yield* Fiber.join(beside);
+  if (together !== undefined) {
+    const ofChecks = yield* beside === undefined ? together : Fiber.join(beside);
     const failure = [ofFiles, ...ofChecks].find((exitCode) => exitCode !== 0);
     if (failure !== undefined)
       return failure;

@@ -49,6 +49,10 @@ const TestsConfig = Schema.Struct({
   alsoAtOnce: Schema.optional(
     Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
   ),
+  /** With less memory than this, the commands of `alsoAtOnce` start after the test files. */
+  alsoBesideFromGiB: Schema.optional(
+    Schema.Finite.check(Schema.isGreaterThan(0)),
+  ),
   /** Names of `also` that a push to main leaves to the daily run, unless they fail there. */
   daily: Schema.optional(Schema.Array(Schema.NonEmptyString)),
   /**
@@ -95,6 +99,14 @@ type TestsConfig = typeof TestsConfig.Type;
 
 const decodeConfig = Schema.decodeUnknownResult(TestsConfig, {
   onExcessProperty: "error",
+});
+
+/** What the computer has, or the limit of the container when that is less. */
+const memoryInGiB = Effect.sync(() => {
+  const all = os.totalmem();
+  // Node says 0 or a huge number where nothing limits the process.
+  const limit = process.constrainedMemory();
+  return (limit > 0 ? Math.min(limit, all) : all) / 2 ** 30;
 });
 
 /** `everything` holds the reason why each test has to run. */
@@ -1049,14 +1061,17 @@ export const runTests = Effect.fn("runTests")(function* (
     return ended.exitCode;
   });
   // Each one runs to its end, also after a failure, so that the next run repeats only what failed.
-  const beside =
+  const together =
     config.alsoAtOnce === undefined
       ? undefined
-      : yield* Effect.forkChild(
-          Effect.forEach(checks, (check) => runCheck(check, "hold"), {
-            concurrency: config.alsoAtOnce,
-          }),
-        );
+      : Effect.forEach(checks, (check) => runCheck(check, "hold"), {
+          concurrency: config.alsoAtOnce,
+        });
+  const startsBeside = (yield* memoryInGiB) >= (config.alsoBesideFromGiB ?? 0);
+  const beside =
+    together !== undefined && startsBeside
+      ? yield* Effect.forkChild(together)
+      : undefined;
   const now = run.filter((name) => files.includes(name));
   const unexplained = new Set<string>();
   const runAllFiles = Effect.fnUntraced(function* () {
@@ -1100,8 +1115,10 @@ export const runTests = Effect.fn("runTests")(function* (
     return 0;
   });
   const ofFiles = yield* runAllFiles();
-  if (beside !== undefined) {
-    const ofChecks = yield* Fiber.join(beside);
+  if (together !== undefined) {
+    const ofChecks = yield* beside === undefined
+      ? together
+      : Fiber.join(beside);
     const failure = [ofFiles, ...ofChecks].find((exitCode) => exitCode !== 0);
     if (failure !== undefined) return failure;
   } else {
