@@ -81,6 +81,7 @@ export function evaluate(
     format: (text: string, ...values: ReadonlyArray<string>) =>
       text.replaceAll(/\{(\d)\}/gu, (_, index) => values[Number(index)] ?? ""),
     startsWith: (text: string, start: string) => text.startsWith(start),
+    toJSON: (value: unknown) => JSON.stringify(value),
   };
   const answer = String(runInNewContext(source, { ...functions, ...context }));
   answers.set(key, answer);

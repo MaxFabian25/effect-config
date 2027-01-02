@@ -909,6 +909,8 @@ export const findSelfHosted = Effect.fn("findSelfHosted")(function* (
       "pull-request-command",
       "test-command",
       "pull-request-test-command",
+      "after-tests-setup-command",
+      "after-tests-command",
     ].flatMap((input) =>
       (takesPullRequests || !input.startsWith("pull-request-")) &&
       Predicate.isString(passed[input])

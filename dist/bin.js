@@ -6079,7 +6079,9 @@ var findSelfHosted = Effect11.fn("findSelfHosted")(function* (tool, root, workfl
       "pull-request-first-command",
       "pull-request-command",
       "test-command",
-      "pull-request-test-command"
+      "pull-request-test-command",
+      "after-tests-setup-command",
+      "after-tests-command"
     ].flatMap((input) => (takesPullRequests || !input.startsWith("pull-request-")) && Predicate8.isString(passed[input]) ? fillTexts(passed[input], scope) : []);
     if (name === "run-tests") {
       for (const groups of evaluate(passed["pull-request-test-groups"], scope)) {

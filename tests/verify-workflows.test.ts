@@ -632,6 +632,115 @@ describe.each([
   });
 });
 
+describe.each([
+  ["effect-verify.yml", "effect-verify"],
+  ["effect-verify.yml", "main"],
+  ["effect-verify-pairs.yml", "pair"],
+] as const)("the caller's check after the tests in %s, %s", (workflow, job) => {
+  const NAME = "${{ inputs.after-tests-name }}";
+  const SETUP = `Set up "${NAME}"`;
+  const setup = readStep(workflow, job, SETUP);
+  const check = readStep(workflow, job, NAME);
+  const steps = readWorkflow(workflow).jobs[job]?.steps ?? [];
+  const sets = (
+    outcomes: Readonly<Record<string, string>> = {},
+    command = "check",
+    cancelled = false,
+  ) => {
+    const ended = {
+      packages: "success",
+      first: "skipped",
+      setup: "success",
+      ...outcomes,
+    };
+    const context = {
+      inputs: { "after-tests-command": command },
+      steps: Object.fromEntries(
+        Object.entries(ended).map(([id, outcome]) => [id, { outcome }]),
+      ),
+    };
+    return evaluate(setup.if ?? "", context, cancelled);
+  };
+
+  test("starts whatever the checks and tests said, but not without what it needs", () => {
+    // GitHub skips a step after a failure unless its condition names a status function.
+    expect(setup.if).toContain("!cancelled()");
+    expect(sets()).toBe("true");
+    expect(sets({ first: "success", setup: "skipped" })).toBe("true");
+    expect(sets({ packages: "failure" })).toBe("false");
+    expect(sets({ packages: "skipped" })).toBe("false");
+    expect(sets({ first: "failure" })).toBe("false");
+    expect(sets({ setup: "failure" })).toBe("false");
+    expect(sets({}, "")).toBe("false");
+    expect(sets({}, "check", true)).toBe("false");
+    for (const [id, name] of [
+      ["packages", "Install locked dependencies"],
+      ["first", "Run the first command of a pull request"],
+      ["setup", "Set up"],
+    ] as const)
+      expect(steps.find((own) => own.id === id)?.name).toBe(name);
+  });
+
+  test("runs unless its own setup failed, was skipped or left it out", () => {
+    const runs = (outcome: string, needed: string, cancelled = false) =>
+      evaluate(
+        check.if ?? "",
+        { steps: { "after-tests-setup": { outcome, outputs: { needed } } } },
+        cancelled,
+      );
+    expect(check.if).toContain("!cancelled()");
+    expect(runs("success", "")).toBe("true");
+    expect(runs("success", "true")).toBe("true");
+    expect(runs("success", "false")).toBe("false");
+    expect(runs("failure", "")).toBe("false");
+    expect(runs("skipped", "")).toBe("false");
+    expect(runs("success", "", true)).toBe("false");
+  });
+
+  test("comes after the tests, and before the build results are saved", () => {
+    const at = (wanted: string) =>
+      steps.findIndex(({ name }) => name === wanted);
+    expect(at(SETUP)).toBeGreaterThan(at("Run test suite"));
+    expect(at(NAME)).toBe(at(SETUP) + 1);
+    expect(at(NAME)).toBeLessThan(
+      at("Save the build results of the main branch"),
+    );
+  });
+
+  test("fails the run when a part of either command fails", () => {
+    using box = new Sandbox({});
+    const env = { BEFORE: "failure", GITHUB_OUTPUT: `${box.root}/output` };
+    for (const [step, variable] of [
+      [setup, "AFTER_TESTS_SETUP_CMD"],
+      [check, "AFTER_TESTS_CMD"],
+    ] as const) {
+      const run = (command: string) =>
+        box.run(["bash", "-e", "-c", step.run ?? ""], {
+          ...env,
+          [variable]: command,
+        }).exitCode;
+      expect(run("")).toBe(0);
+      expect(run("false | cat")).toBe(1);
+      expect(run("exit 7")).toBe(7);
+      expect(step["continue-on-error"]).toBeUndefined();
+    }
+    expect(box.read("output")).toMatch(/^before=failure\n/u);
+  });
+
+  test("keeps the secret out of every other step", () => {
+    const readers = steps.filter((own) =>
+      JSON.stringify(own).includes("secrets"),
+    );
+    expect(readers.map(({ name }) => name)).toEqual([NAME]);
+    expect(check.env?.["AFTER_TESTS_SECRET"]).toBe(
+      "${{ secrets.after-tests-secret }}",
+    );
+    expect(
+      JSON.stringify(readWorkflow(workflow).jobs[job]?.env ?? {}),
+    ).not.toContain("secrets");
+  });
+});
+
 describe("effect-verify.yml Bun version resolution and combined-type-check", () => {
   const workflow = readWorkflow("effect-verify.yml");
   const inputs = workflow.on.workflow_call?.inputs ?? {};

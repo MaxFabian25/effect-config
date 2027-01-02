@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vite-plus/test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Predicate } from "effect";
+import { Predicate, Schema } from "effect";
 import { evaluate, readAction, readStep, readWorkflow } from "./workflow.ts";
 
 /**
@@ -893,6 +893,142 @@ describe("the issue about a failing main", () => {
       ];
       await github.settle(github.execute("issue", run));
       expect(github.open()).toHaveLength(open);
+    },
+  );
+
+  const report = own["main"]?.steps?.find(({ id }) => id === "report");
+  const ownReport = Schema.decodeUnknownSync(Schema.String, {
+    onExcessProperty: "error",
+  })(report?.with?.["results"]);
+  const decodeResults = Schema.decodeUnknownSync(
+    Schema.fromJsonString(
+      Schema.Record(Schema.String, Schema.Struct({ result: Schema.String })),
+    ),
+    { onExcessProperty: "error" },
+  );
+  interface AfterTests {
+    readonly setup: Verdict;
+    readonly check: Verdict;
+    readonly before?: Verdict;
+    readonly needed?: string;
+  }
+  /** What GitHub makes of the results when the job stands like this. */
+  const readResults = (
+    status: Verdict,
+    { before, check, needed, setup }: AfterTests,
+    command = "check",
+  ) =>
+    decodeResults(
+      ownReport.replaceAll(/\$\{\{.*?\}\}/gu, (expression) =>
+        evaluate(expression, {
+          inputs: {
+            "after-tests-command": command,
+            "after-tests-name": 'Check "Blood"',
+          },
+          job: { status },
+          steps: {
+            "after-tests-setup": {
+              outcome: setup,
+              outputs: { before: before ?? "", needed: needed ?? "" },
+            },
+            "after-tests": { outcome: check },
+          },
+        }),
+      ),
+    );
+  const TESTS = "- verify: failure";
+  const CHECK = '- Check "Blood": failure';
+  const [passed, failed, left, stopped] = [
+    "success",
+    "failure",
+    "skipped",
+    "cancelled",
+  ] as const;
+  test.each<[string, Verdict, AfterTests, ReadonlyArray<string>]>([
+    [
+      "only the tests",
+      failed,
+      { setup: passed, check: passed, before: failed },
+      [TESTS],
+    ],
+    [
+      "the tests, and the check had nothing to do",
+      failed,
+      { setup: passed, check: left, before: failed, needed: "false" },
+      [TESTS],
+    ],
+    [
+      "only the check",
+      failed,
+      { setup: passed, check: failed, before: passed },
+      [CHECK],
+    ],
+    [
+      "only the setup of the check",
+      failed,
+      { setup: failed, check: left, before: passed },
+      [CHECK],
+    ],
+    [
+      "both",
+      failed,
+      { setup: passed, check: failed, before: failed },
+      [TESTS, CHECK],
+    ],
+    [
+      "the packages before both",
+      failed,
+      { setup: left, check: left },
+      [TESTS, '- Check "Blood": skipped'],
+    ],
+    [
+      "the setup of the check before it wrote a word",
+      failed,
+      { setup: failed, check: left },
+      [TESTS, CHECK],
+    ],
+    [
+      "nothing, and somebody stopped the check",
+      stopped,
+      { setup: passed, check: stopped, before: passed },
+      ["- verify: cancelled", '- Check "Blood": cancelled'],
+    ],
+    [
+      "a step after a check that passed",
+      failed,
+      { setup: passed, check: passed, before: passed },
+      [TESTS],
+    ],
+    ["nothing", passed, { setup: passed, check: passed, before: passed }, []],
+    [
+      "nothing, and the check had nothing to do",
+      passed,
+      { setup: passed, check: left, before: passed, needed: "false" },
+      [],
+    ],
+  ])(
+    "the issue names what failed when it was %s",
+    async (_, status, afterTests, expected) => {
+      const github = new GitHub();
+      const results = readResults(status, afterTests);
+      await github.settle(github.execute("issue", github.addRun(), results));
+      const lines = github
+        .open()
+        .flatMap(({ body }) => body.split("\n"))
+        .filter((line) => line.startsWith("- "));
+      expect(lines).toEqual(expected);
+    },
+  );
+
+  test.each(["success", "failure"] as const)(
+    "without a check after the tests, %s is the only result that counts",
+    async (status) => {
+      const github = new GitHub();
+      const results = readResults(status, { setup: left, check: left }, "");
+      await github.settle(github.execute("issue", github.addRun(), results));
+      const open = github.open();
+      expect(open).toHaveLength(status === "success" ? 0 : 1);
+      for (const { body } of open) expect(body).not.toContain("Blood");
     },
   );
 

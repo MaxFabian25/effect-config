@@ -74,6 +74,21 @@ on:
         description: "Runs last on a pull request, also after a failed test. It finds a token in $GITHUB_TOKEN, which can write to the repository while the pull request is approved"
         type: string
         default: ""
+      after-tests-command:
+        description: "A check of your own that needs a secret. It runs after the tests, also when a check or a test has failed, and finds the secret after-tests-secret in $AFTER_TESTS_SECRET"
+        type: string
+        default: ""
+      after-tests-setup-command:
+        description: 'Runs right before after-tests-command and gets no secret. It installs what that command needs, or leaves it out with: echo needed=false >> "$GITHUB_OUTPUT"'
+        type: string
+        default: ""
+      after-tests-timeout-minutes:
+        type: number
+        default: 45
+      after-tests-name:
+        description: "What the step of after-tests-command and the issue about a failing main branch call it"
+        type: string
+        default: "Run the command after the tests"
       run-doctor:
         type: boolean
         default: true
@@ -135,6 +150,10 @@ on:
       already-tested:
         description: "true when a scheduled run left everything out, because a full run by hand has started since the planned time. This workflow then ends as a success without a test. main-status.yml reads it from `toJSON(needs)`"
         value: ${{ jobs.today.outputs.found }}
+    secrets:
+      after-tests-secret:
+        description: "Only after-tests-command gets it"
+        required: false
 
 permissions: {}
 
@@ -468,11 +487,13 @@ jobs:
 
       # A download that stalls would keep a shared runner busy, so it gets a short limit.
       - name: Install locked dependencies
+        id: packages
         timeout-minutes: 15
         run: bun install --frozen-lockfile
 
       # The last command would find the same mistake only after all tests.
       - name: Run the first command of a pull request
+        id: first
         if: ${{ github.event_name == 'pull_request' && inputs.pull-request-first-command != '' }}
         timeout-minutes: 15
         env:
@@ -500,6 +521,7 @@ jobs:
           restore-keys: build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(inputs.tool-cache-files) }}-
 
       - name: Set up
+        id: setup
         if: ${{ inputs.setup-command != '' }}
         timeout-minutes: ${{ inputs.test-timeout-minutes }}
         env:
@@ -842,6 +864,29 @@ jobs:
           BASE_SHA: ${{ steps.base.outputs.sha }}
         run: *with-a-second-try-for-two
 
+      # In this job, because a job of its own would wait for a runner again. One run then names every failure.
+      - name: Set up "${{ inputs.after-tests-name }}"
+        id: after-tests-setup
+        if: ${{ !cancelled() && inputs.after-tests-command != '' && steps.packages.outcome == 'success' && steps.first.outcome != 'failure' && steps.setup.outcome != 'failure' }}
+        timeout-minutes: 15
+        env:
+          AFTER_TESTS_SETUP_CMD: ${{ inputs.after-tests-setup-command }}
+          # The issue says by it whether anything else has failed too.
+          BEFORE: ${{ job.status }}
+        run: |
+          echo "before=$BEFORE" >> "$GITHUB_OUTPUT"
+          bash -euo pipefail -c "$AFTER_TESTS_SETUP_CMD"
+
+      # No other step gets the secret, and this one only when the check has to run.
+      - name: ${{ inputs.after-tests-name }}
+        id: after-tests
+        if: ${{ !cancelled() && steps.after-tests-setup.outcome == 'success' && steps.after-tests-setup.outputs.needed != 'false' }}
+        timeout-minutes: ${{ inputs.after-tests-timeout-minutes }}
+        env:
+          AFTER_TESTS_CMD: ${{ inputs.after-tests-command }}
+          AFTER_TESTS_SECRET: ${{ secrets.after-tests-secret }}
+        run: bash -euo pipefail -c "$AFTER_TESTS_CMD"
+
       # Main trusts no result that a pull request wrote, so only a run on main saves.
       - name: Save the build results of the main branch
         if: ${{ inputs.build-cache != '' && !startsWith(github.event_name, 'pull_request') && github.ref == format('refs/heads/{0}', inputs.branch) && steps.build-cache.outputs.cache-hit != 'true' }}
@@ -885,7 +930,8 @@ jobs:
         if: ${{ always() && env.REPORTS == 'true' }}
         uses: ./.effect-config/.github/actions/report-main
         with:
-          results: '{"verify":{"result":"${{ job.status }}"}}'
+          results: >-
+            {"verify":{"result":"${{ (steps.after-tests-setup.outcome == 'failure' || steps.after-tests.outcome == 'failure') && steps.after-tests-setup.outputs.before || job.status }}"},${{ toJSON(inputs.after-tests-name) }}:{"result":"${{ (inputs.after-tests-command == '' || steps.after-tests-setup.outcome == 'success' && steps.after-tests-setup.outputs.needed == 'false') && 'success' || steps.after-tests-setup.outcome == 'failure' && 'failure' || steps.after-tests.outcome }}"}}
           branch: ${{ inputs.branch }}
           failure-note: ${{ inputs.failure-note }}
           issue-labels: ${{ inputs.issue-labels }}
@@ -1007,11 +1053,13 @@ jobs:
 
       # A download that stalls would keep a shared runner busy, so it gets a short limit.
       - name: Install locked dependencies
+        id: packages
         timeout-minutes: 15
         run: bun install --frozen-lockfile
 
       # The last command would find the same mistake only after all tests.
       - name: Run the first command of a pull request
+        id: first
         if: ${{ github.event_name == 'pull_request' && inputs.pull-request-first-command != '' }}
         timeout-minutes: 15
         env:
@@ -1039,6 +1087,7 @@ jobs:
           restore-keys: build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(inputs.tool-cache-files) }}-
 
       - name: Set up
+        id: setup
         if: ${{ inputs.setup-command != '' }}
         timeout-minutes: ${{ inputs.test-timeout-minutes }}
         env:
@@ -1381,6 +1430,29 @@ jobs:
           BASE_SHA: ${{ steps.base.outputs.sha }}
         run: *with-a-second-try
 
+      # In this job, because a job of its own would wait for a runner again. One run then names every failure.
+      - name: Set up "${{ inputs.after-tests-name }}"
+        id: after-tests-setup
+        if: ${{ !cancelled() && inputs.after-tests-command != '' && steps.packages.outcome == 'success' && steps.first.outcome != 'failure' && steps.setup.outcome != 'failure' }}
+        timeout-minutes: 15
+        env:
+          AFTER_TESTS_SETUP_CMD: ${{ inputs.after-tests-setup-command }}
+          # The issue says by it whether anything else has failed too.
+          BEFORE: ${{ job.status }}
+        run: |
+          echo "before=$BEFORE" >> "$GITHUB_OUTPUT"
+          bash -euo pipefail -c "$AFTER_TESTS_SETUP_CMD"
+
+      # No other step gets the secret, and this one only when the check has to run.
+      - name: ${{ inputs.after-tests-name }}
+        id: after-tests
+        if: ${{ !cancelled() && steps.after-tests-setup.outcome == 'success' && steps.after-tests-setup.outputs.needed != 'false' }}
+        timeout-minutes: ${{ inputs.after-tests-timeout-minutes }}
+        env:
+          AFTER_TESTS_CMD: ${{ inputs.after-tests-command }}
+          AFTER_TESTS_SECRET: ${{ secrets.after-tests-secret }}
+        run: bash -euo pipefail -c "$AFTER_TESTS_CMD"
+
       # Main trusts no result that a pull request wrote, so only a run on main saves.
       - name: Save the build results of the main branch
         if: ${{ inputs.build-cache != '' && !startsWith(github.event_name, 'pull_request') && github.ref == format('refs/heads/{0}', inputs.branch) && steps.build-cache.outputs.cache-hit != 'true' }}
@@ -1424,7 +1496,8 @@ jobs:
         if: ${{ always() && env.REPORTS == 'true' }}
         uses: ./.effect-config/.github/actions/report-main
         with:
-          results: '{"verify":{"result":"${{ job.status }}"}}'
+          results: >-
+            {"verify":{"result":"${{ (steps.after-tests-setup.outcome == 'failure' || steps.after-tests.outcome == 'failure') && steps.after-tests-setup.outputs.before || job.status }}"},${{ toJSON(inputs.after-tests-name) }}:{"result":"${{ (inputs.after-tests-command == '' || steps.after-tests-setup.outcome == 'success' && steps.after-tests-setup.outputs.needed == 'false') && 'success' || steps.after-tests-setup.outcome == 'failure' && 'failure' || steps.after-tests.outcome }}"}}
           branch: ${{ inputs.branch }}
           failure-note: ${{ inputs.failure-note }}
           issue-labels: ${{ inputs.issue-labels }}

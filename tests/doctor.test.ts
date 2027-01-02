@@ -2100,6 +2100,15 @@ ${extra}
       },
       ["(`agent`)", "`cargo check`"],
     ],
+    ...["after-tests-setup-command", "after-tests-command"].map(
+      (input): [string, Record<string, string>, ReadonlyArray<string>] => [
+        `${input} on a runner of its own on main`,
+        {
+          [RUST]: `on: push\njobs:\n  build:\n    uses: ${SHARED}/effect-verify.yml@main\n    with: { runs-on: ubuntu-latest, main-runs-on: agent, ${input}: cargo test }`,
+        },
+        ["(`agent`)", "`cargo test`"],
+      ],
+    ),
     [
       "one row of a matrix",
       {

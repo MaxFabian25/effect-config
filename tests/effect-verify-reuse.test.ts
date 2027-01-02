@@ -144,13 +144,11 @@ describe("the two jobs of effect-verify.yml", () => {
       expect(readAction(action).inputs).toEqual(
         expect.arrayContaining(Object.keys(use?.with ?? {})),
       );
-      const results = String(use?.with?.["results"]);
-      expect(
-        JSON.parse(results.replace("${{ job.status }}", "failure")),
-      ).toEqual({
-        verify: { result: "failure" },
-      });
     }
+    // main-status.test.ts reads those of the report.
+    expect(move?.with?.["results"]).toBe(
+      '{"verify":{"result":"${{ job.status }}"}}',
+    );
   });
 
   test("report from a job of its own when the run on main never got to its end", () => {
@@ -241,7 +239,7 @@ describe("the two jobs of effect-verify.yml", () => {
     const at = names.indexOf(first.name);
     const before = names.slice(0, at);
     expect(before.at(-1)).toBe("Install locked dependencies");
-    // Only these start after a failure, and none of them checks or tests anything.
+    // Only these start after a failure. The first one looks whether this command failed, the second one needs the first, and the others check nothing.
     const later = (pullRequest?.steps ?? []).slice(at + 1);
     expect(
       later
@@ -250,10 +248,15 @@ describe("the two jobs of effect-verify.yml", () => {
         )
         .map((one) => one.name),
     ).toEqual([
+      'Set up "${{ inputs.after-tests-name }}"',
+      "${{ inputs.after-tests-name }}",
       "Run the last command of a pull request",
       "Check out the actions of this workflow",
       "Open, update or close the issue",
     ]);
+    expect(later.find(({ id }) => id === "after-tests-setup")?.if).toContain(
+      "steps.first.outcome != 'failure'",
+    );
   });
 
   test("nothing hides a failure", () => {
