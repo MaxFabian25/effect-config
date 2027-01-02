@@ -9416,7 +9416,7 @@ var MONEY = "dollars?|euros?|USD|EUR|DKK|kroner|kr";
 var AMOUNT = `${LENGTH}|${LOOKS}|${FOUND}|${MONEY}`;
 var WRITING = "words?|characters?|lines?|sentences?|paragraphs?|pages?|bullets?|slides?";
 var TIME = "days?|weeks?|months?";
-var COUNTED = String.raw`(?:[ -](?!(?:or|and|to|of|in|per|for|a|the|more)\b)[a-z][\w'’-]*){0,3}?[ -](?:${AMOUNT})\b`;
+var COUNTED = String.raw`(?! times (?:an?|as|its|larger|longer|more|that|the)\b)(?:[ -](?!(?:or|and|to|of|in|per|for|a|the|more)\b)[a-z][\w'’-]*){0,3}?[ -](?:${AMOUNT})\b`;
 var COUNT = String.raw`(?:(?:${NUMBER})${COUNTED}|(?:[$€£] ?|(?:USD|EUR|DKK) )\d[\d.,]*)`;
 var SEVERAL = String.raw`(?:(?:${PLAIN_NUMBER})${COUNTED}|(?:[$€£] ?|(?:USD|EUR|DKK) )\d[\d.,]*)`;
 var ORDER = "add|allow|answer|ask|be|check|cite|cut|do|end|fit|fix|give|hold|include|keep|leave|limit|list|look|make|name|open|pick|plan|propose|put|quote|raise|read|repeat|reply|report|retry|return|review|run|say|search|send|set|show|spend|start|stay|stop|take|try|use|write";
@@ -9448,6 +9448,7 @@ var LIMITS = [
 var TELLS = /\b(?:had|was|were|held|found|took|got|made|ran|gave|sent|used|needed|lasted|reached|measured|counted|saw|observed|contained|returned|cost)\b[^.;:()]{0,40}$|\b(?:if|when|whenever|unless|while|until|once|whether|where)\b[^.;:,()]*$/iu;
 var DOES = /\b(?:(?:has|have|is|are|can)\b(?: [\w'’-]+){0,4}|(?!(?:plus|this|always|thus|perhaps|besides|sometimes|its)\b)[a-z]{2,}[^s\W]s) ?$/iu;
 var LIMITED = /\b(?:agent|author|brief|builder|gist|helper|answer|headline|reply|report|reviewer|summary|title|worker|you)s?\b(?!-)[^.;:,()]*$/iu;
+var RETELLS = /\b(?:article|author|book|documentation|docs|guidance|guideline|paper|source|spec|specification|standard|study)s?\b[^.;]* (?:advises?|allows?|asks?|calls?|finds?|recommends?|requires?|says?|sets?|suggests?) /iu;
 var ABOUT_A_PROGRAM = /^(?:It|This (?:command|tool|script|program|check|file)|`[^`]+`) |§(?!.*[.;]\s)/u;
 var CALL = /`[^`]*\([^`]*`/gu;
 var MONTH = "January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept?|Oct|Nov|Dec";
@@ -9455,7 +9456,7 @@ var DAY = new RegExp(String.raw`\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}\.? (?:${MONTH})\
 var LOOKED = /\b(?:as of|added|changed|checked|verified|updated|current|seen|read|valid|measured|documented|documentation|released?|version|written)\b[^.;]{0,30}$/iu;
 var HAPPENED = /\b(?:was|were|had|did|didn['’]t|went|took|lost|broke|ran|cost|came|made|got|left|kept|sent|cut|hit|hid|gave|found|read|wrote|stood|saw|said|told|knew|grew|fell|held|paid|led|met|spent|built|bought|thought|brought|caught|began|forgot|chose|rose|threw|shut|(?!(?:bleed|breed|embed|exceed|feed|indeed|need|proceed|seed|shed|speed|succeed)\b)[a-z]{2,}ed)\b/iu;
 var CAUSE = /\b(?:because|since|otherwise)\b([^.;]*)/giu;
-var FOR_GOOD = /\b(?:can['’]t|cannot) be undone\b|\b(?:can|could|may|might|will|would) (?:[\w'’-]+ ){0,2}(?:ban|block|charge|corrupt|delete|destroy|erase|leak|lock|lose|overwrite|publish|send)\b/iu;
+var HARMS = /\b(?:bans|blocks|breaks|charges|corrupts|costs|crashes|deletes|drops|fails|freezes|hangs|hides|loses|misses|overflows|overwrites|refuses|rejects|stops working|times out|truncates|wastes)\b|\b(?:shows|gets|triggers|hits) (?:an?|the) (?:[\w'’-]+ ){0,2}(?:ban|block|bot check|captcha|error|rate limit|warning)\b|\b(?:can['’]t|cannot) be undone\b|\b(?:can|could|may|might|will|would) (?:[\w'’-]+ ){0,2}(?:ban|block|charge|corrupt|delete|destroy|erase|leak|lock|lose|overwrite|publish|send)\b/iu;
 var WENT_WRONG = /\b(?:an?|the|one|two|three|several|some|many)\b(?: (?!(?:that|which|who|whatever|if|when)\b)[\w'’-]+){1,6} (?:(?:was|were|got|had been) (?:blocked|corrupted|cut off|deleted|hidden|lost|missed|overwritten|rejected|truncated|wasted)|broke|crashed|froze|hid|lost|missed|overflowed|overran|overwrote|ran out|timed out|wasted)\b/iu;
 var CONDITION = /\b(?:if|when|whenever|unless|while|until|once|whether|where|each|every|any|whatever|that|which)\b[^.;:,()]*$/iu;
 var QUOTED = /["“][^"“”]{2,}["”]/u;
@@ -9584,7 +9585,7 @@ function limitsIn(passage, sentence) {
   const told = text.replace(CALL, (code) => "§".repeat(code.length));
   const found = LIMITS.flatMap((pattern) => [...text.matchAll(pattern)].filter((match) => {
     const earlier = told.slice(0, match.index);
-    return !(TELLS.test(earlier) || ABOUT_A_PROGRAM.test(earlier) || DOES.test(earlier) && !LIMITED.test(earlier));
+    return !(TELLS.test(earlier) || RETELLS.test(earlier) || ABOUT_A_PROGRAM.test(earlier) || DOES.test(earlier) && !LIMITED.test(earlier));
   }));
   const kept = [];
   for (const match of found.sort((a, b) => a[0].length - b[0].length)) {
@@ -9635,7 +9636,7 @@ function givesReason(text, settings) {
     if (wrong !== null && !CONDITION.test(sentence.slice(0, wrong.index))) {
       return true;
     }
-    return [...sentence.matchAll(CAUSE)].some(([, cause = ""]) => HAPPENED.test(cause) || FOR_GOOD.test(cause));
+    return [...sentence.matchAll(CAUSE)].some(([, cause = ""]) => HAPPENED.test(cause) || HARMS.test(cause));
   });
 }
 function losesReason(before, after, settings) {

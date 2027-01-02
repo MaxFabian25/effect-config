@@ -272,6 +272,7 @@ describe("these pass", () => {
       "what a source asks for",
       "The style guidance (`STYLE-1`) asks for the main message in ten words or fewer.",
     ],
+    ["a ratio", "Keep the largest size no more than 2.5 times the smallest."],
     ["a short answer", `${limit}. The maintainer said: "Use 40."`],
     ["what somebody measured", "We measured at most 10 cases."],
     ["a step that happens once", "Run the build once, then open the page."],

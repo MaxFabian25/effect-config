@@ -83,7 +83,7 @@ const WRITING =
   "words?|characters?|lines?|sentences?|paragraphs?|pages?|bullets?|slides?";
 const TIME = "days?|weeks?|months?";
 /** A number with what it counts, and up to three words between them. */
-const COUNTED = String.raw`(?:[ -](?!(?:or|and|to|of|in|per|for|a|the|more)\b)[a-z][\w'’-]*){0,3}?[ -](?:${AMOUNT})\b`;
+const COUNTED = String.raw`(?! times (?:an?|as|its|larger|longer|more|that|the)\b)(?:[ -](?!(?:or|and|to|of|in|per|for|a|the|more)\b)[a-z][\w'’-]*){0,3}?[ -](?:${AMOUNT})\b`;
 const COUNT = String.raw`(?:(?:${NUMBER})${COUNTED}|(?:[$€£] ?|(?:USD|EUR|DKK) )\d[\d.,]*)`;
 /** The same without "a" and "one", which seldom limit after a word such as "within". */
 const SEVERAL = String.raw`(?:(?:${PLAIN_NUMBER})${COUNTED}|(?:[$€£] ?|(?:USD|EUR|DKK) )\d[\d.,]*)`;
