@@ -717,7 +717,7 @@ jobs:
         uses: ./.effect-config/.github/actions/report-main
         with:
           results: >-
-            {"verify":{"result":"${{ (steps.after-tests-setup.outcome == 'failure' || steps.after-tests.outcome == 'failure') && steps.after-tests-setup.outputs.before || job.status }}"},${{ toJSON(inputs.after-tests-name) }}:{"result":"${{ (inputs.after-tests-command == '' || steps.after-tests-setup.outcome == 'success' && steps.after-tests-setup.outputs.needed == 'false') && 'success' || steps.after-tests-setup.outcome == 'failure' && 'failure' || steps.after-tests.outcome }}"}}
+            {"verify":{"result":"${{ (steps.after-tests-setup.outcome == 'failure' || steps.after-tests.outcome == 'failure') && steps.after-tests-setup.outputs.before || job.status }}"},${{ toJSON(inputs.after-tests-name == 'verify' && 'verify (after tests)' || inputs.after-tests-name) }}:{"result":"${{ (inputs.after-tests-command == '' || steps.after-tests-setup.outcome == 'success' && steps.after-tests-setup.outputs.needed == 'false') && 'success' || steps.after-tests-setup.outcome == 'failure' && 'failure' || steps.after-tests.outcome }}"}}
           branch: ${{ inputs.branch }}
           failure-note: ${{ inputs.failure-note }}
           issue-labels: ${{ inputs.issue-labels }}

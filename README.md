@@ -298,7 +298,7 @@ jobs:
     with:
       after-tests-name: Check the printer
       after-tests-setup-command: |
-        if git diff --quiet HEAD^1 -- printer; then echo needed=false >> "$GITHUB_OUTPUT"; fi
+        if [ "$GITHUB_EVENT_NAME" = push ] && git diff --quiet origin/tested HEAD -- printer; then echo needed=false >> "$GITHUB_OUTPUT"; fi
       after-tests-command: PRINTER_KEY="$AFTER_TESTS_SECRET" bun run check:printer
     secrets:
       after-tests-secret: ${{ secrets.PRINTER_KEY }}
@@ -306,7 +306,7 @@ jobs:
 
 - **When it runs:** after the tests in every run, also when a check or a test has failed. It is left out when the packages, `setup-command` or `pull-request-first-command` failed. It may take 45 minutes (`after-tests-timeout-minutes`) and gets no second try.
 - **When it fails,** the run fails, and `tested` stays where it is. The step has the name that you gave it, and the issue about `main` names what failed: `verify`, your check or both.
-- **Only when it has to run:** `after-tests-setup-command` runs right before it, for up to 15 minutes, and gets no secret. Let it install what the check needs. When it writes `needed=false` to `$GITHUB_OUTPUT`, the check is left out and the run can pass. The run looks at no earlier result of this check, so after a failure on `main`, compare a push with `origin/tested`. That branch moves only when the check has passed too.
+- **Only when it has to run:** `after-tests-setup-command` runs right before it, for up to 15 minutes, and gets no secret. Let it install what the check needs. When it writes `needed=false` to `$GITHUB_OUTPUT`, the check is left out and the run can pass. Compare a push with `origin/tested`, as above, and not with `HEAD^1`. That branch moves only when the check has passed too, so a change that failed or came earlier in the same push still counts.
 - **The secret** is in `$AFTER_TESTS_SECRET` for the check alone. The packages and tests before it ran on the same machine, so code that wants to can still reach it. A fork's pull request gets none, so let the command pass or skip without it there.
 - **Without a secret,** use [`.effect-checks.json`](#run-rust-swift-python-or-browser-checks-only-when-their-files-change), which picks the checks by their files for you.
 
