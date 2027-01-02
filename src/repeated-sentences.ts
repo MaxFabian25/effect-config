@@ -10,9 +10,10 @@ const FRONTMATTER_RE = /^---\r?\n[\s\S]*?\r?\n---(?=\r?\n|$)/u;
 const HTML_COMMENT_RE = /<!--[\s\S]*?-->/gu;
 const HEADING_RE = /^ {0,3}#{1,6}(?:\s|$)/u;
 const LIST_ITEM_RE = /^\s*(?:[-*+]|\d+[.)])\s+/u;
-const SENTENCE_BREAK_RE =
+export const SENTENCE_BREAK_RE =
   /(?<=[.!?]["”’)*_`]*)\s+(?=["“‘(*_`[]*[\p{Lu}\p{N}]|[`[])/gu;
-const LINK_RE = /!?\[((?:[^[\]]|\[[^\]]*\])*)\](?:\([^)]*\)|\[[^\]]*\])/gu;
+export const LINK_RE =
+  /!?\[((?:[^[\]]|\[[^\]]*\])*)\](?:\([^)]*\)|\[[^\]]*\])/gu;
 const POINTER_RE = /\]\((?![a-z][a-z0-9+.-]*:|#)[^)\s]*\.md(?:#[^)\s]*)?\)/iu;
 /**
  * The date that opens an entry, with a time or a label, such as in
@@ -49,7 +50,9 @@ function blankLines(match: string): string {
  * Paragraphs, list items and table cells. A heading names a thing rather than
  * states a fact, and a block quote belongs to its source.
  */
-function textBlocks(markdown: string): ReadonlyArray<ReadonlyArray<TextLine>> {
+export function textBlocks(
+  markdown: string,
+): ReadonlyArray<ReadonlyArray<TextLine>> {
   const lines = markdown
     .replace(FRONTMATTER_RE, blankLines)
     .replace(HTML_COMMENT_RE, blankLines)

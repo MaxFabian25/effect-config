@@ -277,7 +277,7 @@ const readSettings = Effect.fn("readSettings")(function* (root: string) {
 });
 
 /** The files as they are now. */
-const readNow = (root: string, files: ReadonlyArray<string>) =>
+export const readNow = (root: string, files: ReadonlyArray<string>) =>
   attempt("read the changed files", (): Files => {
     const isFile = (file: string) =>
       fs.lstatSync(path.join(root, file), { throwIfNoEntry: false })?.isFile();
@@ -323,7 +323,7 @@ function parseCatFileBatch(
 }
 
 /** The files as they were in the commit `base`. */
-const readBefore = (
+export const readBefore = (
   project: Project,
   base: string,
   files: ReadonlyArray<string>,
