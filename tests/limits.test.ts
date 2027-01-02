@@ -397,6 +397,14 @@ describe("these pass", () => {
     ).toBe(1);
   });
 
+  test("a looser limit that keeps half of the old one's words", () => {
+    const { exitCode } = check(
+      { "guides/rules.md": "Headings get at most 12 words.\n" },
+      { "guides/rules.md": "Titles have at most 9 words.\n" },
+    );
+    expect(exitCode).toBe(0);
+  });
+
   test("a repository without settings", () => {
     using sandbox = new Sandbox({ "a.md": "A\n" });
     const base = sandbox.commit();
@@ -533,6 +541,24 @@ describe("a wrong refusal", () => {
     sandbox.commit();
     expect(sandbox.cli(check).exitCode).toBe(1);
     expect(sandbox.cli(["limits", "--base", base]).exitCode).toBe(0);
+  });
+
+  test("of a commit that --head names finds a limit whose page lost the reason there", () => {
+    using sandbox = new Sandbox({
+      ...START,
+      "guides/short.md": "Write at most 40 words ([why](history.md)).\n",
+      "guides/history.md":
+        "On 4 May 2026 a part of more than 40 words hid the question.\n",
+    });
+    const base = sandbox.commit();
+    sandbox.write({ "guides/history.md": "No details.\n" });
+    const head = sandbox.commit();
+    const { exitCode, output } = sandbox.cli([
+      ...["limits", "--base", base],
+      ...["--head", head],
+    ]);
+    expect(output).toContain("guides/short.md:1 ");
+    expect(exitCode).toBe(1);
   });
 
   test("says nothing about a commit that --head names when only the folder has the limit", () => {
